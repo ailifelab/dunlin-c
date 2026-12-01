@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import ctypes as C
+import errno
 import hashlib
 import http.server
 import json
@@ -11,6 +12,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+import traceback
 
 from desktop_skill_draft_management import SDK, wire
 
@@ -43,7 +45,7 @@ CHECKPOINT = "DUNLIN_CONTEXT_CHECKPOINT_V1:"
 ERROR_DETAIL = "OWNED_PROVIDER_BODY_MUST_NOT_ENTER_CLIENT"
 SECRET = b"owned-fixture-context-key"
 FILES = {
-    f"data-{index}.txt": f"{fact}\n" + (f"owned fixture padding {index} " * 410)
+    f"data-{index}.txt": f"{fact}\n" + ((f"owned fixture padding {index} " * 205) + "\n") * 2
     for index, fact in enumerate((*SOURCE_FACTS, FINAL_FACT), 1)
 }
 
@@ -65,17 +67,36 @@ def tool_results(messages):
 
 def check_receipt(path, text, raw):
     data = text.encode()
+    line_count = text.count("\n") + int(bool(text) and not text.endswith("\n"))
     assert json.loads(raw) == dict(path=path, text=text, sha256=hashlib.sha256(data).hexdigest(),
-                                  offset=0, nextOffset=len(data), totalBytes=len(data), truncated=False)
+                                  offset=0, nextOffset=len(data), totalBytes=len(data), truncated=False,
+                                  lineCount=line_count)
 
 
-def check_prefix(messages, count, observed):
+def read_tool(mode, index):
+    # Numbered reads exercise semantic summarization. Byte pages have a
+    # deterministic projection that can settle recovery before a summary.
+    if mode == "recover-file-pages" or index == len(FILES):
+        return "read_file", "path"
+    return "read", "file_path"
+
+
+def check_source_receipt(mode, index, path, text, raw):
+    if read_tool(mode, index)[0] == "read_file":
+        check_receipt(path, text, raw)
+        return
+    lines = [dict(number=number, text=line) for number, line in enumerate(text.splitlines(), 1)]
+    assert json.loads(raw) == dict(path=path, offset=1, lines=lines, totalLines=len(lines),
+                                  truncated=False, nextOffset=None)
+
+
+def check_prefix(messages, count, observed, mode):
     receipts = tool_results(messages)
     assert len(receipts) == count
     assert receipts[:len(observed)] == observed
     for index, ((call, raw), (path, text)) in enumerate(zip(receipts, FILES.items()), 1):
         assert call == f"owned-read-{index}"
-        check_receipt(path, text, raw)
+        check_source_receipt(mode, index, path, text, raw)
     observed[:] = receipts
 
 
@@ -125,12 +146,13 @@ class Peer(http.server.BaseHTTPRequestHandler):
         if index <= len(FILES):
             assert request.get("tools"), "main request lost tool catalog"
             assert sum(row["role"] == "user" and row["content"] == PROMPT for row in messages) == 1
-            check_prefix(messages, index - 1, peer.full_receipts)
+            check_prefix(messages, index - 1, peer.full_receipts, peer.mode)
+            name, argument = read_tool(peer.mode, index)
             call = dict(id=f"owned-read-{index}", type="function",
-                        function=dict(name="read_file", arguments=json.dumps(dict(path=list(FILES)[index - 1]))))
+                        function=dict(name=name, arguments=json.dumps({argument: list(FILES)[index - 1]})))
             return 200, "read", output(dict(content=None, tool_calls=[call]), index, "tool_calls")
         if index == len(FILES) + 1:
-            check_prefix(messages, len(FILES), peer.full_receipts)
+            check_prefix(messages, len(FILES), peer.full_receipts, peer.mode)
             peer.original_system = [row for row in messages if row["role"] == "system"]
             assert any(SYSTEM in row["content"] for row in peer.original_system)
             peer.overflow_size = size
@@ -162,6 +184,15 @@ class Peer(http.server.BaseHTTPRequestHandler):
             assert tool_results(messages) == peer.full_receipts
             return 200, "canonical-replay", output(dict(content=ANSWER), index)
         assert size < peer.overflow_size, (size, peer.overflow_size)
+        if peer.mode == "recover-file-pages":
+            first, *rest = peer.full_receipts
+            receipts = tool_results(messages)
+            call, projected = receipts[0]
+            page = json.loads(first[1])
+            del page["text"]
+            assert call == first[0] and json.loads(projected) == dict(page, pageTextCompacted=True)
+            assert receipts[1:] == rest
+            return 200, "final", output(dict(content=ANSWER), index)
         assert tool_results(messages) == peer.full_receipts[-1:]
         projected = json.dumps(messages, ensure_ascii=False)
         assert ERROR_DETAIL not in projected
@@ -194,13 +225,17 @@ class Peer(http.server.BaseHTTPRequestHandler):
             peer.requests.append(request)
             status, phase, payload = self.response(json.loads(body), len(body))
             request.update(status=status, phase=phase, bytes=len(body), usage=payload.get("usage"))
-        except Exception as error:
-            peer.errors.append(repr(error))
+        except Exception:
+            peer.errors.append(traceback.format_exc())
             status, payload = 500, dict(error=dict(message="owned fixture contract failed"))
         if status is None:
             if phase == "reduced-timeout":
                 peer.release.wait(4)
-            self.connection.shutdown(socket.SHUT_RDWR)
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError as error:
+                if phase != "reduced-timeout" or error.errno != errno.ENOTCONN:
+                    raise
             return
         response = wire(payload)
         self.send_response(status)
@@ -216,7 +251,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 peer.summary_finished.set()
 
 
-def receipt_state(state, observed):
+def receipt_state(state, observed, mode):
     with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
         state_json, = db.execute("SELECT state FROM chats WHERE id='owned'").fetchone()
         runs = db.execute("SELECT id,status FROM run_records WHERE chat='owned'").fetchall()
@@ -233,10 +268,11 @@ def receipt_state(state, observed):
     for index, ((run, call, name, args, stage, outcome, result), (path, expected)) in enumerate(
         zip(rows, FILES.items()), 1
     ):
+        tool, argument = read_tool(mode, index)
         assert (run, call, name, stage, outcome) == (
-            runs[0][0], f"owned-read-{index}", "read_file", "committed", "completed")
-        assert json.loads(args)["path"] == path and result == observed[index-1][1]
-        check_receipt(path, expected, result)
+            runs[0][0], f"owned-read-{index}", tool, "committed", "completed")
+        assert json.loads(args)[argument] == path and result == observed[index-1][1]
+        check_source_receipt(mode, index, path, expected, result)
     return state_json, runs, rows
 
 
@@ -320,12 +356,12 @@ def fixture(sdk, root, mode):
             if mode == "deadline":
                 assert peer.summary_finished.wait(2), peer.requests
             assert not peer.errors, peer.errors
-            evidence = receipt_state(state, peer.full_receipts)
+            evidence = receipt_state(state, peer.full_receipts, mode)
             request_count = len(peer.requests)
             cold_store = sdk.lib.dc_open(os.fsencode(state))
             assert cold_store
             sdk.lib.dc_close(cold_store)
-            assert receipt_state(state, peer.full_receipts) == evidence and len(peer.requests) == request_count
+            assert receipt_state(state, peer.full_receipts, mode) == evidence and len(peer.requests) == request_count
             assert {item.name: item.read_text() for item in work.iterdir()} == FILES
             assert ERROR_DETAIL not in json.dumps(result) and ERROR_DETAIL not in evidence[0]
             assert peer.requests and all(peer.requests), peer.requests
@@ -334,7 +370,10 @@ def fixture(sdk, root, mode):
             print(json.dumps(dict(case=mode, status=result["status"], phases=phases,
                                   bytes=[row["bytes"] for row in peer.requests], receipts=len(evidence[2])),
                              sort_keys=True), flush=True)
-            if mode in ("recover", "recover-known", *REASONING_CASES):
+            if mode == "recover-file-pages":
+                assert result["status"] == "completed" and result["text"] == ANSWER, result
+                assert phases[5:] == ["final"], phases
+            elif mode in ("recover", "recover-known", *REASONING_CASES):
                 assert result["status"] == "completed" and result["text"] == ANSWER, result
                 assert phases[-1] == "final" and all(phase == "summary" for phase in phases[5:-1]), phases
                 assert phases.count("summary") >= 2, phases
@@ -416,7 +455,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
-    modes = ("recover", "recover-known", *REASONING_CASES, "unknown", "disabled", "disabled-unknown",
+    modes = ("recover", "recover-file-pages", "recover-known", *REASONING_CASES, "unknown", "disabled", "disabled-unknown",
              "summary-failure", "second-overflow", "deadline", "reduced-output-limit", *REDUCED_FAILURES,
              "ordinary-retry")
     parser.add_argument("--case", choices=modes, action="append")
