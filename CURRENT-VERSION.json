@@ -47,7 +47,14 @@
         },
         "person_sessions": {
           "name": "Dunlin Compact Person Sessions SDK",
-          "version": "20261128.1",
+          "version": "20261201.1",
+          "source": {
+            "repository": "https://github.com/ailifelab/dunlin-c",
+            "commit": "e717a6ae655b2f197fc2423d9246157f375e9af1",
+            "tree": "fc82f89f77ae2240fa981a35839b12a89b6a79cc",
+            "source_date_epoch": 1796119539
+          },
+          "release": "https://github.com/ailifelab/dunlin-c/releases/tag/compact-linux-arm64-sdk-20261201.1",
           "abi": {
             "version": 1,
             "architecture": "linux/aarch64",
@@ -58,6 +65,7 @@
               "math and POSIX threads",
               "bundled json-c 0.19"
             ],
+            "consumer_rebuild_required": true,
             "libcurl_url_api": {
               "required_symbols": [
                 "curl_url",
@@ -65,18 +73,31 @@
                 "curl_url_get",
                 "curl_url_set"
               ],
-              "tested_system_package": "Ubuntu 18.04 ARM64 libcurl4 7.58.0-2ubuntu3.24",
-              "evidence": {
-                "path": "reports/development-plan-20261121/macos-build92-local-delivery-20261128/README.md",
-                "sha256": "a3eea19e9075b4377373e9ee991d598dec01119e27252334aab23a875b4b1263"
-              }
+              "tested_system_package": "Ubuntu 18.04 ARM64 libcurl4 7.58.0-2ubuntu3.24"
             }
           },
           "archive": {
+            "path": "dist/embedded-person-session-purge-20261201/dunlin-compact-person-sessions-linux-arm64.tar.gz",
+            "url": "https://github.com/ailifelab/dunlin-c/releases/download/compact-linux-arm64-sdk-20261201.1/dunlin-compact-person-sessions-linux-arm64.tar.gz",
+            "sha256": "22ac8047f4ef5166140e8f1970eb894a28774eaa84b42f0f4d26ee07d5076f6d",
+            "bytes": 374404
+          },
+          "manifest": {
+            "path": "dist/embedded-person-session-purge-20261201/manifest.json",
+            "url": "https://github.com/ailifelab/dunlin-c/releases/download/compact-linux-arm64-sdk-20261201.1/manifest.json",
+            "sha256": "32950cc3293f3afc61dcd489a64329d0644c3c67364988c55ec40d63d7fed4eb"
+          },
+          "sha256sums": {
+            "path": "dist/embedded-person-session-purge-20261201/SHA256SUMS",
+            "url": "https://github.com/ailifelab/dunlin-c/releases/download/compact-linux-arm64-sdk-20261201.1/SHA256SUMS",
+            "sha256": "afb8771990c155ec6ecfaa70b2303eb5a6e8545dc996f67a7a7d4fd7c201da11"
+          },
+          "previous_version": "20261128.1",
+          "previous_archive": {
             "path": "dist/embedded-person-session-purge-20261128/dunlin-compact-person-sessions-linux-arm64.tar.gz",
             "sha256": "a3b2ed10a7ff48f6a72755746275f8df63a1763947490ceff65401492a5ad912"
           },
-          "manifest": {
+          "previous_manifest": {
             "path": "dist/embedded-person-session-purge-20261128/manifest.json",
             "sha256": "5313059292a88ea6c8f99610dc8827dfca9d35beb6ea5966a70c5807a578c489"
           }
