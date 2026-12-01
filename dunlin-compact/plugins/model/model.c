@@ -433,12 +433,28 @@ int dunlin_model_url_valid(const char *url)
     return 1;
 }
 
+/* The caller has already validated the URL. Match only complete loopback
+ * hosts, independently of the port and API path. */
+static int chat_loopback_http(const char *url)
+{
+    const char scheme[] = "http://";
+    if (strncmp(url, scheme, sizeof scheme - 1)) return 0;
+    const char *host = url + sizeof scheme - 1;
+    const char *hosts[] = {"127.0.0.1", "localhost", "[::1]"};
+    for (size_t i = 0; i < sizeof hosts / sizeof hosts[0]; ++i) {
+        size_t len = strlen(hosts[i]);
+        if (!strncmp(host, hosts[i], len) &&
+            (host[len] == ':' || host[len] == '/' || host[len] == '\0'))
+            return 1;
+    }
+    return 0;
+}
+
 /* This local model's installed template concatenates every property type
  * as a string. Offer the existing string form of schedule.at on the wire.
  * The Agent still validates against the original registered schema. */
 static json *chat_tools(const dunlin_model_config *cfg,json *tools) {
-    const char loopback[]="http://127.0.0.1:1234/";
-    if(strncmp(cfg->base_url,loopback,sizeof loopback-1) ||
+    if(!chat_loopback_http(cfg->base_url) ||
        strcmp(cfg->model,"Qwen3.5-4B-Uncensored-MLX-4bit"))return json_object_get(tools);
     json *wire=ahp_clone(tools);
     if(!wire)return NULL;

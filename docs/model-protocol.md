@@ -83,6 +83,11 @@ dunlin --config local.json init
 4. 运行 `dunlin --config local.json --session real-check --events resume '请调用 calc 计算 961 乘以 47，再告诉我结果'`。核对 `tool.start` 与 `tool.result` 的 ID，对照最后回答 45167。答案正确且无工具事件时，仅说明模型自己给出了答案。工具能力需要单独验收。
 5. 用同一会话再次运行 `dunlin --config local.json --session real-check --events resume '把刚才的结果加 8，调用 calc 核对'`。应看到新的工具调用，得到 45175。运行 `dunlin --config local.json --json sessions` 可检查会话列表。`resume` 不传新提示时读取已完成的终态，或继续尚可安全恢复的步骤。遇到未知外部结果，需要先检查实际副作用和私有会话检查点。
 
+通过 oMLX 使用 `Qwen3.5-4B-Uncensored-MLX-4bit` 的原模板时，Chat Completions 可配置为
+`http://127.0.0.1:<port>/v1`、`http://localhost:<port>/v1` 或 `http://[::1]:<port>/v1`。
+原模板要求参数有字符串类型名。客户端发给该模型的日程创建和更新请求把 `at` 参数表示为字符串，
+本地工具仍按注册规则接受字符串和包含日期、时间及时区的对象。
+
 ## 本机 oMLX 复验
 
 Mac 上的 oMLX 已在端口 1234 提供服务。两个正式配置都使用 `http://host.docker.internal:1234/v1`，`key_env` 填环境变量名。Docker 从私有的 `dunlin-trial/model.env` 注入该变量。两个配置共用会话目录，给各模型使用不同会话 ID，以免混入另一模型的历史。
