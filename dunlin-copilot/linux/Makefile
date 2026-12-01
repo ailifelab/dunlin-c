@@ -18,6 +18,7 @@ ifeq ($(LINUX_ARCH),x64)
 SCRIPT_EXEC := $(BUILD)/dunlin-script-exec
 endif
 ASSETS := $(BUILD)/ExtensionAssets
+ASSET_INSTALLER := $(BUILD)/dunlin-install-assets
 STRATEGY_DIR := $(BUILD)/ContextStrategies/extractive
 STRATEGY_FILES := $(addprefix $(STRATEGY_DIR)/,dunlin.json strategy.py)
 ASSET_INPUTS := $(ROOT)/scripts/prepare-dsh-assets.py $(ROOT)/scripts/build-dsh-web.mjs $(wildcard $(ROOT)/hosts/node-dsh/* $(ROOT)/hosts/python/*.py $(ROOT)/compat/dsh/web/*.*)
@@ -32,6 +33,8 @@ CORE_LIBS := $(CORE_ARCHIVES) -lz -ldl -lpthread -lutil -lm -lpcre2-8 $(shell pk
 
 .PHONY: all deps core install deb check-backend FORCE
 all: $(BUILD)/dunlin-copilot $(BUILD)/command/dunlin $(BUILD)/dunlin-mcp $(BUILD)/dunlin-scoped-exec $(BUILD)/dunlin-admin-install $(SCRIPT_EXEC) $(ASSETS)/assets.json $(STRATEGY_FILES)
+$(ASSET_INSTALLER): packaging/install_assets.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/include/dunlin/compact/json.h $(DEPS)/lib/libjson-c.a $(DEPS)/lib/libcrypto.a
+	$(CC) $(CFLAGS) -I$(DEPS)/include -I$(ROOT)/include $(filter %.c,$^) $(filter %.a,$^) -ldl -lpthread -o $@
 $(BUILD)/dunlin-admin-install: admin/install.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/include/dunlin/compact/json.h $(ROOT)/dunlin-compact/platform/closefrom.h $(DEPS)/lib/libjson-c.a $(DEPS)/lib/libcrypto.a
 	$(CC) $(CFLAGS) -I$(DEPS)/include -I$(ROOT)/include $(filter %.c,$^) $(filter %.a,$^) -ldl -lpthread -Wl,-z,relro,-z,now -o $@
 $(BUILD)/dunlin-mcp: $(ROOT)/dunlin-command/src/mcp/main.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/modules/local_transport/socket.c $(ROOT)/include/dunlin/local_transport.h $(ROOT)/include/dunlin/compact/json.h $(DEPS)/ready
@@ -49,8 +52,8 @@ $(STRATEGY_DIR)/%: $(ROOT)/compat/context/extractive/%
 	install -Dm644 $< $@
 
 ifneq ($(strip $(DSH_ASSETS)),)
-$(ASSETS)/assets.json: $(DSH_ASSETS)/assets.json packaging/install_assets.py
-	python3 packaging/install_assets.py $(DSH_ASSETS) $(ASSETS) $(LINUX_ARCH)
+$(ASSETS)/assets.json: $(DSH_ASSETS)/assets.json $(ASSET_INSTALLER)
+	"$(ASSET_INSTALLER)" "$(DSH_ASSETS)" "$(ASSETS)" "$(LINUX_ARCH)"
 else
 $(ASSETS)/assets.json: $(ASSET_INPUTS)
 	python3 $(ROOT)/scripts/prepare-dsh-assets.py $(ASSETS) --linux-arch $(LINUX_ARCH)
@@ -101,7 +104,7 @@ $(BUILD)/dunlin-copilot: $(UI_OBJ) $(BUILD)/ui-sources.list $(BUILD)/lib/libdunl
 $(BUILD)/command/dunlin: $(BUILD)/lib/libdunlin-desktop.so.1 FORCE
 	$(MAKE) -C $(ROOT) BUILD=$(BUILD)/command DESKTOP_SDK=$(BUILD)/lib DESKTOP_SDK_RELOCATABLE=1 DESKTOP_CFLAGS="-D_POSIX_C_SOURCE=200809L -I$(DEPS)/include $(LIBEDIT_CFLAGS)" DESKTOP_LIBS="$(CORE_LIBS)" LIBEDIT_LIBS="$(LIBEDIT_LIBS)" DESKTOP_OWNER_SECRET_CFLAGS="$(shell pkg-config --cflags libsecret-1)" DESKTOP_OWNER_SECRET_LIBS="$(shell pkg-config --libs libsecret-1)" "$@"
 
-install: all
+install: all $(ASSET_INSTALLER)
 	install -Dm755 $(BUILD)/dunlin-scoped-exec $(DESTDIR)$(PREFIX)/libexec/dunlin-scoped-exec
 ifneq ($(SCRIPT_EXEC),)
 	install -Dm755 $(SCRIPT_EXEC) $(DESTDIR)$(PREFIX)/libexec/dunlin-script-exec
@@ -114,7 +117,7 @@ endif
 	install -Dm644 packaging/org.dunlin.copilot.desktop $(DESTDIR)$(PREFIX)/share/applications/org.dunlin.copilot.desktop
 	install -Dm644 ../assets/DunlinCopilot.png $(DESTDIR)$(PREFIX)/share/pixmaps/org.dunlin.copilot.png
 	install -d $(DESTDIR)$(PREFIX)/share/dunlin-copilot
-	python3 packaging/install_assets.py $(ASSETS) $(DESTDIR)$(PREFIX)/share/dunlin-copilot/ExtensionAssets $(LINUX_ARCH)
+	"$(ASSET_INSTALLER)" "$(ASSETS)" "$(DESTDIR)$(PREFIX)/share/dunlin-copilot/ExtensionAssets" "$(LINUX_ARCH)"
 	install -d $(DESTDIR)$(PREFIX)/share/dunlin-copilot/ContextStrategies/extractive
 	install -m644 $(STRATEGY_FILES) $(DESTDIR)$(PREFIX)/share/dunlin-copilot/ContextStrategies/extractive/
 	install -d $(DESTDIR)$(PREFIX)/share/doc/dunlin-copilot
