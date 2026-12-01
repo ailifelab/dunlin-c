@@ -1,0 +1,10 @@
+{
+  "commit": "1f81c047fc48fa190a683e469daa699857e9afe8",
+  "source": "https://github.com/deepseek-ai/deepseek-harness",
+  "source_path": "packages/workflow/workflow-ptc/src/guest-source.ts",
+  "source_sha256": "ddeb4c404dfd88ff13518238a7b4fc2acf0da8bcb8deb2e108e41a449946e0a3",
+  "license_path": "LICENSE",
+  "license_sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+  "guest_sha256": "685194041adf7e55a787db84b7465b5186706dc7729bf612b1f842f9434a7138",
+  "extraction": "Decode WORKFLOW_GUEST_SOURCE as a JSON string and write its exact UTF-8 bytes."
+}

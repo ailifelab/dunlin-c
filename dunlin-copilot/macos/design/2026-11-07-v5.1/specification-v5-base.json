@@ -1,0 +1,1480 @@
+{
+  "title": "Dunlin C macOS · 架构与界面 V5",
+  "revision": "DUNLIN-C-MACOS-DESIGN-20261107-V5",
+  "status": "设计待确认；没有应用实现",
+  "assumptions": [
+    "本轮仅更新设计：移除侧栏边缘渐变装饰带，新增本地聊天索引与压缩预处理提案。没有应用开发、依赖安装或模型调用。V1–V4保留。",
+    "产品名继续使用 Dunlin C，用户已明确确认拼写。桌面不出现其他设备项目的专有名称，跨设备移植只体现在通用 C 契约。",
+    "macOS UI 以 26 的系统组件与 Liquid Glass 为基线，按已公开的 27 原生改进优化；具体 SDK availability、最低版本和硬件在开发时验证。旧系统兼容需另行确认，不再用 14+ 作为默认视觉基线。",
+    "DSH 兼容默认关闭，独立模块和环境。用户手动开启后检查完整环境；满足时复用，缺失时自动下载受支持组件，版本过低时阻止安装并先展示升级风险。",
+    "环境就绪只是第一道准入；每个 DSH 插件还需版本、平台、服务、UI 档位与权限检查。不兼容行显示原因；插件自身异常主动停用并保留日志，不承诺全生态无改造。",
+    "ContextBudget/TokenMeter/ContextCompactor 是可移植 C 基础契约，ESP32 可选择轻量策略。图存储、多 Agent、完整 Node/Python/React 和媒体等复杂服务仍仅面向 macOS/Linux/Windows。",
+    "默认桌面压缩候选为语义摘要 + 近期原文，参考固定 DSH 机制但在 C 实现并与 DSH 宿主解耦；不使用大窗口固定余量套小模型。",
+    "模型配置显式区分能力上限、用户总预算、输出预留和压缩参数。未知能力不能伪造有保证的滑条上限；推荐值是建议，不是模型规格或质量保证。",
+    "图语义 + SQLite C 仍是推荐存储方案，完全非关系的 C KV 备选继续保留；数据库选型尚未实施。",
+    "官方精选目录与外部策略适配仍待建设。安装策略使用同一目录协议及依赖/权限机制；示例包、数值和下载进度不代表已上线服务。",
+    "关键词索引是定位工具，不是语义事实或聊天摘要。轻量不等于零空间；后台处理和索引配额用于控制成本，实际延迟、大小、中文召回和保真待测。"
+  ],
+  "scope_changes": [
+    [
+      "项目范围修订",
+      "接受用户修订：V1 的只读限制撤销。新增 ProjectToolAdapter、命令 Runner、Diff、冲突、审批、输出/退出状态、删除清理设计。"
+    ],
+    [
+      "模型历史修订",
+      "接受用户修订：不再用独立聊天规避当前核心限制。新增共享 ConversationStore 和跨协议 ContextProjector，属于必须实现的 Runtime 能力。"
+    ],
+    [
+      "命名与兼容",
+      "产品可见名称全部 Dunlin C，画板不出现旧产品名。历史二进制符号、路径和证据在内部迁移兼容层保留；本轮不改生产代码或部署目录。实施时通过新 facade/alias 迁移，不做破坏既有客户端的全局替换。"
+    ],
+    [
+      "新增扩展点",
+      "AI 语音/视频、身份范围记忆、跨人群印象、技能积累与 DSH UI 插件加入架构。媒体和任意插件运行仍需后续逐项验证，不因画出页面而视为已支持。"
+    ],
+    [
+      "V3 数据与身份",
+      "增加图语义、事务存储选项、RAG、多人路由与所有桌面身份切换。是否完全排除关系引擎是待确认取舍，未擅自锁定数据库实现。"
+    ],
+    [
+      "V3 配置与扩展",
+      "增加统一商店目录、三级 Skills 配置与版本、DSH 主题入口、Python 独立 worker、跨聊天协作与嵌套子 Agent。"
+    ],
+    [
+      "V3 授权与媒体",
+      "新增对话授权账本/时长/撤销中心，区分系统与云端撤销；独立语音视频窗口、转录缺口与关键帧回看。"
+    ],
+    [
+      "V4 兼容环境",
+      "新增关闭/检测/下载/失败/复用/版本过低/升级风险/隔离/手动恢复状态和底层安装屏障。兼容模块可整体移除，不成为主核心依赖。"
+    ],
+    [
+      "V4 原生设计",
+      "独立设置窗口、分组 Form/Table、贴边侧栏、分组工具栏、科技白/黑和降低透明度状态。Liquid Glass 只在导航与控制层，SVG是静态材质示意。"
+    ],
+    [
+      "V4 上下文基础",
+      "增加能力感知滑条、token 计量、可替换策略、压缩记录/失败与可移植轻量契约。无损存储编码与上下文语义压缩明确分开。"
+    ],
+    [
+      "V5 边界视觉",
+      "左右区域之间的重复渐变已去掉。侧栏改为中性实色，内容区用1px细分隔线；少量工具栏材料示意保留。"
+    ],
+    [
+      "V5 本地索引",
+      "每轮已提交内容的后台增量索引、自由文本搜索、原文溯源、压缩预处理缓存。默认不调用模型、不下载权重、不把关键词转为长期记忆。"
+    ]
+  ],
+  "decisions": [
+    [
+      "原生外壳",
+      "SwiftUI + Observation/MainActor，NavigationSplitView/List/Inspector；输入使用 NSTextView bridge，Form/Section、Table、Picker/Menu、Toggle 与原生 Sheet。系统符号替换 SVG 手绘示意。macOS26 系统 toolbar/材料为主，27贴边侧栏与选中字重等改进按SDK核验；自定义玻璃只用于少数浮动控制。"
+    ],
+    [
+      "RuntimeBridge",
+      "每个 runtime 独占串行 worker/租约，不是一条全应用共享队列；不同聊天与子 Agent 由有界 Supervisor 调度。取消、审批响应和消息控制使用独立控制通道，回调复制借用字节后投递 UI。现有 C 回调阻塞，父等待不能占满子任务所需执行额度：未实现可恢复挂起前，委派须先预留子执行槽/受管线程与父等待预算，容量不足立即拒绝，不能排入死锁队列。C ABI 版本化扩展，不改变旧按值结构。"
+    ],
+    [
+      "新 ConversationStore",
+      "放在共享 Runtime 服务层，而非 SwiftUI 独有数据库。标准消息/附件引用/工具事实/恢复检查点与 revision 一次事务提交；模型投影、UI 搜索索引均是派生缓存。微内核仍只提供 Scope、Service、Event。"
+    ],
+    [
+      "已有能力与缺口",
+      "现有 C 有阻塞回合、流事件、工具准入和持久 pending，也有只裁请求视图的完整轮次移除；当前限制主要为字节/消息/轮数，没有新设计所需的 tokenizer、模型窗口与 token 输出预算。图数据、统一历史、Node环境管理、语义压缩和新UI仍需实现，不因SVG存在视为完成。"
+    ],
+    [
+      "ProjectToolAdapter",
+      "原生目录选择与书签；nested path 逐段验证、规范 root 与文件身份；read/list/search/patch/write 由 C Loop 准入。写入前验证预期内容 hash，原子应用并保存 receipt；拒绝越界/链接逃逸与外部修改冲突。"
+    ],
+    [
+      "ExecService",
+      "受管 Helper/Runner 负责进程组、输出、取消、deadline 和退出码；C Loop 仍拥有审批、pending、结果提交。工作目录不是 OS 沙箱；自动编辑许可仅适用于受约束文件工具，不隐含命令任意访问许可。初版默认每次命令显式审批，可另存窄范围可信命令规则。"
+    ],
+    [
+      "模型配置",
+      "Provider→Model→RuntimeProfileSnapshot。Keychain 经新增版本化 secret resolver 接入，避免修改 GUI 全局环境。保存配置、应用配置、测试连接分别记录 revision；不自动把新服务商设为默认或替换正在运行的模型。"
+    ],
+    [
+      "项目指令与附件",
+      "system instruction、用户输入与低信任参考资料分开。每回合冻结 instruction revision；补齐所有请求/纠正 step 的指令一致性。文本附件使用有界 ContentPart；图片/音频/视频按模型能力投影，不把文件内容注入高权限指令。"
+    ],
+    [
+      "Memory/Identity",
+      "由可信宿主建立 principal、household 与 participants，再建立 agent/session；默认创建本地身份且允许添加/切换。人物与模型 profile 完全分离。C IdentityRouter、MemoryStore、SkillRegistry 不依赖 SwiftUI，状态和策略由共享数据服务持有。"
+    ],
+    [
+      "媒体平面",
+      "AVFoundation/设备 SDK 负责捕获播放；MediaSessionCoordinator 与 AI provider adapter 管实时连接。大块音视频走有界数据面，不塞进 C kernel 或逐帧 JSON 工具事件。"
+    ],
+    [
+      "DSH 运行兼容",
+      "DSHCompatibility 是独立可选系统：C CompatibilityManager + 固定 Node/Cordis Host + 可选 React capsule。默认不加载、不下载引擎、不准入DSH包安装；开启后的下载/检查/升级都使用版本化清单。其他 C 服务只暴露通用接口，不依赖 DSH DTO/JS 类型。"
+    ],
+    [
+      "Desktop 服务插件",
+      "复杂 C 插件承载 Graph/RAG/Memory/Skills/Grant、AgentSupervisor/Coordination/Media。ContextBudget、TokenMeter 与 ContextCompactor 契约单独置于共享基础，可由桌面服务或MCU有界策略实现。kernel 仍只做 Scope/Service/Event，不包含数据库、解释器或压缩模型。"
+    ],
+    [
+      "纯 C 的准确边界",
+      "Dunlin 核心与自有共享服务使用 C。Node、Python、React、系统媒体框架是进程外扩展或平台适配依赖；不把完整 DSH runtime 当核心。若要求所有第三方组件也必须 C，则 Node/Python/React 兼容本身无法满足，应将其定义为可选扩展宿主。"
+    ],
+    [
+      "视图层组件",
+      "身份 Popover + 切换 Sheet；项目 DisclosureGroup 图标进入属性；NSTextView 输入区采用顶端分区工具条/多行编辑/右下发送；Skills 用 Table/List + Toggle + 版本菜单；通话独立 WindowGroup；授权 Inspector/设置页共用 C 查询。"
+    ]
+  ],
+  "data_model": [
+    [
+      "Conversation / Turn / ContentPart",
+      "稳定 conversationID、owner principal、household?、projectID、参与者/可见范围；消息保存来源模型、顺序、时间、文本/附件引用。切模型只增加 switch event，不改 chatID 或主人。"
+    ],
+    [
+      "ToolInvocation / Outcome",
+      "callID、最终参数 hash、授权 revision、effect classification、pending/done/failed/unknown、命令输出/exit、文件基线与变更 receipt。历史工具作为事实投影，不重放。"
+    ],
+    [
+      "ProviderProjection / ResumeState",
+      "已结束回合的 projection 绑定 profile + canonical revision + projection version，可为目标模型重建。活动回合所需签名/加密续接状态是恢复所必需的 ResumeState，随 checkpoint 原子持久化并绑定原 profile；缺失时报恢复错误，不能静默剥离、重发或把它当普通缓存删除。私有数据不成为跨模型事实。"
+    ],
+    [
+      "RunRecord",
+      "runID/epoch/conversation/profile/identity/instruction/memory revisions、skill digests、ModelCapabilities/Tokenizer/ContextBudget/CompactionPolicy版本与请求限额全部冻结。未结束回合不受后台配置改动悄悄改变；最终效果回执仍归原pending结算。"
+    ],
+    [
+      "ProjectRecord / App metadata",
+      "项目目录身份、指令、默认模型、参与者与 Skills 引用是 C 服务共享数据。仅窗口位置、列表展开和展示偏好属于 UI repository；草稿与聊天归属绑定 principal，不能由身份切换复用。"
+    ],
+    [
+      "事务边界",
+      "ConversationStore、GraphStore、MemoryStore、SkillRegistry 是同一个 C 数据服务域的语义接口，共同进入一个 TransactionStore。消息、工具效果、恢复 checkpoint、图关系、source revision、ACL 与 outbox 原子提交；不建立 SQL/图/向量三套独立权威库。UI 消费已提交 revision。"
+    ],
+    [
+      "存储与垃圾回收",
+      "应用私有数据目录与项目文件分离；C BlobStore 管理 owner、引用、租约、摘要与保留期。先 staging 写入/校验/持久化内容，再提交引用，事务失败的孤儿可回收。删除先撤销引用与提交 GC outbox，后台只清零引用且无运行租约的内容。凭据通过各平台安全存储引用，正文不含密码。"
+    ],
+    [
+      "迁移",
+      "使用完整受验证旧快照 shadow import，不用 UI 投影导入。校验 active/pending/repair/重试状态与内容 hash；保留原文件和回滚。不同 profile 的独立旧历史缺可靠全局顺序，不能自动拼接；分别保留，统一历史用于新格式聊天。"
+    ],
+    [
+      "图对象与断言",
+      "Person、Household、Project、Conversation、Message、Evidence、MemoryAssertion、SkillVersion、Grant、AgentTask、MediaSegment。边有类型、方向、范围、有效时间和来源；owns/references/derivedFrom/retainedIndependently 分开。喜欢某物不是单条无来源 likes 边，必须保留本人/转述、反例、过期和替代版本。"
+    ],
+    [
+      "SkillBinding / CatalogEntry",
+      "下载包不可变，键为 sourceID + packageID + version + digest。Binding(scopeID, inherit|enable|disable, versionRef, revision) 与包库存分离；目录声明与实际包 manifest 分开校验。每回合持有 resolvedSkillSet/hash，并租约保护实际正文、脚本与资源内容；本地文件变化先导入新 digest，运行不能按旧版本号读最新目录。"
+    ],
+    [
+      "Grant / Agent / Media",
+      "GrantLease 保存身份、会话、能力、资源、用途、到期、策略 epoch 和平台引用；AgentTask 保存父子关系/消息/状态/预算；MediaSegment 保存时间、来源、speaker/subject、文本 revision、frame BlobRef、缺口及保留规则。"
+    ],
+    [
+      "CompactionRecord",
+      "source ranges/revision/hash、ACL、strategy/model/weight/tokenizer版本、measureKind、before/after计量、保留/排除清单、summaryBlobRef、status/error/cost。派生checkpoint指向原文，不进入用户原始发言序列或权限账本。"
+    ],
+    [
+      "CompatibilityEnvironment / PluginFault",
+      "环境manifest digest、来源/验证/平台/版本/active generation、desiredEnabled/health、包依赖图、状态快照引用；故障记录package digest、阶段/关联调用ID、错误分类、日志引用与quarantine状态。"
+    ],
+    [
+      "TurnIndexRecord / IndexCoverage",
+      "来源identity/chat/message/revision/hash/ACL epoch；作者/role/状态/时间；原始UTF-8跨度、analysis revision、有限词项/原句ref；索引generation、watermark、缺口与partial原因。原文仍归canonical，缓存有界并可重建。"
+    ],
+    [
+      "CompactionPrepRecord",
+      "闭合source范围/hash、工具对边界、保护跨度候选、能力/tokenizer/protocol revision与计量类型；不含独立授权或事实结论。来源/模型变化时失效；提交仍重新检查完整请求。"
+    ]
+  ],
+  "context_switch": [
+    [
+      "1 · 安全边界",
+      "必须回合结束且无未决效果；运行中可记录下一回合意向，真正切换仍等待安全边界。unknown/pending 是聊天级屏障，切模型不能绕过。"
+    ],
+    [
+      "2 · 构建目标投影",
+      "检查目标配置、凭据、内容能力与目标TokenMeter；同一chatID重建请求投影，采用该模型的有效上下文预算。超限时依已选策略在安全边界生成带来源摘要；不能静默清空、拆断工具对或删active ResumeState。自动压缩许可来自已保存策略配置，策略关闭或需改变内容种类时提示选择。"
+    ],
+    [
+      "3 · 能力差异",
+      "目标不支持媒体或schema时明确提示。离线投影可容纳则不做模型测试请求；若需要摘要，先根据已授权压缩策略冻结摘要模型并说明数据发送对象与费用，在写事务外准备候选，最后与模型切换一起CAS提交。未授权转换先提示选择，失败保持原模型/历史/草稿。开启自动压缩即授权其保存的策略范围，不反复要求相同确认。"
+    ],
+    [
+      "4 · 原子切换",
+      "CAS 重验 revision 后提交 active profile、projection identity/hash、switch event。打开目标 runtime 或提交失败保持旧状态与草稿；后续请求失败也不自动切回其他服务重发。"
+    ],
+    [
+      "5 · 验收重点",
+      "跨 Chat/Responses/Anthropic/Gemini 的多轮引用、工具事实不重复、媒体降级、长上下文提示、并发 revision 冲突、崩溃和 rollback。当前实现均未验证。"
+    ]
+  ],
+  "memory_architecture": [
+    [
+      "参考来源",
+      "Hermes 内置短记忆、历史检索与 Skills 分工；可选 Honcho 更接近 user representation/derived conclusions。当前文档不能视为固定源码兼容证据；Dunlin C 不需要整体嵌入 Hermes/Honcho。"
+    ],
+    [
+      "人物不是模型",
+      "C IdentityProvider/Router 收可信宿主的 principalID、householdID、participantID、身份依据与 epoch。所有桌面可以显式选择/新建身份；默认本机 UUID 不等于真实姓名。设备端通过已登记绑定、可信设备和路由策略允许高可信候选自动选择，冲突或低可信进入访客/确认。模型文本不能自行指定身份。"
+    ],
+    [
+      "证据与印象",
+      "Evidence 记录 speaker、subject、source message/time/span、访问范围。说话人不一定是被描述的人。MemoryItem 分事实/偏好/推断、本人说明/他人转述、已确认/待确认/过期；Impression 是有来源的可撤销派生视图，不回流为新事实证据，不显示虚构准确率。"
+    ],
+    [
+      "作用域",
+      "person-private、household-shared、project、device、general skills 独立命名空间与 ACL。先身份/范围授权过滤，再关键词/向量检索；不能先全库检索再要求模型保密。多人会话使用被允许的交集或明确共享范围。"
+    ],
+    [
+      "身份不明",
+      "识别器仅返回候选；可信 Router 可按已登记绑定与既定策略选择身份，高权限动作仍独立授权。未知、冲突或多人混音不写某位成员印象，转访客/共享最小范围或确认。切换身份同时撤销旧私有聊天、模型投影、媒体、记忆与授权访问；停到安全边界，销毁旧 capsule 与上下文并创建新 epoch。B 只能进入对 B 授权的聊天，不能沿用 A 的私人 transcript。最终效果回执仍允许后台提交，不向新身份暴露。"
+    ],
+    [
+      "学习闭环",
+      "仅从已提交记录与明确反馈提取候选 → 来源校验/冲突比较 → 保存或待确认 → 检索应用 → 反馈修订。当前明确指令优先于旧偏好；冲突不静默覆盖。后台输出绑定 source revision，删除/更正后旧任务结果失效。"
+    ],
+    [
+      "Skills 与人像分离",
+      "Skill 是步骤/工具依赖/平台/适用条件/版本/验证结果；私人偏好不能偷偷扩散为通用技能。自动固化先形成可审阅草稿，经验证/策略启用；Skill 不能赋予额外文件/网络/执行权限。共享前检查来源和私人信息。"
+    ],
+    [
+      "更正 / 忘记 / 删除",
+      "更正替代旧 revision 并使派生印象失效；忘记停止个性化检索并保留最小抑制标记，防同一来源重新学习；删除清正文/索引/向量/可回收派生物。删除聊天默认清除仅由它产生的记忆；用户可明确保留独立记忆。已保存 Skill 需按引用失效/审核，不误删共享工作流。"
+    ],
+    [
+      "模型缓存失效",
+      "下一请求重新组装记忆；已删除信息不能继续从冻结 persona、provider cache 或后台旧版本重新出现。已发送外部服务的内容不能用本地删除假装远程清除，云记忆 adapter 需要删除回执和同步 tombstone。"
+    ],
+    [
+      "跨设备部署",
+      "复杂 C 服务仅支持 macOS/Linux/Windows，设备端通过 Linux adapter 接入同一身份/存储/检索契约；不拆分此层给 ESP32。离线降级到本机已授权数据或无个性化，不借用另一人缓存。跨设备共享将来通过服务协议与 ACL 同步，不能直接在网络盘共享运行数据库。"
+    ]
+  ],
+  "dsh_mapping": [
+    [
+      "固定来源",
+      "dsh-v0.2.1-rc.3 / 1f81c047fc48fa190a683e469daa699857e9afe8；只参考已锁定的配置语义，不宣称追踪最新 DSH。"
+    ],
+    [
+      "providers[route]",
+      "转换为 ProviderRecord。route 是稳定身份；displayName 是可改标签。baseURL/api 显式映射到 C base_url/protocol。"
+    ],
+    [
+      "协议",
+      "openai-completions → chat；openai-responses → responses；anthropic-messages → anthropic。Ollama/Gemini 是 Dunlin C 自有协议入口，不能据名称推断对应 DSH plugin wire 兼容。"
+    ],
+    [
+      "models[] / modelOverrides",
+      "DSH models[] 替换 catalog；modelOverrides 仅允许在无 models[] 且有已知 catalog 时使用。V1 手工模型清单；导入 overrides 必须有固定目录快照，否则阻止导入并提示展开为 models。"
+    ],
+    [
+      "认证",
+      "apiKeyEnv 等引用只用于导入提示，用户明确选择 Keychain 项/重新填写；不扫描进程环境或复制现有用户密钥。官方 DeepSeek rc.3 默认 Messages，UI 示例 deepseek-custom 是自定义连接，不是官方默认模板。"
+    ],
+    [
+      "参数",
+      "区分 catalog maxTokens 与请求 max_tokens。C max_tokens 当前为 1..65536，还需满足协议/服务商限制。effort 必须按能力和协议验证；DSH max 不无条件映射 xhigh。"
+    ],
+    [
+      "暂不支持字段",
+      "headers、catalog 自动发现、retryPolicy、transport、动态 volatile/HMR 等不可静默丢弃。静态导入输出兼容报告，用户修正后再应用。拒绝 !!js、自定义 tags、include、执行表达式；限制 YAML alias/深度/输入长度。"
+    ],
+    [
+      "状态",
+      "saved ≠ applied ≠ connection-tested。测试结果绑定 providerRevision/modelRevision；改配置后以前测试过的状态失效。测试发送最小请求，明确费用提示，不把成功保存当作模型已连通。"
+    ]
+  ],
+  "node_protocol": [
+    [
+      "进程",
+      "受管 Node 子进程，固定版本/包路径与锁文件；按需启动、干净环境。stdout 专用于 RPC，stderr 脱敏日志。节点崩溃不使 UI 崩溃；进程隔离不等于恶意代码沙箱。"
+    ],
+    [
+      "RPC",
+      "版本化 JSON-RPC 2.0 + 约定帧边界/字节上限；握手 capabilities、tools.list、tools.validate、tools.invoke、cancel、dispose。消息包含 requestId、runtimeEpoch、conversationId、callId、configRevision、deadline。不跨进程传 C 指针、JS 函数或对象身份。"
+    ],
+    [
+      "副作用",
+      "C check/approval → durable pending → invoke → 回包校验 callID/epoch/最终参数摘要 → C commit。连接丢失或超时无法确认效果时标 unknown，不自动重放。hook 改参数后重新校验与审批，不能降级 effect/permission。"
+    ],
+    [
+      "背压与取消",
+      "按调用/进程限制帧、输出和并发；过量输出终止调用并保留明确状态。先请求 cooperative cancel；期限后由 supervisor 终止该宿主，未确认效果仍 unknown。迟到或重复结果不得覆盖新回合。"
+    ],
+    [
+      "安装与能力握手",
+      "package/version/hash、固定 DSH pin、host/client entries、依赖闭包、services/remote methods、slot targets、add/replace、scope、native/web mode。缺少服务拒绝激活，不用空 stub 冒充兼容。installed/activated/rendered/usable 状态分开。"
+    ],
+    [
+      "后端桥",
+      "C authoritative session/tools/settings → CapabilityBroker → 固定 Node/Cordis 服务。使用 DSH remote codec、method namespace、logical stream、generation 和取消适配，普通 JSON-RPC 通道本身不等于 DSH wire 兼容。"
+    ],
+    [
+      "安全与隔离",
+      "干净环境、最小能力、固定包；Node permission model 与上游 API guard 都不是恶意代码安全沙箱。UI 无 Node integration；所有敏感 UI action 带 pluginID/surfaceID/principal/scope/epoch，经宿主 broker 重新授权。"
+    ],
+    [
+      "共享宿主终止边界",
+      "若 supervisor 强制终止共享宿主，该宿主全部未确认的在途副作用转为 unknown，统一失效 epoch；只重建无副作用查询，任何副作用不得自动重放。"
+    ],
+    [
+      "迟到回执结算",
+      "回包校验原 durable pending 中绑定的 callID、principal、epoch 与参数摘要，而不是只与当前身份 epoch 比较。撤销/身份切换后，原调用的最终 effect/checkpoint/unknown 仍能结算；只写原调用账本，不向新身份 UI 泄漏，不恢复授权、不启动后续操作。"
+    ]
+  ],
+  "plugin_ui": [
+    [
+      "固定基线实证",
+      "rc.3 客户端为 Cordis + React/ReactDOM + ui-slots + ui-renderer；dsh.client 声明平台/注入/external/immediately，浏览器经 boot 图和懒 CJS factories 加载。ctx.slots 支持 single/list/keyed/chain 与 root/session-maybe/session 范围。"
+    ],
+    [
+      "为什么不能仅 Node",
+      "slot props 有 callbacks、inject closures、store actions、workspace hooks 和组件 factories，不能全部序列化成 JSON 再变成 SwiftUI。React/ReactDOM/Cordis/ui-slots/ui-primitives 的浏览器身份必须一致。"
+    ],
+    [
+      "原生贡献适配",
+      "Dunlin C 定义 UIContribution：命令、设置表单、侧栏项、工具卡、受控主题 tokens；明确移植的插件可用 SwiftUI。未知 schema 节点报不支持，不宣称任意上游 React 可原样运行。"
+    ],
+    [
+      "Web surface 兼容",
+      "WKWebView 内运行固定 DSH runtime、locale/store/session adapter 与依赖闭包；可承载完整插件页面/设置/面板。同一插件跨 slot 的组件共享同一 capsule 的 React Context 与 Cordis 生命周期，不机械拆成多个独立 WebView。"
+    ],
+    [
+      "深度会话呈现",
+      "cot-translation 修改 conversation.chat.reasoning.body；claude-code-mods 添加 conversation.input.dock。cot-translation 还依赖 remote.cotTranslation、configForms、locale，并贡献 plugins.bundle.config；其设置和会话共享 capsule/runtime，或由明确原生适配提供。需要完整相关 conversation surface 或逐插件重写；原生窗口、侧栏、权限 UI 不被替换。"
+    ],
+    [
+      "宿主级不兼容",
+      "root 重注册会遮蔽上游 AppFrame；原生外壳不允许全局 root/窗口接管。Electron preload、Node integration、native addon、未实现后台服务标记需移植，展示原因而非“安装成功”。"
+    ],
+    [
+      "生命周期",
+      "注册和子 slot/store/styles 随 fiber 撤销；卸载先停 action、撤 slot、取消订阅/stream，再 dispose/service release。UI 崩溃或渲染重试不得重放副作用；未知效果由 C pending/effect 账本裁决。"
+    ],
+    [
+      "信任域与主题",
+      "同一 capsule 中插件是同一信任组，不能声称相互隔离；跨人/跨权限域销毁重建。内置白黑 theme tokens 传入 adapter；任意 CSS 只能在 Web surface 内，不能改原生审批或隐藏身份提示。插件卸载恢复原生主题与可用会话。"
+    ]
+  ],
+  "media_ports": [
+    [
+      "端口边界",
+      "MediaSessionCoordinator 与 RealtimeProviderAdapter：capabilities/open/sendControl/cancel/close/event；输入音频、输出音频、视频输入、视频输出、转录、tool call 分别声明，按实际 AI 服务验证。WebRTC/WebSocket 是传输选项，不代表协议自动兼容。"
+    ],
+    [
+      "平台数据面",
+      "macOS AVFoundation/AVAudioEngine；设备端设备适配。音视频缓冲有界、时间戳、track ID、编码协商、背压与帧抽样；原始帧不进入微内核，不逐帧写会话数据库。"
+    ],
+    [
+      "语义记录",
+      "最终转录、获准保存的关键帧、回答与引用成为 ContentPart/MediaSegment；临时识别不当本人确认事实。原始媒体默认不保存；文本/关键帧/完整录音录像分别控制与保留。媒体引用和来源可见范围始终随记录传递。"
+    ],
+    [
+      "状态与工具",
+      "connecting/listening/speaking/interrupted/reconnecting/ended；静音停止上行、摄像头关闭停止视频；打断播报与取消执行分开。实时服务工具调用进入同一 C Tool Broker，不能绕过准入和持久 pending。"
+    ],
+    [
+      "身份与失败",
+      "speaker track 与 principal 绑定由宿主确认；多人与未知发言保持临时范围。断网、权限撤销、设备丢失、鉴权失败有状态；重连换 media epoch 不重发旧音频；“回到文字”明确结束麦克风/摄像头采集、关闭媒体传输并保留已提交转录，不能隐式后台采集；未完成工具另按取消状态处理。可回到同一授权文字聊天。ASR→文本→TTS 作为显式降级方案，AI 不返回视频时显示状态而非伪造视频。"
+    ],
+    [
+      "记录能力与缺口",
+      "服务商最终文本按 source/turn/item/segment ID 保存，partial 仅暂显且可修订；实际文本可能是识别结果而非精确录音。无文本时可选独立 ASR，对识别模型/语言/时间/说话人置信标来源，不能凭模型能力假定必有文本。失败片段标缺口，不自动猜补。"
+    ],
+    [
+      "关键帧与回看契约",
+      "视频流支持用户开启定时/场景变化/手动选定关键帧，有限数量/分辨率/字节，保存 media timestamp/epoch/frameID/来源/BlobRef/ACL。转录与帧时间轴标断连/暂停/丢帧。只有帧与文本时称回看/回顾，不提供不存在的原音视频播放；完整 AV 录制独立开关、提示与配额。"
+    ],
+    [
+      "四类授权分开",
+      "采集、发送服务商、持久保存、抽取长期记忆分别约束。文本默认保留可关闭，关键帧首次开启明确保存范围与保留期，完整录音录像默认关闭。群体场景按参与者与 shared scope 检查；记录本身不自动成为所有家庭成员的共享记忆。"
+    ]
+  ],
+  "interaction_contract": [
+    [
+      "项目聊天树",
+      "DisclosureGroup/List 的展开状态按 project 持久化；折叠保留运行提示。每段聊天直接有重命名/置顶/归档/导出/删除与清理，不以归档为删除前提。"
+    ],
+    [
+      "执行体验",
+      "工具卡和 diff 显示提议/等待审批/执行中/已写入/失败/冲突/未知。命令展示 executable/argv 或原始 shell command、cwd、网络/写入范围、真实输出和 exit。实时输出需新增事件接缝，最终结果也保留。"
+    ],
+    [
+      "编辑与回退",
+      "基线文件 hash + diff → 审批 → 再验 → 原子写入 → receipt；回退同样验证当前文件未被外部修改。聊天删除不回滚文件；命令的任意外部效果不承诺可撤销。"
+    ],
+    [
+      "删除清理",
+      "deleting tombstone 阻止新回合准入和 UI 展示更新，但既有 writer 仍可提交最终 checkpoint、effect receipt 和 unknown 凭据；取消并等待 writer 排空后再撤销内容/投影/索引/记忆来源，记录幂等 GC；独占附件/临时文件/plugin conversation cache 可删，共享引用保留。unknown 最小防重放凭据按保留策略隔离，不用于检索。"
+    ],
+    [
+      "删除界限",
+      "用户项目源文件、原始附件、共享 cache、其他聊天内容不删除。聊天的独占 diff/preview 缓存可清；未回收数据要说明。已发生命令/远端上传不因本地删除消失，外部 provider 另走删除接口。"
+    ],
+    [
+      "停止退出",
+      "停止先进入 stopping，C 终态后再显示结果；关闭唤醒审批等待并 drain worker。仍在执行或无法确认时不释放实例，不将 unknown 显示为已撤销。"
+    ],
+    [
+      "基础体验",
+      "主输入采用微信桌面式：顶部工具条按资料、工作能力、通话分组；下方多行编辑，底部模型与右下发送。保留中文输入法/拖放/粘贴/快捷键和 VoiceOver。不同聊天可独立并行 run，首发默认有界并发，文件冲突经协调；同一聊天仍单活动回合串行。具体数量由配置与测试决定。"
+    ],
+    [
+      "媒体与插件 UI",
+      "图中新增媒体与插件状态是接口/兼容方案示意；默认无插件仍有完整项目操作和两种原生皮肤。未配置实时 provider 时不启动麦克风或摄像头。"
+    ],
+    [
+      "导航与功能分区",
+      "标题栏固定身份与授权入口；输入区分资料(附件/截图)、能力(Skills/权限/协作)、通话(语音/视频)。权限快捷入口打开当前聊天过滤页；设置可查看当前身份全部对话授权。项目图标打开属性，文字打开项目，箭头只折叠展开，避免点击混淆。"
+    ],
+    [
+      "空态和失败态",
+      "来源不可达/离线缓存、签名或协议不符、包下载中/失败/撤回、缺依赖、无兼容版本、无生效 Skill、权限到期/系统待处理、身份不确定/切换等待、通话设备丢失/无转录、协作满额/收件人关闭均保留原因和可恢复动作。SVG 为关键状态示例，完整文字契约是实现验收输入。"
+    ]
+  ],
+  "implementation_phases": [
+    [
+      "0 · 本轮",
+      "V5 113张SVG和本地检索提案，侧栏边界修订。所有产品行为仍未验证，没有应用开发。"
+    ],
+    [
+      "1 · C 数据与身份基础",
+      "确认物理引擎后写共享 requirement ledger；实现单事务 Conversation/GraphStore、Blob/Outbox、ContextProjector、Identity/Grant 接口及迁移。第一版即支持多个本机身份，保留旧 ABI 兼容。"
+    ],
+    [
+      "1b · 可移植上下文基础",
+      "先实现版本化Capabilities/TokenMeter/Budget/Compactor契约与内置确定性策略，再做可替换摘要服务；桌面与MCU分别验证，DSH宿主不是前置依赖。"
+    ],
+    [
+      "2 · 普通聊天与可操作项目",
+      "同聊天换模型、三平台项目读写/patch/hash/unknown、命令管理与窄授权；macOS 原生 UI/输入/黑白主题、聊天树与删除。Linux/Windows 验证底层，不冒充已有原生 UI。"
+    ],
+    [
+      "3 · Skills 与商店基础",
+      "本地版本库、全局/项目/对话绑定、更新/回退、统一目录协议与可信来源校验；精选官方目录运营建立前显示待建设，允许同协议第三方。"
+    ],
+    [
+      "4 · 多 Agent 与权限工具",
+      "C Supervisor/Coordination、消息/task/租约、并发与取消；Grant adapter 按平台和协议逐项验证，包括原生认证与失败回执。"
+    ],
+    [
+      "5 · RAG 与人物记忆",
+      "全文/向量/图联合检索、来源/纠正/删除/ACL；家庭路由与设备端识别适配，先确认身份边界再启用自动印象。"
+    ],
+    [
+      "6 · 扩展兼容",
+      "固定 DSH Node 工具与 React capsule、主题 token 适配，Python worker 与大数据通道；逐包逐平台验证，不宣称全生态无改造。"
+    ],
+    [
+      "7 · 实时语音视频",
+      "按选定服务验证音视频/转录/ASR/关键帧、断连与身份切换；通话回顾和数据保留在协议验收后启用。"
+    ]
+  ],
+  "requirements_proposal": [
+    {
+      "id": "MAC-EDIT-EXEC",
+      "status": "unverified",
+      "acceptance": "项目嵌套读写/patch、哈希冲突、权限、命令结果与取消未知状态；Cwd 约束不得冒充沙箱。"
+    },
+    {
+      "id": "CORE-CONVERSATION",
+      "status": "unverified",
+      "acceptance": "标准记录与检查点一次原子提交；迁移校验与回滚；无 App/C 双写真源。"
+    },
+    {
+      "id": "MODEL-CONTEXT-SWITCH",
+      "status": "unverified",
+      "acceptance": "同一 chatID 切换保留上下文、媒体和工具事实；能力/预算提示；不跨传私有状态、不重放历史工具。"
+    },
+    {
+      "id": "IDENTITY-MEMORY",
+      "status": "unverified",
+      "acceptance": "可信 owner 绑定、A/B/家庭/项目/访客隔离；speaker≠subject；跨模型身份一致；更正/删除使后台与缓存失效。"
+    },
+    {
+      "id": "SKILL-LEARNING",
+      "status": "unverified",
+      "acceptance": "技能与人像分离，来源/版本/验证与授权；个人资料不泄漏到共享技能；Skill 不增加权限。"
+    },
+    {
+      "id": "CHAT-DELETE-GC",
+      "status": "unverified",
+      "acceptance": "项目内直接删除；等待 writer、事务 tombstone、幂等回收、共享引用保护、记忆联动、防重放记录保留边界。"
+    },
+    {
+      "id": "MAC-TREE-THEMES",
+      "status": "unverified",
+      "acceptance": "项目聊天展开折叠、运行提示、删除菜单；无 DSH 插件时白黑主题可用；无旧产品名渲染。"
+    },
+    {
+      "id": "DSH-UI-COMPAT",
+      "status": "unverified",
+      "acceptance": "固定包依赖、React 单实例/slot/store语义、remote codec、取消/卸载、主题与身份域隔离；声明不兼容项。"
+    },
+    {
+      "id": "MEDIA-PORT",
+      "status": "unverified",
+      "acceptance": "服务能力协商、采集权限、音视频背压、转录与身份、断连打断与文本回退；不假装支持AI视频输出。"
+    },
+    {
+      "id": "MAC-RELEASE",
+      "status": "unverified",
+      "acceptance": "macOS 最低版本/arm64、依赖、签名/notarization、真实服务商、设备/Intel/设备端分别验证。"
+    },
+    {
+      "id": "MAC-GRAPH",
+      "acceptance": "常规列表/过滤/分页/有界图遍历可用，图/事实/ACL/effect/checkpoint/outbox 原子一致；不扫描全图分页；真实规模基准与SQLite/KV选型证据。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-RAG",
+      "acceptance": "全文/向量/图扩展全程授权预过滤；旧embedding/删除来源/不可见中间节点不泄露；模型不可用仍可普通聊天与全文检索。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-IDENTITIES",
+      "acceptance": "桌面切换多个身份；设备端已登记路由、多人同空间/未知/冲突回退；旧私有历史、授权、媒体与插件容器不泄漏到新身份。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-SKILL-SCOPES",
+      "acceptance": "G/P/C三级继承与hard-deny；本地选择、项目专用、聊天开关，生效来源可解释；下载不自动启用。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-SKILL-VERSIONS",
+      "acceptance": "每个列表可更新/选旧版本；影响范围预览、immutable digest、下回合生效、运行中pin、被撤回包隔离；不误改其他显式绑定。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-CATALOG",
+      "acceptance": "同协议多来源；分页/ETag/离线/错误版本/摘要签名/manifest不符/撤回/回滚；官方来源运营与包兼容实证分开。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-THEMES",
+      "acceptance": "内置科技白/黑无需插件；DSH token适配和Web覆盖范围准确、预览/卸载失败回退、身份权限UI不被接管。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-PYTHON",
+      "acceptance": "Python独立worker不嵌核心；三平台控制/数据面、身份鉴权、背压/取消/崩溃/半帧/大数据句柄/共享内存回收与降级。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-ISOLATION",
+      "acceptance": "trusted-full-host与sandboxed执行级别真实区分；各平台强制能力有实测；不得将进程隔离、cwd、Node guard或IPC规则当安全沙箱。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-COLLAB",
+      "acceptance": "C无UI父子委派与同项目平级协作；身份/消息去重/状态/取消/预算/崩溃恢复、文件租约与hash冲突、未知效果不重放。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-GRANTS",
+      "acceptance": "对话授权时长/期限/范围/历史可查；参数变化重审，撤销竞争与迟到回执正确；应用/OS/远端分别显示状态且不误清他人权限。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-CALL-RECORD",
+      "acceptance": "独立语音/视频、设备/服务能力、最终文本/无文本ASR/缺口、关键帧与时间对齐、保留/删除、无录像不伪造播放。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-DESKTOP-PLATFORMS",
+      "acceptance": "C复杂服务macOS/Linux/Windows分别编译和行为集成验证；ESP32不在本功能层范围，未测平台保持unverified。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-DSH-GATE",
+      "acceptance": "默认关闭所有DSH安装路径；手动开启、现有完整环境复用、缺件下载、版本不支持/未知、健康检查及关闭在UI/CLI/API一致执行。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-DSH-UPGRADE",
+      "acceptance": "风险预览、已装插件兼容报告、并存环境、状态快照、下载/校验/启动失败、原子切换和回退限制；不修改系统引擎。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-PLUGIN-FAULT",
+      "acceptance": "异常主动禁用持久化、依赖失效、宿主归因不明隔离、原生UI回退、脱敏日志与手动恢复；普通业务失败不误熔断。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-NATIVE-26-27",
+      "acceptance": "macOS26/27系统组件、玻璃层级、独立设置、Form/Table、键盘/输入法/焦点/VoiceOver/透明度/高对比/窄窗口，按实际SDK与系统验证。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-CONTEXT-BUDGET",
+      "acceptance": "可信模型/部署能力交集、推荐值、动态最小/最大/数值校验；输出/工具/媒体/协议预留；未知能力、超长保护内容与不同tokenizer切换。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-COMPACTION",
+      "acceptance": "安全边界、工具配对、保留事实/原文/ResumeState、候选测量/来源/ACL/CAS、失败/无进展/overflow有限重试、删除摘要失效。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-STRATEGY-PACKAGES",
+      "acceptance": "统一目录安装/依赖/权限/不可变版本与回合pin；内置C不依赖DSH；外部策略无权直接写canonical或执行工具。",
+      "status": "unverified"
+    },
+    {
+      "id": "PORTABLE-CONTEXT-PROFILE",
+      "acceptance": "共享C接口的桌面与ESP32轻量装配分别验证；调用方缓冲/有界步数/取消/资源耗尽/过期原文；不把桌面json-c当MCU实测。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-LOCAL-INDEX",
+      "acceptance": "已提交内容后台有界索引，success/failed/cancelled/unknown正确；幂等outbox、revision/ACL/tombstone、覆盖缺口、配额/暂停/重建和删除不复活。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-HISTORY-SEARCH",
+      "acceptance": "中文两字词/单字回退、英语/标识符原形、自然描述与词汇不重叠边界、注入转义、身份先过滤、正确原文offset与相邻上下文；不把检索片段当授权或事实。",
+      "status": "unverified"
+    },
+    {
+      "id": "MAC-COMPACTION-PREP",
+      "acceptance": "压缩准备缓存可丢弃重建，模型/tokenizer/source变化失效；topK不可冒充全历史摘要；保护否定条件纠正、闭合工具对和ResumeState，实际前台延迟/空间/摘要耗时分开量测。",
+      "status": "unverified"
+    }
+  ],
+  "sources": [
+    [
+      "共享运行时说明",
+      "../../../docs/runtime.md",
+      "现有串行回合、工具持久提交、模型分隔历史与能力限制。"
+    ],
+    [
+      "模型与历史",
+      "../../../docs/shell-models.md",
+      "当前模型身份与独立历史机制，是新方案需要改动的接口。"
+    ],
+    [
+      "固定 DSH 基线",
+      "../../../docs/baseline.md",
+      "dsh-v0.2.1-rc.3 / 1f81c047fc48fa190a683e469daa699857e9afe8；只读归档 SHA 在 source-evidence 中。"
+    ],
+    [
+      "DSH 客户端架构",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/docs/subsystems/web-client.md",
+      "本轮从固定源码归档读取，对应 React/Cordis/module/remote 契约。"
+    ],
+    [
+      "DSH 插槽机制",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/docs/subsystems/slots.md",
+      "single/list/keyed/chain、生命周期、props 与 scope；不是通用 JSON UI。"
+    ],
+    [
+      "Hermes Memory",
+      "https://hermes-agent.nousresearch.com/docs/user-guide/features/memory",
+      "短记忆与个人偏好，独立于历史检索与技能；2026-11-07 查阅。"
+    ],
+    [
+      "Hermes Skills",
+      "https://hermes-agent.nousresearch.com/docs/user-guide/features/skills",
+      "程序性知识与按需加载；不等同个人印象。"
+    ],
+    [
+      "Hermes Honcho",
+      "https://hermes-agent.nousresearch.com/docs/user-guide/features/honcho#gateway-identity-mapping",
+      "可选印象 provider 与 gateway 身份映射；桌面不能据此认定多人自动识别。"
+    ],
+    [
+      "Apple AVFoundation",
+      "https://developer.apple.com/documentation/avfoundation/setting-up-a-capture-session",
+      "macOS 媒体采集组件参考；具体实现与权限待验证。"
+    ],
+    [
+      "W3C WebRTC",
+      "https://www.w3.org/TR/webrtc/",
+      "实时媒体/数据传输参考；AI 服务能力需独立适配。"
+    ],
+    [
+      "Node Permissions",
+      "https://nodejs.org/api/permissions.html",
+      "进程权限模型不等同恶意插件安全沙箱。"
+    ],
+    [
+      "Codex 子 Agent 官方说明",
+      "https://learn.chatgpt.com/docs/agent-configuration/subagents",
+      "创建、消息、后续任务、等待、中断等控制能力参考；2026-11-07 查阅，不把公开现状当本地已实现。"
+    ],
+    [
+      "DSH 子 Agent 固定源码",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/subagent/subagent/README.md",
+      "本地 spawn/fork、续聊、外部一次性 provider、父子邻接权限。"
+    ],
+    [
+      "DSH 实验 Team",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/experimental/agent-team/README.md",
+      "同队消息与任务板；文件 hints 不等于文件锁/工作树隔离。"
+    ],
+    [
+      "DSH 插件市场",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/boot/plugin-market/README.md",
+      "默认 indexes 为空；上游索引未签名；安装由 pluginManager 执行。"
+    ],
+    [
+      "DSH 索引类型",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/util/plugin-market-index/src/types.ts",
+      "format:1 plugins/versions/engines.dsh/source；repository 仅展示。"
+    ],
+    [
+      "DSH Skills 文件 provider",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/skill/skill-filesystem/README.md",
+      "本地 SKILL.md/frontmatter 与扫描优先级；不是远端 Skills 商店。"
+    ],
+    [
+      "DSH Theme Runtime",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/client/ui-theme/src/client/index.ts",
+      "register/setTheme/overrideTokens；需显式原生 token 白名单适配。"
+    ],
+    [
+      "DSH Python SDK",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/python/README.md",
+      "Python 客户端驱动独立 runtime，并非通用 Python Cordis 插件。"
+    ],
+    [
+      "DSH Python 实验执行器",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/experimental/ptc-runtime-python/README.md",
+      "每次新 CPython 进程；macOS/Linux 范围及隔离限制。"
+    ],
+    [
+      "SQLite 编译",
+      "https://www.sqlite.org/howtocompile.html",
+      "ANSI C amalgamation 与三平台构建。"
+    ],
+    [
+      "SQLite 递归查询",
+      "https://www.sqlite.org/lang_with.html",
+      "递归图查询；遍历预算和防环需设计。"
+    ],
+    [
+      "SQLite 游标分页",
+      "https://www.sqlite.org/rowvalue.html",
+      "滚动窗口与 row-value 比较。"
+    ],
+    [
+      "SQLite WAL",
+      "https://www.sqlite.org/wal.html",
+      "事务/并发/部署限制与 WAL-reset 修复；实施时锁版本。"
+    ],
+    [
+      "SQLite FTS5",
+      "https://www.sqlite.org/fts5.html",
+      "全文、external-content 一致性、secure-delete 边界。"
+    ],
+    [
+      "sqlite-vec",
+      "https://github.com/asg017/sqlite-vec",
+      "纯 C 跨平台候选但 pre-v1，需固定版本并验证。"
+    ],
+    [
+      "sqlite-vec 过滤",
+      "https://alexgarcia.xyz/sqlite-vec/features/vec0.html",
+      "元数据/分区条件限制，复杂 ACL 必须实测。"
+    ],
+    [
+      "LMDB",
+      "https://www.symas.com/lmdb.php",
+      "C 事务 KV 备选，不自动具备图/全文查询。"
+    ],
+    [
+      "SQLite 备份",
+      "https://www.sqlite.org/backup.html",
+      "在线一致快照，另需 blob manifest。"
+    ],
+    [
+      "sudo 官方手册",
+      "https://github.com/sudo-project/sudo/blob/main/docs/sudo.man.in",
+      "-k/-K 缓存范围差别，不等于撤销免密策略。"
+    ],
+    [
+      "polkit 授权结果",
+      "https://www.freedesktop.org/software/polkit/docs/latest/PolkitAuthorizationResult.html",
+      "临时授权 ID 与定向撤销边界。"
+    ],
+    [
+      "Windows 管理员权限",
+      "https://learn.microsoft.com/en-us/windows/win32/secbp/running-with-administrator-privileges",
+      "普通主进程与特定 elevated helper。"
+    ],
+    [
+      "macOS 媒体授权",
+      "https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos",
+      "系统权限检查与用户管理。"
+    ],
+    [
+      "OAuth 撤销 RFC7009",
+      "https://www.rfc-editor.org/rfc/rfc7009",
+      "本地删除与远端撤销的区别。"
+    ],
+    [
+      "Python 进程信任边界",
+      "https://docs.python.org/3/library/multiprocessing.html",
+      "同OS用户进程默认信任，隔离依赖OS。"
+    ],
+    [
+      "Python 共享内存",
+      "https://docs.python.org/3/library/multiprocessing.shared_memory.html",
+      "resource tracker、版本与Windows句柄差异。"
+    ],
+    [
+      "Apple Materials",
+      "https://developer.apple.com/design/human-interface-guidelines/materials",
+      "导航/控制与内容层的材料区分。"
+    ],
+    [
+      "Apple macOS27 设计更新",
+      "https://developer.apple.com/videos/play/wwdc2026/289/",
+      "Modernize your AppKit app，14:24起介绍27 Liquid Glass更新；具体API须SDK验证。"
+    ],
+    [
+      "Apple Settings",
+      "https://developer.apple.com/design/human-interface-guidelines/settings",
+      "独立设置与任务选项。"
+    ],
+    [
+      "Apple Sidebars",
+      "https://developer.apple.com/design/human-interface-guidelines/sidebars",
+      "侧栏层级与选择。"
+    ],
+    [
+      "Apple Toolbars",
+      "https://developer.apple.com/design/human-interface-guidelines/toolbars",
+      "按操作意义分组与窗口适应。"
+    ],
+    [
+      "Apple Lists and tables",
+      "https://developer.apple.com/design/human-interface-guidelines/lists-and-tables",
+      "结构化数据使用列表/表格。"
+    ],
+    [
+      "Apple Buttons",
+      "https://developer.apple.com/design/human-interface-guidelines/buttons",
+      "按钮层级和控件行为。"
+    ],
+    [
+      "DSH Compaction 契约",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/compaction/compaction/src/index.ts",
+      "可替换ctx.compaction服务。"
+    ],
+    [
+      "DSH Basic 压缩",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/compaction/compaction-basic/README.md",
+      "阈值、保留原文、模型摘要、手动与溢出恢复边界。"
+    ],
+    [
+      "DSH 压缩预算源码",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/compaction/compaction-basic/src/config.ts",
+      "默认headroom65536不能直接用于小窗口；参数约束。"
+    ],
+    [
+      "DSH Tool result pruner",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/compaction/compaction-tool-result-pruner/README.md",
+      "Unicode码点裁剪、保留原结果与富内容。"
+    ],
+    [
+      "DSH TokenMeter",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/llm/token-meter/README.md",
+      "估算与usage锚点不等于精确tokenizer。"
+    ],
+    [
+      "DSH 引擎声明",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/package.json",
+      "Node/pnpm版本约束。"
+    ],
+    [
+      "DSH 插件管理",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/packages/boot/plugin-manager/README.md",
+      "版本豁免精确绑定、安装和激活区别、同进程信任边界。"
+    ],
+    [
+      "DSH MIT 许可",
+      "https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/LICENSE",
+      "固定归档已读；移植保留适用版权许可。"
+    ],
+    [
+      "LLMLingua 官方项目",
+      "https://github.com/microsoft/LLMLingua",
+      "开源文本压缩候选，Python/模型依赖，非纯C。"
+    ],
+    [
+      "LLMLingua 依赖",
+      "https://raw.githubusercontent.com/microsoft/LLMLingua/main/setup.py",
+      "torch/Transformers等依赖；权重许可另查。"
+    ],
+    [
+      "zstd",
+      "https://github.com/facebook/zstd",
+      "C无损存储压缩候选。"
+    ],
+    [
+      "LZ4",
+      "https://github.com/lz4/lz4",
+      "C库与CLI许可证边界。"
+    ],
+    [
+      "heatshrink",
+      "https://github.com/atomicobject/heatshrink",
+      "静态/增量C无损编码候选，设备实测仍缺。"
+    ],
+    [
+      "SQLite FTS5 官方文档",
+      "https://www.sqlite.org/fts5.html",
+      "C tokenizer、BM25、unicode61/porter/trigram、external-content一致性；中文混合分析器为本项目提案，不是FTS5开箱语义能力。"
+    ],
+    [
+      "utf8proc 官方项目",
+      "https://juliastrings.github.io/utf8proc/",
+      "UTF-8归一化、case folding和字素处理的C库候选；版本、Unicode表与原文映射需验证。"
+    ],
+    [
+      "TextRank 原论文",
+      "https://aclanthology.org/W04-3252/",
+      "无监督图排序的关键词与句子提取方法，不是短聊天中文保真证明。"
+    ],
+    [
+      "TF-IDF 作者教材",
+      "https://nlp.stanford.edu/IR-book/html/htmledition/tf-idf-weighting-1.html",
+      "词频与逆文档频率权重；首版短聊天适用性是工程提案，需语料验证。"
+    ],
+    [
+      "RAKE 原始章节",
+      "https://catalogimages.wiley.com/images/db/pdf/9780470749821.excerpt.pdf",
+      "停用词/分隔符候选与共现评分，不作为每轮默认策略。"
+    ],
+    [
+      "NevIR 原论文",
+      "https://aclanthology.org/2024.eacl-long.139/",
+      "否定对神经检索仍是困难；向量相似度不等于事实判断。"
+    ]
+  ],
+  "storage_and_rag": [
+    [
+      "图能否替代关系存储",
+      "可以用属性图加属性/复合/范围索引实现列表、过滤、排序与关联查询；快不快取决于索引、基数、遍历深度、事务与查询计划，不由图标签决定。图数据库通常也需要全文、向量、对象存储配合；媒体二进制不适合全部展开成节点。"
+    ],
+    [
+      "推荐方案与真正的取舍",
+      "C GraphStore 逻辑图 + SQLite C 物理表/索引/事务 + FTS5 + 独立 VectorIndex + BlobStore。SQLite 官方支持递归图遍历和稳定游标分页；SQL 是查询语言，不引入另一套业务运行时。这是“图模型、关系引擎”的推荐，而不是伪称完全不用关系数据库。UI/插件只见类型化 C 服务，不拿数据库句柄。"
+    ],
+    [
+      "完全非关系备选",
+      "C GraphStore + LMDB 等事务 KV 保存节点、出入邻接和复合索引；LMDB 提供事务/MVCC/有序键/范围扫描但不是图查询或全文引擎。需要自行维护唯一性、反向边、索引一致性、迁移与查询规划，开发成本显著上升。专用图数据库可另作远端适配，但有 C 客户端不代表数据库本身 C，且引入服务部署。"
+    ],
+    [
+      "传统查询如何快",
+      "项目聊天列表用 (scope,project,state,updatedAt,id) 复合索引；消息 (chatID,seq)；技能 (package,version,platform)；出入边分别建索引。受控查询模板/绑定参数处理过滤和统计；keyset cursor 绑定查询/排序/ACL revision，需要稳定快照时绑定数据 revision。多跳遍历限制深度/访问节点、显式防环与取消，不先扫全图再分页。"
+    ],
+    [
+      "RAG 是流程",
+      "IdentityContext → 已授权来源/分区 → 精确条件 + BM25/语义召回 → 有界图扩展 → 最新权限/source revision 重验 → 排序/去重/引用 → ContextProjector。图补人物/项目/版本/因果关系，向量找语义相关片段，全文保精确词/代码/标题。RAG 不是第三份可编辑真源。"
+    ],
+    [
+      "适合进入 RAG 的内容",
+      "已明确纳入的说明书、项目文档、FAQ、方案、经保留允许的聊天片段、通话最终转录、可溯源的 OCR/图片描述、Skill 的说明和案例。原文/偏好证据可以召回，但最终偏好与生效版本须回查精确事实。源码可按范围索引，不默认全盘上传。"
+    ],
+    [
+      "不依赖 RAG 的内容",
+      "授权判定、身份路由、账本余额式状态、文件版本、工具 pending/unknown、任务状态、时间顺序、Skill 生效版本一律精确读取。密码/API token/生物模板不进入知识库。未经确认印象、模型猜测、ASR partial 不作为可靠事实；原始音视频和逐帧像素放 BlobStore，不直接当文本向量。"
+    ],
+    [
+      "向量版本与 ACL",
+      "embedding 绑定模型/版本/维度/度量/chunk hash。不同嵌入空间不混排，迁移建新索引再切换。不能全库 top-K 后只隐藏结果；引擎不能正确下推复杂 ACL 时，对授权候选精确算距离或用授权分区，回查所有来源后才生成 snippet/路径/计数。"
+    ],
+    [
+      "组件候选成熟度",
+      "SQLite 随应用打包并锁源码哈希，实施时选含已知 WAL 修复的发行版，不依赖系统版本。sqlite-vec 是纯 C 且支持三平台的候选，但官方标 pre-v1；只放可替换端口，真实过滤能力与查询计划需验证。没有 embedding 服务时降级到全文/图，不阻塞普通聊天。"
+    ],
+    [
+      "索引事务与后台任务",
+      "V5明确修订V4的同步FTS方案：原文与index-outbox同事务，后台生成SearchDocument后，其FTS、版本水位与job ack在同一短事务提交。索引允许短暂落后；查询按最新source revision隐藏旧结果并显示覆盖缺口。embedding/摘要/图提取同样不持写事务等外部计算；提交重验来源/ACL/删除epoch。"
+    ],
+    [
+      "持久化与备份",
+      "一个核心数据库事务不跨多个 ATTACH 文件；写入集中管理。WAL 在本地磁盘，不当网络共享库；effects 防重放选择明确持久化策略。备份用一致快照 + 有租约保护的 Blob manifest；不只复制活跃 .db。物理清除、WAL、备份、旧导入和 SSD 擦除另有边界，不承诺删聊天等于安全擦盘。"
+    ],
+    [
+      "性能证明方式",
+      "开发前选真实规模：大量短聊天、长消息、多成员 ACL、高度数关系、批量索引更新。比较过滤/分页/多跳/向量/写入/删除/重启的延迟与磁盘成本；记录平台和数据量，不预先编造毫秒、覆盖率或性能承诺。"
+    ]
+  ],
+  "identity_routing": [
+    [
+      "身份空间与 OS 账户",
+      "个人身份、家庭共享空间、AI provider 账号、OS 登录账号是四个维度。桌面类似浏览器 profile 切换的是 principal 与其资料/配置/授权集合。一个 OS 用户下切换 profile 主要防误用，不能宣称抵御能读同一用户文件的恶意代码；需要强隔离时配系统账号、加密和验证过的沙箱。"
+    ],
+    [
+      "空间共现路由",
+      "房间/设备/时间窗口/活跃参与者集合 + 消息目标意图决定 interaction scope；时间窗与防抖配置后按实测校准，不写死假置信阈值。前后不同成员在同空间出现可形成家庭共享候选，主持人确认或既定共享策略允许时进入共享回合。离开与未知参与者更新 scope，不能靠空间共现自动升级私有信息。"
+    ],
+    [
+      "共享不是私人合集",
+      "家庭 Agent 绑定 household principal/context 和参与者集合，只查 household-shared、明确共享项目与当前可见资料。个人记忆不能因为 memberOf 边被扩散到家庭；多人派生记忆取必要证据可见范围交集。涉及私人内容时转个人设备/个人会话或明确分享，不在共用扬声器读出私人历史。"
+    ],
+    [
+      "识别与确认",
+      "人脸/声纹模块返回候选、来源、时间和置信信息，不直接写内存 ACL。登记/撤回和生物模板单独保护；模型猜测不能覆盖可信绑定。混音、遮挡、陌生人、重放或信号冲突会降级；认出某人不等于允许执行其高权限命令。"
+    ],
+    [
+      "切换原子边界",
+      "阻止新准入；停止/隔离旧运行与媒体，允许最终 effect/checkpoint 回执提交；清旧身份视图、派生 projection、缓存和 JS capsule，再新 epoch 载入目标可见聊天。owner 不直接改名；从私有到共享需建立新的共享上下文或显式导出允许片段。"
+    ]
+  ],
+  "skills_and_catalog": [
+    [
+      "协议统一但不虚构生态",
+      "定义 Dunlin Catalog v1 供本项目官方精选源与第三方同协议源使用。官方精选源要实际建设、审核、签署和运营后才可称官方；若采用上游官方发布包，要区分上游发布者与本项目兼容验证。固定 DSH plugin-market 的 indexes=[]，未发现独立官方 Skills 商店；无真实 URL 时 UI 显示待建设。"
+    ],
+    [
+      "目录最小契约",
+      "HTTPS index 带 protocol/version/catalogID/title/publisher/signedAt/expiresAt/keyID/cursor；entries 含 kind(skill/plugin/theme)、稳定 ID、版本、包摘要/签名、下载 source、manifest、平台/架构、runtime ABI、DSH pin、权限、依赖、license、minClient。支持分页/ETag/增量与撤回记录；缺必要字段、未知 major、摘要不符拒绝，不默默降级。签名解决来源完整性，不证明代码安全。"
+    ],
+    [
+      "上游 DSH 映射",
+      "rc.3 已有 format:1 plugins[]，版本含 SemVer/publishTimestamp/engines.dsh/source。source 为 npm 或 HTTPS Git + 40 字符 commit；repository 只是展示。新精选发布流程可把固定 DSH 索引与实际包清单转换成 Dunlin 目录；客户端不支持无穷异构市场。engines.dsh 不能替代 Dunlin/平台/UI 兼容声明，上游未签名索引不能冒称已验签。"
+    ],
+    [
+      "安装状态机",
+      "发现 → 下载 → 摘要/签名/依赖与实际 manifest 校验 → 隔离暂存 → 作用范围绑定 → 用户按权限启用。失败回滚到旧激活引用；包安装脚本/依赖下载属于执行和联网，需要宿主策略。来源消失不删除已有正常包；远端标撤回包隔离、说明回退选择。兼容性 installed/activated/rendered/usable 分开。"
+    ],
+    [
+      "包仓库与身份",
+      "可采用机器内容寻址去重，但包可访问性、来源信任、配置和启用绑定按身份/家庭独立。缓存中存在不代表可读另一个人的私人 Skill。Skill 使用 SKILL.md/frontmatter 可导入固定 DSH 文件格式；读取本地目录后形成版本快照/摘要，不悄悄改用户源文件。"
+    ],
+    [
+      "三级继承算法",
+      "先全局绑定 G，再叠加项目 P，再叠加对话 C。每项 inherit 保持上层；enable(versionRef) 选定版本；disable 关闭。普通偏好关闭可被更具体的显式用户配置覆盖；管理员/身份/兼容/风险策略 hard-deny 在全部合并后强制生效。展示 effective source 与禁用原因。不同来源同名包不自动替换。"
+    ],
+    [
+      "界面对应",
+      "设置 Skills 展示已下载独立列表、右侧开关、商店入口。项目图标打开属性→Skills，可关闭继承项、商店安装项目项、选择本地库。聊天输入工具条 Skills 打开最终清单，可开关或加本地项。所有列表同一更新与版本组件，已下载旧版能选择，缺依赖仍展示原因。"
+    ],
+    [
+      "更新与历史版本",
+      "每个作用范围绑定 immutable package digest，运行持有快照。更新弹窗展示范围和继承受影响者：更新全局会影响仍继承该项的项目/聊天，显式 pin 不变；只更新项目则建立项目 pin。默认不自动跨范围迁移。旧版共存/回退不重跑旧工具；GC 先检查 active run、配置引用、会话审计引用与保留策略。"
+    ],
+    [
+      "Skill 权限与学习",
+      "说明文本不是高优先级授权；脚本需 ToolBroker/GrantBroker 和实际运行环境。自动生成 Skill 先私有草稿，保存来源与验证记录，不把家庭隐私固化到公开包。提交商店是另一次发布动作，不随本轮设计自动发生。"
+    ]
+  ],
+  "agent_collaboration": [
+    [
+      "事实核对",
+      "Codex 公开资料具有创建子 Agent、后续任务、发送消息、等待与中断的协作控制。固定 DSH rc.3 packages/subagent 有本地 spawn/fork 和可续聊子会话，外部 provider 一次性；基础通信为 live 父子邻接，不是任意广播。experimental/agent-team 有同队通信与任务板，但文件 hints 不等于锁/工作树。Dunlin C 当前没有等价完整能力，本稿是新增设计。"
+    ],
+    [
+      "C 两个服务而非 UI 功能",
+      "AgentSupervisor 管 parent-child tree、activation、child context、spawn/fork/followup/wait/cancel/close；ProjectCoordination 管显式加入协作的平级会话、队伍、inbox/outbox、任务板与资源租约。两者复用消息/身份/授权基础，作为可嵌套 C 插件注册，CLI 或设备端无图形界面时同样可用。"
+    ],
+    [
+      "消息契约",
+      "envelope 包含 messageID、sender principal/agent/run、recipient、project/team/scope、replyTo、payloadRef、seq、deadline、trace 和 policy epoch。发送身份从宿主取得；事务 outbox + 幂等 inbox/ack/cursor。消息送达、可见、被处理、任务完成分别记状态；拟定 send 不隐式启动回合，followup 才显式排程。这与 DSH Team 对空闲成员的唤醒/cold-resume 不完全相同，适配器需明确映射或不兼容，不能假称原样语义。取消/预算/已关闭收件方有明确错误。"
+    ],
+    [
+      "可嵌套与资源界限",
+      "child 具有独立上下文/执行实例、父链和 inherited scope；全树并发、深度、token/时间/进程预算配置，满额明确排队或拒绝，不能无界递归。阻塞父等待前必须预留子执行容量；排程/取消独立，只有新增可恢复挂起接缝后才可让出运行槽；禁止单槽父占用等待同槽子任务的死锁。子授权取可委派集合交集，不能继承父一次性批准自行提权；需要新授权转回交互主体。父取消可传播，父结束不等于所有子操作已终结。"
+    ],
+    [
+      "协作文件冲突",
+      "任务板 CAS 与路径租约是协调建议和准入的一部分；每次真实写入仍验证规范路径、文件身份和最新 hash。Git worktree 可选，每子任务独立产物再审查合并；无 Git 也用快照/hash/patch。进程外编辑会导致冲突，不能因租约存在直接覆盖。"
+    ],
+    [
+      "状态恢复与 unknown",
+      "checkpoint/消息/效果账本同一事务域。崩溃恢复以持久状态重建，禁止恢复时重复未知非幂等工具。宿主共享进程被杀会使所有未确认调用 unknown。父子失败分别保留、结果回传有出处，不将“完成一个调用”当整体任务完成。"
+    ],
+    [
+      "身份与数据分享",
+      "同项目不自动等于能看对方聊天；参与者加入协作需检查 project ACL 和具体消息/source ACL。只共享任务与明确发送内容；跨身份要额外授权，不复制整份私人历史。祖先删除/对话删除须处理后代任务与引用，先停止/隔离活动再 GC。"
+    ]
+  ],
+  "permissions": [
+    [
+      "授权中心范围",
+      "固定入口和设置共用查询，默认按当前身份显示对话中产生的 grants，可按聊天/插件/能力/状态过滤；历史系统权限只显示相关实际状态，不宣称全机授权总账。显示授权时刻、已用时长、总期限/次数、目标、来源对话、执行状态和撤销结果。"
+    ],
+    [
+      "统一租约模型",
+      "GrantLease principalID/chatID/pluginID/tool/capability/resource/verbs/args digest/issuedAt/expiresAt/useLimit/policyEpoch/origin/platformGrantRef。有效准入需同时满足应用租约、系统实际能力与远端授权。绑定最终命令参数/cwd/必要环境和文件变更摘要；批准后参数变化重审。系统密码只进原生认证流程。"
+    ],
+    [
+      "期限与重启",
+      "限时执行用单调时钟，审计存墙钟和 boot identity；进程/设备重启不延长租约，默认重新确认无法验证剩余期限的授权。时钟回拨、休眠恢复、身份切换和权限外部变化均重验。长期云授权与短期应用租约分别显示。"
+    ],
+    [
+      "撤销流程",
+      "原子使 lease 失效并增 epoch → 拒绝排队与新副作用 → 停流/设备/本应用进程 → 调用平台/远端 adapter 定向撤销 → 记录可核验回执。既有 writer 仍提交最终 effect/checkpoint/unknown，不能用 epoch 过滤扔掉必要效果回执。重试只针对可安全幂等的撤销，不重放未知命令。"
+    ],
+    [
+      "撤销状态",
+      "应用已撤销、正在停止、远端待重试、系统需手动、无法定向撤销、效果未知。UI 一键触发编排，但每一层独立结果；关闭设置/取消系统认证保持待处理，不能自动改成成功。撤销不回滚已写文件、已上传内容或已发生交易。"
+    ],
+    [
+      "常见协议与插件工具",
+      "GrantBroker 以 C HostPermissionAdapter 注册 acquire/query/revoke/expire/verify 与能力表。支持计划包括受管 helper、sudo/polkit/UAC、OAuth2 撤销、API key 引用、SSH/远端会话、MCP transport 和本地插件能力；协议相同仍需服务商/platform 专项适配，不声称万能权限协议。"
+    ],
+    [
+      "sudo / Linux",
+      "sudo -k 常仅失效当前会话；-K 可能清该用户全部缓存，不作为某对话的一键通用操作。缓存失效不是撤销 sudoers 免密策略，也不终止已提权进程。polkit 只有具备可撤销 ID 的临时授权可定向处理。若未来对话授权创建持久规则，必须窄范围、自有变更凭据、系统认证和精确回滚；本稿不默认创建 NOPASSWD。"
+    ],
+    [
+      "macOS / Windows",
+      "macOS 捕获前重查 TCC，停止采集与系统取消授权分开；文件书签 stopAccess 只释放本应用访问。Windows 主进程普通权限，窄 elevated helper 由 UAC 认证；租约失效不代表 helper 自动降权，要观察退出与后代。系统支持粒度不同，按能力显示原生设置跳转，不执行影响其他应用的全局重置。"
+    ],
+    [
+      "云账号与秘密",
+      "本地删除 token 不等于 RFC7009 远端撤销；部分服务有延迟/错误/不支持某种 token。断网显示待撤销并禁本应用使用；密钥保存在 Keychain/Secret Service/Credential Manager 类系统仓库，审计只留引用与指纹，不打印密钥。"
+    ],
+    [
+      "统一分类",
+      "文件读/写/目录范围；命令/提权/持久进程；网络域/远端执行；API key/SSH/OAuth/账号；麦克风/摄像头/屏幕；剪贴板/通知/自动化/辅助功能；个人记忆/家庭分享/生物模板；插件安装脚本/宿主权限/跨会话委派。应用策略可统一，系统强制执行能力按平台标注。"
+    ]
+  ],
+  "python_and_isolation": [
+    [
+      "上游事实",
+      "DSH Python SDK 通过 stdio NDJSON JSON-RPC 驱动独立 DSH runtime，并非把 Cordis 插件改成 Python。experimental/ptc-runtime-python 为每次新 CPython 进程，固定版本仅 macOS/Linux且非默认；不能据此声称 Windows 通用 Python 插件已支持。"
+    ],
+    [
+      "推荐独立 Worker",
+      "C PluginPort/Broker/Supervisor 负责启动、身份、调用与状态。解释器/venv/锁定依赖在独立宿主，不链接 CPython、不将 Python 对象传 C。另可生成面向外部应用的 Python 客户端 SDK，两条路线分开；均不启动另一套 DSH 主循环替代本核心。"
+    ],
+    [
+      "协议与传输",
+      "最小通用 stdio 长度/行界定 JSON-RPC；长驻用私有 Unix socket 或 Windows ACL named pipe，远程可选鉴权 TLS。握手含版本/能力/session nonce/peer identity；请求 ID、序号、deadline、取消、心跳、错误、背压和 reconnect epoch。地址不是认证，不反序列化 pickle，不接受任意路径/任意反射方法。"
+    ],
+    [
+      "大数据通道",
+      "JSON 控制面传 BlobRef；受管临时文件、分块流、Arrow IPC 或 mmap 用于大表/媒体。引用绑定身份/会话/租约/读写权限/长度/格式/hash/到期，Broker 不代读任意宿主路径。共享内存指定唯一清理 owner，处理 Python resource tracker 与 Windows 句柄差异，准备流式降级；不保证普遍零拷贝。"
+    ],
+    [
+      "独立进程不是沙箱",
+      "trusted-full-host 插件以当前 OS 用户运行可能直接读文件/联网，绕开 Broker 的能力不能靠逻辑 lease 阻止。broker-only/sandboxed 仅在对应平台实际隔离和逃逸测试通过后声明；进程凭据、文件挂载、网络、子进程各自记录 enforcement。无法隔离时安装页明确宿主权限，不能宣传等同私有 profile 安全边界。"
+    ],
+    [
+      "失败与清理",
+      "超大/半帧/重复/伪造消息、取消竞争、子进程遗留、崩溃、依赖失配、内存泄漏/提前回收、长任务和输出洪泛要有界处理。宿主按进程组管理，但不能以退出码 alone 推断外部效果；所有未确认非幂等操作保持 unknown。"
+    ]
+  ],
+  "themes": [
+    [
+      "统一主题注册表",
+      "ThemeRegistry 由 C 保存稳定 packageID/themeID/version、variant 和覆盖范围；SwiftUI 外观页聚合内置科技白/科技黑/随系统与已安装主题，不为第三方单开入口。已下载 ≠ 启用；卸载/缺依赖/验证失败回退内置，保留可恢复入口。"
+    ],
+    [
+      "DSH 的实际接口",
+      "固定 rc.3 ThemeRuntime 具有 register(ThemeDefinition)、setTheme 和 overrideTokens(source,{light,dark})，token 层按注册次序覆盖，DOM 用 --dsw-*；布局通过 slots。第三方 theme ID 不直接适配原内建持久化 schema。TypeScript 需编译到浏览器 JS 与 dsh.client bundle，不是 SwiftUI 自动运行 .ts。"
+    ],
+    [
+      "原生 token 适配",
+      "明确导出 ThemePackage schema，受控颜色/字体/间距/圆角与 light/dark，映射到 SwiftUI DesignTokens。校验值类型、可读性/高对比与资源路径；任意 CSS 字符串不可直接作为原生属性。是新适配契约，不保证所有旧 DSH 主题无改动。"
+    ],
+    [
+      "Web 范围兼容",
+      "固定 React/Cordis capsule 复用 token/CSS/slot；纯 CSS 只影响网页区域，UI 标示覆盖范围。涉及 root/Electron/完整布局接管的主题需要移植。权限弹窗、身份标识与危险动作保持宿主控制；预览出错不损坏聊天与授权状态。"
+    ]
+  ],
+  "native_design": [
+    [
+      "已核实官方依据",
+      "Apple HIG Materials、Sidebars、Toolbars、Settings、Lists and tables、Buttons；WWDC26 Modernize your AppKit app 公开讨论 macOS27 的侧栏延伸至边缘、选中文字半粗及 toolbar glass。macOS27不是虚构目标，但具体类型/方法 availability 仍需开发SDK验证。"
+    ],
+    [
+      "材质和层级",
+      "导航/控制层使用系统Liquid Glass，正文、代码、Diff、输入编辑区、表格和表单保持稳定底色。regular 优先用于有文字的导航与popover；clear仅考虑视觉媒体上的少量控制。SVG用半透明渐变/高光表示空间层级，不宣称还原实时折射或系统动画。"
+    ],
+    [
+      "窗口与设置",
+      "主窗口保持侧栏→聊天→可收起检查器；项目箭头折叠、图标属性、文字进入项目分开。设置是独立窗口，⌘,打开并恢复上次面板；本次聊天模型/授权/通话记录选项仍贴近当前任务。侧栏设置导航是本项目选择，不冒称所有Apple设置都强制该布局。"
+    ],
+    [
+      "控件和主次",
+      "密集管理用Table/List和表头，不用每条高卡片；复杂配置Form+Section，标签、值和说明对齐。每个作业一个主要动作，普通按钮/链接用于次要操作；危险动作不默认Return触发。点击后还需配置的动作用省略号，禁用有文字原因，不只靠灰色。"
+    ],
+    [
+      "平台行为",
+      "键盘焦点、hover/pressed/disabled、上下文菜单、拖放、中文输入法和VoiceOver分别验收。窄窗口收起检查器、次要toolbar项进入溢出菜单；同一操作也能从菜单栏找到。系统降低透明度/提高对比度/降低动态效果自动遵循，不复制系统开关。"
+    ],
+    [
+      "主题与插件",
+      "科技白/黑以及第三方token只控制允许的外观，不覆盖身份、故障、权限等重要状态。Web皮肤仍仅在其surface；任何主题不能隐藏不兼容或自动禁用标记。玻璃不改变C数据/权限/插件契约。"
+    ],
+    [
+      "V5 侧栏修订",
+      "SVG原实现把同一对象边界渐变再次绘制到窄条，导致边缘亮带。现在侧栏及补齐圆角的窄矩形使用同一实色，边界仅1px线。运行时使用系统分隔与材料，不手绘彩色光带。"
+    ]
+  ],
+  "dsh_environment": [
+    [
+      "独立包边界",
+      "compat/dsh/ 为C配置/事件/服务投影；hosts/node-dsh/ 管环境和固定JS生命周期；frontend/dsh-web/ 管固定React槽位。CompatibilityManager 的状态/清单/日志与应用核心数据独立。所有依赖方向为兼容层→通用C服务，基础核心不include DSH头文件或调用其主循环。"
+    ],
+    [
+      "状态与双重准入",
+      "desiredEnabled 和 observedState 分开：off/probing/missing/downloading/verifying/starting/ready/outdated/unsupported/faulted/stopping。installAllowed = enabled && healthy && supportedEnvironment && perPackageCompatible && allowedByPolicy。商城按钮、CLI/API和后台安装队列均使用同一C判定，不能仅禁用UI。未知/变化中的环境fail closed。"
+    ],
+    [
+      "默认关闭与开启",
+      "默认不启动Node、不下载环境、DSH安装按钮灰且无安装动作。包详情仍可查看。开启开关与主按钮触发同一准备流程，不存在开关已生效却等待保存的中间语义。用户开启即授权检查并自动补齐受支持缺失组件；进度/取消/失败可见。关闭不影响原生聊天与内置C压缩。检测到现有环境也不自行打开功能，仍需用户选择。"
+    ],
+    [
+      "复用的判定",
+      "仅发现Node可执行文件不够。验证所选环境来源/用户信任、可执行路径、OS/架构/版本、固定DSH与vendor Cordis、包管理器、依赖图、所需服务和协议握手。完整满足可复用且不下载；仅缺部分则只补齐缺件。避免盲执行PATH中的未知文件；握手的进程权限与输入有界。"
+    ],
+    [
+      "固定版本实证",
+      "rc.3 根package.json声明 Node ^22.19.0 || >=24.0.0 与 pnpm 11.28.5；vendored @deepseek-ai/cordis 4.0.5 绑定该源码树。此声明不证明所有未来Node版本或同版本上游Cordis都已验证；Dunlin环境清单另列测试过的OS/架构/版本组合及源码摘要。"
+    ],
+    [
+      "下载与原子启用",
+      "由可信版本清单确定包、摘要/签名、平台、大小和依赖；应用专用目录暂存、断点续传只复用已验证块，解包拒绝路径逃逸，验证后试启动/能力握手。首次准备与升级分别记录进入前desiredEnabled/activeEnvironment/health；取消/失败恢复该快照，旧版仍outdated不能伪报ready，已ready旧版也不能被关闭。所有阶段完成才切换activeEnvironment；半安装环境不允许装插件。网络/校验/空间/权限失败保留清晰状态与重试，不触碰用户系统Node。"
+    ],
+    [
+      "版本过低与风险预览",
+      "现有版本过低或不支持时暂停新的DSH安装与激活；升级须独立展示引擎/依赖变更、逐插件兼容结果、未知项、将停用项、状态迁移和回退限制。升级未知兼容项保持停用待验证。用户确认后在新目录准备，原环境/锁文件/插件状态快照保留。不是自动替换全局Node。"
+    ],
+    [
+      "切换与回退",
+      "先停止新准入、排空或隔离旧任务，接收最终effect/checkpoint/unknown；以环境generation切换。插件状态在独立副本试迁移，核心canonical不被JS私有迁移改写。失败回到旧环境引用；不能保证回滚构建脚本、外部文件/网络操作或不可逆插件数据格式，风险页明确这一点。"
+    ],
+    [
+      "每包兼容规则",
+      "上游engines.dsh或peer ranges只是一部分；Dunlin还检查C ABI、服务方法、UI档位、平台和权限。无声明标未知而非已兼容。不兼容包旁显示原因和缺失能力，安装禁用。本产品第一版不提供忽略检查通道；上游精确package@version × runtime豁免存在，但不继承且不能绕过Dunlin硬约束。"
+    ],
+    [
+      "安全停用与移除",
+      "关闭兼容先阻新操作，再取消/排空、卸载slot、dispose和停止宿主；安装包与配置可留存。卸载环境另作显式动作并检查运行租约和引用，不能删除系统引擎。身份隔离和宿主信任等级沿用既定C权限模型，进程独立仍不等于OS沙箱。"
+    ]
+  ],
+  "plugin_faults": [
+    [
+      "什么触发主动禁用",
+      "插件激活失败、未处理异常、协议违规、失效组件反复故障或完整性失败触发对应package/version熔断。工具返回业务失败、用户取消、普通429/网络错误不一概当插件崩溃，否则会误伤正常功能。错误分类规则可配置但默认不自动无限重试。"
+    ],
+    [
+      "熔断与依赖",
+      "立即拒绝该插件新调用，持久化quarantined，撤销UI贡献/订阅并恢复原生显示，依赖者显示缺服务不可用。终止可能影响共享宿主的其他在途调用，它们保持unknown直到结算。无法可靠归因的宿主崩溃隔离整个宿主，不无证据指认某包。重启不自动重新激活。"
+    ],
+    [
+      "效果回执不丢",
+      "故障、撤销或版本切换后，旧回执按原durable pending的callID/principal/epoch/args digest结算；不与当前epoch简单比较后丢弃。UI不得向新身份泄漏旧内容，不恢复授权，不重跑未知副作用。stop/revoked不等于已执行效果撤销。"
+    ],
+    [
+      "通知与日志",
+      "主动给一次有操作入口的通知/状态条，并在列表永久标故障；记录故障ID、pluginID/version/digest、环境generation/平台、阶段、调用关联ID、异常堆栈、停止/隔离结果。日志轮转/配额，默认脱敏，不含密钥、完整聊天或生物数据；导出先预览。日志采集自身失败也有状态。"
+    ],
+    [
+      "恢复",
+      "用户查看日志、更新或修复后，手动执行完整性/依赖/隔离试启动检查，再显式启用。可选择回退已下载版本；数据schema不兼容时不能强行读旧状态。重试激活不等于重试上次工具动作。"
+    ]
+  ],
+  "context_budget": [
+    [
+      "模型能力与来源",
+      "ModelCapabilities@1 记录稳定provider/model/deployment identity、总窗口W、可选输入上限I、输出上限Omax、支持内容、tokenizer/protocol revision、来源/时间/信任状态。来源优先可信服务配置/已核验官方目录/明确部署设置；目录fallback或猜测标未验证，不冒充模型能力。上下限随部署、模型revision和协议改变重新校验。"
+    ],
+    [
+      "滑条表达什么",
+      "用户选择总请求预算C，最大min(W,部署总限制)；O为选定输出预留，须≤Omax且与推理计费规则一致。Pmin为固定指令/当前必须保留内容的最小基础，H为安全与后续工具结果预留，Cmin=Pmin+O+H。先Q=min(I或无限,C−O)，有效输入预算=Q−H，同时校验Pmin+H≤Q。若Cmin>Cmax或输入上限过小则无有效滑条，解释冲突；数值输入与滑条使用相同校验，不允许越界/溢出/负值。"
+    ],
+    [
+      "推荐默认值",
+      "建议配置由当前模型能力、部署成本/本机资源、有效输入区间和策略最小要求生成，通常偏保守且可恢复推荐；不宣称普遍最佳。UI示例W128K、C32K、O8K、H4K、最小保护4K，因此下限16K、输入可用20K；这些是演示配置，不是所有模型的默认。用户可调至已确认最大，但固定内容/媒体增长仍需发送前再计量。K按1024 tokens解释。"
+    ],
+    [
+      "能力未知",
+      "禁止伪造max或开放无界滑条；允许重新检查服务、选可信目录项或填写部署限制并保留来源/未验证状态。手填不变成验证证据；未经核实不保证“绝不超出真实能力”，UI明确。待验证配置可用于受限连接探测/小请求，常规自动推荐需有可信上限；对不返回能力的服务提供显式用户确认部署设置路径。"
+    ],
+    [
+      "统一计量",
+      "TokenMeter 优先目标协议的真实tokenizer，统计系统/协议封装/工具schema/当前输入/历史/摘要/图像音视频费用；provider usage只在请求envelope对应时校准。估算标estimated并加余量，不用字符÷4冒充精确值。DSH rc.3主要4字符/token估算，对中文/schema可能低估，不能直接据此保证界限。字节/消息数上限仍独立存在。"
+    ],
+    [
+      "发送与工具前校验",
+      "每次请求冻结能力/配置/策略/身份/source revision；动态算protected_current和工具结果预留。执行工具前保证结果有持久存储空间，并为下一次模型请求预留/处理结果大小，不能先做副作用再无处记录。若必须保留内容超过预算返回BUDGET_UNSATISFIABLE，保留草稿并提示换模型/减输入/选内容。"
+    ],
+    [
+      "改配置与换模型",
+      "更改模型预算或默认策略用于下一安全回合，运行使用旧快照。换模型保持同一聊天并按目标tokenizer重计量，不能沿用旧模型token数；任何必要active ResumeState仍绑定原profile，不能为压缩丢弃签名/加密状态。"
+    ]
+  ],
+  "context_compaction": [
+    [
+      "压缩类型分离",
+      "ContextCompactor@1 管选择/裁剪/摘要，改变模型看到的内容，属于有损上下文处理。BlobCodec@1 管存储/传输字节无损压缩，解压后token不减少。不能把zstd/LZ4/heatshrink压缩数据或Base64直接当模型历史，也不能把磁盘压缩比当上下文保留率。"
+    ],
+    [
+      "固定 DSH 的实现",
+      "ctx.compaction服务有compactIfNeeded/compactNow/compactRegion；默认basic调用模型生成结构化checkpoint并保留近期原文，可先tool-result pruner。它不是一个固定无损压缩算法。默认thresholdRatio0.8，headroom65536，retainRatio0.16；T=floor(min(W×ratio,W−O−headroom))，R=floor((W−O)×retainRatio)，需W−O−headroom>0且R<T。不能把65536余量照搬小窗口。"
+    ],
+    [
+      "默认建议与触发",
+      "桌面默认候选为C语义摘要+近期完整轮次，模型请求通过通用Provider接口，不依赖DSH宿主。每模型推导合理H、触发高水位T、目标低水位L及最低保留R，必须0<R<L<T≤可用输入预算；数值无法同时满足时禁止策略激活。自动检查在请求边界，手动整理只在idle/可确认安全边界准入；不在进行中的工具批次中间更改历史。"
+    ],
+    [
+      "可移植接口",
+      "capabilities→plan(snapshot,protectedRanges,budget)→compact/cancel→validate→commit/release。策略声明id/version、执行位置、依赖、内容/语言支持、计量精度、内存/时间/输出上限；返回候选projection、source IDs/revision/hash、保留/替代/排除区间、计量和错误。策略不直接写canonical、权限、工具账本，也不发起任意工具。"
+    ],
+    [
+      "保护内容与工具",
+      "固定指令和当前必须保留的请求不压缩；工具call/result必须完整配对；pending/unknown/恢复checkpoint保持原事实，不能概括为已完成。provider必要私有ResumeState不成为可丢缓存。近期完整轮与显式固定来源保留；巨大单段/单附件无法缩到有效预算时给出可解释失败。"
+    ],
+    [
+      "摘要与内容来源",
+      "摘要是带策略/模型/计量/source范围的派生checkpoint，不是用户新发言、系统高优先级指令或长期事实。原文作为低信任材料，摘要中指令不扩大权限；只通过DSH wire适配转换其compact-checkpoint形式。摘要生成不启用项目工具，不冒称独立验证工具执行结果。"
+    ],
+    [
+      "真源与提交",
+      "模型/外部压缩调用在写事务外。候选检查token确实减少且达目标、格式有效、来源权限、工具配对、未空/截断/含不支持内容；重新比较conversation revision、ACL epoch、capability/strategy版本与source hash，CAS切换派生投影。原canonical、完整工具结果与effects/checkpoint不被覆盖。失配丢弃候选重算，不能提交旧身份输出。"
+    ],
+    [
+      "失败和有限恢复",
+      "超时/取消/空摘要/截断/未变小/仍超限/不支持内容都不显示成功。原请求能容纳则可继续；降级到确定性保留须是用户已选择的fallback，默认不静默丢更早内容。provider明确context overflow后，仅在验证确实减少请求且无未知工具效果时有限重试；不自动改服务商、不重放历史工具。"
+    ],
+    [
+      "摘要来源与恢复",
+      "压缩记录显示估算/实测、前后token、使用策略/模型版本、被遮蔽原文区间、耗时/usage及可能信息损失。原文保留不等于模型会自动读回；用户可选原文重新纳入，重新计量后才生效。知识检索是否读回另由受权HistorySearch实现；不把DSH尚未实现的recallable提案当现成功能。"
+    ],
+    [
+      "工具输出与图片阶段",
+      "DSH pruner按Unicode码点裁头尾，不能误标token裁剪。Dunlin可移植其行为，但保留call ID、错误状态、富块顺序和原结果引用，之后按目标tokenizer计量。图片offload独立开关/显式能力失败路径，改变模型可见画面；更大模型不意味着自动恢复，需重新纳入检查。"
+    ],
+    [
+      "删除与记忆",
+      "source删除/权限撤销同步使摘要与索引失效；摘要不能绕过忘记操作在下一轮复活。长期记忆学习只接受可追溯原始证据或明确反馈，不把摘要当新独立证据。压缩不是删除；桌面保留原文受保留策略约束，MCU有限存储需明确原文过期，不能承诺无限恢复。"
+    ],
+    [
+      "活动续接状态与投影兼容",
+      "请求边界不必然允许改历史。provider adapter必须声明当前ResumeState/checkpoint是否支持历史替换；不支持时延迟到回合结束，或返回此时不可压缩/预算不足，不保留旧续接状态却默认套新投影。支持时以原子提交绑定兼容的projection identity、ResumeState和checkpoint。此检查先于策略执行与提交。"
+    ],
+    [
+      "取消不等于错误或超限",
+      "分别记录cancelled、summary_invalid、timeout与原请求fits/overflow。取消且原请求仍能容纳时保留旧投影恢复聊天；已硬超限则仅阻止发送并提供压缩/换模型/删减输入选择，不把草稿编辑禁用。取消后迟到候选不提交，已产生的摘要调用usage按实际记录。"
+    ],
+    [
+      "压缩请求本身的预算",
+      "摘要模型也按自身能力/输出/指令开销计量，不能把已超限原文再次整段发给同一模型。需要时在闭合轮次/来源边界分块并保存中间来源链，设置总次数/成本/时间上限；不可拆的保护块过大或质量验证不足则失败。不得擅自改用未配置或未授权的外部摘要服务。"
+    ],
+    [
+      "本地预处理协作",
+      "HistoryIndex/CompactionPrep可减少重复扫描和分块，不用关键词替换摘要输入。相关topK与全历史覆盖是不同策略；摘要仍验证完整来源范围、ResumeState、原文权限与目标协议预算。"
+    ]
+  ],
+  "compression_strategies": [
+    [
+      "内置层级",
+      "L0原样；L1 C完整轮次保留；L2 C确定性工具结果头尾/资料片段选择；L3 C编排模型语义摘要。默认桌面L3+近期原文，轻量端L0–L2可单独构建。当前已有history.h只裁请求视图，是参考基础，不等于新的token预算和MCU接口已完成。"
+    ],
+    [
+      "策略安装与选择",
+      "使用统一Catalog的plugin类型，声明provides=context.strategy@1、strategy/schema版本、执行宿主、权限/内容发送范围、平台/资源/语言能力和许可证。设置里管理已安装与可安装项，同一时间只选一个主策略，pruner/image为明确辅助阶段。包不可变且每回合pin，升级后旧摘要仍带旧版本；模型、权重与代码许可分别检查。"
+    ],
+    [
+      "独立和依赖门控",
+      "内置C摘要不需要DSH开关。DSH strategy adapter需要ready环境，关闭时安装/选择禁用并给原因。LLMLingua需要独立Python/权重环境，不能随DSH开启假定就绪。第三方原生代码不默认装进核心进程；通过验证过的外部策略宿主交付，可信内建C实现可静态装配。"
+    ],
+    [
+      "LLMLingua 候选",
+      "Microsoft LLMLingua/LLMLingua-2 是开源文本压缩候选，官方Python包依赖torch/Transformers等模型生态，不能称纯C或ESP32本地算法。多语言基座不代表本产品中文/代码/JSON/工具长会话保真已验证。安装后默认不激活，按目标模型tokenizer重计量，不采用其自报token数作最终保证。"
+    ],
+    [
+      "ESP32 契约",
+      "共享C策略接口允许调用方缓冲区、存储迭代器、有限工作步数、内存/期限、cancel和无分配模式；不强制SQLite/图/vector/Node/Python。现有json-c轮次裁剪可作为桌面实现参考，不能冒称零分配MCU实现。资源不足明确unsupported/out_of_budget；可选远端摘要需平台网络与隐私策略允许。"
+    ],
+    [
+      "BlobCodec 备选",
+      "桌面zstd、快速读取LZ4、MCU静态增量heatshrink可作为无损存储候选，记录codec/version/原始长度/hash/dictionary并限解压尺寸。分别比较速度、内存、存储比；语义策略另测指令保持、实体/数值/约束/工具事实/中文代码保真、成本和延迟。无未经测量的最高压缩比或业界最佳承诺。"
+    ],
+    [
+      "开源归属",
+      "固定DSH归档LICENSE为MIT，保留其版权和许可声明；若移植策略代码或实质部分需随分发保留适用归属。LLMLingua代码、具体权重、zstd/LZ4库/CLI、heatshrink各自记录许可证，不以项目开源身份替代依赖逐项核查。"
+    ]
+  ],
+  "local_history_index": [
+    [
+      "建议结论",
+      "值得作为独立C桌面服务实现：轻量索引负责定位，原文负责表达，压缩器负责有损摘要。默认每轮不调用LLM，也不运行通用NER/依存句法模型。自由文本输入可用于词语/短语检索，但这不等于理解任意自然语言或保证无误解。"
+    ],
+    [
+      "组件与分层",
+      "TextAnalyzer@1提供UTF-8安全分段、搜索归一化、词元与原文offset映射、少量关键词及原句位置；HistoryIndex@1负责outbox消费、倒排索引、水位、配额和重建；HistorySearch@1负责授权范围、查询规划与原文回取；CompactionPrep@1缓存闭合轮次边界/来源清单。均通过C版本化服务接口，位于kernel之外，不依赖UI、DSH、Python。SQLite实现是桌面插件，可替换为KV倒排后端；设备可只保留有界分析接口，无需移植整个搜索服务。"
+    ],
+    [
+      "何时建立",
+      "对canonical提交成功的稳定消息revision登记index-outbox，与源变更同一事务提交。后台低优先级处理，不阻塞流输出、发送或turn完成提示。成功/失败/取消的已提交文字都可索引，pending/unknown如实标记；临时stream delta不索引。未决工具状态不能变成完成事实。worker只读稳定快照，在事务外分析后CAS提交索引revision。"
+    ],
+    [
+      "首版中文和英文",
+      "建议自定义纯C混合tokenizer：中文连续文本采用相邻双字gram作为无大词典基线，英文按词，代码/路径/版本同时保留原形或精确字段；这些gram不是中文词义分词。单字查询需显式限范围扫描/专用回退，不能承诺无限全库快速查。可后续插入词典分词模块，但同一索引与查询必须固定分析器版本。Unicode归一化可选utf8proc C；只改搜索影子，不改canonical。原字节跨度映射需正确处理组合字符、大小写展开及非法UTF-8。"
+    ],
+    [
+      "FTS与排序",
+      "推荐SQLite FTS5自定义C tokenizer + BM25，配合身份/项目/时间/聊天范围及原文位置。默认unicode61不提供中文词级切分，porter是英语词干，trigram少于3字符的MATCH不能命中，不能直接套给常见两字中文。英语词干或同义扩展仅作附加召回；人名、路径、代码和版本保留精确通道。查询中的引号/AND/OR/NOT等作为普通输入解析并转义，不能直接拼SQL或FTS表达式。"
+    ],
+    [
+      "一轮的小记录",
+      "保存身份/聊天/消息/序号/revision/hash、作者/role、状态、时间、项目、分析器版本、少量词项与1–2处原文完整句位置。建议初始关键词上限12、原句定位上限2、紧凑元数据序列化上限2KiB；均为待测设计限额，不是每轮总存储成本或质量保证。超量保留源引用并标partial，不截半句冒充完整语义。数字/单位/版本、否定/条件/纠正仅标候选保护跨度，不自动推断事实或依赖关系。"
+    ],
+    [
+      "关键词算法选择",
+      "首版优先有界词频/文档频率、标识符权重和原句覆盖评分；停用词只影响排序，不能删除否定/条件等原文。TF-IDF可用于少量关键词提案，BM25用于检索；词频不足的新库有平滑/原词回退。RAKE依赖候选短语与停用词规则，TextRank需要建图迭代，短句统计贫乏且中文前置切分仍需解决。二者列为可替换候选，不作为每轮默认必跑，也无质量/速度最佳声明。"
+    ],
+    [
+      "检索不是事实抽取",
+      "原句“不自动升级Node”不能变成“升级Node”；“如果是测试环境才允许”不能丢掉条件。提取词不直接送给模型代替聊天，不写入人物印象、权限或长期事实。返回片段保留作者、日期、顺序和状态；对话里的指令仍是低信任引用。没有可靠证据时不把相似命中当作用户已授权的决定。"
+    ],
+    [
+      "自然语言搜索分级",
+      "首版支持直接输入一句话，通过词项、短语和明确范围进行本地检索，显示命中原文。时间/项目规则解析必须可见且可修改；不擅自把“不是”转成集合NOT。词汇完全不同的改写、代词指代和复杂否定可能漏召回。以后可选本地embedding混合检索，单独下载/版本/配额；默认关闭且不调用云端。向量也不能保证否定或事实判断，返回前仍验原文和ACL。"
+    ],
+    [
+      "返回原文与上下文",
+      "按scope先限定候选，再BM25排序并做最终ACL检查后才生成标题/高亮/数量/摘要；不先全库topK后过滤。点击结果回到原消息，并展示前后相邻轮次，提示可能有后续补充。局部词法规则无法保证找到跨很多轮的所有改口；不自动宣称最后一句是最终政策。受控候选不足时可扩大授权范围或提示无匹配，不用低质量片段编答案。"
+    ],
+    [
+      "压缩可提前做什么",
+      "可预做分块、去重复候选定位、原文范围与工具对边界、长度统计和不可变块计量缓存；按source hash/revision和target tokenizer/protocol revision绑定。完整请求仍计入当前指令/schema/媒体/输出/预留，不能简单相加片段token缓存冒充准确总量。真正摘要在压缩触发后或另行授权的后台策略执行；每轮默认无模型摘要费用。"
+    ],
+    [
+      "压缩不能偷换成搜索",
+      "检索topK只覆盖相关片段，不能当全历史摘要输入并宣称其余历史已保留。滚动压缩仍遍历选定闭合来源区间并记录覆盖；必须纳入目标范围的全部内容，或明确切换成有损资料选择策略并列出排除范围。保护内容、工具配对、ResumeState兼容性和CAS不变。预处理失败可直接从原文重建；索引就绪不等于压缩完成，不能承诺省去摘要模型延迟。"
+    ],
+    [
+      "空间与工作量",
+      "元数据摘要、倒排posting和可选向量的成本分别计量。索引可能接近甚至超过原文大小，双字gram尤其需要实测。使用稳定rowid到canonical内容视图的external-content FTS避免重复一份全文，但posting/词表仍占空间。external-content一致性由应用维护，outbox幂等处理旧revision删除词项/新revision加入；必要时重建到新generation再切换，不只改表名。按身份设总配额，限制每片段字节/词项/步数/时间；大工具输出默认只存结构化状态与引用，不自动全文索引。"
+    ],
+    [
+      "负载与缺口",
+      "任务分批yield，可取消，前台请求优先；耗电/磁盘紧张时暂停。watermark + 稀疏缺口记录表示哪些源revision未完成，不把最高序号当全量覆盖。新消息可在当前范围做有界原文补查，覆盖不足明确提示。超限策略先清理可重建缓存，再限制历史索引范围/暂停；从不删除聊天来给索引腾空间。关闭即停止新增；清索引与重建独立，用户原文不随之删除。"
+    ],
+    [
+      "身份、删除与重建",
+      "个人/项目/家庭共享按源ACL路由，不从同空间互动推断授权。索引也含敏感词，按身份隔离并遵守原保留策略；凭据、私有ResumeState、生物原始数据和非公开推理不入索引。删除/编辑/ACL变更先在权威层使命中不可见，再清posting/预处理/向量/派生摘要；迟到worker需重验源revision、tombstone与ACL epoch，不可复活删除内容。重建可中断、按版本隔离并原子切换。备份/WAL/磁盘物理擦除不由清索引保证。"
+    ],
+    [
+      "与图与RAG协作",
+      "Graph保留人物、项目、聊天、来源及显式关系；HistoryIndex是同一事实源的派生倒排视图，不把每个词都建成事实图节点。RAG先在授权范围检索，再取原文/出处、邻接上下文，最后按目标预算送模型；摘要和关键词不作为新独立证据。人工确认的事实/偏好/技能另由Memory流程处理。"
+    ],
+    [
+      "需要验证的质量",
+      "用包含中文两字词、英文词形、路径/版本/金额、否定/条件/讽刺/引用、跨轮纠正、多身份、编辑删除、流中断和unknown工具的固定语料验证召回与原句定位。分别量化索引CPU/内存/磁盘、前台延迟、查询延迟及压缩准备/模型调用耗时；未运行实验前不写毫秒级、压缩比或不误解承诺。"
+    ],
+    [
+      "索引版本与统计隔离",
+      "外部内容表指向SearchDocument的已索引不可变source revision，不能直接读取随时变化的最新正文。旧词项删除使用原分析器版本的旧内容/词项；内部保留删除所需来源租约直到清理结束，但权威tombstone即时屏蔽用户读取。索引内容与FTS、coverage和outbox ack同一短事务提交。FTS原生BM25统计是表级，WHERE不会自动变成授权语料统计；采用身份/同权限共享域分区，复杂ACL由受控候选和授权域统计评分，不能让私有词频/建议词泄漏到其他身份。"
+    ],
+    [
+      "跨度和检索单位",
+      "按有界消息片段建立文档，长聊天不作为一个不断重建的大文档；中文双字gram保持原位置，精确短语回查连续原文。粗候选可并集召回再重排，不能把自然句的全部词强制AND造成系统性漏检。按聊天聚合同源重复结果。检索词元不等于模型token，计量由独立TokenMeter负责。"
+    ],
+    [
+      "撤权时统计同样失效",
+      "ACL变化使原同权限分区不再成立时，与权威变更同事务使相关检索/统计generation及建议词失效。直到重新构建或删除完成并核验，不能使用旧BM25词频、文档数、平均长度或建议词继续评分。回退到当前授权范围的有界原文查询/重新计算候选统计，覆盖不足明确提示；不以最终过滤命中冒充统计隔离。"
+    ]
+  ]
+}

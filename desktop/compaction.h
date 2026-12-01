@@ -1,0 +1,21 @@
+#ifndef DUNLIN_COMPACTION_INTERNAL_H
+#define DUNLIN_COMPACTION_INTERNAL_H
+#include "internal.h"
+#include "dunlin/compact/runtime.h"
+typedef struct dc_compactor dc_compactor;
+int dc_compaction_schema(dc_store *);
+dc_compactor *dc_compactor_open(dc_store *,const char *chat,struct json_object *settings,
+    int recover_context,const dc_hooks *,char *error,size_t);
+/* Unknown provider window: allow typed-overflow recovery without preflight pricing. */
+dc_compactor *dc_compactor_open_recovery(dc_store *,const char *chat,const dc_hooks *);
+const dunlin_context_projector_v1 *dc_compactor_service(dc_compactor *);
+/* Build an owned, smaller wire view of the rejected request. Only closed tool
+ * batches are candidates; original tool receipts and authorization are untouched. */
+dunlin_model_status dc_compactor_recover(void *,const dunlin_model_config *,
+    const dunlin_protocol_options *,struct json_object *attempted,struct json_object *tools,
+    const dunlin_model_events *,struct json_object **out,char *error,size_t);
+/* True after the latest projection exceeded a selected limit with room to grow. */
+int dc_compactor_can_expand(const dc_compactor *);
+void dc_compactor_close(dc_compactor *);
+struct json_object *dc_compaction_request(dc_store *,struct json_object *);
+#endif

@@ -1,0 +1,21 @@
+# id rule operation zone now-ms target-ms iso-mask selector
+local-at-overlap	first	local-at	America/New_York	1793505600000	0	0	2026-11-01 01:30:00.123
+local-at-no-late-repeat	first	local-at	America/New_York	1793512800000	0	0	2026-11-01 01:30:00
+local-at-gap	first	local-at	America/New_York	1772323200000	0	0	2026-03-08 02:30:00
+local-at-exact-now	first	local-at	Asia/Kathmandu	1775001600000	0	0	2026-04-01 05:45:00
+local-at-real-leap-day	first	local-at	UTC	951004800000	0	0	2000-02-29 00:00:00.001
+local-at-bad-leap-day	first	local-at	UTC	4106764800000	0	0	2100-02-29 00:00:00
+local-at-bad-month	first	local-at	UTC	1771545600000	0	0	2026-13-28 00:00:00
+local-at-year-zero	first	local-at	UTC	-62131276800000	0	0	0000-02-28 00:00:00
+local-at-last-utc	first	local-at	UTC	253402300799000	0	0	9999-12-31 23:59:59.999
+local-at-offset-overflows	first	local-at	America/New_York	253402228800000	0	0	9999-12-31 23:59:59.999
+local-at-unknown-zone	first	local-at	America/No_Such_City	1772928000000	0	0	2026-03-08 04:30:00
+local-at-skipped-date	first	local-at	Pacific/Apia	1325116800000	0	0	2011-12-30 12:00:00
+footer-northern-summer	first	local-at	America/New_York	3171398400000	0	0	2070-07-01 12:00:00
+footer-northern-winter	first	local-at	America/New_York	3155760000000	0	0	2070-01-01 12:00:00
+footer-southern-summer	first	local-at	Australia/Lord_Howe	3155760000000	0	0	2070-01-01 12:00:00
+footer-southern-winter	first	local-at	Australia/Lord_Howe	3171398400000	0	0	2070-07-01 12:00:00
+footer-negative-dst	first	local-at	Europe/Dublin	3155760000000	0	0	2070-01-01 12:00:00
+footer-negative-dst-summer	first	local-at	Europe/Dublin	3171398400000	0	0	2070-07-01 12:00:00
+footer-latest-due	due	daily	Australia/Lord_Howe	3172791600000	3171407400000	0	13:00:00
+footer-fixed-offset	first	local-at	Etc/GMT+5	3155760000000	0	0	2070-01-01 12:00:00

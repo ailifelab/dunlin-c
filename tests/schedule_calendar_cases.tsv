@@ -1,0 +1,32 @@
+# id  operation  rule  zone  now-ms  target-ms  ISO-weekmask  selector
+daily-fraction	first	daily	Asia/Kathmandu	1775001600000	0	0	05:46:03.5
+daily-spring-gap	first	daily	America/New_York	1772946000000	0	0	02:30:00
+daily-autumn-first	first	daily	America/New_York	1793505600000	0	0	01:30:00.250
+daily-autumn-after-earlier	first	daily	America/New_York	1793511600000	0	0	01:30:00
+daily-date-line-skip	first	daily	Pacific/Apia	1325235660000	0	0	08:30:00
+daily-lord-howe-gap	first	daily	Australia/Lord_Howe	1791036000000	0	0	02:15:00
+daily-clock-invalid	first	daily	UTC	1767225600000	0	0	24:00:00
+daily-empty-fraction	first	daily	UTC	1767225600000	0	0	00:00:00.
+daily-latest	due	daily	America/New_York	1773057600000	1772782200000	0	02:30:00
+daily-current-before-target	due	daily	America/New_York	1772780400000	1772782200000	0	02:30:00
+daily-keep-committed	due	daily	America/New_York	1772784060000	1772784000000	0	02:30:00
+daily-final	due	daily	UTC	253402286400000	253402257600000	0	12:00:00
+weekly-gap	first	weekly	America/New_York	1772946000000	0	64	02:45:00
+weekly-latest	due	weekly	America/New_York	1793515200000	1792733700000	80	01:35:00
+weekly-no-day	first	weekly	America/New_York	1793515200000	0	0	01:35:00
+cron-leap-century	first	cron	UTC	4076006400000	0	0	0 9 29 2 *
+cron-sparse-impossible	first	cron	UTC	1772323200000	0	0	0 9 31 2 *
+cron-weekday-or	first	cron	UTC	1769918400000	0	0	15 4 13 * 1
+cron-stepped-star-and	first	cron	UTC	1770091200000	0	0	15 4 */2 * 1
+cron-fold-sunday	first	cron	UTC	1793419200000	0	0	0 4 * * 7
+cron-range-list	first	cron	UTC	1793445120000	0	0	5-30/7,44 11-12 * * 6
+cron-gap	first	cron	America/New_York	1772946000000	0	0	15 2 * * *
+cron-after-early-overlap	first	cron	America/New_York	1793510400000	0	0	0,15,30 1 * * *
+cron-after-late-overlap	first	cron	America/New_York	1793514000000	0	0	0,15,30 1 * * *
+cron-latest-overlap	due	cron	America/New_York	1793514000000	1793422800000	0	0,15,30 1 * * *
+cron-invalid-step	first	cron	UTC	1775001600000	0	0	2/5 9 * * *
+cron-range-reversed	first	cron	UTC	1775001600000	0	0	9-2 9 * * *
+cron-zero-step	first	cron	UTC	1775001600000	0	0	*/0 9 * * *
+cron-overflow-step	first	cron	UTC	1775001600000	0	0	*/9007199254740992 9 * * *
+cron-missing-field	first	cron	UTC	1775001600000	0	0	0 9 * *
+cron-second-field	first	cron	UTC	1775001600000	0	0	0 0 9 * * *

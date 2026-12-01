@@ -1,0 +1,20 @@
+DUNLIN-C-MACOS-DESIGN-20261107-V5.1
+Scope: design-only correction; this revision directory only. V1-V5 preserved.
+User decision recorded: independent C bottom-layer indexing, local asynchronous processing by default. This confirms architecture, not product implementation or performance.
+
+Changed: restored V4 sidebar/material colors and opacity. Replaced two overlapping gradient shapes with one continuous path; removed the narrow gradient restart and vertical divider stroke. V5 indexing pages and navigation remain.
+
+pass: python3 -B draw_design.py — 113 SVGs, exit 0.
+pass: python3 -B v51_spec.py — accepted design recorded; product checks remain unverified, exit 0.
+pass: python3 -B build_review.py — gallery/combined SVG, exit 0.
+pass: swift render_svg.swift svg previews — all 113 renders, exit 0; render.log. No outside-canvas text warnings or render errors.
+pass: python3 -B check_design.py — structure, links, preview dimensions, branding and requirement statuses; check.log, exit 0.
+pass: V4 material definitions and main-content text/control SVG elements are identical on representative settings/light/dark boards 84/18/30; duplicate strip and border removed; visual-check.log.
+pass: root and independent agent visual review of 84/18/30: original art direction restored, seam absent, V5 layout retained.
+
+Earlier diagnostic retained: strict pixel-byte identity comparison failed on 84; visual-initial.log. Follow-up measured 0-1 channel differences in the unchanged sidebar raster. No tolerance was substituted to claim pixel identity. Exact SVG definitions/content and visual review establish the requested design correction; raster byte identity is not claimed. This was a design-render diagnostic, not a runtime failure.
+
+unverified: native UI effects, indexing/search/compression implementation, performance, model behavior and platform integrations. All product acceptance statuses remain unverified. No runtime/app development, dependency installation, model calls or system changes.
+not_applicable to this design-only change: runtime tests and shared requirements-ledger ready checks. No production source or shared ledger modified.
+
+Artifact identity: artifact-manifest.json hashes delivered files excluding itself, ZIP and digest receipt; PACKAGE-SHA256.txt identifies the archive. Packaging verifies ZIP CRC and file digests.

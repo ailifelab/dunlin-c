@@ -1,0 +1,11 @@
+# Ubuntu24.04 restricts unprivileged user namespaces for unnamed applications.
+# Authorize namespace setup only for the installed, root-owned host executable.
+# This is not the command filesystem sandbox: Compact still applies Landlock
+# or its trusted bubblewrap/helper boundary to each managed command.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile dunlin-copilot /usr/bin/dunlin-copilot flags=(unconfined) {
+  userns,
+  include if exists <local/dunlin-copilot>
+}

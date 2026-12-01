@@ -1,0 +1,55 @@
+import SwiftUI
+
+extension WorkspaceStore {
+  func loadTurnOutcomes(chat: String, through: Int? = nil) {
+    let request = UUID()
+    turnOutcomesRequest = request
+    let stamp = chatStreamRunID
+    var query: [String: Any] = ["op": "chat.outcomes", "chat": chat]
+    if let through { query["through"] = through }
+    readLocalView(query, as: [AgentTurnOutcome].self) { reply in
+      guard self.selected == chat, self.turnOutcomesRequest == request,
+        self.chatStreamRunID == stamp else { return }
+      self.turnOutcomes = reply.ok ? (reply.data ?? []) : []
+      self.turnOutcomesError = reply.ok ? nil : "本轮结果记录暂不可读，原始聊天仍保留。"
+    }
+  }
+
+  func prepareOutcomeContinuation(_ outcome: AgentTurnOutcome) {
+    guard !busy, !messagesLoading, !attachmentInteraction, outcome.canContinue,
+      turnOutcomes.contains(outcome), draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return }
+    if outcome.isOutputLimit && outcome.hasToolResults != true {
+      draft = "请继续回答上一条请求。先给出最重要的结论，剩余内容分成简短的几部分，每次只回答一部分。"
+    } else {
+      draft = "请依据前面已经实际完成的工具结果，继续尚未完成的部分。不要重做已经完成的操作。如果当前工具缺少必要的宿主授权能力，请明确说明阻碍和可行下一步，不要绕过限制或声称已经完成。"
+      if outcome.isOutputLimit { draft += "请把剩余内容分段，每次只完成一小部分。" }
+    }
+  }
+}
+
+struct AgentTurnOutcomeView: View {
+  @ObservedObject var store: WorkspaceStore
+  let outcome: AgentTurnOutcome
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Label("本轮结果 · 系统记录", systemImage: "info.circle")
+        .font(.caption).foregroundStyle(.secondary)
+      Text(verbatim: outcome.text).textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      if let detail = outcome.detail, !detail.isEmpty {
+        DisclosureGroup("技术详情") {
+          ScrollView { Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
+        }
+      }
+      if outcome.canContinue {
+        Button("继续未完成部分…") { store.prepareOutcomeContinuation(outcome) }
+          .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
+            || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .help("填入继续请求，确认后发送；保留已保存的执行结果。")
+      }
+    }.padding(14).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+      .accessibilityIdentifier("chat.outcome." + outcome.id)
+  }
+}

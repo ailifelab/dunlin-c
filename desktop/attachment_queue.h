@@ -1,0 +1,14 @@
+#ifndef DUNLIN_ATTACHMENT_QUEUE_H
+#define DUNLIN_ATTACHMENT_QUEUE_H
+#define DC_QUEUED_ATTACHMENT_PARENT "_dunlin_queued_attachment_parent"
+#include "attachments.h"
+int dc_attachment_queue_has_files(dc_store *,const char *);
+struct json_object *dc_attachment_queue_request(dc_store *,struct json_object *);
+struct json_object *dc_attachment_queue_stage(dc_store *,const char *,const char *,dl_attachment_format,const void *,size_t);
+/* The queue is admitted into an in-memory canonical copy. Binding and dequeue
+ * happen only in the same SQLite transaction as the submitted user message. */
+int dc_attachment_queue_prepare(dc_store *,const char *,const char *revision,struct json_object *settings,struct json_object **queued);
+int dc_attachment_queue_inject(struct json_object **state,struct json_object *queued,const char *profile,size_t *start);
+int dc_attachment_queue_bind(dc_store *,const char *,struct json_object *queued,struct json_object *state,size_t start);
+int dc_attachment_queue_delete(dc_store *,const char *);
+#endif

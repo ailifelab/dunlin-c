@@ -1,0 +1,7 @@
+{
+  "max_output_tokens": 4096,
+  "response_bytes": 65536,
+  "max_agent_rounds": 100,
+  "task_timeout_ms": 120000,
+  "timeout_ms": 30000
+}

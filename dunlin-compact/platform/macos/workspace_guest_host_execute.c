@@ -1,0 +1,340 @@
+#include "workspace_guest_host_execute.h"
+#include "workspace_guest_log.h"
+#include "workspace_guest_host_launch.h"
+#include "workspace_guest_operation.h"
+#include "workspace_guest_xcode.h"
+#include "../workspace_registry.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <removefile.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/acl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static int private_directory(int fd) {
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() ||
+        (info.st_mode & 07777) != 0700) return 0;
+    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (!acl) return errno == ENOENT;
+    acl_free(acl);
+    return 0;
+}
+
+static int store_directory(int parent, const char *name) {
+    if (mkdirat(parent, name, 0700) && errno != EEXIST) return -1;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && private_directory(fd) && fsync(parent) == 0) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static int has_ancestor(int fd, int ancestor);
+
+static int separate_from_workspace(int state, int template_dir, const char *workspace_path) {
+    int workspace = open(workspace_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (workspace < 0) return 0;
+    int separate = has_ancestor(state, workspace) == 0 && has_ancestor(workspace, state) == 0 &&
+        has_ancestor(template_dir, workspace) == 0 && has_ancestor(workspace, template_dir) == 0;
+    close(workspace);
+    return separate;
+}
+
+void workspace_guest_host_store_close(workspace_guest_host_store *store) {
+    const int descriptors[] = {store->tasks, store->template_dir, store->journal, store->registry};
+    for (size_t i = 0; i < sizeof descriptors / sizeof descriptors[0]; i++)
+        if (descriptors[i] >= 0) close(descriptors[i]);
+    *store = (workspace_guest_host_store){.tasks = -1, .template_dir = -1, .journal = -1, .registry = -1};
+}
+
+int workspace_guest_host_store_open(workspace_guest_host_store *store, const char *state,
+    const char *template_path, const char *workspace_path) {
+    *store = (workspace_guest_host_store){.tasks = -1, .template_dir = -1, .journal = -1,
+        .registry = -1, .cpus = 2, .memory = UINT64_C(4) << 30};
+    if (!state || state[0] != '/' || !template_path || template_path[0] != '/') return 0;
+    store->template_dir = open(template_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat marker, template, data;
+    if (store->template_dir < 0 || !private_directory(store->template_dir) ||
+        fstat(store->template_dir, &template) ||
+        fstatat(store->template_dir, "installed", &marker, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(marker.st_mode) || marker.st_uid != geteuid() || marker.st_nlink != 1 ||
+        !(marker.st_mode & 0400) || (marker.st_mode & 07133) ||
+        marker.st_size <= 0 || marker.st_size > 256) goto fail;
+    int base = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int root = base >= 0 && private_directory(base) && !fstat(base, &data) &&
+        data.st_dev == template.st_dev &&
+        (!workspace_path || separate_from_workspace(base, store->template_dir, workspace_path))
+        ? store_directory(base, "workspace-guest") : -1;
+    if (base >= 0) close(base);
+    if (root < 0) goto fail;
+    store->tasks = store_directory(root, "tasks");
+    store->journal = store_directory(root, "journal");
+    close(root);
+    store->registry = workspace_registry_dir();
+    if (store->tasks >= 0 && store->journal >= 0 && store->registry >= 0) return 1;
+fail:
+    workspace_guest_host_store_close(store);
+    return 0;
+}
+
+static int has_ancestor(int fd, int ancestor) {
+    struct stat target, current;
+    if (fstat(ancestor, &target) || !S_ISDIR(target.st_mode) || fstat(fd, &current) ||
+        !S_ISDIR(current.st_mode)) return -1;
+    int parent = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent < 0) return -1;
+    for (;;) {
+        if (current.st_dev == target.st_dev && current.st_ino == target.st_ino) {
+            close(parent);
+            return 1;
+        }
+        int next = openat(parent, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        close(parent);
+        if (next < 0) return -1;
+        struct stat info;
+        if (fstat(next, &info)) { close(next); return -1; }
+        if (info.st_dev == current.st_dev && info.st_ino == current.st_ino) {
+            close(next);
+            return 0;
+        }
+        current = info;
+        parent = next;
+    }
+}
+
+static int child_directory(int parent, const char *name) {
+    if (mkdirat(parent, name, 0700)) return -1;
+    return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int valid_operation(const char *operation) {
+    return operation && strlen(operation) == 64 &&
+        strspn(operation, "0123456789abcdef") == 64;
+}
+
+static int prepare_attempt(const workspace_guest_host_store *store, int workspace,
+    const char *operation, const ah_hooks *hooks, ah_status *status, const char **reason) {
+    if (hooks->cancelled && hooks->cancelled(hooks->user)) {
+        *status = AH_CANCELLED;
+        *reason = "cancelled before guest preparation";
+        return -1;
+    }
+    workspace_guest_start_receipt existing;
+    *status = AH_UNKNOWN;
+    *reason = "guest operation journal could not be verified";
+    if (workspace_guest_operation_inspect(store->journal, operation, &existing)) return -1;
+    *reason = "guest operation already reserved";
+    if (existing.state != WORKSPACE_GUEST_START_MISSING) return -1;
+    const int external[] = {workspace, store->template_dir, store->journal, store->registry};
+    *status = AH_DENIED;
+    *reason = "guest task storage must be private";
+    if (!private_directory(store->tasks)) return -1;
+    *reason = "guest task storage overlaps a protected directory";
+    for (size_t i = 0; i < sizeof external / sizeof external[0]; ++i)
+        if (has_ancestor(store->tasks, external[i]) || has_ancestor(external[i], store->tasks))
+            return -1;
+    if (mkdirat(store->tasks, operation, 0700)) {
+        *status = errno == EEXIST ? AH_UNKNOWN : AH_FAILED;
+        *reason = errno == EEXIST ? "guest operation already reserved" : "could not reserve guest operation";
+        return -1;
+    }
+    int attempt = openat(store->tasks, operation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (attempt < 0 || fsync(store->tasks)) {
+        if (attempt >= 0) close(attempt);
+        *status = AH_FAILED;
+        *reason = "could not sync guest operation reservation";
+        return -1;
+    }
+    return attempt;
+}
+
+static int cleanup_attempt(int attempt) {
+    /* Clean only per-attempt scratch after the helper has stopped. The
+     * attempt directory itself is the durable reservation. */
+    const removefile_flags_t flags = REMOVEFILE_RECURSIVE;
+    int job_ok = !removefileat(attempt, "job", NULL, flags) || errno == ENOENT;
+    int host_ok = !removefileat(attempt, "host", NULL, flags) || errno == ENOENT;
+    return job_ok && host_ok;
+}
+
+static ah_status launch_attempt(int attempt, const workspace_guest_host_store *store, int workspace,
+    workspace_guest_host_job request, const char *operation, const char *const argv[],
+    const ah_hooks *hooks, size_t cap, unsigned timeout_ms, uint64_t start,
+    workspace_guest_host_output *result) {
+    int stage = child_directory(attempt, "host");
+    if (stage < 0) return AH_FAILED;
+    int job = child_directory(attempt, "job");
+    ah_status status = AH_FAILED;
+    if (job >= 0) {
+        request.staging_parent = stage;
+        request.job = job;
+        request.workspace = workspace;
+        request.template_dir = store->template_dir;
+        request.registry = store->registry;
+        request.journal = store->journal;
+        request.cpus = store->cpus;
+        request.memory = store->memory;
+        uint64_t used = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / UINT64_C(1000000);
+        status = used >= timeout_ms ? AH_TIMEOUT : workspace_guest_host_launch(
+            &request, operation, argv, hooks, timeout_ms - (unsigned)used, cap, result);
+        close(job);
+    }
+    close(stage);
+    return status;
+}
+
+static ah_status message(char **out, size_t cap, ah_status status, const char *text) {
+    *out = strndup(text, cap);
+    return *out ? status : AH_UNKNOWN;
+}
+
+static size_t text_prefix(const char *text, size_t size, size_t max) {
+    if (size <= max) return size;
+    while (max && ((unsigned char)text[max] & 0xc0) == 0x80) --max;
+    return max;
+}
+
+static int stream_text(const char *bytes, size_t *size, int potentially_cut) {
+    if (ah_utf8_text(bytes, *size)) return 1;
+    if (!potentially_cut) return 0;
+    /* A cap may split the final scalar. Try only the incomplete suffix,
+     * and require a valid lead byte and continuation prefix. */
+    size_t at = *size;
+    while (at && *size - at < 3 && ((unsigned char)bytes[at - 1] & 0xc0) == 0x80) --at;
+    if (!at) return 0;
+    unsigned char lead = (unsigned char)bytes[at - 1];
+    size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3
+        : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+    if (!width || *size - at + 1 >= width || !ah_utf8_text(bytes, at - 1)) return 0;
+    *size = at - 1;
+    return 1;
+}
+
+static ah_status project(const workspace_guest_host_output *result, int include_status,
+    const ah_hooks *hooks, size_t cap, char **out) {
+    static const char truncated[] = "\n[output truncated]\n";
+    static const char omitted[] = "[non-UTF-8 output omitted]\n";
+    int failed = result->command.code != 0 || result->command.signalled;
+    char label[48];
+    size_t header = (size_t)snprintf(label, sizeof label,
+        result->command.signalled ? "signal=%u\n" : "exit_code=%u\n", result->command.code);
+    size_t prefix = include_status || failed ? header : 0;
+    if (prefix > cap) return message(out, cap, AH_UNKNOWN, "command exit status exceeds output limit");
+    const char *first = result->out ? result->out : "";
+    const char *second = result->err ? result->err : "";
+    size_t a = result->out_size, b = result->err_size;
+    int stdout_cut = result->truncated && a == cap;
+    if (!stream_text(first, &a, stdout_cut) ||
+        !stream_text(second, &b, result->truncated && !stdout_cut)) {
+        first = omitted; second = ""; a = sizeof omitted - 1; b = 0;
+    }
+    size_t room = cap - prefix;
+    int cut = result->truncated || a + b > room;
+    size_t marker = cut && room >= sizeof truncated - 1 ? sizeof truncated - 1 : 0;
+    room -= marker;
+    size_t available = a;
+    a = text_prefix(first, available, room);
+    b = a == available ? text_prefix(second, b, room - a) : 0;
+    size_t body = a + b + marker;
+    char *text = malloc(header + body + 1);
+    if (!text) return AH_UNKNOWN;
+    memcpy(text, label, header);
+    memcpy(text + header, first, a);
+    memcpy(text + header + a, second, b);
+    memcpy(text + header + a + b, truncated, marker);
+    text[header + body] = 0;
+    if (hooks->event) hooks->event(hooks->user, "exec.result", text, header + body);
+    if (!prefix) memmove(text, text + header, body + 1);
+    *out = text;
+    return failed ? AH_EXEC_FAILED : AH_DONE;
+}
+
+ah_status workspace_guest_host_execute_job_output(const workspace_guest_host_store *store, int workspace,
+    const char *operation, const char *const argv[], int include_status, int xcode,
+    const char *publish, const char *product, const char *log, int merge_log,
+    const ah_hooks *hooks, size_t cap, unsigned timeout_ms, const ah_process_output_v1 *sink, char **out) {
+    if (!out) return AH_INVALID_ARGUMENTS;
+    *out = NULL;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!store || !valid_operation(operation) || !argv || !argv[0] || argv[0][0] != '/' || !hooks ||
+        !timeout_ms || !cap || cap > 16 * 1024 * 1024 || !store->cpus || !store->memory ||
+        (publish && (!xcode || !*publish)) || (product && !publish) || (log && !xcode) ||
+        (merge_log && !log) || (sink && !sink->output))
+        return message(out, cap, AH_INVALID_ARGUMENTS, "invalid approved guest command");
+    if (xcode) {
+        char path[PATH_MAX];
+        if (fcntl(workspace, F_GETPATH, path) < 0 ||
+            !workspace_guest_xcode_publication(argv, path, publish, product))
+            return message(out, cap, AH_DENIED, "invalid approved Xcode command or output scope");
+    }
+    if (log) {
+        log = workspace_guest_log_name(log);
+        if (!log || (publish && !strcasecmp(log, publish)))
+            return message(out, cap, AH_DENIED, "Xcode log must name a separate workspace-root .log file");
+    }
+    const char *reason = NULL;
+    ah_status status = AH_FAILED;
+    int attempt = prepare_attempt(store, workspace, operation, hooks, &status, &reason);
+    if (attempt < 0) return message(out, cap, status, reason);
+    workspace_guest_host_output result = {0};
+    workspace_guest_host_job request = {.xcode = xcode, .publish = publish, .product = product,
+        .log = log, .merge_log = merge_log, .sink = sink};
+    status = launch_attempt(attempt, store, workspace, request, operation, argv,
+        hooks, cap, timeout_ms, start, &result);
+    if (status == AH_DONE) status = project(&result, sink || include_status, hooks, cap, out);
+    workspace_guest_host_output_dispose(&result);
+    if (status != AH_UNKNOWN && !cleanup_attempt(attempt) && hooks->event) {
+        static const char detail[] = "guest scratch retained after cleanup failure";
+        hooks->event(hooks->user, "exec.cleanup", detail, sizeof detail - 1);
+    }
+    close(attempt);
+    if (*out) return status;
+    return message(out, cap, status,
+        status == AH_UNKNOWN ? "guest command outcome could not be collected"
+        : status == AH_TIMEOUT ? "guest command timed out before startup"
+        : status == AH_CANCELLED ? "cancelled before guest startup"
+        : "could not prepare or launch guest command");
+}
+
+ah_status workspace_guest_host_execute_readonly(const workspace_guest_host_store *store, int snapshot,
+    const char *operation, const char *const argv[], const ah_hooks *hooks, size_t cap,
+    unsigned timeout_ms, workspace_guest_host_output *result) {
+    if (!result) return AH_INVALID_ARGUMENTS;
+    *result = (workspace_guest_host_output){0};
+    if (!store || !valid_operation(operation) || !argv || !argv[0] || argv[0][0] != '/' ||
+        !hooks || !cap || cap > 16 * 1024 * 1024 || !timeout_ms || !store->cpus || !store->memory)
+        return AH_INVALID_ARGUMENTS;
+    if (!private_directory(snapshot)) return AH_DENIED;
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const char *reason = NULL;
+    ah_status status = AH_FAILED;
+    int attempt = prepare_attempt(store, snapshot, operation, hooks, &status, &reason);
+    if (attempt < 0) return status;
+    status = launch_attempt(attempt, store, snapshot, (workspace_guest_host_job){.read_only = 1},
+        operation, argv, hooks, cap, timeout_ms, start, result);
+    if (status != AH_UNKNOWN && !cleanup_attempt(attempt)) {
+        workspace_guest_host_output_dispose(result);
+        status = AH_UNKNOWN;
+    }
+    close(attempt);
+    return status;
+}
+
+ah_status workspace_guest_host_execute_job(const workspace_guest_host_store *store, int workspace,
+    const char *operation, const char *const argv[], int include_status, int xcode,
+    const char *publish, const char *product, const char *log, int merge_log,
+    const ah_hooks *hooks, size_t cap, unsigned timeout_ms, char **out) {
+    return workspace_guest_host_execute_job_output(store, workspace, operation, argv, include_status,
+        xcode, publish, product, log, merge_log, hooks, cap, timeout_ms, NULL, out);
+}
+
+ah_status workspace_guest_host_execute(void *store, int workspace, const char *operation,
+    const char *const argv[], int include_status, const ah_hooks *hooks, size_t cap,
+    unsigned timeout_ms, char **out) {
+    return workspace_guest_host_execute_job(store, workspace, operation, argv, include_status, 0,
+        NULL, NULL, NULL, 0, hooks, cap, timeout_ms, out);
+}

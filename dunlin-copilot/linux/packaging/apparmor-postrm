@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in remove|purge|disappear) ;; *) exit 0;; esac
+if [ -e /.dockerenv ] || [ -e /run/.containerenv ] ||
+   { command -v systemd-detect-virt >/dev/null 2>&1 &&
+     { systemd-detect-virt --container --quiet || systemd-detect-virt --chroot --quiet; }; } ||
+   { command -v ischroot >/dev/null 2>&1 && ischroot; }; then
+  exit 0
+fi
+if [ -x /usr/sbin/apparmor_parser ] && [ -r /sys/kernel/security/apparmor/profiles ] &&
+   grep -q '^dunlin-copilot (' /sys/kernel/security/apparmor/profiles; then
+  # Removal is idempotent even after dpkg has removed the conffile on purge.
+  printf 'profile dunlin-copilot { }\n' | /usr/sbin/apparmor_parser -R
+fi

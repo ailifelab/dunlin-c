@@ -1,0 +1,21 @@
+{
+  "revision": "DUNLIN-C-MACOS-DESIGN-20261107-V5.1",
+  "scope": "Visual correction and accepted-design record only",
+  "inputs": [
+    {
+      "path": "macos/design/2026-11-07-v4/v4_style.py",
+      "sha256": "83a56b4bedce4f9cfc6bcda28dc3c0b1a1a1d7baa0d0ad7107a3b4c5ea9e67d9"
+    },
+    {
+      "path": "macos/design/2026-11-07-v5/specification.json",
+      "sha256": "cf7f03761adcd89b81b4f7c25aac8a9ccfe5ee412bfe9e5eab4ddcc7a458e4c3"
+    },
+    {
+      "path": "macos/design/2026-11-07-v5/v4_style.py",
+      "sha256": "f570649ca1ebf57f06843068e8c53b755fc70e0bbc7b53e3c1e69283b4450142"
+    }
+  ],
+  "user_confirmed": "Independent C bottom-layer history index; local asynchronous processing by default.",
+  "visual_change": "Restore original V4 sidebar/material palette, remove duplicate narrow gradient rectangle and vertical border stroke only.",
+  "implementation": "No runtime/application development or algorithm execution."
+}

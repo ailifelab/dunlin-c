@@ -1,0 +1,21 @@
+{
+  "version": "v5.1 user-requested supplement",
+  "request": "2026-11-08 dedicated tool records page; inspect actual DSH UI",
+  "scope": "Reference layout supplement, not evidence that the running native UI already matches every detail.",
+  "pages": [
+    {
+      "id": "89-tool-records-light",
+      "path": "macos/design/2026-11-07-v5.1/supplement/svg/89-tool-records-light.svg",
+      "sha256": "fe6a3ba5faac55eb51a96068fdac94ac4d57e3f08831ba5fa14402b889db1682",
+      "base": "macos/design/2026-11-07-v5.1/svg/18-project-chat.svg",
+      "base_sha256": "5231a7c33b70cef55ce3033063ce57986f5bce23a36da452aa524da09039d32a"
+    },
+    {
+      "id": "89-tool-records-dark",
+      "path": "macos/design/2026-11-07-v5.1/supplement/svg/89-tool-records-dark.svg",
+      "sha256": "d22c61dda17f22ba4754894fbf192857dd1cd8ac1b6dd9ce05f21faf9769f158",
+      "base": "macos/design/2026-11-07-v5.1/svg/30-dark-chat.svg",
+      "base_sha256": "eb6f533205bfa4d8527c083c59d419d84ea904c559c8cacc343a0beb16993c40"
+    }
+  ]
+}

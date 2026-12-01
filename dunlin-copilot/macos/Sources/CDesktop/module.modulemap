@@ -1,0 +1,18 @@
+module CDesktop [system] {
+ header "../../../../include/dunlin/desktop.h"
+ header "../../../../include/dunlin/desktop_schedule.h"
+ header "../../../../include/dunlin/skill_draft_proposal.h"
+ header "../../../../include/dunlin/identity.h"
+ header "../../../../include/dunlin/context_budget.h"
+ header "../../../../include/dunlin/knowledge.h"
+ header "../../../../include/dunlin/local_index_host.h"
+ header "../../../../include/dunlin/realtime.h"
+ header "../../../../include/dunlin/mcp_local.h"
+ header "../../../../include/dunlin/model_credentials.h"
+ header "../../../../include/dunlin/our_free_model.h"
+ header "../../../../include/dunlin/account_credentials.h"
+ header "../../../../include/dunlin/native_task_service.h"
+ header "../../../../include/dunlin/native_vault_macos.h"
+ header "../../../../include/dunlin/transcript.h"
+ export *
+}

@@ -1,0 +1,132 @@
+{
+  "project": "Dunlin C",
+  "status": "current working tree",
+  "compact": "0.2.12-dev",
+  "desktop": "0.3.1",
+  "app": "0.3.1",
+  "architecture": "docs/desktop.md",
+  "design": "dunlin-copilot/macos/design/2026-11-07-v5.1",
+  "source": {
+    "branch": "main",
+    "history": "git",
+    "instructions": "AGENTS.md"
+  },
+  "macos": {
+    "project": "dunlin-copilot/macos/DunlinCopilot.xcodeproj",
+    "scheme": "DunlinCopilot",
+    "run_configuration": "Debug",
+    "bundle_id": "org.dunlin.desktop",
+    "build_setting": "dunlin-copilot/macos/Configuration/Base.xcconfig"
+  },
+  "components": {
+    "compact": {
+      "name": "Dunlin Compact",
+      "path": "dunlin-compact",
+      "embedded_sdks": {
+        "identity": {
+          "name": "Dunlin Identity SDK",
+          "version": "20261128.1",
+          "abi": {
+            "version": 1,
+            "linkage": "static-c11",
+            "architecture": "linux/aarch64",
+            "lowest_tested_glibc": "2.27",
+            "dependencies": [
+              "SQLite with JSON1 and WAL",
+              "json-c"
+            ]
+          },
+          "archive": {
+            "path": "dist/embedded-identity-sdk-20261128/dunlin-identity-linux-arm64.tar.gz",
+            "sha256": "1c7b74e49d0ab7b38190eb001d3bd8f66202b76584416af4735577987c265e13"
+          },
+          "manifest": {
+            "path": "dist/embedded-identity-sdk-20261128/manifest.json",
+            "sha256": "bfee3b5c8a80b6c294f424b00d47adf40acf69abb60be3050a92074f6132d1b5"
+          }
+        },
+        "person_sessions": {
+          "name": "Dunlin Compact Person Sessions SDK",
+          "version": "20261128.1",
+          "abi": {
+            "version": 1,
+            "architecture": "linux/aarch64",
+            "linkage": "static-c11",
+            "lowest_tested_glibc": "2.27",
+            "dependencies": [
+              "system libcurl",
+              "math and POSIX threads",
+              "bundled json-c 0.19"
+            ],
+            "libcurl_url_api": {
+              "required_symbols": [
+                "curl_url",
+                "curl_url_cleanup",
+                "curl_url_get",
+                "curl_url_set"
+              ],
+              "tested_system_package": "Ubuntu 18.04 ARM64 libcurl4 7.58.0-2ubuntu3.24",
+              "evidence": {
+                "path": "reports/development-plan-20261121/macos-build92-local-delivery-20261128/README.md",
+                "sha256": "a3eea19e9075b4377373e9ee991d598dec01119e27252334aab23a875b4b1263"
+              }
+            }
+          },
+          "archive": {
+            "path": "dist/embedded-person-session-purge-20261128/dunlin-compact-person-sessions-linux-arm64.tar.gz",
+            "sha256": "a3b2ed10a7ff48f6a72755746275f8df63a1763947490ceff65401492a5ad912"
+          },
+          "manifest": {
+            "path": "dist/embedded-person-session-purge-20261128/manifest.json",
+            "sha256": "5313059292a88ea6c8f99610dc8827dfca9d35beb6ea5966a70c5807a578c489"
+          }
+        },
+        "knowledge_graph": {
+          "name": "Dunlin Knowledge Graph SDK",
+          "version": "20261128.3",
+          "abi": {
+            "version": 1,
+            "architecture": "linux/aarch64",
+            "linkage": "static-c11",
+            "lowest_tested_glibc": "2.27",
+            "dependencies": [
+              "SQLite for host transaction graph",
+              "SQLite with JSON1/FTS5/unixepoch() for legacy graph"
+            ]
+          },
+          "archive": {
+            "path": "dist/embedded-host-edge-erase-20261128/dunlin-knowledge-graph-linux-arm64.tar.gz",
+            "sha256": "c6f3b071abaea9fe15ab89b77b0fe88d2af5aab13723e6f7d4a35ccaf5dd32a0"
+          },
+          "manifest": {
+            "path": "dist/embedded-host-edge-erase-20261128/manifest.json",
+            "sha256": "f0c19331a8bd59623c677c68a295e6a4fcb1b87b804c4ffec1742deb6f8ab85f"
+          },
+          "previous_version": "20261128.2",
+          "previous_archive": {
+            "path": "dist/embedded-host-knowledge-graph-20261128/dunlin-knowledge-graph-linux-arm64.tar.gz",
+            "sha256": "0d8ca4bf4452f74a618e0c2969de7a57cb67672bfc876f7672d838329ba0edaf"
+          },
+          "previous_manifest": {
+            "path": "dist/embedded-host-knowledge-graph-20261128/manifest.json",
+            "sha256": "8097052575714e394d32b4d8605d5d087e73b19d698797b79a648f6988e0e62f"
+          }
+        }
+      }
+    },
+    "command": {
+      "name": "Dunlin Command",
+      "path": "dunlin-command"
+    },
+    "copilot": {
+      "name": "Dunlin Copilot",
+      "path": "dunlin-copilot",
+      "platforms": [
+        "macos",
+        "esp32",
+        "linux",
+        "windows"
+      ]
+    }
+  }
+}

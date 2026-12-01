@@ -1,0 +1,64 @@
+#ifndef DUNLIN_DESKTOP_INTERNAL_H
+#define DUNLIN_DESKTOP_INTERNAL_H
+#include "dunlin/desktop.h"
+#include "dunlin/history_index.h"
+#include "dunlin/trajectory.h"
+#include "dunlin/attachment_store.h"
+#include "dunlin/live_stream.h"
+#include <sqlite3.h>
+#include <json-c/json.h>
+#include <stdint.h>
+struct dc_store {
+    sqlite3 *db;
+    struct dc_workspace_roots *roots;
+    dl_index *index;
+    char *directory;
+    int lock;
+    int index_fault;
+    void *extensions;
+    char *platform_bundle;
+    void *agent_delivery;
+    const dc_model_vault *ordinary_vault;
+    dl_trajectory *trajectory;
+    dl_attachment_store *attachments;
+    dl_live_stream *live_stream;
+    struct dc_background_jobs *background_jobs;
+    struct dc_shell_pool *shell_pool;
+    struct dc_temporary_paths *temporary_paths;
+    dc_mcp_vault mcp_vault;
+    dc_web_search_host web_search_host;
+    dc_web_search_vault web_search_vault;
+#ifdef __APPLE__
+    struct dc_workspace_guest *workspace_guest;
+#endif
+    char file_cleanup_cursor[65];
+};
+#define DC_HAS_WORKSPACE_ROOT_LEASES 1
+int dc_roots_open(dc_store *);
+struct root_lease *dc_root_reserve(const char *path);
+void dc_root_unreserve(struct root_lease *);
+void dc_roots_share(dc_store *worker,dc_store *owner);
+int dc_roots_commit(dc_store *);
+int dc_roots_commit_reserved(dc_store *,struct root_lease **reservation);
+void dc_roots_release(struct dc_workspace_roots *);
+int dc_workspace_schema(dc_store *);
+int dc_insert_chat(dc_store *,const char *,const char *,const char *);
+typedef enum {
+    DC_FORK_EXTENSION,
+    DC_FORK_CLOSED,
+    DC_FORK_ACTIVE_PREFIX,
+    DC_FORK_ACTIVE_ORDINARY
+} dc_fork_mode;
+/* Copy a source prefix and publish additional host rows before the same commit.
+ * Scheduled forks carry committed observations into a new provider sequence. */
+struct json_object *dc_chat_fork(dc_store *,const char *parent,const char *child,
+    const char *expected,int64_t through,dc_fork_mode,
+    int (*publish)(dc_store *,void *),void *);
+struct json_object *dc_workspace_projects(dc_store *);
+char *dc_messages_through(dc_store *,const char *,int64_t through);
+/* Owned project snapshot for a chat; NULL means no project. */
+struct json_object *dc_chat_project(dc_store *,const char *);
+struct json_object *dc_chat_metadata(dc_store *,struct json_object *);
+struct json_object *dc_chat_draft_update(dc_store *,struct json_object *);
+struct json_object *dc_native_followup_basis(dc_store *,const char *chat);
+#endif

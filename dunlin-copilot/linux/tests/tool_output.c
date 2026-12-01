@@ -1,0 +1,8 @@
+/* Actual production GTK tool renderer; trusted host services stubbed, no backend. */
+#include "../chat.c"
+#include <assert.h>
+GtkWidget *ui_label(const char *text){GtkWidget *w=gtk_label_new(text);gtk_label_set_line_wrap(GTK_LABEL(w),TRUE);return w;}
+GtkWidget *ui_button(GtkWidget *box,const char *caption,GCallback callback,gpointer data){GtkWidget *w=gtk_button_new_with_label(caption);gtk_box_pack_start(GTK_BOX(box),w,FALSE,FALSE,0);g_signal_connect(w,"clicked",callback,data);return w;}
+void ui_detail(LinuxClient *c,const char *title,const char *value){(void)c;(void)title;(void)value;}
+void dc_free(void *p){free(p);}
+int main(int argc,char **argv){gtk_init(&argc,&argv);ChatUI ui={0};ui.messages=gtk_box_new(GTK_ORIENTATION_VERTICAL,10);GtkWidget *window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_container_add(GTK_CONTAINER(window),ui.messages);Json *message=json_tokener_parse("{\"sequence\":3,\"content\":\"OWNED visible command output\\nsecond line\"}");presentation_tool_card(&ui,message,NULL);gtk_widget_show_all(window);GList *children=gtk_container_get_children(GTK_CONTAINER(ui.messages));assert(g_list_length(children)==2);GtkWidget *output=g_list_nth_data(children,1);assert(GTK_IS_LABEL(output)&&gtk_widget_get_visible(output)&&strstr(gtk_label_get_text(GTK_LABEL(output)),"结果尚未确认")&&!strstr(gtk_label_get_text(GTK_LABEL(output)),"OWNED visible command output")&&gtk_label_get_selectable(GTK_LABEL(output)));assert(GTK_IS_BUTTON(children->data));g_list_free(children);json_object_put(message);gtk_widget_destroy(window);puts("PASS actual GTK tool output visible inline/selectable with independent audit button; no navigation needed");return 0;}

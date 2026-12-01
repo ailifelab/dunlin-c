@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" != configure ]; then exit 0; fi
+# Installing into a container/chroot must not load a policy into its host.
+if [ -e /.dockerenv ] || [ -e /run/.containerenv ] ||
+   { command -v systemd-detect-virt >/dev/null 2>&1 &&
+     { systemd-detect-virt --container --quiet || systemd-detect-virt --chroot --quiet; }; } ||
+   { command -v ischroot >/dev/null 2>&1 && ischroot; }; then
+  echo 'Dunlin: AppArmor policy installed; host loading deferred in container/chroot.' >&2
+  exit 0
+fi
+if [ -d /sys/kernel/security/apparmor ]; then
+  /usr/sbin/apparmor_parser -r /etc/apparmor.d/dunlin-copilot
+fi

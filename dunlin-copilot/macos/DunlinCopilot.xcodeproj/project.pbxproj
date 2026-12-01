@@ -1,0 +1,243 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 71;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		DC0000000000000000000036 /* DunlinCopilot.icns in Resources */ = {isa = PBXBuildFile; fileRef = DC0000000000000000000035 /* DunlinCopilot.icns */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		DC0000000000000000000006 /* Sources/CDesktop */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Sources/CDesktop; sourceTree = "<group>"; };
+		DC0000000000000000000007 /* Dunlin Copilot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Dunlin Copilot.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		DC0000000000000000000030 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		DC0000000000000000000031 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		DC0000000000000000000032 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+		DC0000000000000000000033 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		DC0000000000000000000034 /* DunlinCopilot.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DunlinCopilot.entitlements; sourceTree = "<group>"; };
+		DC0000000000000000000035 /* DunlinCopilot.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = DunlinCopilot.icns; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		DC0000000000000000000004 /* Sources/DunlinApp */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Sources/DunlinApp; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		DC0000000000000000000013 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		DC0000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				DC0000000000000000000004 /* Sources/DunlinApp */,
+				DC0000000000000000000005 /* Configuration */,
+				DC0000000000000000000006 /* Sources/CDesktop */,
+				DC0000000000000000000037 /* Resources */,
+				DC0000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		DC0000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				DC0000000000000000000007 /* Dunlin Copilot.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		DC0000000000000000000005 /* Configuration */ = {
+			isa = PBXGroup;
+			children = (
+				DC0000000000000000000030 /* Base.xcconfig */,
+				DC0000000000000000000031 /* Debug.xcconfig */,
+				DC0000000000000000000032 /* Release.xcconfig */,
+				DC0000000000000000000033 /* Info.plist */,
+				DC0000000000000000000034 /* DunlinCopilot.entitlements */,
+			);
+			path = Configuration;
+			sourceTree = "<group>";
+		};
+		DC0000000000000000000037 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				DC0000000000000000000035 /* DunlinCopilot.icns */,
+			);
+			name = Resources;
+			path = ../assets;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		DC0000000000000000000010 /* DunlinCopilot */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DC0000000000000000000021 /* Build configuration list for PBXNativeTarget "DunlinCopilot" */;
+			buildPhases = (
+				DC0000000000000000000011 /* Build independent C services */,
+				DC0000000000000000000012 /* Sources */,
+				DC0000000000000000000013 /* Frameworks */,
+				DC0000000000000000000014 /* Resources */,
+				DC0000000000000000000015 /* Package optional hosts and notices */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				DC0000000000000000000004 /* Sources/DunlinApp */,
+			);
+			name = DunlinCopilot;
+			productName = "Dunlin Copilot";
+			productReference = DC0000000000000000000007 /* Dunlin Copilot.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		DC0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					DC0000000000000000000010 = {
+						CreatedOnToolsVersion = 27.2;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = DC0000000000000000000020 /* Build configuration list for PBXProject "DunlinCopilot" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				en,
+				Base,
+			);
+			mainGroup = DC0000000000000000000002;
+			productRefGroup = DC0000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				DC0000000000000000000010 /* DunlinCopilot */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		DC0000000000000000000014 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DC0000000000000000000036 /* DunlinCopilot.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		DC0000000000000000000011 /* Build independent C services */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build independent C services";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "cd \"$SRCROOT/../..\"\n/bin/sh scripts/build-macos-xcode.sh core\n";
+		};
+		DC0000000000000000000015 /* Package optional hosts and notices */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Package optional hosts and notices";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "cd \"$SRCROOT/../..\"\n/bin/sh scripts/build-macos-xcode.sh resources\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		DC0000000000000000000012 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		DC0000000000000000000022 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		DC0000000000000000000023 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		DC0000000000000000000024 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = DC0000000000000000000031 /* Debug.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		DC0000000000000000000025 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = DC0000000000000000000032 /* Release.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		DC0000000000000000000020 /* Build configuration list for PBXProject "DunlinCopilot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DC0000000000000000000022 /* Debug */,
+				DC0000000000000000000023 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		DC0000000000000000000021 /* Build configuration list for PBXNativeTarget "DunlinCopilot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DC0000000000000000000024 /* Debug */,
+				DC0000000000000000000025 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = DC0000000000000000000001 /* Project object */;
+}

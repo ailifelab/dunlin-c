@@ -1,0 +1,15 @@
+#include "dunlin/agent_presentation.h"
+#include "dunlin/compact/agent.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+int main(void){
+ char *s=dc_agent_action_summary("exec","{\"executable\":\"/usr/bin/python3\",\"argv\":[\"--version\"]}","Python 3.12.3","completed");assert(s&&strstr(s,"python3 --version")&&!strstr(s,"{\""));free(s);
+ s=dc_agent_action_summary("exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"do-not-print-this-script\"]}","","failed");assert(s&&!strstr(s,"do-not-print-this-script"));free(s);
+ dc_agent_run_observations receipts={.executed=8,.records_complete=1,.administrator_blocked=1,.last_action="apt-cache policy"};s=dc_agent_run_summary(AH_FAILED,"model connection or TLS transfer failed",&receipts);assert(s&&!strstr(s,"TLS transfer failed")&&strstr(s,"8")&&strstr(s,"apt-cache"));assert(!strstr(s,"already installed"));free(s);
+ receipts.unknown=1;s=dc_agent_run_summary(AH_UNKNOWN,"unconfirmed",&receipts);assert(s);free(s);
+ s=dc_agent_host_contract("zh-CN",1,0,0);assert(s&&strstr(s,"Simplified Chinese")&&strstr(s,"do not provide administrator")&&strstr(s,"does not establish"));free(s);assert(!dc_agent_host_contract("zh-CN",2,0,0));
+ s=dc_agent_host_contract(NULL,0,1,1);assert(s&&!strstr(s,"do not provide administrator")&&!strstr(s,"can omit DISPLAY"));free(s);
+ puts("PASS independent C host: readable exec/script preview, actual partial receipts, separate host failure report, explicit language/sandbox/admin/session facts without policy grant or fabricated task completion");return 0;
+}

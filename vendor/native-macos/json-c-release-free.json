@@ -1,0 +1,9 @@
+{
+  "upstream": "https://github.com/json-c/json-c/blob/json-c-0.19-20260627/json_object.c",
+  "upstream_fix_reference": "https://github.com/json-c/json-c/blob/master/json_object.c",
+  "reason": "Release NDEBUG removes final container free when called inside assert. Preserve pinned archive; apply narrow source patch before build.",
+  "original_sha256": "b6c4248cd0ed62ee01fd890e7f206e5852f490791123cde2eed23930a7ec9a2c",
+  "patched_sha256": "d22bb958d530c2be375ba193b0f16fe850d9348a7c0aeedfdf1e991dccea2ef6",
+  "old": "\t\t\tassert(_json_object_put_maybe_free(jso, 1) == 0);",
+  "new": "\t\t\t/* Free must run with NDEBUG too: assert has no side effects. */\n\t\t\tint free_result = _json_object_put_maybe_free(jso, 1);\n\t\t\tassert(free_result == 0);\n\t\t\t(void)free_result;"
+}

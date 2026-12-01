@@ -1,0 +1,31 @@
+{
+  "status": "proposal_only_not_an_existing_standard",
+  "protocol": "dunlin.catalog",
+  "major": 1,
+  "transport": "HTTPS JSON; local import uses the same payload contract",
+  "catalog_identity": ["catalogId", "title", "publisher", "keyId"],
+  "signed_payload_fields": ["protocol", "major", "catalogId", "revision", "issuedAt", "expiresAt", "entries", "withdrawals", "nextPage"],
+  "entry_fields": ["packageId", "kind", "displayName", "description", "publisher", "license", "versions"],
+  "package_kinds": ["skill", "plugin", "theme"],
+  "version_fields": ["version", "digest", "artifactSource", "manifestDigest", "publishedAt", "engines", "platforms", "architectures", "dependencies", "capabilities", "uiCoverage"],
+  "artifact_sources": ["https_immutable_archive", "npm_exact_version_and_integrity", "https_git_full_commit_and_path"],
+  "client_contract": {
+    "pagination": "Opaque nextPage bound to catalog revision; do not mix page revisions.",
+    "cache": "ETag/If-None-Match; retain last verified catalog with age/expiry visible.",
+    "identity": "Stable sourceId and packageId; same displayName never implies same package.",
+    "integrity": "Verify signed catalog payload, package bytes and actual manifest. Signature algorithm/canonical encoding and trusted keys must be fixed before implementation.",
+    "compatibility": "DSH engines claim alone is insufficient. Dunlin ABI, host, UI tier, OS and architecture are checked independently.",
+    "unknown_major": "Reject with a visible unsupported-protocol reason.",
+    "install": "Download and verify into immutable local storage before modifying selected scope binding.",
+    "activation": "Check actual manifest/dependencies and capabilities; active runs keep leased immutable content.",
+    "withdrawal": "Block new activation according to severity, retain auditable reference and offer a verified eligible version.",
+    "credentials": "Source credentials use platform secret references and are never included in catalog/cache/log exports. Redirects must not forward credentials across origins.",
+    "scripts": "Package lifecycle scripts require a declared execution policy; installation is not only fetching JSON.",
+    "authority": "Dunlin official curated catalog is planned, not operating. No live official URL is asserted. Third-party sources use exactly this protocol."
+  },
+  "upstream_conversion": {
+    "dsh_fixed_format": "format:1, plugins[], versions[], engines.dsh, npm or pinned HTTPS Git source",
+    "mapping_location": "Curated publication/import pipeline, not unrestricted per-source client adapters",
+    "limits": "Upstream repository metadata is not the install source. Unsigned upstream assertions must not be presented as independently verified compatibility or provenance."
+  }
+}

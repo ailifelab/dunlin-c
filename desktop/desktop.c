@@ -1,0 +1,2964 @@
+#include "dunlin/agent_policy.h"
+#include "permissions.h"
+#include "plan_review.h"
+#include "goal.h"
+#include "schedules.h"
+#define _POSIX_C_SOURCE 200809L
+#include "recovery.h"
+#include "session_outcomes.h"
+#include "trajectory.h"
+#include "file_history.h"
+#include "background_jobs.h"
+#include "persistent_shell.h"
+#include "knowledge_projection.h"
+#include "knowledge.h"
+#include "extensions.h"
+#include "extension_tools.h"
+#include "mcp_tools.h"
+#include "catalog.h"
+#include "dunlin/desktop.h"
+#include "dunlin/desktop_schedule.h"
+#include "dunlin/history_index.h"
+#include "dunlin/knowledge.h"
+#include "dunlin/local_index_host.h"
+#include "internal.h"
+#include "dunlin/agent_progress.h"
+#include "model_helpers.h"
+#include "media_records.h"
+#include "platform_grants.h"
+#include "config_registry.h"
+#include "tool_records.h"
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include "ptc.h"
+#include "project_files.h"
+#include "skills.h"
+#include "grants.h"
+#include "dunlin/content_hash.h"
+#include "dunlin/message_projection.h"
+#include "secret_transport.h"
+#include "project_context.h"
+#include "chat_workspace.h"
+#include "attachments.h"
+#include "attachment_queue.h"
+#include "attachment_projection.h"
+#include "model_identity.h"
+#include "compaction.h"
+#include "preparation.h"
+#include "index_control.h"
+#include "agents.h"
+#include "dunlin/compact/runtime.h"
+#include "dunlin/compact/session.h"
+#include "dunlin/compact/json.h"
+#include <json-c/json.h>
+#include <sqlite3.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <stdint.h>
+#include <errno.h>
+#ifdef __APPLE__
+#include "workspace_guest.h"
+#endif
+typedef struct json_object J;
+typedef struct {
+    dl_attachment_draft draft;
+    unsigned char *bytes;
+    dc_project_image_source image;
+} extension_attachment;
+typedef struct {
+    char call[257];
+    extension_attachment *parts;
+    size_t count;
+    J *manifest,*layout;
+    char hash[65];
+    int resource_metadata_only;
+} extension_attachment_batch;
+typedef struct {
+    dc_store *store;
+    const char *id;
+    char profile[65];
+    J *original;
+    J *queued;size_t queued_start;int queued_bound;
+    const char *display_input;
+    const char *expanded_input;
+    const char *snapshot;
+    char run[65];
+    const char *retry_run;
+    dc_compactor *compactor;
+    char context_origin[65];
+    const char *trace_model,*trace_protocol,*trace_secret;
+    dl_trace_span *trace;
+    dc_tool_record_run *tool_records;
+    const dc_hooks *hooks;
+    dl_attachment_draft attachment;
+    dl_attachment_draft tool_image;
+    unsigned char *tool_image_bytes;
+    char tool_image_result_hash[65];
+    dl_attachment_draft tool_search;
+    char *tool_search_bytes;
+    char tool_search_result_hash[65];
+    extension_attachment_batch extension_batch, nested_batch;
+    dc_ptc_attachment_batch ptc_batch;
+    const char *input;
+    const dc_goal_round *goal_round;
+    const dc_schedule_batch *schedule;
+    void *step_delivery;
+    int media,input_committed,preserve_draft;
+}
+lease;
+static J *get(J *o,const char *k){
+    J *v=NULL;
+    if(o)json_object_object_get_ex(o,k,&v);
+    return v;
+}
+static size_t message_count(J *o){J *a=get(o,"messages");return json_object_is_type(a,json_type_array)?json_object_array_length(a):0;}
+/* Recorded only for newly committed source messages. A clock failure remains
+ * explicit unknown zero; never backfill earlier source from a cache timestamp. */
+static int64_t source_time_ms(void){struct timespec t;if(timespec_get(&t,TIME_UTC)!=TIME_UTC||t.tv_sec<=0||(uint64_t)t.tv_sec>9007199254740ULL)return 0;return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;}
+static char *copyjson(J *j){
+    return j?strdup(json_object_to_json_string_ext(j,JSON_C_TO_STRING_PLAIN)):NULL;
+}
+static J *clone_json(J *j){
+    char *s=copyjson(j);
+    J *r=s?json_tokener_parse(s):NULL;
+    free(s);
+    return r;
+}
+void dc_free(void *p){
+    free(p);
+}
+static int valid(const char *s){
+    return s&&*s&&strlen(s)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==strlen(s);
+}
+static sqlite3_stmt *prepare(dc_store *s,const char *sql){
+    sqlite3_stmt *q=NULL;
+    if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
+    return q;
+}
+static void bind(sqlite3_stmt *q,int i,const char *s){
+    sqlite3_bind_text(q,i,s?s:"",-1,SQLITE_TRANSIENT);
+}
+static int exec(dc_store *s,const char *sql){
+    return sqlite3_exec(s->db,sql,NULL,NULL,NULL)==SQLITE_OK;
+}
+#define CHAT_PLACEHOLDERS "'新聊天','项目聊天',''"
+enum { CHAT_TITLE_INPUT_CHARS=512, CHAT_TITLE_MESSAGES=3 };
+typedef struct {
+    char text[4*(CHAT_TITLE_INPUT_CHARS+1)+1];
+    size_t chars;
+} chat_title_input;
+static J *state(dc_store *,const char *);
+
+static int chat_title_ignorable(const char *text){
+    const char *ignored[]={"请查看附件。","你好","您好","hi","hello","hey"};
+    for(size_t i=0;i<sizeof ignored/sizeof *ignored;i++){
+        size_t len=strlen(ignored[i]);
+        if(strncasecmp(text,ignored[i],len))continue;
+        const char *suffix=text+len;
+        while(*suffix){
+            if(strchr(" .!?",*suffix))suffix++;
+            else if(!strncmp(suffix,"！",3)||!strncmp(suffix,"。",3)||!strncmp(suffix,"？",3))suffix+=3;
+            else break;
+        }
+        if(!*suffix)return 1;
+    }
+    return 0;
+}
+static size_t chat_title_excerpt(J *message,char *excerpt){
+    const char *role=json_object_get_string(get(message,"role"));
+    if(!role||strcmp(role,"user")||get(message,"_dunlin_schedule")||
+       get(message,"_dunlin_goal_round")||get(message,AH_STEP_INPUT_MESSAGE_KEY))return 0;
+    J *body=get(message,"_dunlin_display");
+    if(!body)body=get(message,"content");
+    if(!json_object_is_type(body,json_type_string))return 0;
+    const char *text=json_object_get_string(body);
+    if(!ah_utf8_text(text,(size_t)json_object_get_string_len(body)))return 0;
+    size_t chars=0,used=0;
+    int space=0;
+    /* Keep one extra character so a clipped excerpt can show an ellipsis. */
+    while(*text&&chars<=CHAT_TITLE_INPUT_CHARS){
+        unsigned char lead=(unsigned char)*text;
+        size_t width=lead<0x80?1:lead<0xe0?2:lead<0xf0?3:4;
+        if(lead<=0x20||lead==0x7f||!strncmp(text,"　",3)||!strncmp(text," ",2)){
+            space=used>0;
+        }else{
+            if(space){
+                excerpt[used++]=' ';
+                if(++chars>CHAT_TITLE_INPUT_CHARS)break;
+                space=0;
+            }
+            memcpy(excerpt+used,text,width);
+            used+=width;
+            chars++;
+        }
+        text+=width;
+    }
+    excerpt[used]=0;
+    return chars>CHAT_TITLE_INPUT_CHARS||!chat_title_ignorable(excerpt)?chars:0;
+}
+static size_t chat_title_inputs(J *messages,chat_title_input inputs[CHAT_TITLE_MESSAGES]){
+    size_t count=0;
+    if(!json_object_is_type(messages,json_type_array))return 0;
+    for(size_t i=0;i<json_object_array_length(messages)&&count<CHAT_TITLE_MESSAGES;i++){
+        size_t chars=chat_title_excerpt(json_object_array_get_idx(messages,i),inputs[count].text);
+        if(chars)inputs[count++].chars=chars;
+    }
+    return count;
+}
+static int generic_chat_opening(const char *text){
+    const char *openings[]={"帮我整理一下","帮我处理一件事","帮我看一下","请帮我一下",
+                            "can you help","can you help me","help me","i need help"};
+    for(size_t i=0;i<sizeof openings/sizeof *openings;i++)
+        if(!strcasecmp(text,openings[i]))return 1;
+    return 0;
+}
+static size_t chat_title_from_messages(J *messages,char title[256]){
+    chat_title_input inputs[CHAT_TITLE_MESSAGES];
+    size_t count=chat_title_inputs(messages,inputs);
+    if(!count)return 0;
+    size_t selected=0;
+    while(selected+1<count&&generic_chat_opening(inputs[selected].text))selected++;
+    const chat_title_input *input=&inputs[selected];
+    size_t bytes=0;
+    for(size_t i=0;i<input->chars&&i<DC_CHAT_TITLE_CHARS;i++){
+        bytes++;
+        while(((unsigned char)input->text[bytes]&0xc0)==0x80)bytes++;
+    }
+    while(bytes&&input->text[bytes-1]==' ')bytes--;
+    memcpy(title,input->text,bytes);
+    strcpy(title+bytes,input->chars>DC_CHAT_TITLE_CHARS?"…":"");
+    return count;
+}
+static int name_chat_from_messages(dc_store *s,const char *chat,J *messages,int *changed){
+    sqlite3_stmt *q=prepare(s,"SELECT named FROM chat_metadata WHERE chat=?");
+    if(!q)return 0;
+    bind(q,1,chat);
+    int rc=sqlite3_step(q);
+    int eligible=rc==SQLITE_ROW&&sqlite3_column_int(q,0)<=0;
+    sqlite3_finalize(q);
+    if(!eligible)return rc==SQLITE_ROW;
+    char title[256]="";
+    size_t count=chat_title_from_messages(messages,title);
+    if(!count)return 1;
+    q=prepare(s,"UPDATE chats SET title=?1 WHERE id=?2 AND title<>?1");
+    if(!q)return 0;
+    bind(q,1,title);bind(q,2,chat);
+    int ok=sqlite3_step(q)==SQLITE_DONE;
+    if(ok&&changed)*changed=sqlite3_changes(s->db)==1;
+    sqlite3_finalize(q);
+    if(!ok||count<CHAT_TITLE_MESSAGES)return ok;
+    q=prepare(s,"UPDATE chat_metadata SET named=2 WHERE chat=?");
+    if(!q)return 0;
+    bind(q,1,chat);
+    ok=sqlite3_step(q)==SQLITE_DONE;
+    sqlite3_finalize(q);
+    return ok;
+}
+static void summarize_chat_title(lease *l,J *config,const dc_secret_transport *transport,const dc_hooks *hooks){
+    sqlite3_stmt *q=prepare(l->store,"SELECT 1 FROM chat_metadata WHERE chat=? AND named=2");
+    if(!q)return;
+    bind(q,1,l->id);
+    int ready=sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);
+    if(!ready)return;
+    chat_title_input inputs[CHAT_TITLE_MESSAGES];
+    if(chat_title_inputs(get(l->original,"messages"),inputs)!=CHAT_TITLE_MESSAGES)return;
+    /* Consume the attempt before network I/O. A user rename changes named to
+     * 1, which also prevents an in-flight response from overwriting it. */
+    q=prepare(l->store,"UPDATE chat_metadata SET named=3 WHERE chat=? AND named=2");
+    if(!q)return;
+    bind(q,1,l->id);
+    int claimed=sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(l->store->db)==1;
+    sqlite3_finalize(q);
+    if(!claimed)return;
+    J *source=json_object_new_array();
+    if(!source)return;
+    for(size_t i=0;i<CHAT_TITLE_MESSAGES;i++){
+        J *value=json_object_new_string(inputs[i].text);
+        if(!value||json_object_array_add(source,value)){
+            json_object_put(value);json_object_put(source);return;
+        }
+    }
+    char *title=dc_model_chat_title(config,transport,source,hooks);
+    json_object_put(source);
+    if(!title)return;
+    q=prepare(l->store,"UPDATE chats SET title=?1 WHERE id=?2 AND "
+        "EXISTS(SELECT 1 FROM chat_metadata WHERE chat=?2 AND named=3)");
+    if(q){bind(q,1,title);bind(q,2,l->id);sqlite3_step(q);}
+    sqlite3_finalize(q);
+    free(title);
+}
+static int chat_metadata_schema(dc_store *s){
+    if(!exec(s,"BEGIN IMMEDIATE"))return 0;
+    /* named: -1 backfill, 0 provisional, 1 custom, 2 local title ready, 3 model attempt consumed. */
+    int ok=exec(s,
+        "CREATE TABLE IF NOT EXISTS chat_metadata(chat TEXT PRIMARY KEY,created INTEGER,named INTEGER NOT NULL DEFAULT 0);"
+        "DROP TRIGGER IF EXISTS chat_metadata_name;"
+        "DROP TRIGGER IF EXISTS chat_metadata_create;"
+        "CREATE TRIGGER IF NOT EXISTS chat_metadata_insert AFTER INSERT ON chats BEGIN "
+        "INSERT INTO chat_metadata(chat,created,named) VALUES(NEW.id,unixepoch(),NEW.title NOT IN (" CHAT_PLACEHOLDERS ")); END;"
+        "CREATE TRIGGER IF NOT EXISTS chat_metadata_delete AFTER DELETE ON chats BEGIN "
+        "DELETE FROM chat_metadata WHERE chat=OLD.id; END;"
+        "INSERT OR IGNORE INTO chat_metadata(chat,named) "
+        "SELECT id,CASE WHEN title IN (" CHAT_PLACEHOLDERS ") THEN -1 ELSE 1 END FROM chats;"
+        "UPDATE chat_metadata SET named=-1 WHERE named IN (0,2) AND chat IN "
+        "(SELECT id FROM chats WHERE instr(title,' · ')>0) AND NOT EXISTS "
+        "(SELECT 1 FROM sqlite_master WHERE type='index' AND name='chat_metadata_named');"
+        "CREATE INDEX IF NOT EXISTS chat_metadata_named ON chat_metadata(named);");
+    /* Legacy creation time stays unknown. Use the retained transcript for its title. */
+    sqlite3_stmt *q=ok?prepare(s,"WITH pending AS MATERIALIZED (SELECT chat FROM chat_metadata WHERE named=-1) SELECT chat FROM pending"):NULL;
+    int rc=SQLITE_ERROR;
+    while(q&&ok&&(rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *chat=(const char *)sqlite3_column_text(q,0);
+        J *saved=chat?state(s,chat):NULL;
+        ok=chat&&name_chat_from_messages(s,chat,get(saved,"messages"),NULL);
+        json_object_put(saved);
+    }
+    sqlite3_finalize(q);
+    if(ok&&rc==SQLITE_DONE&&exec(s,"UPDATE chat_metadata SET named=0 WHERE named=-1;COMMIT"))return 1;
+    exec(s,"ROLLBACK");
+    return 0;
+}
+#include "plan_review.inc"
+static int database_path(const char *path){
+    struct stat st;
+    if(lstat(path,&st))return errno==ENOENT;
+    return S_ISREG(st.st_mode)&&st.st_nlink==1&&st.st_uid==geteuid();
+}
+/* Compact needs a directory for its built-in platform service even with all
+ * built-in tools disabled. This private directory is never the chat binding. */
+static int unbound_runtime_directory(dc_store *s,char *path,size_t capacity){
+    int n=snprintf(path,capacity,"%s/Unbound Runtime",s->directory);
+    struct stat st;
+    return n>0&&(size_t)n<capacity&&(!mkdir(path,0700)||errno==EEXIST)&&
+        !lstat(path,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==geteuid()&&!(st.st_mode&077);
+}
+static char *dc_concurrent_request(dc_store *owner,const char *raw,size_t limit,int timeout_ms,J *(*request_fn)(dc_store *,J *),int agent){
+    if(!owner||owner->lock<0||!owner->directory||!raw||strlen(raw)>limit)return NULL;
+    J *request=dunlin_json_parse(raw,strlen(raw));
+    if(!json_object_is_type(request,json_type_object)){json_object_put(request);return NULL;}
+    char directory[4096],path[4096];
+    struct stat st;
+    if(!realpath(owner->directory,directory)||stat(directory,&st)||!S_ISDIR(st.st_mode)||
+       st.st_uid!=geteuid()||(st.st_mode&077)||strlen(directory)>3968){
+        json_object_put(request);
+        return NULL;
+    }
+    snprintf(path,sizeof path,"%s/conversations.sqlite",directory);
+    J *op=get(request,"op");
+    const char fork_op[]="agents.forkActive";
+    int fork=agent&&json_object_is_type(op,json_type_string)&&
+        json_object_get_string_len(op)==sizeof fork_op-1&&!strcmp(json_object_get_string(op),fork_op);
+    dc_store mailbox={.directory=directory,.lock=-1};
+    char *result=NULL;
+    if(database_path(path)&&sqlite3_open_v2(path,&mailbox.db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOFOLLOW,NULL)==SQLITE_OK){
+        sqlite3_busy_timeout(mailbox.db,timeout_ms);
+        if(exec(&mailbox,"PRAGMA synchronous=FULL")&&
+           (!fork||(dc_chat_workspace_writer(&mailbox)&&dc_attachments_initialize(&mailbox,0)))){
+            if(fork){
+                mailbox.roots=owner->roots;
+                mailbox.live_stream=owner->live_stream;
+            }
+            J *out=fork?dc_agents_active_fork(&mailbox,request):request_fn(&mailbox,request);
+            if(out)result=strdup(json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN));
+            json_object_put(out);
+        }
+    }
+    dl_attachments_close(mailbox.attachments);
+    sqlite3_close(mailbox.db);
+    json_object_put(request);
+    return result;
+}
+char *dc_agent_mail_request(dc_store *owner,const char *raw){
+    return dc_concurrent_request(owner,raw,131072,250,dc_agents_mail_controls,1);
+}
+char *dc_plan_feedback_request(dc_store *owner,const char *raw){
+    return dc_concurrent_request(owner,raw,131072,250,dc_plan_stage_feedback,0);
+}
+char *dc_chat_draft_request(dc_store *owner,const char *raw){
+    /* Include worst-case JSON escaping of a valid draft plus its envelope. */
+    return dc_concurrent_request(owner,raw,6*65536+1024,3000,dc_chat_draft_update,0);
+}
+#ifdef DUNLIN_WITH_DSH
+void dc_desktop_install_dsh(dc_store *);
+#endif
+dc_store *dc_open(const char *directory){
+    if(!directory||strlen(directory)>3968)return NULL;
+    dc_store *s=calloc(1,sizeof *s);
+    if(!s)return NULL;
+    s->lock=-1;
+    struct stat st;
+    if(stat(directory,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077)){
+        dc_close(s);
+        return NULL;
+    }
+    s->directory=strdup(directory);
+    if(!s->directory){
+        dc_close(s);
+        return NULL;
+    }
+    char p[4096];
+    snprintf(p,sizeof p,"%s/desktop.lock",directory);
+    s->lock=open(p,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(s->lock<0||flock(s->lock,LOCK_EX|LOCK_NB)){
+        dc_close(s);
+        return NULL;
+    }
+    snprintf(p,sizeof p,"%s/conversations.sqlite",directory);
+    if(!database_path(p)){dc_close(s);return NULL;}
+    if(sqlite3_open(p,&s->db)!=SQLITE_OK){
+        dc_close(s);
+        return NULL;
+    }
+    chmod(p,0600);
+    sqlite3_busy_timeout(s->db,3000);
+    if(!exec(s,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT NOT NULL,workspace TEXT NOT NULL,state TEXT,updated INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS index_jobs(chat TEXT,seq INTEGER,text TEXT,PRIMARY KEY(chat,seq));")){
+        dc_close(s);
+        return NULL;
+    }
+    if(!chat_metadata_schema(s)){dc_close(s);return NULL;}
+    if(!dc_workspace_schema(s)||!dc_chat_workspaces_schema(s)||!dc_skills_schema(s)||!dc_grants_schema(s)||!dc_compaction_schema(s)||!dc_preparation_schema(s)||!exec(s,"CREATE TABLE IF NOT EXISTS run_records(id TEXT PRIMARY KEY,chat TEXT NOT NULL,profile TEXT NOT NULL,snapshot TEXT NOT NULL,started INTEGER NOT NULL DEFAULT(unixepoch()),finished INTEGER,status TEXT NOT NULL DEFAULT 'running');CREATE INDEX IF NOT EXISTS runs_chat ON run_records(chat,started DESC);CREATE INDEX IF NOT EXISTS runs_chat_profile ON run_records(chat,profile,started DESC);")){dc_close(s);return NULL;}
+    if(!dc_index_schema(s)||!dc_catalog_schema(s)||!dc_extensions_schema(s)||!dc_mcp_schema(s)||!dc_knowledge_schema(s)||!dc_recovery_schema(s)||!dc_trajectory_schema(s)||!dc_file_history_schema(s)||!dc_config_schema(s)||!dc_tool_records_schema(s)||!dc_ptc_schema(s)||!dc_tool_records_import(s)||!dc_attachments_initialize(s,0)||!dc_schedules_initialize(s)){dc_close(s);return NULL;}
+    char canonical[4096];
+    if(!realpath(p,canonical)||!(s->background_jobs=dc_background_jobs_open(canonical))){dc_close(s);return NULL;}
+    s->shell_pool=dc_shell_pool_open();
+    if(!(s->temporary_paths=dc_temporary_paths_open())){dc_close(s);return NULL;}
+    snprintf(p,sizeof p,"%s/history.sqlite",directory);
+    s->index=database_path(p)?dl_index_open(p):NULL;
+    if(s->index)chmod(p,0600);
+    if(s->index)dl_index_limit_bytes(s->index,dc_index_quota(s));
+    /* Optional derived cache; its corruption must not disable source history. */
+    s->trajectory=dl_trajectory_open(directory);
+    s->live_stream=dl_live_stream_open();
+    if(!dc_platform_grants_schema(s)||!dc_media_schema(s)||!dc_agents_initialize(s)||!dc_plan_schema(s)||!dc_web_search_schema(s)){dc_close(s);return NULL;}
+    dc_extensions_workflow_recover_homes(s);
+    if(!dc_roots_open(s)){dc_close(s);return NULL;}
+    dc_file_history_cleanup(s,8);
+    #ifdef DUNLIN_WITH_DSH
+    dc_desktop_install_dsh(s);
+    #endif
+    return s;
+}
+dc_store *dc_open_agent_worker(dc_store *owner){
+    if(!owner||owner->lock<0||!owner->directory||!sqlite3_get_autocommit(owner->db))return NULL;
+    dc_store *s=calloc(1,sizeof *s);if(!s)return NULL;s->lock=dup(owner->lock);s->directory=strdup(owner->directory);
+    char path[4096],canonical[4096];snprintf(path,sizeof path,"%s/conversations.sqlite",owner->directory);
+    if(s->lock<0||!s->directory||!database_path(path)||!realpath(path,canonical)||sqlite3_open_v2(canonical,&s->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK){dc_close(s);return NULL;}
+    fcntl(s->lock,F_SETFD,FD_CLOEXEC);sqlite3_busy_timeout(s->db,3000);
+    if(!exec(s,"PRAGMA synchronous=FULL;")||!dc_chat_workspace_writer(s)||!dc_attachments_initialize(s,0)){dc_close(s);return NULL;}
+    /* Derived traces are optional, but workers must not run startup recovery. */
+    if(owner->trajectory)s->trajectory=dl_trajectory_open_worker(owner->trajectory);
+    s->live_stream=dl_live_stream_retain(owner->live_stream);
+    s->background_jobs=dc_background_jobs_retain(owner->background_jobs);
+    s->shell_pool=dc_shell_pool_retain(owner->shell_pool);
+    s->temporary_paths=dc_temporary_paths_retain(owner->temporary_paths);
+    s->mcp_vault=owner->mcp_vault;
+    s->web_search_host=owner->web_search_host;
+    s->web_search_vault=owner->web_search_vault;
+    s->web_search_vault.save=NULL;
+#ifdef __APPLE__
+    s->workspace_guest=dc_workspace_guest_retain(owner->workspace_guest);
+#endif
+    dc_roots_share(s,owner);
+    if(!dc_extensions_share(owner,s)){dc_close(s);return NULL;}
+    return s;
+}
+void dc_close(dc_store *s){
+    if(s){
+#ifdef __APPLE__
+        dc_workspace_guest_release(s->workspace_guest);
+#endif
+        dc_shell_pool_close(s->shell_pool);
+        dc_temporary_paths_close(s->temporary_paths);
+        dc_background_jobs_close(s->background_jobs);
+        dc_roots_release(s->roots);
+        dc_extensions_close(s);
+        dl_live_stream_close(s->live_stream);
+        dl_trajectory_close(s->trajectory);
+        dl_index_close(s->index);
+        dl_attachments_close(s->attachments);
+        sqlite3_close(s->db);
+        if(s->lock>=0)close(s->lock);
+        free(s->platform_bundle);
+    free(s->directory);
+        free(s);
+    }
+}
+int dc_insert_chat(dc_store *s,const char *id,const char *title,const char *workspace){
+    if(!s||!valid(id)||!title||!workspace||sqlite3_txn_state(s->db,"main")!=SQLITE_TXN_WRITE)return 0;
+    sqlite3_stmt *q=prepare(s,"INSERT INTO chats(id,title,workspace,updated) VALUES(?,?,?,unixepoch())");
+    if(!q)return 0;
+    bind(q,1,id);
+    bind(q,2,title);
+    bind(q,3,workspace);
+    int ok=sqlite3_step(q)==SQLITE_DONE;
+    sqlite3_finalize(q);
+    if(ok){
+        q=prepare(s,"INSERT OR IGNORE INTO chat_properties(chat,project) SELECT ?,id FROM projects WHERE path=?");
+        if(q){bind(q,1,id);bind(q,2,workspace);ok=sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);}
+        else ok=0;
+    }
+    if(ok)ok=dc_chat_workspace_capture(s,id,workspace);
+    if(ok){char *key=dc_trajectory_chat_key(s,id);ok=key!=NULL;free(key);}
+    return ok;
+}
+int dc_add_chat(dc_store *s,const char *id,const char *title,const char *workspace){
+    if(!s||!valid(id)||!title||!workspace)return 0;
+    char canonical[4096];
+    struct root_lease *reservation=NULL;
+    if(realpath(workspace,canonical)){
+        workspace=canonical;
+        reservation=dc_root_reserve(canonical);
+    }
+    if(!exec(s,"BEGIN IMMEDIATE")){dc_root_unreserve(reservation);return 0;}
+    int ok=dc_insert_chat(s,id,title,workspace);
+    if(ok)ok=dc_roots_commit_reserved(s,&reservation);else exec(s,"ROLLBACK");
+    dc_root_unreserve(reservation);
+    return ok;
+}
+static J *state(dc_store *s,const char *id){
+    sqlite3_stmt *q=prepare(s,"SELECT state FROM chats WHERE id=?");
+    if(!q)return NULL;
+    bind(q,1,id);
+    J *j=NULL;
+    if(sqlite3_step(q)==SQLITE_ROW){
+        const char *t=(const char*)sqlite3_column_text(q,0);
+        if(t)j=dunlin_json_parse(t,strlen(t));
+    }
+    sqlite3_finalize(q);
+    return j;
+}
+int dc_rename_chat(dc_store *s,const char *id,const char *title){
+    if(!s||!valid(id)||!title||!*title||strlen(title)>256||!ah_utf8_text(title,strlen(title)))return 0;
+    if(!exec(s,"SAVEPOINT rename_chat"))return 0;
+    sqlite3_stmt *q=prepare(s,"UPDATE chats SET title=? WHERE id=?");
+    if(q){bind(q,1,title);bind(q,2,id);}
+    int ok=q&&sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
+    sqlite3_finalize(q);
+    q=ok?prepare(s,"UPDATE chat_metadata SET named=1 WHERE chat=?"):NULL;
+    if(q)bind(q,1,id);
+    ok=q&&sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
+    sqlite3_finalize(q);
+    if(ok&&exec(s,"RELEASE rename_chat"))return 1;
+    exec(s,"ROLLBACK TO rename_chat;RELEASE rename_chat");
+    return 0;
+}
+char *dc_chats(dc_store *s){
+    if(!s)return NULL;
+    sqlite3_stmt *q=prepare(s,"SELECT c.id,c.title,c.workspace,COALESCE(m.project,''),COALESCE(m.archived,0),COALESCE(m.pinned,0),COALESCE(m.active,0),COALESCE(" DC_CHAT_MODEL_ID ",''),(COALESCE(m.active,0) AND length(m.last_profile)=16),c.updated,(SELECT status FROM run_records WHERE chat=c.id ORDER BY started DESC,rowid DESC LIMIT 1),h.created FROM chats c LEFT JOIN chat_properties m ON m.chat=c.id LEFT JOIN chat_metadata h ON h.chat=c.id " DC_ACTIVE_RUN_JOIN " ORDER BY COALESCE(m.pinned,0) DESC,c.updated DESC,c.rowid DESC");
+    if(!q)return NULL;
+    J *a=json_object_new_array();
+    int row_status;
+    while((row_status=sqlite3_step(q))==SQLITE_ROW){
+        J *o=json_object_new_object();
+        const char *keys[]={
+            "id","title","workspace"}
+        ;
+        for(int i=0;i<3;i++)json_object_object_add(o,keys[i],json_object_new_string((const char*)sqlite3_column_text(q,i)));
+        json_object_object_add(o,"project",json_object_new_string((const char*)sqlite3_column_text(q,3)));
+        json_object_object_add(o,"archived",json_object_new_boolean(sqlite3_column_int(q,4)));
+        json_object_object_add(o,"pinned",json_object_new_boolean(sqlite3_column_int(q,5)));
+        json_object_object_add(o,"active",json_object_new_boolean(sqlite3_column_int(q,6)));
+        json_object_object_add(o,"model",json_object_new_string((const char*)sqlite3_column_text(q,7)));
+        json_object_object_add(o,"unsupportedCheckpoint",json_object_new_boolean(sqlite3_column_int(q,8)));
+        json_object_object_add(o,"updated",json_object_new_int64(sqlite3_column_int64(q,9)));
+        if(sqlite3_column_type(q,10)!=SQLITE_NULL)json_object_object_add(o,"lastStatus",json_object_new_string((const char*)sqlite3_column_text(q,10)));
+        if(sqlite3_column_type(q,11)!=SQLITE_NULL)json_object_object_add(o,"created",json_object_new_int64(sqlite3_column_int64(q,11)));
+        J *binding=dc_chat_workspace_view(s,(const char*)sqlite3_column_text(q,0));
+        if(!binding){json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;}
+        const char *binding_fields[]={"device","inode","revision","available","availability","origin"};
+        const char *view_fields[]={"workspaceDevice","workspaceInode","workspaceRevision","workspaceAvailable","workspaceAvailability","workspaceOrigin"};
+        for(size_t k=0;k<sizeof binding_fields/sizeof *binding_fields;k++)json_object_object_add(o,view_fields[k],json_object_get(get(binding,binding_fields[k])));
+        json_object_put(binding);
+        json_object_array_add(a,o);
+    }
+    sqlite3_finalize(q);
+    if(row_status!=SQLITE_DONE){json_object_put(a);return NULL;}
+    char *r=copyjson(a);
+    json_object_put(a);
+    return r;
+}
+char *dc_messages_through(dc_store *s,const char *id,int64_t through){
+    if(!s||!valid(id)||through<0)return NULL;
+    J *j=state(s,id);
+    if(!j){sqlite3_stmt *q=prepare(s,"SELECT state IS NULL FROM chats WHERE id=?");if(q)bind(q,1,id);int empty=q&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,0);sqlite3_finalize(q);if(!empty)return NULL;}
+    if(j&&(!json_object_is_type(j,json_type_object)||!json_object_is_type(get(j,"messages"),json_type_array))){json_object_put(j);return NULL;}
+    J *a=json_object_new_array(),*m=get(j,"messages"),*names=json_object_new_object();
+    if(!a||!names){json_object_put(a);json_object_put(names);json_object_put(j);return NULL;}
+    char *r=NULL;
+    sqlite3_stmt *model_query=prepare(s,"SELECT snapshot FROM run_records WHERE chat=? AND profile=? ORDER BY started DESC,rowid DESC LIMIT 1");
+    for(size_t i=0;m&&i<json_object_array_length(m)&&(uint64_t)i<=(uint64_t)through;i++){
+        J *old=json_object_array_get_idx(m,i);
+        if(!json_object_is_type(old,json_type_object))goto finish;
+        J *role_value=get(old,"role");
+        if(!json_object_is_type(role_value,json_type_string))goto finish;
+        const char *role=json_object_get_string(role_value);
+        if(!*role||strlen(role)!=(size_t)json_object_get_string_len(role_value)||(strcmp(role,"user")&&strcmp(role,"assistant")&&strcmp(role,"tool")&&strcmp(role,"system")))goto finish;
+        J *o=json_object_new_object();if(!o)goto finish;
+        char *reasoning=NULL;const char *kind=NULL;
+        int projected=dl_message_reasoning(old,&reasoning,&kind);
+        J *c=get(old,"content");
+        if(!json_object_is_type(c,json_type_string)&&!(!strcmp(role,"user")&&json_object_is_type(c,json_type_array))&&!(!strcmp(role,"assistant")&&!c)){
+            dl_message_projection_free(reasoning);json_object_put(o);goto finish;
+        }
+        if(role&&!strcmp(role,"user")&&json_object_is_type(get(old,"_dunlin_display"),json_type_string))c=get(old,"_dunlin_display");
+        if(json_object_is_type(c,json_type_string)&&strlen(json_object_get_string(c))!=(size_t)json_object_get_string_len(c)){
+            dl_message_projection_free(reasoning);json_object_put(o);goto finish;
+        }
+        int empty_reasoning=role&&!strcmp(role,"assistant")&&(!c||json_object_is_type(c,json_type_null))&&projected!=0;
+        if(!role||(!json_object_is_type(c,json_type_string)&&!empty_reasoning)){
+            dl_message_projection_free(reasoning);
+            json_object_put(o);
+            continue;
+        }
+        char source_hash[65];const char *display=empty_reasoning?"":json_object_get_string(c);dc_sha256(display,strlen(display),source_hash);
+        json_object_object_add(o,"sourceHash",json_object_new_string(source_hash));
+        json_object_object_add(o,"sequence",json_object_new_int64((int64_t)i));
+        if(get(old,"_dunlin_schedule"))json_object_object_add(o,"source",json_object_get(get(old,"_dunlin_schedule")));
+        if(get(old,"_dunlin_media"))json_object_object_add(o,"media",json_object_get(get(old,"_dunlin_media")));
+        if(get(old,"_dunlin_observation"))json_object_object_add(o,"observation",json_object_get(get(old,"_dunlin_observation")));
+        json_object_object_add(o,"role",json_object_new_string(get(old,"_dunlin_reference")?"reference":role));
+        if(get(old,"_dunlin_reference"))json_object_object_add(o,"reference",json_object_get(get(old,"_dunlin_reference")));
+        json_object_object_add(o,"content",empty_reasoning?json_object_new_string(""):json_object_get(c));
+        J *group=get(old,DC_TOOL_ATTACHMENTS);
+        if(group){
+            J *members=json_object_new_array();
+            size_t count=json_object_is_type(group,json_type_array)?json_object_array_length(group):0;
+            if(!members||!count||count>DC_TOOL_ATTACHMENT_GROUP_LIMIT){json_object_put(members);dl_message_projection_free(reasoning);json_object_put(o);goto finish;}
+            for(size_t j=0;j<count;j++){
+                J *member=dc_attachment_message_view_at(s,id,(int64_t)i,old,j);
+                if(!member||json_object_array_add(members,member)){json_object_put(member);json_object_put(members);dl_message_projection_free(reasoning);json_object_put(o);goto finish;}
+            }
+            json_object_object_add(o,"attachment",json_object_get(json_object_array_get_idx(members,0)));
+            json_object_object_add(o,"attachments",members);
+        }else if(get(old,"_dunlin_attachments")||get(old,"_dunlin_tool_image")||get(old,DC_SEARCH_RESULT_ATTACHMENT)){
+            J *attachment=dc_attachment_message_view(s,id,(int64_t)i,old);
+            if(!attachment){dl_message_projection_free(reasoning);json_object_put(o);goto finish;}
+            json_object_object_add(o,"attachment",attachment);
+        }
+        /* Historical labels come from the admitted configuration, never the
+         * currently selected model. Older unlabelled history stays unlabelled. */
+        J *origin_value=get(old,"_dunlin_profile");
+        const char *origin=json_object_is_type(origin_value,json_type_string)?json_object_get_string(origin_value):NULL;
+        if(!strcmp(role,"assistant")&&origin&&strlen(origin)==(size_t)json_object_get_string_len(origin_value)&&(strlen(origin)==16||strlen(origin)==64)&&strspn(origin,"0123456789abcdef")==strlen(origin)){
+            J *label=get(names,origin);
+            if(!label){
+                const char *name="";J *snapshot=NULL;
+                if(model_query){
+                    sqlite3_reset(model_query);sqlite3_clear_bindings(model_query);bind(model_query,1,id);bind(model_query,2,origin);
+                    if(sqlite3_step(model_query)==SQLITE_ROW){
+                        const char *raw=(const char*)sqlite3_column_text(model_query,0);int bytes=sqlite3_column_bytes(model_query,0);
+                        if(raw&&bytes>0&&bytes<=4194304&&strlen(raw)==(size_t)bytes)snapshot=dunlin_json_parse(raw,(size_t)bytes);
+                        J *value=json_object_is_type(snapshot,json_type_object)?get(snapshot,"model"):NULL;const char *v=json_object_is_type(value,json_type_string)?json_object_get_string(value):NULL;
+                        if(v&&*v&&strlen(v)<=512&&strlen(v)==(size_t)json_object_get_string_len(value))name=v;
+                    }
+                }
+                label=json_object_new_string(name);json_object_put(snapshot);
+                if(!label||json_object_object_add(names,origin,label)){
+                    json_object_put(label);dl_message_projection_free(reasoning);json_object_put(o);goto finish;
+                }
+            }
+            if(json_object_get_string_len(label))json_object_object_add(o,"modelName",json_object_get(label));
+        }
+        if(projected>0){json_object_object_add(o,"reasoning",json_object_new_string(reasoning));json_object_object_add(o,"reasoningKind",json_object_new_string(kind));}
+        else if(projected<0)json_object_object_add(o,"reasoningUnavailable",json_object_new_boolean(1));
+        dl_message_projection_free(reasoning);
+        json_object_array_add(a,o);
+    }
+    r=copyjson(a);
+finish:
+    sqlite3_finalize(model_query);
+    json_object_put(names);
+    json_object_put(a);
+    json_object_put(j);
+    return r;
+}
+char *dc_messages(dc_store *s,const char *id){return dc_messages_through(s,id,INT64_MAX);}
+static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
+    if(!s||!valid(id)||dc_media_chat_busy(s,id)||dc_extensions_chat_busy(s,id))return 0;
+    J *checkpoint=state(s,id);
+    int unfinished=json_object_get_boolean(get(checkpoint,"active"))||get(checkpoint,"pending")!=NULL;
+    if(!checkpoint){
+        sqlite3_stmt *check=prepare(s,"SELECT state IS NOT NULL FROM chats WHERE id=?");
+        if(!check)return 0;bind(check,1,id);int rc=sqlite3_step(check);if(rc==SQLITE_ROW&&sqlite3_column_int(check,0))unfinished=1;else if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE)unfinished=1;sqlite3_finalize(check);
+    }
+    json_object_put(checkpoint);
+    if(unfinished||!exec(s,"BEGIN IMMEDIATE"))return 0;
+    if(!dc_background_jobs_drop_chat(s,id)||!dc_shell_drop_chat(s->shell_pool,id)){exec(s,"ROLLBACK");return 0;}
+    if(preserve){
+        sqlite3_stmt *keep=prepare(s,"UPDATE graph_nodes SET independent=1,revision=revision+1,updated=unixepoch() "
+            "WHERE source_chat=? AND kind='memory' AND independent=0 AND scope!='chat' AND state!='deleted'");
+        if(keep)bind(keep,1,id);
+        int saved=keep&&sqlite3_step(keep)==SQLITE_DONE;
+        sqlite3_finalize(keep);
+        if(!saved){exec(s,"ROLLBACK");return 0;}
+    }
+    char *trace_key=dc_trajectory_chat_key(s,id);
+    int derived_ok=dc_helpers_drop_chat(s,id)&&dc_media_drop_chat(s,id)&&dc_agents_forget_chat(s,id)&&dc_knowledge_drop_chat(s,id)&&dc_file_history_drop_chat(s,id)
+        &&dc_ptc_drop_attachments(s,id)
+        &&(!s->attachments||(dc_attachment_queue_delete(s,id)&&dl_attachments_delete_owner(s->attachments,DL_ATTACHMENT_CHAT,id)==DL_ATTACHMENT_OK));
+    sqlite3_stmt *deletion=prepare(s,"INSERT OR IGNORE INTO index_deletions(chat) VALUES(?)");
+    if(deletion)bind(deletion,1,id);
+    derived_ok=derived_ok&&deletion&&sqlite3_step(deletion)==SQLITE_DONE;
+    sqlite3_finalize(deletion);
+    sqlite3_stmt *q=prepare(s,"DELETE FROM chats WHERE id=?");
+    int ok=q!=NULL&&derived_ok;
+    if(ok){
+        bind(q,1,id);
+        ok=sqlite3_step(q)==SQLITE_DONE;
+    }
+    sqlite3_finalize(q);
+    if(s->attachments){q=prepare(s,"DELETE FROM chat_attachment_policy WHERE chat=?");if(q)bind(q,1,id);ok=ok&&q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);}
+    q=prepare(s,"DELETE FROM extension_forks WHERE chat=?");
+    if(q){bind(q,1,id);ok=ok&&sqlite3_step(q)==SQLITE_DONE;}else ok=0;sqlite3_finalize(q);
+    q=prepare(s,"DELETE FROM chat_properties WHERE chat=?");
+    if(q){bind(q,1,id);ok=ok&&sqlite3_step(q)==SQLITE_DONE;}else ok=0;
+    sqlite3_finalize(q);
+    q=prepare(s,"DELETE FROM chat_workspace_bindings WHERE chat=?");
+    if(q){bind(q,1,id);ok=ok&&sqlite3_step(q)==SQLITE_DONE;}else ok=0;
+    sqlite3_finalize(q);
+    q=prepare(s,"DELETE FROM index_jobs WHERE chat=?");
+    if(q){
+        bind(q,1,id);
+        ok=ok&&sqlite3_step(q)==SQLITE_DONE;
+    }
+    else ok=0;
+    sqlite3_finalize(q);
+    /* End local access atomically with chat removal. Preserve remote cleanup
+     * records so the account can still be revoked from permission settings. */
+    const char *cleanups[]={"UPDATE capability_leases SET state='expired' WHERE chat=? AND state='active'","DELETE FROM extension_client_sessions WHERE chat=?","DELETE FROM extension_agent_jobs WHERE chat=?","DELETE FROM extension_agent_scopes WHERE chat=?","DELETE FROM extension_agent_inputs WHERE chat=?","DELETE FROM extension_agent_sessions WHERE chat=?","DELETE FROM extension_terminal_owners WHERE chat=?","DELETE FROM grant_records WHERE chat=?","DELETE FROM run_records WHERE chat=?","DELETE FROM skill_bindings WHERE scope='chat' AND scope_id=?","DELETE FROM compact_sources WHERE chat=?","DELETE FROM compaction_records WHERE chat=?","DELETE FROM turn_preparation WHERE chat=?","DELETE FROM conversation_events WHERE chat=?","DELETE FROM trace_chat_epochs WHERE chat=?","DELETE FROM tool_record_schemas WHERE record IN(SELECT id FROM tool_records WHERE chat=?)","DELETE FROM ptc_calls WHERE chat=?","DELETE FROM tool_records WHERE chat=?","DELETE FROM tool_record_migrations WHERE chat=?"};
+    for(size_t i=0;ok&&i<sizeof cleanups/sizeof *cleanups;i++){
+        q=prepare(s,cleanups[i]);if(q){bind(q,1,id);ok=sqlite3_step(q)==SQLITE_DONE;}else ok=0;sqlite3_finalize(q);
+    }
+    if(ok)ok=dc_roots_commit(s);else exec(s,"ROLLBACK");
+    if(ok){dc_temporary_paths_revoke(s->temporary_paths,id);dc_extensions_forget_chat(s,id);dc_index_cleanup_deleted(s,8);if(trace_key)dl_trajectory_forget(s->trajectory,trace_key);dc_file_history_cleanup(s,8);}free(trace_key);
+    return ok;
+}
+int dc_delete_chat_preserving_memories(dc_store *s,const char *id,int preserve){
+    void *scope=dc_extensions_scope_enter(s);
+    if(!scope)return 0;
+    int out=delete_chat_unlocked(s,id,preserve);
+    dc_extensions_scope_leave(scope);
+    return out;
+}
+int dc_delete_chat(dc_store *s,const char *id){return dc_delete_chat_preserving_memories(s,id,0);}
+static int context_retry(J *state){
+    return json_object_get_boolean(get(state,"_dunlin_context_retry"));
+}
+static const char *autonomous_source(J *checkpoint){
+    J *messages=get(checkpoint,"messages");
+    for(size_t i=message_count(checkpoint);i>0;i--){
+        J *m=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(m,"role"));
+        if(role&&!strcmp(role,"user")&&!get(m,AH_STEP_INPUT_MESSAGE_KEY)){
+            if(get(m,"_dunlin_schedule"))return "schedule_recovery_required";
+            if(get(m,"_dunlin_goal_round"))return "goal_round_recovery_required";
+            break;
+        }
+    }
+    return 0;
+}
+static int retryable_input(J *state){
+    size_t n=message_count(state);
+    if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
+    J *last=json_object_array_get_idx(get(state,"messages"),n-1);
+    const char *role=json_object_get_string(get(last,"role"));
+    int status=json_object_get_int(get(state,"status"));
+    if(role&&!strcmp(role,"tool"))return status==AH_BUDGET&&context_retry(state);
+    return role&&!strcmp(role,"user")&&!get(last,AH_STEP_INPUT_MESSAGE_KEY)
+        &&(status==AH_FAILED||status==AH_BUDGET||status==AH_TIMEOUT||status==AH_CANCELLED);
+}
+static int set_host_deferred_tool_context(J *runtime,J *messages){
+    json_object_object_del(runtime,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
+    for(size_t i=json_object_array_length(messages);i>0;i--){
+        J *receipt=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(receipt,"role"));
+        if(!role||strcmp(role,"tool"))break;
+        J *layout=get(receipt,DC_TOOL_ATTACHMENT_LAYOUT);
+        if(!json_object_is_type(layout,json_type_array))continue;
+        /* Direct results reserve slot zero for primary content. PTC stores
+         * only the child blocks selected for forwarding to the outer model. */
+        size_t first=get(receipt,DC_TOOL_ATTACHMENT_CHILDREN)?0:1;
+        for(size_t slot=first;slot<json_object_array_length(layout);slot++){
+            J *entries=json_object_array_get_idx(layout,slot);
+            if(!json_object_is_type(entries,json_type_array)||!json_object_array_length(entries))continue;
+            J *present=json_object_new_boolean(1);
+            if(present&&!json_object_object_add(runtime,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY,present))return 1;
+            json_object_put(present);
+            return 0;
+        }
+    }
+    return 1;
+}
+static ah_status session_open(void *ctx,const char *id,void **out,J **value){
+    lease *l=ctx;
+    (void)id;
+    J *j=state(l->store,l->id);
+    l->original=j;
+    if(!j){
+        sqlite3_stmt *q=prepare(l->store,"SELECT state IS NOT NULL FROM chats WHERE id=?");
+        if(!q)return AH_FAILED;
+        bind(q,1,l->id);
+        int row=sqlite3_step(q);
+        int bad=row!=SQLITE_ROW||sqlite3_column_int(q,0);
+        sqlite3_finalize(q);
+        if(bad)return AH_FAILED;
+    }
+    if(l->input){
+        J *cfg=dunlin_json_parse(l->snapshot,strlen(l->snapshot));const char *expected=json_object_get_string(get(cfg,"desktop_attachment_queue"));
+        int ok=dc_attachment_queue_prepare(l->store,l->id,expected,cfg,&l->queued);json_object_put(cfg);
+        if(!ok||!dc_attachment_queue_inject(&j,l->queued,l->profile,&l->queued_start)){if(j!=l->original){json_object_put(l->original);l->original=j;}return AH_FAILED;}
+        l->original=j;
+    }
+    if(l->retry_run){
+        const char *last=json_object_get_string(get(j,"_dunlin_run"));
+        if(!last||strcmp(last,l->retry_run)||!retryable_input(j))return AH_BUSY;
+    }
+    if(j){
+        const char *p=json_object_get_string(get(j,"_dunlin_profile"));
+        if(json_object_get_boolean(get(j,"active"))&&(!p||strcmp(p,l->profile)))return AH_BUSY;
+        const char *run=json_object_get_string(get(j,"_dunlin_run"));
+        if(json_object_get_boolean(get(j,"active"))&&valid(run))snprintf(l->run,sizeof l->run,"%s",run);
+        const char *origin=json_object_get_string(get(j,"_dunlin_context_origin"));
+        if(l->retry_run&&context_retry(j))origin=p;
+        if(!l->input&&origin&&(l->retry_run||json_object_get_boolean(get(j,"active"))))
+            snprintf(l->context_origin,sizeof l->context_origin,"%s",origin);
+        *value=clone_json(j);
+        if(!*value)return AH_FAILED;
+        /* Reuse the committed question in the private request copy. A new run
+         * records its own outcome. A stale selection never reopens history. */
+        if(l->retry_run)json_object_object_add(*value,"active",json_object_new_boolean(1));
+        J *m=get(*value,"messages");
+        if(json_object_is_type(m,json_type_array)&&!set_host_deferred_tool_context(*value,m)){
+            json_object_put(*value);*value=NULL;
+            return AH_FAILED;
+        }
+        for(size_t i=0;m&&i<json_object_array_length(m);i++){
+            J *v=json_object_array_get_idx(m,i);
+            const char *origin=json_object_get_string(get(v,"_dunlin_profile"));
+            if(!origin||(strcmp(origin,l->profile)&&strcmp(origin,l->context_origin))){
+                json_object_object_del(v,"_dunlin_provider");
+                json_object_object_del(v,"reasoning_content");
+            }
+            json_object_object_del(v,"_dunlin_display");
+            json_object_object_del(v,"_dunlin_reference");
+            json_object_object_del(v,"_dunlin_message_id");
+            json_object_object_del(v,"_dunlin_schedule");
+            json_object_object_del(v,"_dunlin_time");
+            json_object_object_del(v,"_dunlin_profile");
+            json_object_object_del(v,"_dunlin_observation");
+            json_object_object_del(v,"_dunlin_media");
+            json_object_object_del(v,"_dunlin_attachments");
+            json_object_object_del(v,DC_QUEUED_ATTACHMENT_PARENT);
+            json_object_object_del(v,"_dunlin_tool_image");
+            json_object_object_del(v,DC_SEARCH_RESULT_ATTACHMENT);
+            json_object_object_del(v,DC_TOOL_ATTACHMENTS);
+            json_object_object_del(v,DC_TOOL_ATTACHMENT_LAYOUT);
+            json_object_object_del(v,DC_TOOL_ATTACHMENT_CHILDREN);
+            json_object_object_del(v,"_dunlin_source_seq");
+            if(l->media)json_object_object_add(v,"_dunlin_source_seq",json_object_new_int64((int64_t)i));
+        }
+    }
+    else *value=NULL;
+    l->trace=dc_trajectory_begin(l->store,l->id,l->run,l->trace_model?l->trace_model:"",l->trace_protocol?l->trace_protocol:"",(long long)message_count(j),l->trace_secret);
+    const char *start_kind=l->retry_run?"retry":json_object_get_boolean(get(j,"active"))?"resume":"input";
+    dl_trajectory_event(l->trace,"turn.start",start_kind,strlen(start_kind));
+    /* Loop emits turn.start before opening the session. A cancellation from
+     * the claim notification must leave both the queue and input untouched. */
+    if(l->input&&dc_agents_report_initial_claims(l->store,l->id,l->hooks)&&
+       l->hooks&&l->hooks->cancelled&&l->hooks->cancelled(l->hooks->user)){
+        json_object_put(*value);
+        *value=NULL;
+        return AH_CANCELLED;
+    }
+    *out=l;
+    return AH_DONE;
+}
+static ah_status stage_tool_image(void *ctx,const char *path,unsigned char **bytes,
+                                  size_t size,const dc_project_image_source *source,size_t cap,char **out){
+    lease *l=ctx;
+    dl_attachment_draft value={0};
+    if(dl_attachment_inspect(DL_ATTACHMENT_PNG,*bytes,size,&value.content)!=DL_ATTACHMENT_OK){
+        *out=strdup("expected a valid static PNG up to 1024 pixels per side");
+        return AH_READ_FAILED;
+    }
+    unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);
+    for(size_t i=0;i<sizeof nonce;i++)snprintf(value.id+i*2,3,"%02x",nonce[i]);
+    const char *base=strrchr(path,'/');
+    snprintf(value.name,sizeof value.name,"%s",base?base+1:path);
+    snprintf(value.kind,sizeof value.kind,"file");
+    J *result=json_object_new_object();
+    if(!result)return AH_FAILED;
+    json_object_object_add(result,"path",json_object_new_string(path));
+    json_object_object_add(result,"image",dc_attachment_view(&value));
+    if(source->normalized){
+        J *original=json_object_new_object();
+        if(!original){json_object_put(result);return AH_FAILED;}
+        json_object_object_add(original,"mime",json_object_new_string(source->mime));
+        json_object_object_add(original,"width",json_object_new_int64(source->info.width));
+        json_object_object_add(original,"height",json_object_new_int64(source->info.height));
+        json_object_object_add(original,"bytes",json_object_new_int64((int64_t)source->info.bytes));
+        json_object_object_add(original,"sha256",json_object_new_string(source->info.sha256));
+        json_object_object_add(result,"sourceImage",original);
+    }
+    const char *raw=json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN);
+    ah_status status=AH_FAILED;
+    if(strlen(raw)>cap){*out=strdup("image metadata exceeds result budget");status=AH_BUDGET;}
+    else if(l->tool_image_bytes){*out=strdup("prior image result was not bound");}
+    else if(!dc_attachments_initialize(l->store,1)){*out=strdup("cannot open project image storage");}
+    else if((*out=strdup(raw))){
+        dc_sha256(raw,strlen(raw),l->tool_image_result_hash);
+        l->tool_image=value;l->tool_image_bytes=*bytes;*bytes=NULL;status=AH_DONE;
+    }
+    json_object_put(result);
+    return status;
+}
+static void stage_search_spill(void *ctx,const char *name,J *response,char **bytes,size_t size,size_t cap){
+    lease *l=ctx;
+    if(l->tool_search_bytes)return;
+    dl_attachment_draft value={0};
+    if(dl_attachment_inspect(DL_ATTACHMENT_FILE,*bytes,size,&value.content)!=DL_ATTACHMENT_OK)return;
+    snprintf(value.name,sizeof value.name,"%s",name);
+    snprintf(value.kind,sizeof value.kind,"file");
+    unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);
+    for(size_t i=0;i<sizeof nonce;i++)snprintf(value.id+i*2,3,"%02x",nonce[i]);
+    J *descriptor=json_object_new_object();
+    if(!descriptor)return;
+    json_object_object_add(descriptor,"handle",json_object_new_string(value.id));
+    json_object_object_add(descriptor,"bytes",json_object_new_int64((int64_t)size));
+    if(json_object_object_add(response,"fullResult",descriptor)){json_object_put(descriptor);return;}
+    J *rows=get(response,"matches");
+    if(!rows)rows=get(response,"paths");
+    const char *raw=json_object_to_json_string_ext(response,JSON_C_TO_STRING_PLAIN);
+    size_t length=raw?strlen(raw):0;
+    const char *array=rows?json_object_to_json_string_ext(rows,JSON_C_TO_STRING_PLAIN):NULL;
+    uint64_t used=0;
+    if(!raw||!array||length-strlen(array)+2>cap||!dc_attachment_prepare_write(l->store,value.content.format)||
+       dl_attachments_usage(l->store->attachments,&used)!=DL_ATTACHMENT_OK||
+       used>DC_ATTACHMENT_QUOTA_BYTES-size){
+        json_object_object_del(response,"fullResult");
+        return;
+    }
+    while(length>cap){
+        size_t count=json_object_array_length(rows);
+        if(!count||json_object_array_del_idx(rows,count-1,1)){
+            json_object_object_del(response,"fullResult");
+            return;
+        }
+        raw=json_object_to_json_string_ext(response,JSON_C_TO_STRING_PLAIN);
+        if(!raw){json_object_object_del(response,"fullResult");return;}
+        length=strlen(raw);
+    }
+    dc_sha256(raw,length,l->tool_search_result_hash);
+    l->tool_search=value;l->tool_search_bytes=*bytes;*bytes=NULL;
+}
+static const char *extension_attachment_string(J *part,const char *field){
+    J *value=get(part,field);
+    if(!json_object_is_type(value,json_type_string))return NULL;
+    const char *text=json_object_get_string(value);
+    return text&&strlen(text)==(size_t)json_object_get_string_len(value)?text:NULL;
+}
+static void new_tool_attachment_id(char id[33]){
+    unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);
+    for(size_t i=0;i<sizeof nonce;i++)snprintf(id+i*2,3,"%02x",nonce[i]);
+}
+static int decode_extension_attachment(J *part,extension_attachment *out,size_t *remaining){
+    unsigned char *bytes=NULL;
+    dl_attachment_draft draft={0};
+    J *size=get(part,"bytes");
+    const char *type=extension_attachment_string(part,"type"),*encoded=extension_attachment_string(part,"base64");
+    const char *name=extension_attachment_string(part,"name"),*sha=extension_attachment_string(part,"sha256");
+    if(!type||!encoded||!name||!*name||strlen(name)>=sizeof draft.name||strchr(name,'/')||strchr(name,'\\')||
+       !ah_utf8_text(name,strlen(name))||!sha||strlen(sha)!=64||!json_object_is_type(size,json_type_int)||
+       json_object_get_int64(size)<0||json_object_get_uint64(size)>*remaining)goto invalid;
+    for(const unsigned char *p=(const unsigned char *)name;*p;p++)if(*p<32||*p==127)goto invalid;
+    size_t length=strlen(encoded),n=(size_t)json_object_get_int64(size);
+    if(length!=(n+2)/3*4)goto invalid;
+    size_t padding=(3-n%3)%3;
+    if(strspn(encoded,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")!=length-padding||
+       strspn(encoded+length-padding,"=")!=padding)goto invalid;
+    bytes=malloc(length/4*3+1);if(!bytes)goto invalid;
+    int decoded=length?EVP_DecodeBlock(bytes,(const unsigned char *)encoded,(int)length):0;
+    if(decoded<0||(size_t)decoded!=n+padding)goto invalid;
+    int image=!strcmp(type,"image");
+    dc_image_format codec=image?dc_image_media_format(extension_attachment_string(part,"mediaType")):DC_IMAGE_UNKNOWN;
+    if(image&&(!codec||dc_image_signature(bytes,n)!=codec))goto invalid;
+    dl_attachment_format format=image?(codec==DC_IMAGE_PNG?DL_ATTACHMENT_PNG:DL_ATTACHMENT_FILE):!strcmp(type,"file")?DL_ATTACHMENT_FILE:0;
+    if(!format||dl_attachment_inspect(format,bytes,n,&draft.content)!=DL_ATTACHMENT_OK||strcmp(draft.content.sha256,sha))goto invalid;
+    dc_project_image_source source={0};
+    if(image&&codec!=DC_IMAGE_PNG){
+        J *width=get(part,"width"),*height=get(part,"height");
+        if(!json_object_is_type(width,json_type_int)||!json_object_is_type(height,json_type_int))goto invalid;
+        unsigned char *preview=malloc(n);if(!preview)goto invalid;
+        memcpy(preview,bytes,n);size_t preview_size=n;
+        dl_image_status status=dc_project_image_prepare(codec,&preview,&preview_size,&source);
+        free(preview);
+        if(status!=DL_IMAGE_OK||draft.content.format!=DL_ATTACHMENT_FILE||strcmp(source.info.sha256,sha)||
+           source.info.width!=json_object_get_uint64(width)||source.info.height!=json_object_get_uint64(height))goto invalid;
+    }
+    new_tool_attachment_id(draft.id);
+    snprintf(draft.name,sizeof draft.name,"%s",name);
+    snprintf(draft.kind,sizeof draft.kind,"file");
+    *remaining-=n;
+    *out=(extension_attachment){draft,bytes,source};
+    return 1;
+invalid:
+    free(bytes);
+    return 0;
+}
+static void free_extension_parts(extension_attachment *parts,size_t count){
+    for(size_t i=0;parts&&i<count;i++)free(parts[i].bytes);
+    free(parts);
+}
+static void clear_extension_attachments(extension_attachment_batch *batch){
+    free_extension_parts(batch->parts,batch->count);
+    json_object_put(batch->manifest);
+    json_object_put(batch->layout);
+    *batch=(extension_attachment_batch){0};
+}
+static ah_status stage_mcp_resource_batch(void *ctx,const char *call,J *result,size_t cap,char **out){
+    lease *l=ctx;
+    extension_attachment_batch *batch=&l->extension_batch;
+    J *rows=get(result,"contents"),*manifest=NULL;
+    extension_attachment *parts=NULL;
+    size_t count=0,used=0,remaining=524288;
+    int binary=0;
+    ah_status failure=AH_EXEC_FAILED;
+    if(*batch->call||!json_object_is_type(rows,json_type_array))goto invalid;
+    for(size_t i=0;i<json_object_array_length(rows);i++)
+        if(get(json_object_array_get_idx(rows,i),"blob"))count++;
+    if(!count)goto invalid;
+    if(count>DC_TOOL_ATTACHMENT_LIMIT){failure=AH_BUDGET;goto invalid;}
+    parts=calloc(count,sizeof *parts);manifest=json_object_new_array();
+    if(!parts||!manifest)goto invalid;
+    for(size_t i=0;i<json_object_array_length(rows);i++){
+        J *item=json_object_array_get_idx(rows,i);
+        const char *encoded=extension_attachment_string(item,"blob");
+        if(!encoded)continue;
+        size_t n=(size_t)json_object_get_int64(get(item,"binaryBytes"));
+        size_t length=strlen(encoded);
+        if(n>remaining){failure=AH_BUDGET;goto invalid;}
+        if(length!=(n+2)/3*4)goto invalid;
+        extension_attachment *part=&parts[used++];
+        part->bytes=malloc(length/4*3+1);
+        if(!part->bytes)goto invalid;
+        /* The MCP client has already validated the Base64 alphabet and padding. */
+        int decoded=length?EVP_DecodeBlock(part->bytes,(const unsigned char *)encoded,(int)length):0;
+        if(decoded<0||(size_t)decoded!=length/4*3||
+           dl_attachment_inspect(DL_ATTACHMENT_FILE,part->bytes,n,&part->draft.content)!=DL_ATTACHMENT_OK)goto invalid;
+        if(part->draft.content.format==DL_ATTACHMENT_FILE)binary=1;
+        new_tool_attachment_id(part->draft.id);
+        snprintf(part->draft.name,sizeof part->draft.name,"mcp-resource-%zu.bin",i+1);
+        snprintf(part->draft.kind,sizeof part->draft.kind,"file");
+        J *view=dc_attachment_view(&part->draft);
+        J *source=json_object_new_string(DC_MCP_RESOURCE_SOURCE);
+        if(!view||!source||json_object_object_add(view,"source",source)){
+            json_object_put(view);json_object_put(source);goto invalid;
+        }
+        if(json_object_array_add(manifest,view)){json_object_put(view);goto invalid;}
+        J *description=json_object_get(view);
+        if(json_object_object_add(item,"attachment",description)){json_object_put(description);goto invalid;}
+        json_object_object_del(item,"blob");
+        remaining-=n;
+    }
+    const char *raw=json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN);
+    if(!raw)goto invalid;
+    if(strlen(raw)>cap){failure=AH_BUDGET;goto invalid;}
+    if(!dc_attachment_prepare_write(l->store,binary?DL_ATTACHMENT_FILE:DL_ATTACHMENT_TEXT)||
+       (count>1&&!dc_attachment_prepare_ordered_write(l->store)))goto invalid;
+    *out=strdup(raw);if(!*out)goto invalid;
+    dc_sha256(raw,strlen(raw),batch->hash);
+    snprintf(batch->call,sizeof batch->call,"%s",call);
+    batch->parts=parts;batch->count=count;batch->manifest=manifest;batch->resource_metadata_only=1;
+    return AH_DONE;
+invalid:
+    free_extension_parts(parts,count);json_object_put(manifest);
+    *out=strdup(failure==AH_BUDGET?"{\"error\":\"mcp_resource_limit\"}":
+        "{\"error\":\"mcp_resource_attachment_unavailable\"}");
+    return failure;
+}
+/* The worker verifies exact references and exports one payload per resource.
+ * Preserve each occurrence separately, with post-execute message boundaries. */
+static int extension_occurrences(J *result,J *parts,int keep_layout,J **out){
+    *out=NULL;
+    J *contexts=get(result,"additionalContexts");
+    if(contexts&&!json_object_is_type(contexts,json_type_array))return 0;
+    size_t extra=contexts?json_object_array_length(contexts):0,count=parts?json_object_array_length(parts):0;
+    if(extra>DC_TOOL_ATTACHMENT_LIMIT)return 0;
+    J *layout=json_object_new_array();if(!layout)return 0;
+    uint64_t seen=0;size_t occurrences=0,total=0;
+    for(size_t i=0;i<=extra;i++){
+        J *content=i?get(json_object_array_get_idx(contexts,i-1),"content"):get(result,"content");
+        J *entries=json_object_new_array();
+        if(!entries||json_object_array_add(layout,entries)){json_object_put(entries);goto invalid;}
+        if(!json_object_is_type(content,json_type_array))goto invalid;
+        for(size_t j=0;j<json_object_array_length(content);j++){
+            J *block=json_object_array_get_idx(content,j),*slot=NULL;
+            const char *type=extension_attachment_string(block,"type");
+            if(type&&!strcmp(type,"text")){
+                if(!extension_attachment_string(block,"text"))goto invalid;
+                slot=json_object_get(get(block,"text"));
+            }else if(type&&(!strcmp(type,"image")||!strcmp(type,"file"))){
+                const char *id=extension_attachment_string(get(block,"attachment"),"attachmentId");
+                if(!id)goto invalid;
+                size_t k=0;
+                for(;k<count;k++){
+                    J *part=json_object_array_get_idx(parts,k);
+                    const char *candidate=extension_attachment_string(part,"attachmentId"),*kind=extension_attachment_string(part,"type");
+                    if(candidate&&kind&&!strcmp(candidate,id)&&!strcmp(kind,type))break;
+                }
+                if(k==count)goto invalid;
+                seen|=UINT64_C(1)<<k;occurrences++;
+                slot=json_object_new_int64((int64_t)k);
+            }else if(count)continue;
+            else goto invalid;
+            if(!slot||json_object_array_add(entries,slot)){json_object_put(slot);goto invalid;}
+            total++;
+        }
+        if(json_object_array_length(entries)>DC_TOOL_ATTACHMENT_LIMIT||total>128)goto invalid;
+    }
+    if(seen!=((UINT64_C(1)<<count)-1))goto invalid;
+    if(extra||occurrences!=count||keep_layout)*out=layout;else json_object_put(layout);
+    return 1;
+invalid:
+    json_object_put(layout);return 0;
+}
+static J *extension_attachment_view(const extension_attachment *part){
+    J *view=dc_attachment_view(&part->draft);
+    if(!view||!part->image.mime)return view;
+    J *source=json_object_new_object();
+    if(!source){json_object_put(view);return NULL;}
+    json_object_object_add(source,"mime",json_object_new_string(part->image.mime));
+    json_object_object_add(source,"width",json_object_new_int64(part->image.info.width));
+    json_object_object_add(source,"height",json_object_new_int64(part->image.info.height));
+    if(json_object_object_add(view,"sourceImage",source)){json_object_put(source);json_object_put(view);return NULL;}
+    return view;
+}
+static ah_status stage_extension_batch(lease *l,extension_attachment_batch *batch,const char *call,
+    J *result,J *parts,size_t cap,char **out,int nested){
+    size_t count=json_object_is_type(parts,json_type_array)?json_object_array_length(parts):0;
+    size_t remaining=524288;
+    extension_attachment *staged=NULL;
+    J *manifest=NULL,*layout=NULL;
+    if(*batch->call||!json_object_is_type(result,json_type_object)||count>DC_TOOL_ATTACHMENT_LIMIT||
+       (!count&&(!nested||parts)))goto invalid;
+    if(count){
+        staged=calloc(count,sizeof *staged);manifest=json_object_new_array();
+        if(!staged||!manifest)goto invalid;
+    }
+    int binary=0,project_image=0;
+    for(size_t i=0;i<count;i++){
+        if(!decode_extension_attachment(json_object_array_get_idx(parts,i),&staged[i],&remaining))goto invalid;
+        if(staged[i].draft.content.format==DL_ATTACHMENT_FILE)binary=1;
+        if(staged[i].image.mime)project_image=1;
+        J *view=extension_attachment_view(&staged[i]);
+        if(!view||json_object_array_add(manifest,view)){json_object_put(view);goto invalid;}
+    }
+    if(!extension_occurrences(result,parts,project_image||nested,&layout))goto invalid;
+    if(!nested&&layout&&json_object_get_boolean(get(result,"isError"))){
+        /* Error feedback remains in the paired result. Rich corrective
+         * contexts reach the model only through their verified layout. */
+        J *primary=json_object_array_get_idx(layout,0);
+        for(size_t i=json_object_array_length(primary);i>0;i--)
+            if(json_object_is_type(json_object_array_get_idx(primary,i-1),json_type_string))
+                json_object_array_del_idx(primary,i-1,1);
+        json_object_object_del(result,"additionalContexts");
+    }
+    if(count){
+        J *view=json_object_get(count==1?json_object_array_get_idx(manifest,0):manifest);
+        if(json_object_object_add(result,count==1?"attachment":"attachments",view)){json_object_put(view);goto invalid;}
+    }
+    const char *raw=json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN);
+    if(!raw||strlen(raw)>cap||(count&&!dc_attachment_prepare_write(l->store,binary?DL_ATTACHMENT_FILE:DL_ATTACHMENT_TEXT))||
+       (count>1&&!dc_attachment_prepare_ordered_write(l->store))||
+       (layout&&count==1&&!dc_attachment_prepare_occurrence_write(l->store)))goto invalid;
+    *out=strdup(raw);if(!*out)goto invalid;
+    dc_sha256(raw,strlen(raw),batch->hash);
+    snprintf(batch->call,sizeof batch->call,"%s",call);
+    batch->parts=staged;batch->count=count;batch->manifest=manifest;batch->layout=layout;
+    return AH_DONE;
+invalid:
+    free_extension_parts(staged,count);json_object_put(manifest);json_object_put(layout);
+    *out=strdup("{\"error\":\"extension_attachment_invalid_or_unsupported\"}");
+    return AH_EXEC_FAILED;
+}
+static int commit_extension_batch(dc_store *s,extension_attachment_batch *batch,
+    dl_attachment_owner_kind scope,const char *owner,int64_t sequence,const char *hash){
+    if((batch->count>1||batch->layout)&&!dc_attachment_guard_ordered_write(s))return 0;
+    for(size_t i=0;i<batch->count;i++){
+        extension_attachment *part=&batch->parts[i];
+        dl_attachment_draft *a=&part->draft;
+        if(dl_attachments_commit_at(s->attachments,scope,owner,a->id,sequence,(int64_t)i,hash,
+            a->name,a->kind,a->content.format,part->bytes,a->content.bytes)!=DL_ATTACHMENT_OK)return 0;
+    }
+    return 1;
+}
+static ah_status stage_extension_attachment(void *ctx,const char *call,J *result,J *parts,size_t cap,char **out){
+    lease *l=ctx;
+    return stage_extension_batch(l,&l->extension_batch,call,result,parts,cap,out,0);
+}
+static int commit_nested_extension_attachment(void *ctx){
+    lease *l=ctx;
+    extension_attachment_batch *batch=&l->nested_batch;
+    return !batch->count||commit_extension_batch(l->store,batch,DL_ATTACHMENT_EXTENSION,batch->call,0,batch->hash);
+}
+static void clear_nested_extension_attachment(void *ctx){
+    lease *l=ctx;
+    clear_extension_attachments(&l->nested_batch);
+    l->ptc_batch=(dc_ptc_attachment_batch){0};
+}
+static ah_status stage_nested_extension_attachment(void *ctx,const char *call,J *result,J *parts,size_t cap,char **out){
+    lease *l=ctx;
+    extension_attachment_batch *batch=&l->nested_batch;
+    ah_status status=stage_extension_batch(l,batch,call,result,parts,cap,out,1);
+    if(status==AH_DONE)l->ptc_batch=(dc_ptc_attachment_batch){
+        batch->call,batch->layout,l,commit_nested_extension_attachment,clear_nested_extension_attachment
+    };
+    return status;
+}
+/* A separate reader sees only settled tool results, including those
+ * recovered from a checkpoint, and works on parallel read workers. */
+static int issued_byte_one(void *ctx,const char *path,const char *hash)
+{
+    const lease *l=ctx;
+    const char *dbpath=sqlite3_db_filename(l->store->db,"main");
+    sqlite3 *db=NULL;
+    sqlite3_stmt *q=NULL;
+    int issued=-1;
+    if(dbpath&&sqlite3_open_v2(dbpath,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)==SQLITE_OK&&
+       sqlite3_prepare_v2(db,"SELECT result FROM tool_records WHERE chat=? AND run=? "
+           "AND name='read_file' AND stage='committed' AND outcome='completed'",-1,&q,NULL)==SQLITE_OK){
+        bind(q,1,l->id);bind(q,2,l->run);
+        int rc;
+        while((rc=sqlite3_step(q))==SQLITE_ROW){
+            const char *raw=(const char *)sqlite3_column_text(q,0);
+            J *page=raw?dunlin_json_parse(raw,strlen(raw)):NULL;
+            const char *p=json_object_get_string(get(page,"path")),*h=json_object_get_string(get(page,"sha256"));
+            int match=p&&h&&!strcmp(p,path)&&!strcmp(h,hash)&&
+                json_object_get_boolean(get(page,"truncated"))&&json_object_get_int64(get(page,"nextOffset"))==1;
+            json_object_put(page);
+            if(match){issued=1;break;}
+        }
+        if(rc==SQLITE_DONE)issued=0;
+    }
+    sqlite3_finalize(q);if(db)sqlite3_close(db);
+    return issued;
+}
+static ah_status step_prepare(void *ctx,const char **text)
+{
+    lease *l=ctx;
+    return dc_agents_step_prepare(l->store,l->id,l->hooks,text,&l->step_delivery);
+}
+static ah_status step_finish(void *ctx,int committed)
+{
+    lease *l=ctx;
+    void *delivery=l->step_delivery;
+    l->step_delivery=NULL;
+    return dc_agents_step_finish(l->store,delivery,committed);
+}
+static int session_save(void *ctx,J *value){
+    lease *l=ctx;
+    dc_store *s=l->store;
+    J *saved=clone_json(value);
+    if(!saved)return -1;
+    json_object_object_del(saved,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
+    J *messages=get(saved,"messages"),*old=get(l->original,"messages");
+    size_t before=old?json_object_array_length(old):0,n=json_object_array_length(messages);
+    int64_t input_sequence=-1,tool_image_sequence=-1,tool_search_sequence=-1,extension_sequence=-1,step_sequence=-1;
+    int extension_attachment_settled=0;
+    if(before>n){
+        json_object_put(saved);
+        return -1;
+    }
+    for(size_t i=0;i<n;i++){
+        J *m=json_object_array_get_idx(messages,i);
+        json_object_object_del(m,"_dunlin_source_seq");
+        if(i<before){
+            J *a=json_object_array_get_idx(old,i),*x=clone_json(a),*y=clone_json(m);
+            if(!x||!y){json_object_put(x);json_object_put(y);json_object_put(saved);return -1;}
+            json_object_object_del(x,"_dunlin_provider");
+            json_object_object_del(y,"_dunlin_provider");
+            json_object_object_del(x,"reasoning_content");
+            json_object_object_del(y,"reasoning_content");
+            json_object_object_del(x,"_dunlin_profile");
+            json_object_object_del(y,"_dunlin_profile");
+            json_object_object_del(x,"_dunlin_display");
+            json_object_object_del(x,"_dunlin_reference");
+            json_object_object_del(x,"_dunlin_message_id");
+            json_object_object_del(y,"_dunlin_display");
+            json_object_object_del(y,"_dunlin_reference");
+            json_object_object_del(y,"_dunlin_message_id");
+            json_object_object_del(x,"_dunlin_goal_round");
+            json_object_object_del(y,"_dunlin_goal_round");
+            json_object_object_del(x,"_dunlin_schedule");
+            json_object_object_del(y,"_dunlin_schedule");
+            json_object_object_del(x,"_dunlin_time");
+            json_object_object_del(y,"_dunlin_time");
+            json_object_object_del(x,"_dunlin_media");
+            json_object_object_del(y,"_dunlin_media");
+            json_object_object_del(x,"_dunlin_observation");
+            json_object_object_del(y,"_dunlin_observation");
+            json_object_object_del(x,"_dunlin_attachments");
+            json_object_object_del(y,"_dunlin_attachments");
+            json_object_object_del(x,DC_QUEUED_ATTACHMENT_PARENT);
+            json_object_object_del(y,DC_QUEUED_ATTACHMENT_PARENT);
+            json_object_object_del(x,"_dunlin_tool_image");
+            json_object_object_del(y,"_dunlin_tool_image");
+            json_object_object_del(x,DC_SEARCH_RESULT_ATTACHMENT);
+            json_object_object_del(y,DC_SEARCH_RESULT_ATTACHMENT);
+            json_object_object_del(x,DC_TOOL_ATTACHMENTS);
+            json_object_object_del(y,DC_TOOL_ATTACHMENTS);
+            json_object_object_del(x,DC_TOOL_ATTACHMENT_LAYOUT);
+            json_object_object_del(y,DC_TOOL_ATTACHMENT_LAYOUT);
+            json_object_object_del(x,DC_TOOL_ATTACHMENT_CHILDREN);
+            json_object_object_del(y,DC_TOOL_ATTACHMENT_CHILDREN);
+            J *om=get(a,AH_CANCELLED_INPUT_MESSAGE_KEY),*nm=get(m,AH_CANCELLED_INPUT_MESSAGE_KEY);
+            int mark_cancelled=!om&&json_object_is_type(nm,json_type_boolean)&&
+                json_object_get_boolean(nm)&&i+1==n&&
+                json_object_get_boolean(get(l->original,"active"))&&
+                !json_object_get_boolean(get(saved,"active"))&&
+                json_object_get_int(get(saved,"status"))==AH_CANCELLED&&
+                json_object_is_type(get(a,"role"),json_type_string)&& !strcmp(json_object_get_string(get(a,"role")),"user");
+            if(mark_cancelled)json_object_object_del(y,AH_CANCELLED_INPUT_MESSAGE_KEY);
+            int equal=json_object_equal(x,y);
+            json_object_put(x);
+            json_object_put(y);
+            if(!equal){
+                json_object_put(saved);
+                return -1;
+            }
+            J *row=mark_cancelled?clone_json(a):json_object_get(a);
+            if(!row||(mark_cancelled&&json_object_object_add(row,AH_CANCELLED_INPUT_MESSAGE_KEY,json_object_get(nm)))){
+                if(row)json_object_put(nm);
+                json_object_put(row);json_object_put(saved);return -1;
+            }
+            json_object_array_put_idx(messages,i,row);
+        }
+        else {
+            json_object_object_del(m,"_dunlin_reference");
+            json_object_object_del(m,"_dunlin_attachments");
+            json_object_object_del(m,"_dunlin_tool_image");
+            json_object_object_del(m,DC_SEARCH_RESULT_ATTACHMENT);
+            json_object_object_del(m,DC_TOOL_ATTACHMENTS);
+            json_object_object_del(m,DC_TOOL_ATTACHMENT_LAYOUT);
+            json_object_object_del(m,DC_TOOL_ATTACHMENT_CHILDREN);
+            json_object_object_add(m,"_dunlin_profile",json_object_new_string(l->profile));
+            json_object_object_add(m,"_dunlin_time",json_object_new_int64(source_time_ms()));
+            const char *role=json_object_get_string(get(m,"role")),*content=json_object_get_string(get(m,"content"));
+            if(get(m,AH_STEP_INPUT_MESSAGE_KEY)){
+                if(step_sequence>=0||!l->step_delivery||!role||strcmp(role,"user")||!content){
+                    json_object_put(saved);
+                    return -1;
+                }
+                step_sequence=(int64_t)i;
+                continue;
+            }
+            const char *call_id=json_object_get_string(get(m,"tool_call_id"));
+            int tool=role&&!strcmp(role,"tool");
+            int attachment_call=tool&&l->extension_batch.parts&&call_id&&!strcmp(call_id,l->extension_batch.call);
+            if(attachment_call)extension_attachment_settled=1;
+            if(attachment_call&&extension_sequence<0&&content){
+                char digest[65];dc_sha256(content,strlen(content),digest);
+                const char *observation=json_object_get_string(get(m,"_dunlin_observation"));
+                int confirmed_stop=observation&&!strcmp(observation,"cancelled_after_return");
+                if(confirmed_stop||!strcmp(digest,l->extension_batch.hash)){
+                    extension_sequence=(int64_t)i;
+                    int group=l->extension_batch.count>1||l->extension_batch.layout||
+                        l->extension_batch.resource_metadata_only;
+                    const char *key=group?DC_TOOL_ATTACHMENTS:"_dunlin_attachments";
+                    J *manifest=json_object_get(l->extension_batch.manifest);
+                    if(!group&&l->extension_batch.parts[0].draft.content.format==DL_ATTACHMENT_PNG){
+                        json_object_put(manifest);key="_dunlin_tool_image";
+                        manifest=dc_attachment_view(&l->extension_batch.parts[0].draft);
+                        J *origin=json_object_new_string("tool-extension");
+                        if(!manifest||!origin||json_object_object_add(manifest,"source",origin)){
+                            json_object_put(origin);json_object_put(manifest);json_object_put(saved);return -1;
+                        }
+                    }
+                    if(json_object_object_add(m,key,manifest)){json_object_put(manifest);json_object_put(saved);return -1;}
+                    if(l->extension_batch.layout){
+                        J *layout=json_object_get(l->extension_batch.layout);
+                        if(json_object_object_add(m,DC_TOOL_ATTACHMENT_LAYOUT,layout)){json_object_put(layout);json_object_put(saved);return -1;}
+                    }
+                }
+            }
+            if(tool&&l->tool_image_bytes&&tool_image_sequence<0&&content){
+                char digest[65];dc_sha256(content,strlen(content),digest);
+                if(!strcmp(digest,l->tool_image_result_hash)){
+                    tool_image_sequence=(int64_t)i;
+                    J *attachment=dc_attachment_view(&l->tool_image);
+                    if(!attachment){json_object_put(saved);return -1;}
+                    json_object_object_add(m,"_dunlin_tool_image",attachment);
+                }
+            }
+            if(tool&&l->tool_search_bytes&&tool_search_sequence<0&&content){
+                char digest[65];dc_sha256(content,strlen(content),digest);
+                if(!strcmp(digest,l->tool_search_result_hash)){
+                    tool_search_sequence=(int64_t)i;
+                    J *attachment=dc_attachment_view(&l->tool_search);
+                    if(!attachment||json_object_object_add(m,DC_SEARCH_RESULT_ATTACHMENT,attachment)){
+                        json_object_put(attachment);json_object_put(saved);return -1;
+                    }
+                }
+            }
+            if(l->display_input&&l->expanded_input&&role&&!strcmp(role,"user")&&content&&!strcmp(content,l->expanded_input))
+                json_object_object_add(m,"_dunlin_display",json_object_new_string(l->display_input));
+            if(l->input&&!l->input_committed&&input_sequence<0&&role&&!strcmp(role,"user")&&content
+                &&!strcmp(content,l->expanded_input?l->expanded_input:l->input)){
+                input_sequence=(int64_t)i;
+                if(l->attachment.id[0]){J *parts=json_object_new_array();json_object_array_add(parts,dc_attachment_view(&l->attachment));json_object_object_add(m,"_dunlin_attachments",parts);}
+            }
+        }
+    }
+    if(l->step_delivery&&step_sequence<0){json_object_put(saved);return -1;}
+    if(input_sequence>=0&&!dc_agents_source_message(s,json_object_array_get_idx(messages,(size_t)input_sequence))){json_object_put(saved);return -1;}
+    if(input_sequence>=0&&l->goal_round){
+        J *source=json_object_new_object();
+        if(!source){json_object_put(saved);return -1;}
+        json_object_object_add(source,"id",json_object_new_string(l->goal_round->id));
+        json_object_object_add(source,"revision",json_object_new_int64(l->goal_round->revision));
+        json_object_object_add(source,"round",json_object_new_int64(l->goal_round->number));
+        json_object_object_add(json_object_array_get_idx(messages,(size_t)input_sequence),"_dunlin_goal_round",source);
+    }
+    if(input_sequence>=0&&l->schedule){
+        if(l->hooks&&l->hooks->cancelled&&l->hooks->cancelled(l->hooks->user)){
+            json_object_put(saved);return -1;
+        }
+        J *source=dc_schedule_source(l->schedule);
+        if(!source){json_object_put(saved);return -1;}
+        json_object_object_add(json_object_array_get_idx(messages,(size_t)input_sequence),"_dunlin_schedule",source);
+    }
+    json_object_object_add(saved,"_dunlin_profile",json_object_new_string(l->profile));
+    json_object_object_add(saved,"_dunlin_run",json_object_new_string(l->run));
+    json_object_object_del(saved,"_dunlin_context_retry");
+    json_object_object_del(saved,"_dunlin_context_origin");
+    if(json_object_get_boolean(get(saved,"active"))&&l->context_origin[0])
+        json_object_object_add(saved,"_dunlin_context_origin",json_object_new_string(l->context_origin));
+    const char *last_role=n?json_object_get_string(get(json_object_array_get_idx(messages,n-1),"role")):NULL;
+    if(last_role&&!strcmp(last_role,"tool")&&dc_compactor_can_expand(l->compactor)
+       &&!get(saved,"pending")&&!get(saved,"sealed")&&!json_object_get_boolean(get(saved,"active"))
+       &&json_object_get_int(get(saved,"status"))==AH_BUDGET)
+        json_object_object_add(saved,"_dunlin_context_retry",json_object_new_boolean(1));
+    if(!dc_outcomes_save(saved,l->original,l->run)){json_object_put(saved);return -1;}
+    int ok=exec(s,"BEGIN IMMEDIATE");
+    int began=ok;
+    int title_changed=0;
+    if(ok)ok=dc_ptc_bind_attachments(s,l->id,messages,before);
+    if(ok)ok=set_host_deferred_tool_context(value,messages);
+    char *text=ok?copyjson(saved):NULL;
+    ok=ok&&text;
+    if(ok&&input_sequence>=0&&l->goal_round)
+        ok=dc_goal_admit(s,l->id,l->run,l->goal_round,input_sequence+1);
+    if(ok&&input_sequence>=0&&l->schedule)
+        ok=dc_schedule_check_admission(s,l->id,l->schedule);
+    sqlite3_stmt *q=ok?prepare(s,"UPDATE chats SET state=?,updated=unixepoch() WHERE id=?"):NULL;
+    if(q){
+        bind(q,1,text);
+        bind(q,2,l->id);
+        ok=sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
+    }
+    else ok=0;
+    sqlite3_finalize(q);
+    if(ok&&input_sequence>=0&&!l->queued_bound)ok=dc_attachment_queue_bind(s,l->id,l->queued,saved,l->queued_start);
+    if(ok&&input_sequence>=0&&l->attachment.id[0]){
+        char hash[65];ok=dc_attachment_message_hash(json_object_array_get_idx(messages,(size_t)input_sequence),hash)
+            &&dl_attachments_bind(s->attachments,DL_ATTACHMENT_CHAT,l->id,l->attachment.id,input_sequence,hash)==DL_ATTACHMENT_OK;
+    }
+    if(ok&&tool_image_sequence>=0){
+        char hash[65];dl_attachment_draft *image=&l->tool_image;
+        ok=dc_attachment_message_hash(json_object_array_get_idx(messages,(size_t)tool_image_sequence),hash)&&
+            dl_attachments_commit(s->attachments,DL_ATTACHMENT_CHAT,l->id,image->id,tool_image_sequence,hash,
+                                  image->name,image->kind,image->content.format,l->tool_image_bytes,image->content.bytes)==DL_ATTACHMENT_OK;
+    }
+    if(ok&&tool_search_sequence>=0){
+        char hash[65];dl_attachment_draft *resource=&l->tool_search;
+        ok=dc_attachment_message_hash(json_object_array_get_idx(messages,(size_t)tool_search_sequence),hash)&&
+            dl_attachments_commit(s->attachments,DL_ATTACHMENT_CHAT,l->id,resource->id,tool_search_sequence,hash,
+                                  resource->name,resource->kind,resource->content.format,l->tool_search_bytes,resource->content.bytes)==DL_ATTACHMENT_OK;
+    }
+    if(ok&&extension_sequence>=0){
+        char hash[65];
+        ok=dc_attachment_message_hash(json_object_array_get_idx(messages,(size_t)extension_sequence),hash)&&
+            commit_extension_batch(s,&l->extension_batch,DL_ATTACHMENT_CHAT,l->id,extension_sequence,hash);
+    }
+    if(ok)ok=dc_agents_commit_output(s,messages,before);
+    if(ok&&step_sequence>=0)
+        ok=dc_agents_step_commit(l->step_delivery,step_sequence,json_object_array_get_idx(messages,(size_t)step_sequence));
+    if(ok&&input_sequence>=0){
+        ok=dc_agents_commit_input(s,l->id,input_sequence,
+            json_object_array_get_idx(messages,(size_t)input_sequence),l->preserve_draft);
+        if(ok&&l->schedule)ok=dc_schedule_admit(s,l->id,l->schedule,l->run,input_sequence);
+        if(ok&&!l->schedule&&!l->goal_round&&l->input&&*l->input)
+            ok=name_chat_from_messages(s,l->id,messages,&title_changed);
+    }
+    if(ok&&input_sequence>=0&&!l->preserve_draft){
+        /* The host persists the submitted draft before admission. Clear only
+         * that exact value atomically with the user message, not on UI click
+         * or on a failed HTTP response after it has already been committed. */
+        q=prepare(s,"UPDATE chat_properties SET draft='' WHERE chat=? AND draft=?");
+        if(q){bind(q,1,l->id);bind(q,2,l->input);}ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);
+    }
+    if(ok&&l->snapshot){
+        q=prepare(s,"INSERT OR IGNORE INTO run_records(id,chat,profile,snapshot) VALUES(?,?,?,?)");
+        if(q){bind(q,1,l->run);bind(q,2,l->id);bind(q,3,l->profile);bind(q,4,l->snapshot);ok=sqlite3_step(q)==SQLITE_DONE;}else ok=0;
+        sqlite3_finalize(q);
+    }
+    free(text);
+    for(size_t i=before;ok&&i<n;i++){
+        J *m=json_object_array_get_idx(messages,i),*body=get(m,"content");
+        if(get(m,"_dunlin_display"))body=get(m,"_dunlin_display");
+        if(!json_object_is_type(body,json_type_string))continue;
+        const char *t=json_object_get_string(body);
+        if(strlen(t)>262144)continue;
+        q=prepare(s,"INSERT OR REPLACE INTO index_jobs VALUES(?,?,?)");
+        if(!q){
+            ok=0;
+            break;
+        }
+        bind(q,1,l->id);
+        sqlite3_bind_int(q,2,(int)i);
+        bind(q,3,t);
+        ok=sqlite3_step(q)==SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    if(ok)ok=dc_tool_records_append(s,l->id,l->run,saved,before,l->tool_records);
+    if(began&&!exec(s,ok?"COMMIT":"ROLLBACK")){
+        exec(s,"ROLLBACK");
+        ok=0;
+    }
+    if(ok){
+        if(tool_image_sequence>=0){free(l->tool_image_bytes);l->tool_image_bytes=NULL;}
+        if(tool_search_sequence>=0){free(l->tool_search_bytes);l->tool_search_bytes=NULL;}
+        if(extension_attachment_settled)clear_extension_attachments(&l->extension_batch);
+        if(input_sequence>=0){l->input_committed=1;l->queued_bound=1;}
+        if(l->media){
+            J *runtime_messages=get(value,"messages");
+            for(size_t i=0;i<json_object_array_length(runtime_messages);i++){
+                J *m=json_object_array_get_idx(runtime_messages,i);
+                json_object_object_del(m,"_dunlin_attachments");
+                json_object_object_del(m,DC_SEARCH_RESULT_ATTACHMENT);
+                json_object_object_del(m,DC_TOOL_ATTACHMENTS);
+                json_object_object_del(m,DC_TOOL_ATTACHMENT_LAYOUT);
+                json_object_object_del(m,DC_TOOL_ATTACHMENT_CHILDREN);
+                json_object_object_add(m,"_dunlin_source_seq",json_object_new_int64((int64_t)i));
+            }
+        }
+        if(l->trace)for(size_t i=before;i<n;i++){
+            J *m=json_object_array_get_idx(messages,i),*v=json_object_new_object();
+            const char *fields[]={"role","content","tool_calls","tool_call_id"};
+            json_object_object_add(v,"sequence",json_object_new_int64((int64_t)i));
+            for(size_t k=0;k<sizeof fields/sizeof *fields;k++){J *p=get(m,fields[k]);if(k==1&&get(m,"_dunlin_display"))p=get(m,"_dunlin_display");if(p)json_object_object_add(v,fields[k],json_object_get(p));}
+            J *content=get(v,"content");if(json_object_is_type(content,json_type_string)){char hash[65];dc_sha256(json_object_get_string(content),(size_t)json_object_get_string_len(content),hash);json_object_object_add(v,"sourceHash",json_object_new_string(hash));}
+            const char *raw=json_object_to_json_string_ext(v,JSON_C_TO_STRING_PLAIN);dl_trajectory_event(l->trace,"source.committed",raw,strlen(raw));json_object_put(v);
+        }
+        json_object_put(l->original);
+        l->original=saved;
+        /* Only successful durable appends notify readers. The cursor is the
+         * canonical sequence, including hidden tool proposals. A later WAL read
+         * can restrict itself to this committed prefix without future deltas. */
+        if(input_sequence>=0)dc_agents_input_committed(s);
+        if(n>before&&l->hooks&&l->hooks->event){
+            J *notice=json_object_new_object();
+            J *last=json_object_array_get_idx(messages,n-1);
+            const char *role=json_object_get_string(get(last,"role"));
+            json_object_object_add(notice,"chat",json_object_new_string(l->id));
+            json_object_object_add(notice,"run",json_object_new_string(l->run));
+            json_object_object_add(notice,"through",json_object_new_int64((int64_t)n-1));
+            json_object_object_add(notice,"settlesModel",json_object_new_boolean(role&&!strcmp(role,"assistant")));
+            if(title_changed)json_object_object_add(notice,"titleChanged",json_object_new_boolean(1));
+            l->hooks->event(l->hooks->user,"chat.commit",json_object_to_json_string_ext(notice,JSON_C_TO_STRING_PLAIN));
+            json_object_put(notice);
+        }
+    }
+    else json_object_put(saved);
+    return ok?0:-1;
+}
+static void session_close(void *ctx){
+    (void)ctx;
+}
+typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;} dc_observer;
+static uint64_t desktop_now(void *ctx){dc_observer *o=ctx;uint64_t now=ah_linux_now_ms(NULL);return now>=o->approval_ms?now-o->approval_ms:0;}
+static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
+    (void)unused;(void)args;
+    return !strcmp(name,"write_file")||!strcmp(name,"patch_file")||
+           !strcmp(name,"write")||!strcmp(name,"edit")?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
+}
+static int approval(void *ctx,const char *name,const char *args){
+    dc_observer *o=ctx;const dc_hooks *h=o->hooks;
+    long long grant=dc_grant_begin(o->store,o->chat,name,args);
+    if(!grant){o->grant_error=1;return 0;}
+    if(!dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,DC_TOOL_APPROVAL_PENDING,0)){o->grant_error=1;return 0;}
+    J *review=json_object_new_object();json_object_object_add(review,"grant",json_object_new_int64(grant));json_object_object_add(review,"tool",json_object_new_string(name));json_object_object_add(review,"arguments",json_object_new_string(args));
+    const char *raw=json_object_to_json_string_ext(review,JSON_C_TO_STRING_PLAIN);dl_trajectory_event(o->session?o->session->trace:NULL,"approval.request",raw,strlen(raw));json_object_put(review);
+    uint64_t start=ah_linux_now_ms(NULL);
+    dunlin_permission_adapter_v1 adapter={NULL,desktop_permission_decide};
+    dunlin_permission_v2 permission={h?h->user:NULL,h?h->approve:NULL,
+        o->require_interaction||!strcmp(name,"delegate_agent")||!strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name)?
+        DUNLIN_PERMISSION_REQUEST:o->permission_mode,&adapter};
+    int path_review=!strcmp(name,"temporary_path_access");
+    int result=path_review?(h&&h->approve?h->approve(h->user,name,args):0):
+        dunlin_permission_authorize(&permission,name,args);
+    if(path_review&&result!=1&&result!=2)result=0;
+    uint64_t elapsed=ah_linux_now_ms(NULL)-start;o->approval_ms+=elapsed;
+    o->approval_stopped=h&&h->cancelled&&h->cancelled(h->user);
+    if(o->approval_stopped)result=0;
+    int committed=o->approval_stopped?dc_grant_interrupt(o->store,grant,elapsed):dc_grant_decide(o->store,grant,result!=0,elapsed);
+    dc_tool_approval state=o->approval_stopped?DC_TOOL_APPROVAL_INTERRUPTED:
+        result?DC_TOOL_APPROVAL_GRANTED:DC_TOOL_APPROVAL_REFUSED;
+    committed=committed&&dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,state,elapsed);
+    char decision[256];int n=snprintf(decision,sizeof decision,"{\"grant\":%lld,\"allowed\":%s,\"wait_ms\":%llu,\"committed\":%s,\"interrupted\":%s}",grant,result?"true":"false",(unsigned long long)elapsed,committed?"true":"false",o->approval_stopped?"true":"false");
+    if(n>0&&(size_t)n<sizeof decision)dl_trajectory_event(o->session?o->session->trace:NULL,"approval.decision",decision,(size_t)n);
+    if(!committed){o->grant_error=1;return 0;}
+    o->last_grant=result?grant:0;
+    free(o->approved_arguments);o->approved_arguments=result?strdup(args):NULL;
+    return result;
+}
+static int cancelled(void *ctx){
+    dc_observer *o=ctx;const dc_hooks *h=o->hooks;
+    return o->grant_error||o->approval_stopped||(h&&h->cancelled?h->cancelled(h->user):0);
+}
+static void event(void *ctx,const char *name,const char *text,size_t n){
+    dc_observer *o=ctx;const dc_hooks *h=o->hooks;
+    if(o->session){
+        const char *run=o->session->run;
+        if(!strcmp(name,"model.request"))dl_live_stream_begin(o->store->live_stream,o->chat,run,(long long)message_count(o->session->original));
+        else if(!strcmp(name,"delta"))dl_live_stream_append(o->store->live_stream,o->chat,run,text,n);
+        else if(!strcmp(name,"model.request.end"))dl_live_stream_end(o->store->live_stream,o->chat,run);
+    }
+    if(o->last_grant&&(!strcmp(name,"tool.post_execute")||!strcmp(name,"tool.outcome_unknown"))){
+        if(!dc_grant_end(o->store,o->last_grant))o->grant_error=2;
+        o->last_grant=0;
+    }
+    dc_tool_records_event(o->session?o->session->tool_records:NULL,name,text,n);
+    if(o->history&&!strcmp(name,"tool.pre_execute")){
+        dc_file_history_run *history=o->history;history->call[0]=0;history->proposal=-1;history->grant=o->last_grant;history->authorized_arguments=o->approved_arguments;
+        if(n&&n<sizeof history->call&&!memchr(text,0,n)){memcpy(history->call,text,n);history->call[n]=0;}
+        J *messages=o->session?get(o->session->original,"messages"):NULL;
+        if(json_object_is_type(messages,json_type_array))for(size_t i=json_object_array_length(messages);i>0;i--){J *message=json_object_array_get_idx(messages,i-1);const char *role=json_object_get_string(get(message,"role"));if(role&&!strcmp(role,"assistant")&&get(message,"tool_calls")){history->proposal=(long long)i-1;break;}}
+    }
+    dl_trajectory_event(o->session?o->session->trace:NULL,name,text,n);
+    if(h&&h->event){
+        char *s=malloc(n+1);
+        if(s){
+            memcpy(s,text,n);
+            s[n]=0;
+            h->event(h->user,name,s);
+            free(s);
+        }
+    }
+}
+static void string_event(void *ctx,const char *name,const char *text){event(ctx,name,text,strlen(text));}
+static void model_transport(void *ctx,const dunlin_http_observation_v2 *facts){
+    lease *l=ctx;
+    const dunlin_http_observation *d=&facts->base;
+    J *observed=json_object_new_object();
+    if(!observed)return;
+    json_object_object_add(observed,"attempts",json_object_new_int((int)d->attempts));
+    json_object_object_add(observed,"curlCode",json_object_new_int(d->curl_code));
+    json_object_object_add(observed,"firstCurlCode",json_object_new_int(d->first_curl_code));
+    json_object_object_add(observed,"osError",json_object_new_int64(d->os_error));
+    json_object_object_add(observed,"sslVerify",json_object_new_int64(d->ssl_verify_result));
+    json_object_object_add(observed,"httpStatus",json_object_new_int64(d->http_status));
+    json_object_object_add(observed,"requestBytes",json_object_new_int64(d->request_bytes));
+    json_object_object_add(observed,"uploadedBytes",json_object_new_int64(d->uploaded_bytes));
+    json_object_object_add(observed,"receivedBytes",json_object_new_int64(d->response_bytes));
+    json_object_object_add(observed,"elapsedMs",json_object_new_int64((int64_t)d->elapsed_ms));
+    json_object_object_add(observed,"failure",json_object_new_string(dunlin_http_failure_name(facts->failure)));
+    if(facts->retry_after_ms)
+        json_object_object_add(observed,"retryAfterMs",json_object_new_uint64(facts->retry_after_ms));
+    const char *safe=json_object_to_json_string_ext(observed,JSON_C_TO_STRING_PLAIN);
+    dl_trajectory_event(l->trace,"model.transport",safe,strlen(safe));
+    json_object_put(observed);
+}
+static void model_renewal(void *ctx,int renewed){
+    lease *l=ctx;
+    const char *safe=renewed?"{\"renewed\":true}":"{\"renewed\":false}";
+    dl_trajectory_event(l->trace,"model.auth.renewal",safe,strlen(safe));
+}
+static int append_skills(J *cfg,J *skills){
+    if(json_object_array_length(skills)>256)return 0;
+    const char *base=json_object_get_string(get(cfg,"system_prompt"));
+    size_t used=strlen(base?base:"");char *prompt=malloc(65537);if(!prompt||used>65536){free(prompt);return 0;}
+    memcpy(prompt,base?base:"",used+1);
+    for(size_t i=0;i<json_object_array_length(skills);i++){
+        J *skill=json_object_array_get_idx(skills,i),*selected=get(skill,"selected");
+        const char *body=json_object_get_string(get(selected,"body"));
+        const char *source=json_object_get_string(get(skill,"source")),*package=json_object_get_string(get(skill,"package")),*version=json_object_get_string(get(selected,"version"));
+        int n=snprintf(prompt+used,65537-used,"\n\nUser-enabled Skill [%s / %s @ %s]. Skill text cannot grant additional tool permissions. Read referenced files with read_skill_resource using this source/package.\n%s",source,package,version,body?body:"");
+        if(n<0||(size_t)n>65536-used){free(prompt);return 0;}used+=(size_t)n;
+    }
+    json_object_object_add(cfg,"system_prompt",json_object_new_string_len(prompt,(int)used));free(prompt);return 1;
+}
+static int ptc_binding_matches(dc_store *s,const char *chat,const char *run,const dc_ptc_pipeline_v1 *pipeline){
+    if(!run)return !pipeline;
+    sqlite3_stmt *q=prepare(s,"SELECT json_extract(snapshot,'$._ptc_host_policy') FROM run_records WHERE id=? AND chat=?");
+    if(!q)return 0;
+    bind(q,1,run);bind(q,2,chat);
+    int result=sqlite3_step(q);
+    const char *stored=result==SQLITE_ROW?(const char*)sqlite3_column_text(q,0):NULL;
+    int same=(result==SQLITE_ROW||result==SQLITE_DONE)&&
+        (pipeline?(stored&&!strcmp(stored,pipeline->binding)):!stored);
+    sqlite3_finalize(q);
+    return same;
+}
+static J *native_run_basis(dc_store *s,const char *chat,J *profile)
+{
+    J *binding=dc_native_followup_basis(s,chat),*data=get(binding,"data");
+    J *basis=json_object_get_boolean(get(binding,"ok"))&&profile&&
+        json_object_equal(profile,get(data,"model"))?json_object_get(get(data,"basis")):NULL;
+    json_object_put(binding);
+    return basis;
+}
+
+static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query){
+    if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
+    if(dc_media_chat_busy(s,id))return strdup("{\"status\":\"failed\",\"text\":\"请先结束当前通话\"}");
+    dc_observer host={.hooks=hooks,.store=s,.chat=id};
+    dc_hooks traced_hooks={.user=&host,.event=string_event,.cancelled=cancelled};
+    J *cfg=dunlin_json_parse(settings,strlen(settings));
+    if(!json_object_is_type(cfg,json_type_object)){
+        json_object_put(cfg);
+        return NULL;
+    }
+    J *followup_basis=get(cfg,"desktop_followup_basis");
+    J *ptc_option=get(cfg,"desktop_ptc_only");
+    if(json_object_object_get_ex(cfg,"desktop_ptc_only",NULL)&&!json_object_is_type(ptc_option,json_type_boolean)){
+        json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"Invalid PTC presentation setting\"}");
+    }
+    int ptc_only=json_object_get_boolean(ptc_option);
+    J *native_budget=get(cfg,"desktop_native_round_budget");
+    int round_slicing=json_object_is_type(native_budget,json_type_boolean)&&json_object_get_boolean(native_budget);
+    int queued_turn=dc_agents_chat_queued_turn(s);
+    int goal_human_input=input&&!goal_round&&!schedule&&!round_slicing&&!followup_basis&&!retry_run&&!dc_agents_job_input(s)&&!queued_turn;
+    int semantic_title=host_secret&&goal_human_input&&
+        json_object_is_type(get(cfg,"desktop_topic_title"),json_type_boolean)&&
+        json_object_get_boolean(get(cfg,"desktop_topic_title"));
+    json_object_object_del(cfg,"desktop_topic_title");
+    J *retry_policy=get(cfg,"desktop_retry_policy");
+    dl_provider_retry_policy resolved_retry={0};
+    if(retry_policy&&(!host_secret||!dl_provider_retry_resolve(retry_policy,&resolved_retry)||
+       (json_object_is_type(retry_policy,json_type_string)&&!resolved_retry.max_retries))) {
+        json_object_put(cfg);
+        return strdup("{\"status\":\"failed\",\"text\":\"Invalid native model retry policy\"}");
+    }
+    host.require_interaction=schedule||(json_object_is_type(get(cfg,"desktop_terminal_review"),json_type_boolean)&&
+        json_object_get_boolean(get(cfg,"desktop_terminal_review")));
+    if(input&&followup_basis){
+        J *basis=native_run_basis(s,id,get(cfg,"desktop_profile_id"));
+        int matches=basis&&json_object_equal(followup_basis,basis);
+        json_object_put(basis);
+        if(!matches){json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"Native followup chat or model binding changed; review in GUI\"}");}
+    }
+    int preserve_draft=input&&(followup_basis||queued_turn||round_slicing);
+    /* Fresh desktop requests may include local cold loading or thinking. Keep
+     * explicit limits and old frozen/legacy recovery contracts unchanged. */
+    if(freeze_metadata&&!get(cfg,"timeout_ms")){
+        J *prior_timeout=get(frozen,"timeout_ms");
+        if(!frozen)json_object_object_add(cfg,"timeout_ms",json_object_new_int(120000));
+        else if(prior_timeout)json_object_object_add(cfg,"timeout_ms",json_object_get(prior_timeout));
+    }
+    if(!dc_permissions_mode(s,id,&host.permission_mode)){json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"Invalid native permission mode\"}");}
+    const char *permission_name=dunlin_permission_mode_name(host.permission_mode);
+    J *frozen_permission=get(frozen,"_permission_mode");
+    if(frozen_permission&&(!json_object_is_type(frozen_permission,json_type_string)||strcmp(json_object_get_string(frozen_permission),permission_name))){json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"Permission mode changed during frozen turn\"}");}
+    if(!frozen||frozen_permission)json_object_object_add(cfg,"_permission_mode",json_object_new_string(permission_name));
+    else json_object_object_del(cfg,"_permission_mode");
+    dl_attachment_draft pending={0};char attachment_error[512]="";
+    if(input&&(!preserve_draft||attachment_id)&&
+       !dc_attachment_admit(s,id,attachment_id,cfg,&pending,attachment_error,sizeof attachment_error)){
+        J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(attachment_error));char *r=copyjson(out);json_object_put(out);json_object_put(cfg);return r;
+    }
+    dc_secret_transport transport={0};
+    const char *authentication=json_object_get_string(get(cfg,"desktop_auth"));
+    if(authentication&&!strcmp(authentication,"none"))json_object_object_del(cfg,"key_env");
+    if(host_secret){
+        if(!dc_secret_transport_init(&transport,json_object_get_string(get(cfg,"base_url")),json_object_get_string(get(cfg,"protocol")),get(cfg,"desktop_auth")?json_object_get_string(get(cfg,"desktop_auth")):"bearer",secret)){
+            json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"模型地址或凭据格式无效\"}");
+        }
+        json_object_object_del(cfg,"key_env");
+    }
+    json_object_object_del(cfg,"desktop_auth");
+    J *profile_reference=get(cfg,"desktop_profile_id"),*credential_revision=get(cfg,"desktop_credential_revision");
+    const char *route_keys[]={"desktop_provider_id","desktop_credential_id"};
+    for(size_t i=0;i<sizeof route_keys/sizeof *route_keys;i++){J *v=get(cfg,route_keys[i]);if(v&&(!json_object_is_type(v,json_type_string)||!valid(json_object_get_string(v)))){json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"无效的服务商或凭据引用\"}");}}
+    if((profile_reference&&(!json_object_is_type(profile_reference,json_type_string)||!valid(json_object_get_string(profile_reference))))||
+       (credential_revision&&(!json_object_is_type(credential_revision,json_type_int)||json_object_get_int64(credential_revision)<0))){
+        json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"无效的模型或凭据版本引用\"}");
+    }
+    sqlite3_stmt *q=prepare(s,"SELECT workspace FROM chats WHERE id=?");
+    if(!q){
+        json_object_put(cfg);
+        return NULL;
+    }
+    bind(q,1,id);
+    char *workspace=sqlite3_step(q)==SQLITE_ROW?strdup((const char*)sqlite3_column_text(q,0)):NULL;
+    sqlite3_finalize(q);
+    if(!workspace){
+        json_object_put(cfg);
+        return NULL;
+    }
+    J *workspace_binding=dc_chat_workspace_view(s,id);
+    const char *binding_project=workspace_binding?json_object_get_string(get(workspace_binding,"project")):NULL;
+    int needs_project=binding_project&&*binding_project;
+    int unbound=dc_chat_workspace_unbound(workspace_binding)&&!*workspace;
+    int workspace_available=json_object_get_boolean(get(workspace_binding,"available"));
+    char workspace_device[32]="",workspace_inode[32]="";
+    if(workspace_available){snprintf(workspace_device,sizeof workspace_device,"%s",json_object_get_string(get(workspace_binding,"device")));snprintf(workspace_inode,sizeof workspace_inode,"%s",json_object_get_string(get(workspace_binding,"inode")));}
+    J *project=dc_chat_project(s,id);
+    if(!workspace_binding){
+        json_object_put(workspace_binding);
+        json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"failed\",\"text\":\"此聊天工作区不可用或目录身份已变化，请单独重新关联。已保存的聊天保留。\"}");
+    }
+    int unavailable=!unbound&&(!workspace_available||
+        (needs_project&&(!project||!json_object_get_boolean(get(project,"available")))));
+    int no_work_root=unbound||unavailable;
+    J *workspace_snapshot=json_object_new_object();
+    if(!workspace_snapshot){json_object_put(workspace_binding);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
+    const char *workspace_fields[]={"path","device","inode","revision"};
+    for(size_t k=0;k<sizeof workspace_fields/sizeof *workspace_fields;k++)json_object_object_add(workspace_snapshot,workspace_fields[k],json_object_get(get(workspace_binding,workspace_fields[k])));
+    json_object_object_add(workspace_snapshot,"version",json_object_new_int(1));
+    json_object_put(workspace_binding);
+    /* An empty admitted queue still freezes its projection. There may be no
+     * attachment message from which to rediscover it after a process restart. */
+    int queued_input=input&&get(cfg,"desktop_attachment_queue")!=NULL;
+    J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||get(frozen,"_media_projection")!=NULL,history_images=0;
+    int binary_attachment=pending.content.format==DL_ATTACHMENT_FILE||(queued_input&&dc_attachment_queue_has_files(s,id));
+    const char *prior_profile=json_object_get_string(get(prior_checkpoint,"_dunlin_profile"));
+    if(prior_active&&prior_profile&&strlen(prior_profile)==16){
+        json_object_put(prior_checkpoint);json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"failed\",\"text\":\"此回合使用不再支持的存档格式，未发送请求。请新建聊天；原记录可查看或删除。\"}");
+    }
+    const char *bound_run=retry_run?retry_run:json_object_get_string(get(prior_checkpoint,"_dunlin_run"));
+    if((prior_active||retry_run)&&!ptc_binding_matches(s,id,bound_run,ptc_pipeline)){
+        json_object_put(prior_checkpoint);json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"busy\",\"text\":\"The saved nested tool policy is unavailable or changed.\"}");
+    }
+    J *prior_messages=get(prior_checkpoint,"messages");
+    for(size_t i=0;json_object_is_type(prior_messages,json_type_array)&&i<json_object_array_length(prior_messages);i++){
+        J *message=json_object_array_get_idx(prior_messages,i);
+        J *parts=get(message,"_dunlin_attachments");if(parts){media=1;J *part=json_object_is_type(parts,json_type_array)?json_object_array_get_idx(parts,0):NULL;const char *format=json_object_get_string(get(part,"format"));if(format&&!strcmp(format,"png"))history_images=1;if(format&&!strcmp(format,"file"))binary_attachment=1;}
+        if(get(message,"_dunlin_tool_image"))media=1;
+        if(get(message,DC_TOOL_ATTACHMENT_CHILDREN))media=1;
+        J *group=get(message,DC_TOOL_ATTACHMENTS);
+        if(json_object_is_type(group,json_type_array)){
+            media=1;
+            const char *origin=json_object_get_string(get(json_object_array_get_idx(group,0),"source"));
+            if(origin&&!strcmp(origin,DC_MCP_RESOURCE_SOURCE))continue;
+            for(size_t j=0;j<json_object_array_length(group);j++){
+                const char *format=json_object_get_string(get(json_object_array_get_idx(group,j),"format"));
+                if(format&&!strcmp(format,"file"))binary_attachment=1;
+            }
+        }
+    }
+    json_object_put(prior_checkpoint);
+    int vision=dc_attachment_model_images(cfg);
+    const char *declared_tool_mode=json_object_get_string(get(cfg,"desktop_tools"));
+    const char *possible_image_policy=dc_agent_tool_policy(json_object_get_string(get(project,"policy")),declared_tool_mode);
+    if(!prior_active&&vision&&possible_image_policy&&strcmp(possible_image_policy,"noTools")&&
+       (project||declared_tool_mode))media=1;
+    int images=media?dc_attachment_policy(s,id):1;
+    if(images<0||(media&&images&&(history_images||pending.content.format==DL_ATTACHMENT_PNG)&&!vision)){
+        json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"failed\",\"text\":\"此聊天保留图片，但当前模型未配置可用图片输入。请在模型切换时明确选择仅传文字，或选择图片模型。原图和聊天保留。\"}");
+    }
+    J *saved_media=get(frozen,"_media_projection");
+    int mcp_media_late=prior_active&&json_object_get_boolean(get(saved_media,"mcp"));
+    if(media){
+        J *marker=json_object_new_object();json_object_object_add(marker,"version",json_object_new_int(1));json_object_object_add(marker,"images",json_object_new_boolean(images));
+        if(mcp_media_late)json_object_object_add(marker,"mcp",json_object_new_boolean(1));
+        if(prior_active&&(!saved_media||!json_object_equal(marker,saved_media))){json_object_put(marker);json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"busy\",\"text\":\"未完成回合的附件投影已变化，未发送请求。\"}");}
+        /* Resumed profiles reproduce the original insertion order before
+         * hashing. MCP can first opt into projection after discovery. */
+        if(mcp_media_late)json_object_put(marker);
+        else json_object_object_add(cfg,"_media_projection",marker);
+    }
+    J *frozen_workspace=get(frozen,"_workspace_binding");
+    if(prior_active&&frozen_workspace&&!json_object_equal(frozen_workspace,workspace_snapshot)){
+        json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"busy\",\"text\":\"未完成回合的工作区绑定已变化，未发送请求。\"}");
+    }
+    /* Prior-image active snapshots did not include this component. Preserve
+     * their exact admitted fingerprint; new turns freeze the captured root. */
+    if(!prior_active||frozen_workspace)json_object_object_add(cfg,"_workspace_binding",workspace_snapshot);
+    else{json_object_put(workspace_snapshot);json_object_object_del(cfg,"_workspace_binding");}
+    const char *project_policy=project?json_object_get_string(get(project,"policy")):NULL;
+    const char *raw_mode=json_object_get_string(get(cfg,"desktop_tools"));
+    char saved_mode[32];snprintf(saved_mode,sizeof saved_mode,"%s",raw_mode?raw_mode:"noTools");
+    const char *mode=raw_mode?saved_mode:NULL;
+    const char *effective_policy=unavailable?"noTools":dc_agent_tool_policy(project_policy,mode);
+    if(!effective_policy){json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"Invalid native tool policy\"}");}
+    J *search_binding=get(frozen,"_web_search_revision");
+    dc_web_search_host search_host={0};
+    int search_ready=dc_web_search_resolve_host(s,&search_host);
+    if(prior_active&&search_binding&&
+       (!json_object_is_type(search_binding,json_type_int)||
+        search_host.revision!=json_object_get_int64(search_binding)||
+        !search_ready||strcmp(effective_policy,"ask"))){
+        json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"busy\",\"text\":\"未完成回合绑定原网页搜索配置，未发送恢复请求。\"}");
+    }
+    J *file_profile=get(cfg,"desktop_file_profile");
+    int dsh_mutations=json_object_is_type(file_profile,json_type_string)&&
+        json_object_get_string_len(file_profile)==7&&!strcmp(json_object_get_string(file_profile),"dsh-rc3");
+    if(json_object_object_get_ex(cfg,"desktop_file_profile",&file_profile)&&!dsh_mutations){
+        json_object_put(project);json_object_put(cfg);free(workspace);
+        return strdup("{\"status\":\"failed\",\"text\":\"Invalid desktop file profile\"}");
+    }
+    J *frozen_skills=get(frozen,"_frozen_skills");
+    J *all_skills=frozen_skills?(dc_skills_snapshot_allowed(s,frozen_skills)?clone_json(frozen_skills):NULL):dc_skills_resolve(s,project?json_object_get_string(get(project,"id")):NULL,id);
+    if(!all_skills){json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"无法解析 Skills，未向模型发送请求。\"}");}
+    J *enabled_skills=json_object_new_array();
+    for(size_t i=0;i<json_object_array_length(all_skills);i++){
+        J *v=json_object_array_get_idx(all_skills,i);if(json_object_get_boolean(get(v,"enabled")))json_object_array_add(enabled_skills,json_object_get(v));
+    }
+    json_object_put(all_skills);
+    ah_tool_service file_tools={0};
+    /* The optional adapter is isolated from the CLI's compatibility tool set. */
+    int use_adapter=no_work_root||project||mode||dsh_mutations||json_object_array_length(enabled_skills)||get(cfg,"desktop_knowledge")||media;
+    int adapter_ok=!use_adapter||dc_project_tools_open(&file_tools,no_work_root?"":workspace,effective_policy);
+    dc_web_search_context web_search={&search_host,s->directory};
+    if(adapter_ok&&use_adapter&&search_ready&&!strcmp(effective_policy,"ask")&&
+       (!prior_active||search_binding)){
+        dc_project_tools_web_search(&file_tools,&web_search);
+        json_object_object_add(cfg,"_web_search_revision",json_object_new_int64(search_host.revision));
+    }else json_object_object_del(cfg,"_web_search_revision");
+    if(adapter_ok&&dsh_mutations){
+        dc_project_tools_enable_dsh_mutations(&file_tools);
+        dc_project_tools_enable_dsh_glob_sampling(&file_tools);
+    }
+    int web_fetch=adapter_ok&&use_adapter&&!strcmp(effective_policy,"ask")&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_web_fetch")));
+    int web_fetch_http_errors=web_fetch&&dsh_mutations&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_web_fetch_http_errors")));
+    int web_fetch_redirect=web_fetch_http_errors&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_web_fetch_redirect")));
+    if(web_fetch){
+        dc_project_tools_enable_web_fetch(&file_tools,web_fetch_http_errors,web_fetch_redirect);
+        json_object_object_add(cfg,"_web_fetch",json_object_new_boolean(1));
+    }else json_object_object_del(cfg,"_web_fetch");
+    if(web_fetch_http_errors)json_object_object_add(cfg,"_web_fetch_http_errors",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_web_fetch_http_errors");
+    if(web_fetch_redirect)json_object_object_add(cfg,"_web_fetch_redirect",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_web_fetch_redirect");
+    int web_fetch_display=dsh_mutations&&web_fetch&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_web_fetch_display")));
+    if(web_fetch_display)json_object_object_add(cfg,"_web_fetch_display",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_web_fetch_display");
+    int web_search_display=dsh_mutations&&json_object_is_type(get(cfg,"_web_search_revision"),json_type_int)&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_web_search_display")));
+    if(web_search_display)json_object_object_add(cfg,"_web_search_display",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_web_search_display");
+    J *frozen_jobs=get(frozen,"_background_jobs");
+    int background_enabled=use_adapter&&workspace_available&&strcmp(effective_policy,"noTools")&&
+        (!prior_active||json_object_get_boolean(frozen_jobs));
+    if(!prior_active||frozen_jobs)
+        json_object_object_add(cfg,"_background_jobs",json_object_new_boolean(background_enabled));
+    else json_object_object_del(cfg,"_background_jobs");
+    J *shell_option=get(cfg,"desktop_persistent_shell");
+    J *frozen_shell=get(frozen,"_persistent_shell_enabled");
+    int wants_shell=frozen_shell?json_object_get_boolean(frozen_shell):
+        shell_option?(json_object_is_type(shell_option,json_type_boolean)&&json_object_get_boolean(shell_option)):
+        (!prior_active&&s->shell_pool&&dc_permissions_shell_enabled(s,id));
+    int persistent_shell=background_enabled&&s->shell_pool&&!strcmp(effective_policy,"ask")&&
+        wants_shell;
+    if(persistent_shell&&(!prior_active||frozen_shell))
+        json_object_object_add(cfg,"_persistent_shell_enabled",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_persistent_shell_enabled");
+    int delegation_allowed=use_adapter&&!no_work_root&&strcmp(effective_policy,"noTools");
+    int ordinary_delegation=!no_work_root&&!project&&host_secret&&!s->agent_delivery&&!strcmp(effective_policy,"ask")&&
+        (prior_active?json_object_get_boolean(get(frozen,"_ordinary_delegation")):
+            s->ordinary_vault&&goal_human_input&&!ptc_pipeline&&get(cfg,"desktop_profile_id"));
+    if(ordinary_delegation)json_object_object_add(cfg,"_ordinary_delegation",json_object_new_boolean(1));
+    else json_object_object_del(cfg,"_ordinary_delegation");
+    if(adapter_ok&&use_adapter&&!no_work_root&&(!workspace_available||!dc_project_tools_identity(&file_tools,workspace_device,workspace_inode))){dc_project_tools_close(&file_tools);adapter_ok=0;}
+    char model_workspace[PATH_MAX]="",model_device[32],model_inode[32];
+    int disclose_workspace=adapter_ok&&use_adapter&&workspace_available&&strcmp(effective_policy,"noTools")&&
+        dc_workspace_root(s,workspace,model_workspace,model_device,model_inode)&&
+        !strcmp(model_workspace,workspace)&&!strcmp(model_device,workspace_device)&&!strcmp(model_inode,workspace_inode);
+    if(disclose_workspace&&!dc_project_tools_bound_reads(&file_tools,model_workspace))adapter_ok=0;
+#ifdef __APPLE__
+    if(adapter_ok&&use_adapter&&s->workspace_guest)
+        dc_project_tools_require_isolated_commands(&file_tools);
+#endif
+    json_object_object_del(cfg,"desktop_tools");
+    if(!adapter_ok){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"无法打开项目工具服务\"}");}
+    if(project){
+        const char *instructions=json_object_get_string(get(project,"instructions"));
+        const char *system=json_object_get_string(get(cfg,"system_prompt"));
+        if(instructions&&*instructions){
+            size_t n=strlen(system?system:"")+strlen(instructions)+64;char *prompt=malloc(n);
+            if(!prompt){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
+            snprintf(prompt,n,"%s\n\nProject instructions:\n%s",system?system:"",instructions);
+            json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);
+        }
+    }
+    /* New turns only: frozen pending turns retain their admitted prompt. */
+    if(use_adapter&&(!prior_active||unavailable)){
+        const char *base=json_object_get_string(get(cfg,"system_prompt")),*contract=dc_agent_feedback_prompt();
+        const char *structured=dc_agents_structured_instruction(s);
+        char *host_contract=dc_agent_host_contract("zh-CN",1,0,0);
+        J *root_label=disclose_workspace?json_object_new_string(model_workspace):NULL;
+        const char *root_value=root_label?json_object_to_json_string_ext(root_label,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE):"";
+        const char *workspace_note=unavailable?"The bound working folder is unavailable. Tell the user and continue with text only.":
+            unbound?"This chat has no project binding. Relative file paths address its own default workspace.":
+            disclose_workspace?(project?"Current working folder for this project chat: ":"Current working folder for this ordinary chat: "):
+            "This chat has a working folder.";
+        const char *read_note=unbound&&strcmp(effective_policy,"noTools")?
+            "\nUse filesystem tools only when requested. Use a relative filename for new output and the literal absolute path for a user-requested external file. For an explicitly requested directory-wide edit, request directory access first. Shell and subprocesses are unavailable.":
+            strcmp(effective_policy,"noTools")?
+            "\nIf asked to inspect the bound folder, use list_files with an empty path to see its root, then read or search relative paths. "
+            "If a listing reports truncated=true, use nextAfter as after to continue listing the same path. "
+            "Use these read-only tools without a shell. A command backend failure does not make the bound files unavailable.":
+            "\nThe current tool policy does not permit filesystem access.";
+        size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
+            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+7;
+        char *prompt=host_contract&&(!disclose_workspace||root_label)?malloc(n):NULL;
+        if(!prompt){json_object_put(root_label);free(host_contract);json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
+        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
+            read_note,structured?"\n\n":"",structured?structured:"");
+        json_object_put(root_label);
+        json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);free(host_contract);
+    }
+    if(json_object_array_length(enabled_skills)&&!append_skills(cfg,enabled_skills)){
+        json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"budget_exhausted\",\"text\":\"启用的 Skills 内容超过当前配置上限，请关闭部分项目或对话 Skills。\"}");
+    }
+    /* The admitted effective prompt includes host guidance and frozen Skills.
+     * Rebuilding from public settings on recovery omits the new-turn-only host
+     * contract above and changes the profile hash. Restore the exact admitted
+     * value after expansion; do not append current guidance or duplicate Skills.
+     * Legacy checkpoints without frozen metadata retain their old path. */
+    if(prior_active&&frozen){
+        J *prompt=get(frozen,"system_prompt");
+        if(prompt)json_object_object_add(cfg,"system_prompt",json_object_get(prompt));
+        else json_object_object_del(cfg,"system_prompt");
+    }
+    if(use_adapter&&!unavailable)dc_project_tools_skills(&file_tools,s->directory,enabled_skills);
+    if(freeze_metadata){
+        J *leased=clone_json(enabled_skills);
+        if(leased&&!frozen)for(size_t i=0;i<json_object_array_length(leased);i++){J *v=json_object_array_get_idx(leased,i);json_object_object_del(v,"versions");json_object_object_del(v,"scopeMode");}
+        J *public_copy=dunlin_json_parse(settings,strlen(settings));
+        J *raw_copy=json_object_new_string(settings);
+        if(!leased||!public_copy||!raw_copy){json_object_put(leased);json_object_put(public_copy);json_object_put(raw_copy);json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
+        json_object_object_add(cfg,"_frozen_skills",leased);
+        json_object_object_add(cfg,"_public_settings",public_copy);
+        json_object_object_add(cfg,"_public_settings_raw",raw_copy);
+        json_object_object_add(cfg,"_tool_policy",json_object_new_string(effective_policy));
+    }
+    json_object_put(enabled_skills);
+    char *expanded=NULL;
+    const char *core_input=input&&!*input&&(pending.id[0]||get(cfg,"desktop_attachment_queue"))?"请查看附件。":input;
+    J *selected_context=NULL;int explicit_context=json_object_object_get_ex(cfg,"desktop_project_context",&selected_context);
+    if(input&&!unavailable&&(explicit_context||project)){
+        const char *context_error=NULL;J *documents=dc_project_references(project,selected_context,!explicit_context,&context_error);
+        if(documents&&json_object_array_length(documents))expanded=dc_project_reference_input(core_input,documents);
+        if(!documents||(json_object_array_length(documents)&&!expanded)){
+            J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(context_error?context_error:"所选固定资料总量超限，请减少本轮选择。"));char *result=copyjson(out);json_object_put(out);json_object_put(documents);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return result;
+        }json_object_put(documents);
+    }
+    if(core_input!=input&&!expanded){expanded=strdup(core_input);if(!expanded){dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}}
+    json_object_object_del(cfg,"desktop_project_context");
+    if(expanded||(project&&json_object_array_length(get(project,"context")))){
+        json_object_object_add(cfg,"max_message_bytes",json_object_new_int(131072));
+        json_object_object_add(cfg,"max_context_bytes",json_object_new_int(1048576));
+    }
+    J *knowledge_options=get(cfg,"desktop_knowledge");
+    if(knowledge_options){
+        const char *knowledge_error=NULL;J *snapshot=get(frozen,"_knowledge_snapshot");
+        if(snapshot){if(!dc_knowledge_snapshot_valid_for_chat(s,id,snapshot))knowledge_error="引用的记忆或知识来源已更改，未发送恢复请求。";else snapshot=clone_json(snapshot);}
+        else {
+            const char *inbox_prompt=input?dc_agents_inbox_prompt(s):NULL;
+            snapshot=dc_knowledge_snapshot(s,id,inbox_prompt?inbox_prompt:input,dc_agents_knowledge_prompt(s),
+                knowledge_options,prior_active?NULL:knowledge_query,&knowledge_error);
+        }
+        if(knowledge_error||!snapshot){if(!knowledge_error)knowledge_error="无法冻结知识引用";free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(knowledge_error));char *result=copyjson(out);json_object_put(out);return result;}
+        json_object_object_add(cfg,"_knowledge_snapshot",snapshot);
+    }
+    /* Freeze complete package/config identities with the admitted model profile.
+       Old pending turns without this field retain their original tool set. */
+    J *extension_snapshot=NULL;
+    int plugin_tools_allowed=use_adapter&&!no_work_root&&!strcmp(effective_policy,"ask")&&(!prior_active||get(frozen,"_extension_catalog"));
+    if(plugin_tools_allowed){
+        extension_snapshot=dc_extension_tools_snapshot(s);
+        J *prior=get(frozen,"_extension_catalog");
+        int changed=prior&&extension_snapshot&&strcmp(json_object_to_json_string_ext(prior,JSON_C_TO_STRING_PLAIN),json_object_to_json_string_ext(extension_snapshot,JSON_C_TO_STRING_PLAIN));
+        if(!extension_snapshot||changed){json_object_put(extension_snapshot);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"插件工具版本或配置已变化，未执行待处理工具。请先结束原回合。\"}");}
+        json_object_object_add(cfg,"_extension_catalog",extension_snapshot);
+    }
+    int extension_attachments=plugin_tools_allowed&&json_object_array_length(extension_snapshot)>0&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_extension_attachments")));
+    if(extension_attachments){
+        if(!media){
+            images=dc_attachment_policy(s,id);
+            if(images<0){free(expanded);free(workspace);dc_project_tools_close(&file_tools);
+                json_object_put(project);json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"附件存储不可用。\"}");}
+            J *marker=json_object_new_object();json_object_object_add(marker,"version",json_object_new_int(1));
+            json_object_object_add(marker,"images",json_object_new_boolean(images));
+            json_object_object_add(cfg,"_media_projection",marker);media=1;
+        }
+        json_object_object_add(cfg,"_extension_attachments",json_object_new_boolean(1));
+    }else json_object_object_del(cfg,"_extension_attachments");
+    /* Runtime context is produced by the optional DSH composition, frozen
+     * before any model request. Resumption must retain the same provenance. */
+    if(!no_work_root&&(!prior_active||get(frozen,"_extension_context"))){
+        J *snapshot=dc_extension_context_snapshot(s,id),*prior=get(frozen,"_extension_context");
+        int changed=prior&&snapshot&&strcmp(json_object_to_json_string_ext(prior,JSON_C_TO_STRING_PLAIN),json_object_to_json_string_ext(snapshot,JSON_C_TO_STRING_PLAIN));
+        if(!snapshot||changed){json_object_put(snapshot);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"插件上下文或来源已变化，未发送模型请求。请先结束原回合。\"}");}
+        const char *text=json_object_get_string(get(snapshot,"text"));
+        if(text&&*text&&json_object_get_int64(get(cfg,"max_message_bytes"))<262144)json_object_object_add(cfg,"max_message_bytes",json_object_new_int(262144));
+        if(text&&*text&&input){const char *original=expanded?expanded:core_input;size_t n=strlen(original)+strlen(text)+128;char *merged=malloc(n);if(!merged){json_object_put(snapshot);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);return NULL;}snprintf(merged,n,"%s\n\n<dunlin-extension-context>\n%s\n</dunlin-extension-context>",original,text);free(expanded);expanded=merged;}
+        if(prior||json_object_array_length(get(snapshot,"owners")))json_object_object_add(cfg,"_extension_context",snapshot);else json_object_put(snapshot);
+    }
+    dc_mcp_session *mcp_session=NULL;
+    int mcp_allowed=use_adapter&&!no_work_root&&!strcmp(effective_policy,"ask")&&(!prior_active||get(frozen,"_mcp_catalog"));
+    if(mcp_allowed){
+        J *snapshot=NULL,*prior=get(frozen,"_mcp_catalog");mcp_session=dc_mcp_session_open(s,hooks,&snapshot);
+        int changed=prior&&snapshot&&strcmp(json_object_to_json_string_ext(prior,JSON_C_TO_STRING_PLAIN),json_object_to_json_string_ext(snapshot,JSON_C_TO_STRING_PLAIN));
+        if(!mcp_session||changed){json_object_put(snapshot);dc_mcp_session_close(mcp_session);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"MCP 连接或冻结工具配置已变化，未发送模型请求。请先处理原回合或服务器设置。\"}");}
+        if(prior||json_object_array_length(snapshot))json_object_object_add(cfg,"_mcp_catalog",snapshot);else json_object_put(snapshot);
+        size_t base=get(cfg,"_mcp_base_output_bytes")?(size_t)json_object_get_int64(get(cfg,"_mcp_base_output_bytes")):get(cfg,"max_output_bytes")?(size_t)json_object_get_int64(get(cfg,"max_output_bytes")):ah_default_limits().max_output_bytes;
+        size_t output=dc_mcp_session_output_limit(mcp_session,base);
+        if(output>base){
+            json_object_object_add(cfg,"_mcp_base_output_bytes",json_object_new_int64((int64_t)base));
+            json_object_object_add(cfg,"max_output_bytes",json_object_new_int64((int64_t)output));
+            size_t message=output*2+4096;
+            if((size_t)json_object_get_int64(get(cfg,"max_message_bytes"))<message)json_object_object_add(cfg,"max_message_bytes",json_object_new_int64((int64_t)message));
+            if(json_object_get_int64(get(cfg,"max_context_bytes"))<4194304)json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
+        }
+    }
+    int mcp_attachments=!ptc_only&&dc_mcp_session_has_resource_reads(mcp_session)&&
+        (!prior_active||json_object_get_boolean(get(frozen,"_mcp_resource_attachments")));
+    if(mcp_attachments){
+        if(!media||mcp_media_late){
+            images=dc_attachment_policy(s,id);
+            if(images<0){
+                dc_mcp_session_close(mcp_session);free(expanded);free(workspace);dc_project_tools_close(&file_tools);
+                json_object_put(project);json_object_put(cfg);
+                return strdup("{\"status\":\"failed\",\"text\":\"附件存储不可用。\"}");
+            }
+            J *marker=json_object_new_object();
+            json_object_object_add(marker,"version",json_object_new_int(1));
+            json_object_object_add(marker,"images",json_object_new_boolean(images));
+            json_object_object_add(marker,"mcp",json_object_new_boolean(1));
+            json_object_object_add(cfg,"_media_projection",marker);
+            media=1;
+        }
+        json_object_object_add(cfg,"_mcp_resource_attachments",json_object_new_boolean(1));
+    }
+    char *profile_config=NULL;
+    if(use_adapter){
+        J *identity=json_object_new_object();
+        json_object_object_add(identity,"public_settings",json_tokener_parse(settings));
+        json_object_object_add(identity,"effective",clone_json(cfg));
+        profile_config=copyjson(identity);json_object_put(identity);
+    }
+    J *context_settings=get(cfg,"desktop_context");
+    char context_error[512]={0};
+    J *recover_setting=get(cfg,"desktop_context_recovery");
+    int recover_context=!recover_setting||json_object_get_boolean(recover_setting);
+    dc_compactor *compactor=context_settings?dc_compactor_open(s,id,context_settings,recover_context,&traced_hooks,context_error,sizeof context_error):
+        recover_context?dc_compactor_open_recovery(s,id,&traced_hooks):NULL;
+    if(context_settings&&!compactor){
+        dc_mcp_session_close(mcp_session);free(profile_config);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);
+        J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(*context_error?context_error:"无法打开上下文整理模块"));char *raw=copyjson(out);json_object_put(out);return raw;
+    }
+    if(context_settings&&compactor){
+        json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
+        json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1048576));
+        json_object_object_add(cfg,"max_messages",json_object_new_int(4096));
+    }
+    if(media){json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1048576));json_object_object_add(cfg,"max_messages",json_object_new_int(4096));}
+    J *context_audit=context_settings?clone_json(context_settings):NULL;
+    json_object_object_del(cfg,"desktop_context");
+    json_object_object_del(cfg,"desktop_context_recovery");
+    json_object_put(project);
+    char tmp[4096],sessions[4096],runtime_directory[4096];
+    if(no_work_root&&!unbound_runtime_directory(s,runtime_directory,sizeof runtime_directory)){
+        dc_mcp_session_close(mcp_session);dc_compactor_close(compactor);
+        json_object_put(context_audit);free(profile_config);free(expanded);free(workspace);
+        dc_project_tools_close(&file_tools);json_object_put(cfg);
+        return strdup("{\"status\":\"failed\",\"text\":\"无法初始化无工作区聊天\"}");
+    }
+    snprintf(sessions,sizeof sessions,"%s/recovery",s->directory);
+    json_object_object_add(cfg,"workspace",json_object_new_string(workspace));
+    free(workspace);
+    json_object_object_add(cfg,"session_dir",json_object_new_string(sessions));
+    const char *tools[]={
+        "read_file","write_file","exec","shell"}
+    ;
+    J *a=json_object_new_array();
+    if(!no_work_root)for(int i=0;i<4;i++)json_object_array_add(a,json_object_new_string(tools[i]));
+    json_object_object_add(cfg,"enabled_tools",a);
+    snprintf(tmp,sizeof tmp,"%s/config-XXXXXX",s->directory);
+    int fd=mkstemp(tmp);
+    J *audit=clone_json(cfg);
+    if(no_work_root)json_object_object_add(cfg,"workspace",json_object_new_string(runtime_directory));
+    if(audit&&ptc_pipeline)json_object_object_add(audit,"_ptc_host_policy",json_object_new_string(ptc_pipeline->binding));
+    if(audit&&context_audit)json_object_object_add(audit,"_context_policy",context_audit);else json_object_put(context_audit);
+    json_object_object_del(cfg,"desktop_knowledge");
+    json_object_object_del(cfg,"_knowledge_snapshot");
+    json_object_object_del(cfg,"_frozen_skills");
+    json_object_object_del(cfg,"_extension_catalog");
+    json_object_object_del(cfg,"_extension_attachments");
+    json_object_object_del(cfg,"_mcp_catalog");
+    json_object_object_del(cfg,"_mcp_resource_attachments");
+    json_object_object_del(cfg,"_mcp_base_output_bytes");
+    json_object_object_del(cfg,"_extension_context");
+    json_object_object_del(cfg,"_public_settings");
+    json_object_object_del(cfg,"_public_settings_raw");
+    json_object_object_del(cfg,"_tool_policy");
+    json_object_object_del(cfg,"_permission_mode");
+    json_object_object_del(cfg,"_workspace_binding");
+    json_object_object_del(cfg,"_background_jobs");
+    json_object_object_del(cfg,"_web_fetch");
+    json_object_object_del(cfg,"_web_search_revision");
+    json_object_object_del(cfg,"_web_search_display");
+    json_object_object_del(cfg,"_web_fetch_http_errors");
+    json_object_object_del(cfg,"_web_fetch_redirect");
+    json_object_object_del(cfg,"_web_fetch_display");
+    json_object_object_del(cfg,"_ordinary_delegation");
+    json_object_object_del(cfg,"_media_projection");
+    json_object_object_del(cfg,"desktop_input_modalities");
+    json_object_object_del(cfg,"desktop_profile_id");
+    json_object_object_del(cfg,"desktop_credential_revision");
+    json_object_object_del(cfg,"desktop_credential_id");
+    json_object_object_del(cfg,"desktop_provider_id");
+    json_object_object_del(cfg,"desktop_file_profile");
+    json_object_object_del(cfg,"desktop_inbox_profile");
+    json_object_object_del(cfg,"desktop_persistent_shell");
+    json_object_object_del(cfg,"_persistent_shell_enabled");
+    json_object_object_del(cfg,"desktop_followup_basis");
+    json_object_object_del(cfg,"desktop_terminal_review");
+    json_object_object_del(cfg,"desktop_native_round_budget");
+    json_object_object_del(cfg,"desktop_ptc_only");
+    json_object_object_del(cfg,"desktop_retry_policy");
+    json_object_object_del(cfg,"desktop_attachment_queue");
+    char *data=copyjson(cfg);
+    char *run_snapshot=copyjson(audit);json_object_put(audit);
+    json_object_put(cfg);
+    if(fd<0||!data||!run_snapshot||(run_snapshot&&strlen(run_snapshot)>4194304)){
+        if(fd>=0){
+            close(fd);
+            unlink(tmp);
+        }
+        free(data);
+        free(run_snapshot);
+        dc_mcp_session_close(mcp_session);free(profile_config);dc_project_tools_close(&file_tools);
+        free(expanded);
+        dc_compactor_close(compactor);
+        return NULL;
+    }
+    size_t size=strlen(data);
+    size_t off=0;
+    while(off<size){
+        ssize_t n=write(fd,data+off,size-off);
+        if(n<=0)break;
+        off+=(size_t)n;
+    }
+    int written=off==size;
+    if(close(fd))written=0;
+    free(data);
+    if(!written){
+        unlink(tmp);
+        dc_mcp_session_close(mcp_session);free(profile_config);dc_project_tools_close(&file_tools);
+        free(expanded);
+        free(run_snapshot);
+        dc_compactor_close(compactor);
+        return NULL;
+    }
+    lease l={
+        .store=s,.id=id,.display_input=dc_agents_original_input(s)?dc_agents_original_input(s):expanded?input:NULL,.expanded_input=expanded?expanded:dc_agents_original_input(s)?(char*)input:NULL,.snapshot=run_snapshot,.hooks=hooks,
+        .attachment=pending,.input=input,.goal_round=goal_round,.schedule=schedule,.media=media,.retry_run=retry_run,
+        .compactor=compactor,.preserve_draft=preserve_draft||goal_round||schedule}
+    ;
+    dc_sha256(profile_config?profile_config:settings,strlen(profile_config?profile_config:settings),l.profile);
+    unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);dc_sha256(nonce,sizeof nonce,l.run);
+    free(profile_config);
+    char error[512]={
+        0}
+    ;
+    J *trace_config=dunlin_json_parse(run_snapshot,strlen(run_snapshot));
+    l.trace_model=json_object_get_string(get(trace_config,"model"));l.trace_protocol=json_object_get_string(get(trace_config,"protocol"));l.trace_secret=secret;host.session=&l;
+    dc_file_history_run file_history={.store=s,.chat=id,.run=l.run,.proposal=-1};host.history=&file_history;
+    dc_tool_record_run tool_records={.store=s,.chat=id,.run=l.run};l.tool_records=&tool_records;
+    int temporary_ready=!unbound||!strcmp(effective_policy,"noTools")||
+        dc_project_tools_temporary(&file_tools,s->temporary_paths,id,s->directory,approval,&host);
+    dc_file_journal_v1 journal=dc_file_history_journal(&file_history);if(use_adapter)dc_project_tools_journal(&file_tools,&journal);
+    if(use_adapter&&media&&vision&&images)dc_project_tools_images(&file_tools,&l,stage_tool_image);
+    dunlin_clock_v1 clock={desktop_now,&host};
+    ah_hooks observer={
+        .user=&host,.approve=approval,.event=event,.cancelled=cancelled}
+    ;
+    if(transport.plan==2 && s->ordinary_vault && s->ordinary_vault->load && s->ordinary_vault->save){
+        const char *ref=json_object_get_string(get(trace_config,"desktop_credential_id"));
+        J *public_settings=get(trace_config,"_public_settings");
+        if(!ref)ref=json_object_get_string(get(public_settings,"desktop_credential_id"));
+        if(ref&&strlen(ref)<sizeof transport.kimi_reference){
+            dc_plan_vault vault={s->ordinary_vault->user,s->ordinary_vault->load,s->ordinary_vault->save};
+            transport.kimi_account=dc_plan_account_open(s->directory,"kimi",&vault,NULL);
+            snprintf(transport.kimi_reference,sizeof transport.kimi_reference,"%s",ref);
+        }
+    }
+    transport.observe=model_transport;
+    transport.renewal=model_renewal;
+    transport.observe_user=&l;
+    dunlin_runtime *r=dunlin_open_with_transports(tmp,&observer,host_secret?&transport.v1:NULL,host_secret?&transport.v2:NULL,error,sizeof error);
+    unlink(tmp);
+    ah_result result={
+        AH_FAILED,NULL}
+    ;
+    ah_tool_service agent_tools={0};
+    int agent_adapter_ok=!delegation_allowed||dc_agents_tools(s,&file_tools,&agent_tools);
+    if(agent_adapter_ok&&ordinary_delegation&&use_adapter&&!agent_tools.ctx)
+        agent_adapter_ok=dc_agents_ordinary_tools(s,&file_tools,&agent_tools,id,l.run,
+            json_object_get_string(get(trace_config,"desktop_profile_id")),settings,secret,hooks);
+    const ah_tool_service *run_tools=agent_tools.ctx?&agent_tools:use_adapter?&file_tools:NULL;
+    ah_tool_service extension_tools={0};
+    int extension_adapter_ok=1;
+    if(r&&agent_adapter_ok&&plugin_tools_allowed){
+        extension_adapter_ok=dc_extension_tools_open(s,id,run_tools?run_tools:ak_get(dunlin_scope(r),"tools",1),get(trace_config,"_extension_catalog"),&extension_tools);
+        if(extension_adapter_ok){
+            if(extension_attachments){
+                dc_extension_tools_attachment_sink(&extension_tools,&tool_records,&l,stage_extension_attachment);
+                dc_extension_tools_nested_attachment_sink(&extension_tools,&l,stage_nested_extension_attachment);
+            }
+            run_tools=&extension_tools;
+        }
+    }
+    ah_tool_service mcp_tools={0};
+    int mcp_adapter_ok=!mcp_session||!r||dc_mcp_session_adapter(mcp_session,run_tools?run_tools:ak_get(dunlin_scope(r),"tools",1),&mcp_tools);
+    if(mcp_tools.ctx){
+        if(mcp_attachments)dc_mcp_session_resource_sink(mcp_session,&tool_records,&l,stage_mcp_resource_batch);
+        run_tools=&mcp_tools;
+    }
+    ah_tool_service progress_tools={0};
+    int progress_ok=1;
+    if(r&&agent_adapter_ok&&extension_adapter_ok&&mcp_adapter_ok&&delegation_allowed){
+        progress_ok=dl_agent_progress_open(run_tools?run_tools:ak_get(dunlin_scope(r),"tools",1),id,0,&progress_tools);
+        if(progress_ok)run_tools=&progress_tools;
+    }
+    ah_tool_service background_tools={0};
+    dc_background_tool_run background={
+        .base=run_tools,.turn=&file_history,
+        .root=json_object_get_string(get(get(trace_config,"_workspace_binding"),"path")),
+        .device=strtoull(workspace_device,NULL,10),.inode=strtoull(workspace_inode,NULL,10),
+        .effects=!strcmp(effective_policy,"ask")
+    };
+    int background_ok=!background_enabled||!r||dc_background_tools(&background,&background_tools);
+    if(background_tools.ctx)run_tools=&background_tools;
+    ah_tool_service persistent_tools={0};
+    dc_shell_tools_run shell_run={run_tools,&file_history,background.root,background.device,background.inode};
+    int shell_ok=!persistent_shell||!r||dc_shell_tools(&shell_run,&persistent_tools);
+    if(persistent_tools.ctx)run_tools=&persistent_tools;
+    int file_handles=(binary_attachment||extension_attachments)&&delegation_allowed&&!ptc_only&&run_tools;
+    int search_handles=dsh_mutations&&delegation_allowed&&!ptc_only&&run_tools;
+    if(search_handles)dc_project_tools_search_sink(&file_tools,&l,stage_search_spill);
+    dc_attachment_tools attachment_tools={s,id,run_tools,file_handles,search_handles};
+    ah_tool_service attachment_adapter=dc_attachment_read_tools(&attachment_tools);
+    if(file_handles||search_handles)run_tools=&attachment_adapter;
+    dc_plan_run plan={.session=&l,.approval_ms=&host.approval_ms};
+    ah_tool_service plan_tools={&plan,dc_plan_tool_schema,dc_plan_tool_check,dc_plan_tool_call};
+    int plan_available=r&&run_tools&&delegation_allowed;
+    if(plan_available){plan.base=run_tools;run_tools=&plan_tools;}
+    dc_goal_tools goal_tools={.store=s,.chat=id,.run=l.run,.base=run_tools,
+        .input_committed=&l.input_committed,.human_candidate=goal_human_input&&!prior_active,
+        .autonomous=goal_round!=NULL};
+    ah_tool_service goal_adapter=dc_goal_tool_adapter(&goal_tools);
+    if(plan_available)run_tools=&goal_adapter;
+    dc_ptc_run ptc={.base=run_tools,.host=hooks,.history=&file_history,.only=ptc_only,.pipeline=ptc_pipeline,
+        .attachments=&l.ptc_batch};
+    ah_tool_service ptc_adapter={0};
+    if(r&&use_adapter&&delegation_allowed&&run_tools&&!ak_get(dunlin_scope(r),"tool.pipeline",1))
+        dc_ptc_tools(&ptc,&file_tools,&background_tools,&extension_tools,mcp_tools.ctx?mcp_session:NULL,&ptc_adapter);
+    if(ptc_adapter.ctx)run_tools=&ptc_adapter;
+    if((ptc_only||ptc_pipeline)&&!ptc_adapter.ctx)snprintf(error,sizeof error,"PTC-only mode requires the compatibility engine and available project file tools.");
+    if(!temporary_ready)snprintf(error,sizeof error,"无法初始化默认工作区工具");
+    if(r&&temporary_ready&&agent_adapter_ok&&extension_adapter_ok&&mcp_adapter_ok&&progress_ok&&background_ok&&shell_ok&&((!ptc_only&&!ptc_pipeline)||ptc_adapter.ctx)){
+#ifdef __APPLE__
+        dc_workspace_guest_route guest_route={s->workspace_guest,use_adapter?&file_tools:NULL};
+        ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
+        if(guest_route.guest)dunlin_set_approved_effects(r,&guest_effects);
+#endif
+        dunlin_set_model_trace(r,1);
+        tool_records.inner=ak_get(dunlin_scope(r),"tool.pipeline",1);
+        tool_records.tools=run_tools?run_tools:ak_get(dunlin_scope(r),"tools",1);
+        tool_records.execution_limit=dunlin_limits(r)->max_output_bytes;
+        ah_tool_pipeline_v1 tool_pipeline=dc_tool_records_pipeline(&tool_records);
+        dunlin_set_tool_pipeline(r,&tool_pipeline);
+        ah_tool_result_pipeline_v2 extension_results={0};
+        if(dc_extension_tools_result_pipeline(&extension_tools,ak_get(dunlin_scope(r),"tool.pipeline",2),&extension_results))
+            dunlin_set_tool_result_pipeline(r,&extension_results);
+        if(use_adapter&&!no_work_root)dc_project_tools_page_cursor(&file_tools,&l,issued_byte_one);
+        dc_project_read_group group={.project=use_adapter?&file_tools:NULL,.route=run_tools};
+        ah_parallel_tool_audit_v1 parallel_audit=dc_tool_records_parallel_audit(&tool_records);
+        ah_parallel_tools_v1 parallel_tools=dc_project_parallel_reads(&group);
+        parallel_tools.audit=&parallel_audit;
+        if(group.project&&group.route&&!tool_records.inner&&!ptc_only)
+            dunlin_set_parallel_tools(r,&parallel_tools);
+        J *audit=dunlin_json_parse(run_snapshot,strlen(run_snapshot));
+        dc_knowledge_projection knowledge_projection={0};
+        const dunlin_context_projector_v1 *projection=dc_knowledge_projector(&knowledge_projection,get(audit,"_knowledge_snapshot"),dc_compactor_service(compactor),dunlin_limits(r),&traced_hooks);
+        dc_attachment_projection attachments={0};
+        if(media){
+            projection=dc_attachment_projector(&attachments,s,id,&l.original,images,images&&vision,json_object_get_boolean(get(get(audit,"_context_policy"),"omitHistoryImages")),projection,dunlin_limits(r),&traced_hooks);
+            attachments.file_handles=file_handles;
+        }
+        dc_web_projection web_projection={projection,dunlin_limits(r)->max_output_bytes,
+            web_fetch_display,web_search_display};
+        dunlin_context_projector_v1 web_projector={&web_projection,dc_web_project};
+        if(web_fetch_display||web_search_display)projection=&web_projector;
+        dunlin_context_projector_v1 plan_projector={&plan,dc_plan_project};
+        plan.next=projection;
+        dunlin_set_context_projector(r,&plan_projector);
+        dunlin_context_projector_v1 context_recovery={compactor,dc_compactor_recover};
+        if(compactor&&recover_context)dunlin_set_context_recovery(r,&context_recovery);
+        ah_step_input_v1 step={&l,step_prepare,step_finish};
+        if(needs_project||s->agent_delivery)dunlin_set_step_input(r,&step);
+        ah_session_service store={
+            &l,session_open,session_save,session_close}
+        ;
+        const char *turn_input=expanded?expanded:input;
+        const ah_model_retry_v1 *policy=NULL;
+        ah_model_retry_v1 retry;
+        if(resolved_retry.max_retries||resolved_retry.until_deadline) {
+            retry=dc_secret_transport_model_retry(&transport,resolved_retry);
+            policy=&retry;
+        }
+        const ah_limits *limits=dunlin_limits(r);
+        /* Native followups need their own authorization and draft handling even
+         * if the caller has not opted into a model round cap. */
+        result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
+            run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
+        dunlin_close(r);
+        json_object_put(audit);
+    }
+    else if(r)dunlin_close(r);
+    dl_agent_progress_close(&progress_tools);
+    dc_mcp_session_close(mcp_session);
+    dc_extension_tools_close(&extension_tools);
+    dc_ptc_close(&ptc);
+    dc_agents_tools_close(&agent_tools);
+    if(input_committed)*input_committed=l.input_committed;
+    if(host.grant_error==2)result.status=AH_UNKNOWN;
+    else if(host.grant_error==1&&result.status!=AH_UNKNOWN)result.status=AH_DENIED;
+    if(goal_round&&l.input_committed&&!dc_goal_settle(s,id,l.run,goal_round,result.status))
+        result.status=AH_UNKNOWN;
+    if(schedule&&l.input_committed&&!dc_schedule_settle(s,id,l.run,result.status))
+        result.status=AH_UNKNOWN;
+    if(semantic_title&&result.status==AH_DONE&&l.input_committed&&!cancelled(&host))
+        summarize_chat_title(&l,trace_config,&transport,&traced_hooks);
+    if(!l.trace){l.trace=dc_trajectory_begin(s,id,l.run,l.trace_model?l.trace_model:"",l.trace_protocol?l.trace_protocol:"",-1,secret);const char *detail=*error?error:"no admitted run or trace unavailable";dl_trajectory_event(l.trace,"admission.result",detail,strlen(detail));}
+    dl_trajectory_finish(l.trace,ah_status_name(result.status),(long long)message_count(l.original));l.trace=NULL;json_object_put(trace_config);
+    dl_live_stream_end(s->live_stream,id,l.run);
+    dc_grants_finish(s,id);
+    dc_tool_records_finish(&tool_records,result.status);
+    q=prepare(s,"UPDATE run_records SET status=?,finished=unixepoch() WHERE id=?");
+    if(q){bind(q,1,ah_status_name(result.status));bind(q,2,l.run);sqlite3_step(q);sqlite3_finalize(q);}
+    J *out=json_object_new_object();
+    json_object_object_add(out,"status",json_object_new_string(ah_status_name(result.status)));
+    if(transport.rejected)json_object_object_add(out,"error",json_object_new_string(transport.plan==2?"kimi_account_rejected":"account_token_expired"));
+    dc_secret_transport_close(&transport);
+    if(!host.grant_error&&dc_agent_output_token_limit(result.status,result.text))
+        json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
+    json_object_object_add(out,"text",json_object_new_string(host.grant_error==2?"工具操作已结束，但授权收尾记录未保存；请核对工具结果，不要重复执行。":host.grant_error?"无法保存授权记录，本次工具调用已拒绝。":result.text?result.text:(*error?error:"operation failed")));
+    const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
+    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&retryable_input(l.original)){
+        json_object_object_add(out,"retryRun",json_object_new_string(saved_run));
+        if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
+    }
+    char *answer=copyjson(out);
+    json_object_put(out);
+    free(result.text);
+    free(l.tool_image_bytes);
+    free(l.tool_search_bytes);
+    clear_extension_attachments(&l.extension_batch);
+    clear_nested_extension_attachment(&l);
+    dc_project_tools_close(&file_tools);
+    free(host.approved_arguments);host.approved_arguments=NULL;
+    dc_file_history_cleanup(s,8);
+    free(expanded);
+    free(run_snapshot);
+    dc_compactor_close(compactor);
+    json_object_put(l.original);json_object_put(l.queued);
+    return answer;
+}
+static int inbox_turn_completed(const char *result)
+{
+    J *reply=result?dunlin_json_parse(result,strlen(result)):NULL;
+    J *status=get(reply,"status");
+    int completed=json_object_is_type(status,json_type_string)&&
+        !strcmp(json_object_get_string(status),"completed");
+    json_object_put(reply);
+    return completed;
+}
+
+static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,const dc_hooks *hooks,
+    const char *secret,int host_secret,const dc_model_vault *embedding_vault,char *result)
+{
+    /* An attachment from the explicit submission belongs to that turn only. */
+    json_object_object_del(settings,"desktop_attachment_queue");
+    while(inbox_turn_completed(result)&&!(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))){
+        char *expanded=NULL,*followup=NULL;
+        void *delivery_context=NULL;
+        ah_status prepared=dc_agents_chat_prepare_queued_turn(s,chat,&expanded,&delivery_context);
+        if(prepared==AH_DONE&&!delivery_context)return result;
+        if(prepared==AH_DONE){
+            const char *prompt=dc_agents_inbox_prompt(s);
+            J *knowledge=embedding_vault&&prompt?
+                dc_prepare_turn_knowledge(s,chat,prompt,settings,hooks,embedding_vault):NULL;
+            if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))
+                followup=strdup("{\"status\":\"cancelled\",\"text\":\"自动协作回合在发送模型请求前已停止。\"}");
+            else if(dc_agents_queued_turn_eligible(s)){
+                const char *encoded=json_object_to_json_string_ext(settings,JSON_C_TO_STRING_PLAIN);
+                if(encoded)
+                    followup=run_impl(s,chat,encoded,expanded,hooks,secret,host_secret,NULL,1,NULL,NULL,NULL,NULL,NULL,NULL,knowledge);
+            }
+            json_object_put(knowledge);
+        }
+        int clean=dc_agents_chat_finish(s,delivery_context);
+        free(expanded);
+        free(result);
+        if(!clean||prepared==AH_UNKNOWN){
+            free(followup);
+            return strdup("{\"status\":\"unknown\",\"text\":\"协作消息认领待恢复。\"}");
+        }
+        if(!followup)
+            return strdup("{\"status\":\"failed\",\"text\":\"自动协作回合准备失败，上一回合已保存。\"}");
+        result=followup;
+    }
+    return result;
+}
+static char *run(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,const char *attachment,int *input_committed,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,const dc_model_vault *embedding_vault){
+ if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
+ J *checkpoint=state(s,id),*frozen=NULL,*provided=dunlin_json_parse(settings,strlen(settings));int active=json_object_get_boolean(get(checkpoint,"active"));
+ J *inbox_profile=NULL;
+ int inbox_compat=json_object_object_get_ex(provided,"desktop_inbox_profile",&inbox_profile);
+ if(inbox_compat&&(!json_object_is_type(inbox_profile,json_type_string)||
+    json_object_get_string_len(inbox_profile)!=7||strcmp(json_object_get_string(inbox_profile),"dsh-rc3"))){
+    json_object_put(checkpoint);json_object_put(provided);
+    return strdup("{\"status\":\"failed\",\"text\":\"Invalid desktop inbox profile\"}");
+ }
+ int auto_turn=inbox_compat&&input&&!active&&!s->agent_delivery&&!ptc_pipeline&&
+    !get(provided,"desktop_followup_basis")&&!get(provided,"desktop_native_round_budget")&&
+    !json_object_get_boolean(get(provided,"desktop_ptc_only"));
+ const char *autonomous=active?autonomous_source(checkpoint):NULL;
+ if(autonomous){
+    json_object_put(checkpoint);json_object_put(provided);
+    J *result=json_object_new_object();
+    if(!result)return NULL;
+    json_object_object_add(result,"status",json_object_new_string("unknown"));
+    json_object_object_add(result,"error",json_object_new_string(autonomous));
+    char *out=copyjson(result);json_object_put(result);return out;
+ }
+ const char *run_id=json_object_get_string(get(checkpoint,"_dunlin_run"));
+ if(active&&valid(run_id)){
+  sqlite3_stmt *q=prepare(s,"SELECT snapshot FROM run_records WHERE id=? AND chat=?");if(q){bind(q,1,run_id);bind(q,2,id);}if(q&&sqlite3_step(q)==SQLITE_ROW){const char *raw=(const char*)sqlite3_column_text(q,0);if(raw&&strlen(raw)<=4194304)frozen=dunlin_json_parse(raw,strlen(raw));}sqlite3_finalize(q);
+ }
+ J *saved=get(frozen,"_public_settings");
+ if(saved){
+  const char *current_id=json_object_get_string(get(provided,"desktop_profile_id")),*saved_id=json_object_get_string(get(saved,"desktop_profile_id"));
+  int same=current_id&&saved_id?!strcmp(current_id,saved_id):json_object_equal(get(provided,"base_url"),get(saved,"base_url"))&&json_object_equal(get(provided,"model"),get(saved,"model"))&&json_object_equal(get(provided,"protocol"),get(saved,"protocol"));
+  same=same&&json_object_get_int64(get(provided,"desktop_credential_revision"))==json_object_get_int64(get(saved,"desktop_credential_revision"));
+  const char *route_keys[]={"desktop_provider_id","desktop_credential_id"};
+  for(size_t i=0;i<sizeof route_keys/sizeof *route_keys;i++){J *a=get(provided,route_keys[i]),*b=get(saved,route_keys[i]);if((a||b)&&(!a||!b||!json_object_equal(a,b)))same=0;}
+  if(!same){json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return strdup("{\"status\":\"busy\",\"text\":\"未完成回合绑定原模型与凭据版本，请先恢复原配置。\"}");}
+  J *old_policy=get(saved,"desktop_knowledge"),*current_policy=get(provided,"desktop_knowledge");
+  if((json_object_get_boolean(get(old_policy,"memory"))&&!json_object_get_boolean(get(current_policy,"memory")))||(json_object_get_boolean(get(old_policy,"rag"))&&!json_object_get_boolean(get(current_policy,"rag")))){json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return strdup("{\"status\":\"failed\",\"text\":\"知识引用许可已关闭，未发送恢复请求。可先结束此回合，保留已知和未知的工具结果。\"}");}
+ }
+ const char *raw_saved=json_object_get_string(get(frozen,"_public_settings_raw"));
+ const char *effective=saved?(raw_saved?raw_saved:json_object_to_json_string_ext(saved,JSON_C_TO_STRING_PLAIN)):settings;
+ char *expanded=NULL,*result=NULL;
+ void *delivery_context=NULL;
+ if(active||dc_agents_chat_prepare(s,id,input,&expanded,&delivery_context))
+    result=run_impl(s,id,effective,expanded?expanded:input,hooks,secret,host_secret,saved?frozen:NULL,!active||saved!=NULL,attachment,input_committed,NULL,NULL,NULL,ptc_pipeline,active?NULL:knowledge_query);
+ else result=strdup("{\"status\":\"failed\",\"text\":\"协作收件箱准备失败，未发送模型请求。\"}");
+ if(!dc_agents_chat_finish(s,delivery_context)){
+    free(result);
+    result=strdup("{\"status\":\"unknown\",\"text\":\"协作消息认领待恢复。\"}");
+ }
+ free(expanded);
+ if(auto_turn)result=drain_queued_inbox_turns(s,id,provided,hooks,secret,host_secret,embedding_vault,result);
+ json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return result;
+}
+char *dc_run(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks){return run(s,id,settings,input,hooks,NULL,0,NULL,NULL,NULL,NULL,NULL);}
+
+char *dc_goal_continue_with_knowledge(dc_store *s,const char *chat,const char *settings,
+    const char *goal_id,int64_t revision,const dc_hooks *hooks,const char *secret,
+    const dc_model_vault *embedding_vault)
+{
+    if(!s||!settings||strlen(settings)>262144||dc_agents_job_input(s))return NULL;
+    dc_goal_round round={.id=goal_id,.revision=revision};
+    char *prompt=NULL;
+    J *cfg=dunlin_json_parse(settings,strlen(settings));
+    if(!json_object_is_type(cfg,json_type_object)){json_object_put(cfg);return NULL;}
+    const char *const unrelated[]={"key_env","desktop_native_round_budget","desktop_followup_basis","desktop_attachment_queue"};
+    for(size_t i=0;i<sizeof unrelated/sizeof *unrelated;i++)json_object_object_del(cfg,unrelated[i]);
+    int stopped=hooks&&hooks->cancelled&&hooks->cancelled(hooks->user);
+    const char *error=stopped?"goal_cancelled":dc_goal_offer(s,chat,&round,&prompt);
+    J *prepared=NULL;
+    if(!error&&embedding_vault){
+        prepared=dc_prepare_turn_knowledge(s,chat,prompt,cfg,hooks,embedding_vault);
+        stopped=hooks&&hooks->cancelled&&hooks->cancelled(hooks->user);
+        if(stopped)error="goal_cancelled";
+    }
+    char *out=NULL;
+    if(error){
+        J *result=json_object_new_object();
+        if(result){
+            json_object_object_add(result,"status",json_object_new_string(stopped?"cancelled":"busy"));
+            json_object_object_add(result,"error",json_object_new_string(error));
+            out=copyjson(result);
+            json_object_put(result);
+        }
+    }else out=run_impl(s,chat,json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN),
+        prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,&round,NULL,NULL,prepared);
+    json_object_put(prepared);
+    free(prompt);
+    json_object_put(cfg);
+    return out;
+}
+
+char *dc_goal_continue_with_secret(dc_store *s,const char *chat,const char *settings,
+    const char *goal_id,int64_t revision,const dc_hooks *hooks,const char *secret)
+{
+    return dc_goal_continue_with_knowledge(s,chat,settings,goal_id,revision,hooks,secret,NULL);
+}
+
+typedef struct {
+    dc_store *store;
+    const dc_hooks *hooks;
+    const dc_model_vault *vault;
+    char *bearer;
+} turn_knowledge;
+
+static char *turn_query_request(void *raw,int vector,const char *wire)
+{
+    turn_knowledge *query=raw;
+    return vector?dc_knowledge_vector_call(query->store,wire):NULL;
+}
+
+static void turn_query_release(void *raw,char *reply)
+{
+    (void)raw;
+    dc_free(reply);
+}
+
+static int turn_query_cancelled(void *raw)
+{
+    turn_knowledge *query=raw;
+    return query->hooks&&query->hooks->cancelled&&query->hooks->cancelled(query->hooks->user);
+}
+
+static int turn_query_credential(void *raw,const char *model,const char **token)
+{
+    turn_knowledge *query=raw;
+    const dc_model_vault *vault=query->vault;
+    int loaded=!vault->load||vault->load(vault->user,model,&query->bearer);
+    *token=loaded?query->bearer:NULL;
+    return loaded;
+}
+
+J *dc_prepare_turn_knowledge(dc_store *s,const char *chat,const char *prompt,J *settings,
+    const dc_hooks *hooks,const dc_model_vault *embedding_vault)
+{
+    J *knowledge=get(settings,"desktop_knowledge"),*rag=get(knowledge,"rag");
+    if(!embedding_vault||!json_object_is_type(get(knowledge,"memory"),json_type_boolean)||
+       !json_object_is_type(rag,json_type_boolean)||!json_object_get_boolean(rag))return NULL;
+    turn_knowledge query={.store=s,.hooks=hooks,.vault=embedding_vault};
+    const dc_index_callbacks callbacks={turn_query_request,turn_query_release,NULL,turn_query_cancelled};
+    char *wire=dc_local_index_prepare_agent(&callbacks,&query,chat,prompt,turn_query_credential);
+    J *prepared=wire?dunlin_json_parse(wire,strlen(wire)):NULL;
+    free(wire);
+    if(query.bearer){OPENSSL_cleanse(query.bearer,strlen(query.bearer));free(query.bearer);}
+    return prepared;
+}
+
+char *dc_prepare_message_knowledge(dc_store *s,const char *chat,const char *input,
+    const char *settings,const dc_hooks *hooks,const dc_model_vault *embedding_vault)
+{
+    if(!s||!valid(chat)||!input||!settings||strlen(settings)>262144||!embedding_vault)return NULL;
+    J *cfg=dunlin_json_parse(settings,strlen(settings));
+    J *prepared=dc_prepare_turn_knowledge(s,chat,input,cfg,hooks,embedding_vault);
+    char *wire=prepared?copyjson(prepared):NULL;
+    json_object_put(prepared);
+    json_object_put(cfg);
+    return wire;
+}
+
+char *dc_schedule_tick_with_knowledge(dc_store *s,const char *chat,const char *settings,
+    int64_t now_ms,const dc_hooks *hooks,const char *secret,const dc_model_vault *embedding_vault)
+{
+    if(!s||!settings||strlen(settings)>262144||dc_agents_job_input(s))return NULL;
+    J *cfg=dunlin_json_parse(settings,strlen(settings));
+    if(!json_object_is_type(cfg,json_type_object)){json_object_put(cfg);return NULL;}
+    const char *const unrelated[]={"key_env","desktop_native_round_budget","desktop_followup_basis","desktop_attachment_queue"};
+    for(size_t i=0;i<sizeof unrelated/sizeof *unrelated;i++)json_object_object_del(cfg,unrelated[i]);
+    J *model=get(cfg,"desktop_profile_id");
+    const char *profile=json_object_is_type(model,json_type_string)?json_object_get_string(model):NULL;
+    if(profile&&strlen(profile)!=(size_t)json_object_get_string_len(model))profile=NULL;
+    dc_schedule_batch batch={0};
+    int stopped=hooks&&hooks->cancelled&&hooks->cancelled(hooks->user);
+    const char *error=stopped?"schedule_cancelled":dc_schedule_offer(s,chat,profile,now_ms,&batch);
+    J *prepared=NULL;
+    if(!error&&embedding_vault){
+        prepared=dc_prepare_turn_knowledge(s,chat,batch.prompt,cfg,hooks,embedding_vault);
+        stopped=hooks&&hooks->cancelled&&hooks->cancelled(hooks->user);
+        if(stopped)error="schedule_cancelled";
+    }
+    char *out=NULL;
+    if(error){
+        J *result=json_object_new_object();
+        if(result){
+            json_object_object_add(result,"status",json_object_new_string(stopped?"cancelled":"busy"));
+            json_object_object_add(result,"error",json_object_new_string(error));
+            out=copyjson(result);
+            json_object_put(result);
+        }
+    }else out=run_impl(s,chat,json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN),
+        batch.prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,NULL,&batch,NULL,prepared);
+    json_object_put(prepared);
+    dc_schedule_batch_clear(&batch);
+    json_object_put(cfg);
+    return out;
+}
+
+char *dc_schedule_tick_with_secret(dc_store *s,const char *chat,const char *settings,
+    int64_t now_ms,const dc_hooks *hooks,const char *secret)
+{
+    return dc_schedule_tick_with_knowledge(s,chat,settings,now_ms,hooks,secret,NULL);
+}
+
+static char *run_with_secret(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,const dc_model_vault *embedding_vault){
+ if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
+ /* Host-key calls never resolve key_env. Exclude that ignored legacy name
+  * before creating a new public snapshot/fingerprint. An active v1 profile
+  * without frozen metadata still needs its exact original fingerprint. The
+  * run wrapper selects the original frozen raw settings when they exist. */
+ J *checkpoint=state(s,id);const char *profile=json_object_get_string(get(checkpoint,"_dunlin_profile"));
+ int legacy=json_object_get_boolean(get(checkpoint,"active"))&&profile&&strlen(profile)==16;json_object_put(checkpoint);
+ if(legacy)return run(s,id,settings,input,hooks,secret,1,attachment,input_committed,ptc_pipeline,knowledge_query,embedding_vault);
+ J *public=dunlin_json_parse(settings,strlen(settings));if(!json_object_is_type(public,json_type_object)){json_object_put(public);return NULL;}
+ json_object_object_del(public,"key_env");char *safe=copyjson(public);json_object_put(public);if(!safe)return NULL;
+ char *result=run(s,id,safe,input,hooks,secret,1,attachment,input_committed,ptc_pipeline,knowledge_query,embedding_vault);free(safe);return result;
+}
+char *dc_run_with_secret(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret){return run_with_secret(s,id,settings,input,hooks,secret,NULL,NULL,NULL,NULL,NULL);}
+char *dc_run_with_ptc_pipeline(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,const dc_ptc_pipeline_v1 *pipeline){
+    if(!pipeline||!valid(pipeline->binding)||(!pipeline->admission&&!pipeline->results))return NULL;
+    return run_with_secret(s,id,settings,input,hooks,secret,NULL,NULL,pipeline,NULL,NULL);
+}
+char *dc_run_message_with_secret(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed){
+ if(input_committed)*input_committed=0;
+ return run_with_secret(s,id,settings,input,hooks,secret,attachment,input_committed,NULL,NULL,NULL);
+}
+char *dc_run_native_message_with_knowledge(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,int *input_committed,const dc_model_vault *embedding_vault)
+{
+    if(input_committed)*input_committed=0;
+    if(!s||!valid(id)||!settings||strlen(settings)>262144||s->agent_delivery)return NULL;
+    J *cfg=dunlin_json_parse(settings,strlen(settings));
+    J *budget=get(cfg,"desktop_native_round_budget");
+    char *result=NULL;
+    if(json_object_is_type(budget,json_type_boolean)&&json_object_get_boolean(budget)){
+        J *profile=get(cfg,"desktop_profile_id"),*expected=get(cfg,"desktop_followup_basis");
+        J *before=input?native_run_basis(s,id,profile):NULL;
+        if(input&&(!before||(expected&&!json_object_equal(expected,before))))
+            result=strdup("{\"status\":\"busy\",\"text\":\"Native followup chat or model binding changed; review in GUI\"}");
+        else{
+            J *query=input?dc_prepare_turn_knowledge(s,id,input,cfg,hooks,embedding_vault):NULL;
+            if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))
+                result=strdup("{\"status\":\"cancelled\",\"text\":\"Native request stopped before model dispatch\"}");
+            else{
+                J *after=before?native_run_basis(s,id,profile):NULL;
+                if(before&&(!after||!json_object_equal(before,after)))
+                    result=strdup("{\"status\":\"busy\",\"text\":\"Native followup chat or model binding changed; review in GUI\"}");
+                else
+                    result=run_with_secret(s,id,settings,input,hooks,secret,NULL,input_committed,NULL,query,NULL);
+                json_object_put(after);
+            }
+            json_object_put(query);
+        }
+        json_object_put(before);
+    }
+    json_object_put(cfg);
+    return result;
+}
+char *dc_run_agent_with_knowledge(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,int *input_committed,J *prepared)
+{
+    if(input_committed)*input_committed=0;
+    if(!dc_agents_job_input(s))return NULL;
+    return run_with_secret(s,id,settings,input,hooks,secret,NULL,input_committed,NULL,prepared,NULL);
+}
+char *dc_run_message_with_knowledge(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,
+    const dc_model_vault *vault,const char *prepared){
+    return dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,attachment,input_committed,
+        vault,prepared,NULL);
+}
+char *dc_run_message_with_inbox_knowledge(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,
+    const dc_model_vault *vault,const char *prepared,const dc_model_vault *embedding_vault){
+    if(input_committed)*input_committed=0;
+    if(!s||s->ordinary_vault)return NULL;
+    J *query=input&&prepared&&strlen(prepared)<=262144?dunlin_json_parse(prepared,strlen(prepared)):NULL;
+    s->ordinary_vault=vault;
+    char *result=run_with_secret(s,id,settings,input,hooks,secret,attachment,input_committed,NULL,query,embedding_vault);
+    s->ordinary_vault=NULL;
+    json_object_put(query);
+    return result;
+}
+char *dc_run_message_with_vault(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,const dc_model_vault *vault){
+    return dc_run_message_with_knowledge(s,id,settings,input,hooks,secret,attachment,input_committed,vault,NULL);
+}
+char *dc_retry_chat_turn(dc_store *s,const char *id,const char *settings,const char *prior_run,const dc_hooks *hooks,const char *secret){
+    if(!s||!valid(id)||!prior_run||strlen(prior_run)!=64||strspn(prior_run,"0123456789abcdef")!=64||
+       !settings||strlen(settings)>262144)return NULL;
+    J *checkpoint=state(s,id);
+    const char *last=json_object_get_string(get(checkpoint,"_dunlin_run"));
+    int eligible=last&&!strcmp(last,prior_run)&&retryable_input(checkpoint);
+    int expand=context_retry(checkpoint);
+    json_object_put(checkpoint);
+    if(!eligible)return strdup("{\"status\":\"busy\",\"text\":\"原回合已变化，请重新查看聊天。\"}");
+    J *public=dunlin_json_parse(settings,strlen(settings));if(!json_object_is_type(public,json_type_object)){json_object_put(public);return NULL;}
+    if(expand){
+        sqlite3_stmt *q=prepare(s,"SELECT json_extract(snapshot,'$._public_settings') FROM run_records WHERE chat=? AND id=? AND status='budget'");
+        if(q){bind(q,1,id);bind(q,2,prior_run);}
+        const char *raw=q&&sqlite3_step(q)==SQLITE_ROW?(const char*)sqlite3_column_text(q,0):NULL;
+        J *prior=raw?dunlin_json_parse(raw,strlen(raw)):NULL;
+        sqlite3_finalize(q);
+        const char *route[]={"base_url","model","protocol","desktop_profile_id","desktop_provider_id",
+            "desktop_credential_id","desktop_credential_revision","desktop_auth","desktop_tools"};
+        int same=prior!=NULL;
+        for(size_t i=0;same&&i<sizeof route/sizeof *route;i++)
+            same=json_object_equal(get(prior,route[i]),get(public,route[i]));
+        J *old_policy=get(prior,"desktop_context"),*new_policy=get(public,"desktop_context");
+        int64_t old=json_object_get_int64(get(old_policy,"selectedLimit")),next=json_object_get_int64(get(new_policy,"selectedLimit"));
+        same=same&&old>0&&next>old;
+        const char *limits[]={"modelLimit","deploymentLimit","inputLimit","outputLimit","requestedOutput","reserve"};
+        for(size_t i=0;same&&i<sizeof limits/sizeof *limits;i++)
+            same=json_object_equal(get(old_policy,limits[i]),get(new_policy,limits[i]));
+        json_object_put(prior);
+        if(!same){
+            json_object_put(public);
+            return strdup("{\"status\":\"busy\",\"text\":\"请使用原模型和工具策略，并提高本轮的上下文上限。\"}");
+        }
+    }
+    json_object_object_del(public,"key_env");char *raw=copyjson(public);json_object_put(public);if(!raw)return NULL;
+    char *out=run_impl(s,id,raw,NULL,hooks,secret,1,NULL,1,NULL,NULL,prior_run,NULL,NULL,NULL,NULL);free(raw);return out;
+}
+int dc_index_pending(dc_store *s,unsigned limit){
+    if(!s)return -1;
+    if(!limit)return 0;
+    unsigned deletion_budget=limit<64?limit:64;
+    int deleted=dc_index_cleanup_deleted(s,deletion_budget);
+    if(deleted<0)return -1;
+    if((unsigned)deleted==deletion_budget)return 1;
+    if(dc_index_paused(s))return 0;
+    limit-=(unsigned)deleted;
+    if(!s->index)return -1;
+    if(dl_index_bytes(s->index)>dc_index_quota(s)){s->index_fault=2;return -1;}
+    for(unsigned i=0;i<limit;i++){
+        sqlite3_stmt *q=prepare(s,"SELECT j.chat,j.seq,j.text FROM index_jobs j JOIN chats c ON c.id=j.chat ORDER BY j.rowid LIMIT 1");
+        if(!q)return -1;
+        int row_status=sqlite3_step(q);
+        if(row_status!=SQLITE_ROW){
+            sqlite3_finalize(q);
+            return row_status==SQLITE_DONE?0:-1;
+        }
+        char *id=strdup((const char*)sqlite3_column_text(q,0)),*text=strdup((const char*)sqlite3_column_text(q,2));
+        int seq=sqlite3_column_int(q,1);
+        sqlite3_finalize(q);
+        if(!id||!text||!dl_index_put(s->index,"local",id,seq,text)){
+            s->index_fault=dl_index_last_error(s->index)==SQLITE_FULL?2:1;
+            free(id);
+            free(text);
+            return -1;
+        }
+        if(!exec(s,"BEGIN IMMEDIATE")||!dc_preparation_put(s,id,seq,text)){
+            exec(s,"ROLLBACK");free(text);free(id);return -1;
+        }
+        free(text);
+        q=prepare(s,"DELETE FROM index_jobs WHERE chat=? AND seq=?");
+        if(!q){
+            exec(s,"ROLLBACK");
+            free(id);
+            return -1;
+        }
+        bind(q,1,id);
+        sqlite3_bind_int(q,2,seq);
+        int ok=sqlite3_step(q)==SQLITE_DONE;
+        sqlite3_finalize(q);
+        free(id);
+        if(!exec(s,ok?"COMMIT":"ROLLBACK")){exec(s,"ROLLBACK");ok=0;}
+        if(!ok)return -1;
+        s->index_fault=0;
+    }
+    return 1;
+}
+char *dc_search(dc_store *s,const char *query){
+    return dc_search_filtered(s,query,NULL,0);
+}
+char *dc_search_filtered(dc_store *s,const char *query,const char *project,int64_t since_ms){
+    if(!s||since_ms<0)return NULL;
+    J *matches=json_object_new_array();
+    if(!matches)return NULL;
+    for(int offset=0;offset<=INT32_MAX-50;offset+=50){
+        char *raw=dl_index_search_page(s->index,"local",query,offset);
+        J *a=raw?json_tokener_parse(raw):NULL;
+        free(raw);
+        if(!a){json_object_put(matches);return NULL;}
+        size_t fetched=json_object_array_length(a);
+        for(size_t i=json_object_array_length(a);i>0;i--){
+            J *v=json_object_array_get_idx(a,i-1);
+            /* A rebuildable cache is never authoritative source. This additionally
+             * rejects stale/corrupt text and public-ID reuse after failed cleanup. */
+            sqlite3_stmt *q=prepare(s,"SELECT state FROM chats WHERE id=? AND (? IS NULL OR EXISTS(SELECT 1 FROM chat_properties p WHERE p.chat=chats.id AND p.project=?)) AND NOT EXISTS(SELECT 1 FROM index_deletions WHERE chat=chats.id)");
+            if(!q){
+                json_object_put(a);json_object_put(matches);
+                return NULL;
+            }
+            bind(q,1,json_object_get_string(get(v,"chat")));
+            if(project){bind(q,2,project);bind(q,3,project);}
+            int row_status=sqlite3_step(q);
+            int current=0;
+            if(row_status==SQLITE_ROW){
+                const char *raw=(const char*)sqlite3_column_text(q,0);int bytes=sqlite3_column_bytes(q,0);
+                J *checkpoint=raw&&bytes>0&&strlen(raw)==(size_t)bytes?dunlin_json_parse(raw,(size_t)bytes):NULL;
+                J *messages=get(checkpoint,"messages"),*seq=get(v,"sequence"),*indexed=get(v,"text");
+                int64_t sequence=json_object_get_int64(seq);
+                if(json_object_is_type(messages,json_type_array)&&json_object_is_type(seq,json_type_int)&&sequence>=0&&(uint64_t)sequence<json_object_array_length(messages)){
+                    J *message=json_object_array_get_idx(messages,(size_t)sequence),*source=get(message,"_dunlin_display");
+                    if(!source)source=get(message,"content");
+                    J *time=get(message,"_dunlin_time");
+                    J *role=get(message,"role");
+                    current=json_object_is_type(role,json_type_string)&&(!since_ms||(json_object_is_type(time,json_type_int)&&json_object_get_int64(time)>=since_ms))&&json_object_is_type(source,json_type_string)&&json_object_is_type(indexed,json_type_string)&&json_object_equal(source,indexed);
+                    if(current){
+                        json_object_object_add(v,"role",json_object_get(role));
+                        if(json_object_is_type(time,json_type_int)&&json_object_get_int64(time)>0)
+                            json_object_object_add(v,"time",json_object_get(time));
+                    }
+                }
+                json_object_put(checkpoint);
+            }
+            sqlite3_finalize(q);
+            if(row_status!=SQLITE_ROW&&row_status!=SQLITE_DONE){json_object_put(a);json_object_put(matches);return NULL;}
+            if(!current)json_object_array_del_idx(a,i-1,1);
+        }
+        for(size_t i=0;i<json_object_array_length(a)&&json_object_array_length(matches)<50;i++)
+            json_object_array_add(matches,json_object_get(json_object_array_get_idx(a,i)));
+        json_object_put(a);
+        if(fetched<50||json_object_array_length(matches)==50)break;
+    }
+    char *r=copyjson(matches);
+    json_object_put(matches);
+    return r;
+}

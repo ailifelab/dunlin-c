@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(dunlin_process_jobs LANGUAGES C)
+if(NOT UNIX)
+    message(FATAL_ERROR "The current process jobs adapter requires POSIX threads")
+endif()
+find_package(Threads REQUIRED)
+find_package(SQLite3 3.22 REQUIRED)
+
+add_library(dunlin_process_jobs STATIC jobs.c)
+target_include_directories(dunlin_process_jobs PUBLIC ../../include)
+target_compile_features(dunlin_process_jobs PUBLIC c_std_11)
+target_link_libraries(dunlin_process_jobs PUBLIC SQLite::SQLite3 Threads::Threads)

@@ -1,0 +1,8 @@
+{
+  "dsh": "0.2.1-rc.4",
+  "commit": "504a01a9578abc2c6f1fb896b1dc322c9fe24f66",
+  "sourceArchive": "https://codeload.github.com/deepseek-ai/deepseek-harness/tar.gz/refs/tags/dsh-v0.2.1-rc.4",
+  "sourceArchiveSha256": "ba659c7393f5f411a4f53e703bce54238fea8c6ea883e8c5c0e07cbb3523f379",
+  "toolchainLock": "hosts/node-dsh/toolchain-lock-rc4.json",
+  "toolchainLockSha256": "f7e6e6484414b20e3185ff6654669cf6ed88a55dfbbd21f72f9407707fe35fb7"
+}

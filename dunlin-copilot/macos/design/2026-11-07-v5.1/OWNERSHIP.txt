@@ -1,0 +1,4 @@
+DUNLIN-C-MACOS-DESIGN-20261107-V5.1
+Owner: /root; writes this revision only. Agents read-only.
+Scope: restore V4 art direction; remove only sidebar seam; record accepted independent C/local-async indexing design.
+Design only. No runtime development. Prior revisions preserved.

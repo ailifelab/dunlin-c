@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(dunlin_tool_batch LANGUAGES C)
+
+add_library(dunlin_tool_batch STATIC scheduler.c)
+target_include_directories(dunlin_tool_batch PUBLIC ../../include)
+target_compile_features(dunlin_tool_batch PUBLIC c_std_11)
+
+include(CTest)
+if(BUILD_TESTING AND UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(dunlin_tool_batch_test ../../tests/tool_batch.c)
+    target_link_libraries(dunlin_tool_batch_test PRIVATE dunlin_tool_batch Threads::Threads)
+    target_compile_options(dunlin_tool_batch_test PRIVATE -UNDEBUG)
+    add_test(NAME dunlin.tool-batch.standalone COMMAND dunlin_tool_batch_test)
+endif()

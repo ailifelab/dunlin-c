@@ -1,0 +1,6 @@
+xcuserdata/
+*.xcuserstate
+.build/
+DerivedData/
+.DS_Store
+Configuration/Signing.local.xcconfig

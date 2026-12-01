@@ -1,0 +1,680 @@
+[
+  {
+    "id": "00-architecture",
+    "title": "软件架构 / C 核心服务，原生界面与多语言扩展",
+    "description": "V3 · 共享能力仅面向 macOS / Linux / Windows；本轮全部为设计，未开始应用开发。",
+    "group": "架构"
+  },
+  {
+    "id": "01-use-cases",
+    "title": "软件用例 / 从个人工作台到家庭共享 Agent",
+    "description": "实线为基础产品范围；扩展、家庭识别、通话分阶段交付。所有能力本轮均未实现。",
+    "group": "架构"
+  },
+  {
+    "id": "02-run-lifecycle",
+    "title": "执行与提交 / 修改文件和命令都要有凭据",
+    "description": "新设计把标准会话、工具效果与恢复检查点原子提交；超时或取消不等于撤销外部效果。",
+    "group": "架构"
+  },
+  {
+    "id": "03-components",
+    "title": "目录与组件 / UI、C 服务、平台和语言宿主分离",
+    "description": "目录是实施提案；复杂 Agent 服务构建范围固定为三个桌面平台，不要求 ESP32。",
+    "group": "架构"
+  },
+  {
+    "id": "04-context-switch",
+    "title": "同一聊天切模型 / 上下文属于聊天，不属于模型",
+    "description": "完整记录始终保留。目标模型只接收兼容的请求投影；私有推理签名与厂商续接令牌不跨模型复制。",
+    "group": "架构"
+  },
+  {
+    "id": "05-household-memory",
+    "title": "身份路由 / 越用越懂你们",
+    "description": "浏览器式身份切换可用于所有桌面平台；多人同空间是共享模式候选，不等于开放个人资料。",
+    "group": "架构"
+  },
+  {
+    "id": "06-plugin-ui",
+    "title": "DSH 插件如何接入 / Node 与 UI 运行时缺一不可",
+    "description": "固定 rc.3 的 UI 使用 React + Cordis slots；任意 React 插件不能自动翻译为 SwiftUI。兼容性需逐包验证。",
+    "group": "架构"
+  },
+  {
+    "id": "07-media-ports",
+    "title": "语音、视频与回看 / 媒体流和聊天记录分层",
+    "description": "AI 服务能力不同；转录不是所有服务都会返回，关键帧也不等于完整录像。",
+    "group": "架构"
+  },
+  {
+    "id": "08-delete-lifecycle",
+    "title": "删除项目内聊天 / 同时清理有归属的缓存",
+    "description": "删除任何聊天都可用；不会删除用户项目文件。缓存按引用归属回收，已运行命令的外部效果不随聊天消失。",
+    "group": "架构"
+  },
+  {
+    "id": "09-graph-rag",
+    "title": "图数据与 RAG / 关系导航和语义检索协作",
+    "description": "建议图语义优先、事务存储可靠、检索索引可重建。图数据库不是免索引的万能存储。",
+    "group": "架构"
+  },
+  {
+    "id": "09b-skills-catalog",
+    "title": "Skills 与商店 / 一份包，多层启用与版本锁定",
+    "description": "全局配置属于当前身份；机器本地仓库只是下载缓存，不自动赋予其他身份使用权。",
+    "group": "架构"
+  },
+  {
+    "id": "09c-agent-collaboration",
+    "title": "多 Agent / 父子任务树与项目多会话协作",
+    "description": "以下持久消息、租约和唤醒规则是 Dunlin 提案；参考 DSH 子 Agent / Team，非直接等价兼容。",
+    "group": "架构"
+  },
+  {
+    "id": "09d-permission-lifecycle",
+    "title": "权限与授权租约 / 撤销要有可核对的结果",
+    "description": "GrantBroker 是 C 底层工具插件；界面显示本应用对话产生的授权，不声称管理整台机器所有权限。",
+    "group": "架构"
+  },
+  {
+    "id": "09e-extension-protocol",
+    "title": "多语言扩展与主题 / C Broker 是唯一权威",
+    "description": "Node/Python 是独立扩展宿主；复杂语言与 React 不进入 C 内核。三平台采用同一语义契约。",
+    "group": "架构"
+  },
+  {
+    "id": "09f-data-graph",
+    "title": "关系图示例 / 成员关系不等于共享私人记忆",
+    "description": "示例人物与资料为虚构。每条关系、来源和派生结果都携带范围；检索逐跳检查权限。",
+    "group": "架构"
+  },
+  {
+    "id": "09g-compat-lifecycle",
+    "title": "DSH 兼容 / 手动启用与独立环境生命周期",
+    "description": "Compatibility Manager 是独立可选模块；环境就绪与逐插件兼容是两级条件。关闭时核心聊天无需任何 JS 引擎。",
+    "group": "架构"
+  },
+  {
+    "id": "09h-context-pipeline",
+    "title": "上下文预算与压缩 / C 基础能力，策略可替换",
+    "description": "无损文件编码不会减少模型输入 token；语义摘要与选择历史是另一条有信息损失的处理链。",
+    "group": "架构"
+  },
+  {
+    "id": "09i-module-boundaries",
+    "title": "模块解耦 / 最小核心与可选桌面能力",
+    "description": "共享基础以 C API 定义；DSH 兼容模块可整块移除，不影响聊天、身份、预算和内置压缩。",
+    "group": "架构"
+  },
+  {
+    "id": "09j-native-ui",
+    "title": "原生设计与可访问性 / 导航、内容和动作各有层级",
+    "description": "依据 Apple HIG 与 macOS 26/27 设计更新。SVG 仅模拟材质；实际折射、动画和无障碍行为交给系统。",
+    "group": "架构"
+  },
+  {
+    "id": "09k-local-history-index",
+    "title": "本地聊天索引 / 后台准备，原文可追溯",
+    "description": "索引负责找到原文；压缩负责整理内容。少量关键词不等于完整语义，更不直接成为人物印象或授权。",
+    "group": "架构"
+  },
+  {
+    "id": "10-onboarding",
+    "title": "01 / 首次启动",
+    "description": "首次配置走服务商 → 模型 → 开始聊天；可先浏览项目，发送前必须有可用模型。",
+    "group": "界面"
+  },
+  {
+    "id": "11-new-chat",
+    "title": "02 / 新聊天",
+    "description": "Codex 式侧栏、留白与底部输入区；普通聊天默认零工具，输入内容由 C 核心处理。",
+    "group": "界面"
+  },
+  {
+    "id": "12-chat",
+    "title": "03 / 普通聊天 · 流式回答",
+    "description": "停止按钮先进入“正在停止”；正文、公开推理和代码块分开呈现。",
+    "group": "界面"
+  },
+  {
+    "id": "13-model-switch",
+    "title": "04 / 切换模型 · 同一聊天继续",
+    "description": "保留聊天 ID、消息、工具事实和附件；切换前检查目标能力。无法承载的上下文明确提示，不静默清空。",
+    "group": "界面"
+  },
+  {
+    "id": "14-projects",
+    "title": "05 / 项目列表",
+    "description": "项目是目录、指令和相关聊天的组织单位；无需 Git，不自动扫描或上传整个文件夹。",
+    "group": "界面"
+  },
+  {
+    "id": "15-project-home",
+    "title": "06 / 项目主页",
+    "description": "项目内管理聊天与明确加入的上下文；指令、默认模型和目录在项目设置中维护。",
+    "group": "界面"
+  },
+  {
+    "id": "16-project-create",
+    "title": "07 / 新建项目",
+    "description": "原生文件选择器返回目录；校验重名、目录可访问性，以及工作区与配置/会话目录的分离。",
+    "group": "界面"
+  },
+  {
+    "id": "17-project-settings",
+    "title": "08 / 项目属性 · 基本信息",
+    "description": "点击项目图标进入属性；项目 Skills、协作和权限各有入口；目录变更不重绑已有活动回合。",
+    "group": "界面"
+  },
+  {
+    "id": "18-project-chat",
+    "title": "09 / 项目工作台 · 科技白",
+    "description": "V4 材质示意：侧栏与工具栏用 Liquid Glass，内容面稳定不透；实施时采用系统组件。",
+    "group": "界面"
+  },
+  {
+    "id": "19-search",
+    "title": "10 / 搜索聊天 · 自由描述与原文命中",
+    "description": "支持用一句话发起本地词语与短语查找；未启用语义检索时，不保证同义改写命中。结果始终展示原文。",
+    "group": "界面"
+  },
+  {
+    "id": "20-archive",
+    "title": "11 / 已归档",
+    "description": "归档只改变显示元数据；恢复聊天不复制或重写 C 历史。永久删除走独立确认。",
+    "group": "界面"
+  },
+  {
+    "id": "21-settings-general",
+    "title": "12 / 设置 · 原生分组与系统行为",
+    "description": "独立设置窗口，⌘, 打开；恢复上次面板。表单内容不使用玻璃底，主次由分组、对齐和控件样式区分。",
+    "group": "界面"
+  },
+  {
+    "id": "22-providers",
+    "title": "13 / 设置 · 服务商",
+    "description": "按 DSH 的服务商路由组织模型；连接测试与保存、应用是不同状态。",
+    "group": "界面"
+  },
+  {
+    "id": "23-provider-edit",
+    "title": "14 / 服务商编辑",
+    "description": "示例地址不代表真实服务推荐；测试只验证选定协议和模型，不代表全部模型兼容。",
+    "group": "界面"
+  },
+  {
+    "id": "24-models",
+    "title": "15 / 模型 · 能力与上下文预算",
+    "description": "模型能力、用户预算和输出上限分列；推荐值带来源状态，不把目录猜测写成已经验证的模型上限。",
+    "group": "界面"
+  },
+  {
+    "id": "25-config-import",
+    "title": "16 / 配置导入 · DSH 子集",
+    "description": "只接受静态数据；先预览再写入。动态标签、includes、插件代码与无法映射的字段明确拒绝。",
+    "group": "界面"
+  },
+  {
+    "id": "26-privacy",
+    "title": "17 / 设置 · 权限与数据",
+    "description": "项目文件读写、命令权限与个人记忆范围分别管理；删除聊天可同步清理专属缓存。",
+    "group": "界面"
+  },
+  {
+    "id": "27-extensions",
+    "title": "18 / 插件管理 · 状态、问题与依赖",
+    "description": "列表显示不兼容与自动禁用原因；插件自身异常进入隔离状态，普通业务失败不被误判为插件崩溃。",
+    "group": "界面"
+  },
+  {
+    "id": "28-chat-error",
+    "title": "19 / 失败状态 · 可操作的错误",
+    "description": "连接失败、认证失败、限流分开文案；重试需明确用户操作，不吞掉原输入。",
+    "group": "界面"
+  },
+  {
+    "id": "29-recovery",
+    "title": "20 / 中断恢复 · 结果未知",
+    "description": "用于未来工具运行或恢复到未知检查点时的保护状态；不把“继续”设计成盲目重发。",
+    "group": "界面"
+  },
+  {
+    "id": "30-dark-chat",
+    "title": "21 / 项目工作台 · 科技黑",
+    "description": "V4 材质示意：侧栏与工具栏用 Liquid Glass，内容面稳定不透；实施时采用系统组件。",
+    "group": "界面"
+  },
+  {
+    "id": "31-organize",
+    "title": "22 / 删除项目聊天 · 清理缓存",
+    "description": "项目内任何聊天都可直接删除。默认清理独占缓存与仅来自本聊天的记忆，保留项目文件及共享引用。",
+    "group": "界面"
+  },
+  {
+    "id": "32-context",
+    "title": "23 / 资料与读取确认",
+    "description": "只读文本文件显式加入；PNG 每轮一张且依赖模型能力。PDF、目录全量上传和任意附件后续。",
+    "group": "界面"
+  },
+  {
+    "id": "33-api-key",
+    "title": "24 / 凭据配置 · API Key",
+    "description": "密钥只写入 Keychain；锁定、用户取消授权和连接失败分别处理，不把保存成功当作测试成功。",
+    "group": "界面"
+  },
+  {
+    "id": "34-model-advanced",
+    "title": "25 / 模型高级设置 · 能力与请求分开",
+    "description": "输出限制和上下文窗口不是同一个值；采样、上下文预算、压缩策略各自配置。",
+    "group": "界面"
+  },
+  {
+    "id": "35-project-unavailable",
+    "title": "26 / 项目目录不可用",
+    "description": "路径不存在、外置磁盘离线和权限丢失保留项目与历史；重新选择时校验目录身份。",
+    "group": "界面"
+  },
+  {
+    "id": "36-running-states",
+    "title": "27 / 运行状态 · 排队与停止",
+    "description": "首版同一时刻运行一个回合；切换页面可保留草稿，不会开始第二个隐式并发回合。",
+    "group": "界面"
+  },
+  {
+    "id": "37-empty-states",
+    "title": "28 / 空状态与无搜索结果",
+    "description": "空列表给出下一步；无匹配结果保留搜索条件，历史为空不意味着核心文件可删除。",
+    "group": "界面"
+  },
+  {
+    "id": "38-project-context",
+    "title": "29 / 项目上下文 · 固定资料",
+    "description": "固定上下文仅建立引用；使用前读取当前版本，变更时明确提示；可移除而不删除源文件。",
+    "group": "界面"
+  },
+  {
+    "id": "39-import-ready",
+    "title": "30 / 配置导入 · 确认与应用",
+    "description": "通过静态字段检查后，确认差异和凭据关联；默认导入为新路由，避免覆盖旧会话的模型身份。",
+    "group": "界面"
+  },
+  {
+    "id": "40-file-diff",
+    "title": "31 / 文件差异 · 写入与冲突",
+    "description": "显示文件修改状态、真实差异与回退入口；写前或回退前文件已变化时拒绝覆盖，提供冲突处理。",
+    "group": "界面"
+  },
+  {
+    "id": "41-command-approval",
+    "title": "32 / 命令执行审批",
+    "description": "显示完整命令、工作目录与范围；此处是应用策略，目录本身不构成系统级沙箱。",
+    "group": "界面"
+  },
+  {
+    "id": "42-project-tree",
+    "title": "33 / 项目聊天树 · 展开、折叠与删除",
+    "description": "折叠状态按项目持久保存；展开不改变模型上下文。运行中的聊天状态在折叠后仍可提示。",
+    "group": "界面"
+  },
+  {
+    "id": "43-plugin-compat",
+    "title": "34 / 插件兼容报告 · 三种 UI 接入档位",
+    "description": "这是可审阅的兼容计划，不是“全部 DSH 插件即装即用”的承诺。依赖或权限缺失应阻止启用。",
+    "group": "界面"
+  },
+  {
+    "id": "44-plugin-surface",
+    "title": "35 / 安装界面插件后 · 会话兼容容器",
+    "description": "蓝色边框标示设计中的 Web 会话 surface；其内使用固定 React 运行时。默认无插件时仍是纯原生页面。",
+    "group": "界面"
+  },
+  {
+    "id": "45-themes",
+    "title": "36 / 外观 · 内置与第三方皮肤",
+    "description": "科技白 / 科技黑内置；DSH 主题须适配原生颜色或只作用网页区域。统一入口明确显示覆盖范围。",
+    "group": "界面"
+  },
+  {
+    "id": "46-media-settings",
+    "title": "37 / 语音与视频 · 设备与记录",
+    "description": "语音视频分开协商；记录文本优先，关键帧可选，完整音视频默认不录制。",
+    "group": "界面"
+  },
+  {
+    "id": "47-media-call",
+    "title": "38 / 通话入口 · 语音与视频分别开始",
+    "description": "输入栏右上方独立语音和视频按钮；缺少能力或设备权限时先提示，不静默开启摄像头。",
+    "group": "界面"
+  },
+  {
+    "id": "48-model-context-limit",
+    "title": "39 / 换模型时上下文不足",
+    "description": "完整聊天保留；需要摘要时展示来源和范围。未确认前不提交切换、不把遗漏冒充已传给目标模型。",
+    "group": "界面"
+  },
+  {
+    "id": "49-memory-controls",
+    "title": "40 / 记忆与知识库 · 分开管理",
+    "description": "印象来自有证据的记忆，知识库来自明确纳入的资料；两者都按当前身份和来源范围隔离。",
+    "group": "界面"
+  },
+  {
+    "id": "50-identities",
+    "title": "41 / 身份切换 · 个人与家庭",
+    "description": "桌面仅使用 Dunlin C 产品名称；通用身份能力仍可由其他客户端通过可信接口接入。",
+    "group": "界面"
+  },
+  {
+    "id": "51-global-skills",
+    "title": "42 / 全局 Skills · 已下载列表",
+    "description": "全局属于当前身份。右侧快速开关；下载、启用与版本更新分开；点击版本可选已下载旧版。",
+    "group": "界面"
+  },
+  {
+    "id": "52-project-skills",
+    "title": "43 / 项目属性 · Skills 继承与覆盖",
+    "description": "点击侧栏项目图标进入属性；关闭全局项、安装项目专用项或从本地仓库选取。",
+    "group": "界面"
+  },
+  {
+    "id": "53-local-skills",
+    "title": "44 / 从本地仓库选择 Skills",
+    "description": "当前项目可选择已下载包，无需再次下载；列表仅展示当前身份有权使用的内容。",
+    "group": "界面"
+  },
+  {
+    "id": "53b-local-chat-skills",
+    "title": "44b / 对话添加本地 Skills",
+    "description": "作用范围明确保留；示例数据，全部功能尚未实现。",
+    "group": "界面"
+  },
+  {
+    "id": "54-chat-skills",
+    "title": "45 / 对话 Skills · 本轮生效清单",
+    "description": "输入框 Skills 按钮打开；可调整继承配置、添加本地版本；运行中修改用于下一回合。",
+    "group": "界面"
+  },
+  {
+    "id": "55-marketplace",
+    "title": "46 / 商店 · Skills 与插件统一来源",
+    "description": "目录中的名称和下载量不构成官方背书；精选源为计划建立，示例包仅用于设计。",
+    "group": "界面"
+  },
+  {
+    "id": "56-plugin-market",
+    "title": "47 / DSH 插件商城 · 默认不可安装",
+    "description": "DSH 安装准入由兼容服务判断；禁用按钮不含安装链接，查看详情仍可用。所有包名和状态均为设计示例。",
+    "group": "界面"
+  },
+  {
+    "id": "56b-plugin-market-ready",
+    "title": "47b / DSH 插件商城 · 环境就绪",
+    "description": "DSH 安装准入由兼容服务判断；禁用按钮不含安装链接，查看详情仍可用。所有包名和状态均为设计示例。",
+    "group": "界面"
+  },
+  {
+    "id": "56c-plugin-market-old",
+    "title": "47c / DSH 插件商城 · 版本过低",
+    "description": "DSH 安装准入由兼容服务判断；禁用按钮不含安装链接，查看详情仍可用。所有包名和状态均为设计示例。",
+    "group": "界面"
+  },
+  {
+    "id": "57-skill-versions",
+    "title": "48 / Skills 更新与版本回退",
+    "description": "所有列表共用此页；不可变版本并存，变更选定作用范围，当前运行继续使用已冻结版本。",
+    "group": "界面"
+  },
+  {
+    "id": "57b-global-versions",
+    "title": "48b / 全局更新 · 继承影响预览",
+    "description": "作用范围明确保留；示例数据，全部功能尚未实现。",
+    "group": "界面"
+  },
+  {
+    "id": "57c-chat-versions",
+    "title": "48c / 对话版本 · 仅此聊天覆盖",
+    "description": "作用范围明确保留；示例数据，全部功能尚未实现。",
+    "group": "界面"
+  },
+  {
+    "id": "57d-plugin-versions",
+    "title": "48d / 插件版本 · 兼容检查后切换",
+    "description": "作用范围明确保留；示例数据，全部功能尚未实现。",
+    "group": "界面"
+  },
+  {
+    "id": "58-permissions",
+    "title": "49 / 授权中心 · 时长与一键撤销",
+    "description": "固定授权按钮可进入；本页聚合本应用对话产生的授权，系统权限有单独状态与撤销边界。",
+    "group": "界面"
+  },
+  {
+    "id": "59-revoke-result",
+    "title": "50 / 撤销授权 · 应用与系统结果分开",
+    "description": "底层停止新准入并执行撤销适配器；系统要求认证或手动操作时明确呈现，不伪报撤销成功。",
+    "group": "界面"
+  },
+  {
+    "id": "59b-revoke-cloud",
+    "title": "50b / 云账号撤销 · 远端待重试",
+    "description": "本应用停止使用账号后，远端撤销可能失败；保留状态与安全重试，不把本地删除凭据当远端撤销。",
+    "group": "界面"
+  },
+  {
+    "id": "59c-revoke-local",
+    "title": "50c / 对话授权撤销 · 本地已完成",
+    "description": "本地应用租约已失效且无活动进程；历史文件修改不随权限撤销自动回退。",
+    "group": "界面"
+  },
+  {
+    "id": "59d-revoke-batch",
+    "title": "50d / 批量撤销 · 分项处理结果",
+    "description": "批量撤销立即阻止所有选定租约的新操作；各项 OS / 远端清理独立展示，不用一个成功覆盖失败。",
+    "group": "界面"
+  },
+  {
+    "id": "60-audio-call",
+    "title": "51 / 语音通话",
+    "description": "独立通话窗口；示例 AI 不输出视频。挂断结束采集与连接，文本和已启用的关键帧可在聊天中回看。",
+    "group": "界面"
+  },
+  {
+    "id": "61-video-call",
+    "title": "52 / 视频通话",
+    "description": "独立通话窗口；示例 AI 不输出视频。挂断结束采集与连接，文本和已启用的关键帧可在聊天中回看。",
+    "group": "界面"
+  },
+  {
+    "id": "62-collaboration",
+    "title": "53 / 项目协作 · 会话与子 Agent",
+    "description": "UI 只是 C 协作服务的视图；平级聊天主动加入协作，子 Agent 在父任务下独立运行。",
+    "group": "界面"
+  },
+  {
+    "id": "63-catalog-sources",
+    "title": "54 / 商店来源 · 一个目录协议",
+    "description": "Dunlin Catalog v1 是提案；官方精选源待建设，上游不符协议由发布流程适配，客户端不加载未知协议。",
+    "group": "界面"
+  },
+  {
+    "id": "64-call-replay",
+    "title": "55 / 通话记录 · 文本与关键帧回看",
+    "description": "最终文本优先；外部 ASR 标明自动转录。关键帧记录不等于完整录音录像，缺失片段明确标注。",
+    "group": "界面"
+  },
+  {
+    "id": "65-identity-transition",
+    "title": "56 / 切换身份 · 保护正在进行的活动",
+    "description": "身份切换不等同模型切换；旧身份私有历史、授权与媒体不能带入新空间。",
+    "group": "界面"
+  },
+  {
+    "id": "66-package-detail",
+    "title": "57 / 安装详情 · 来源、版本与范围",
+    "description": "商店包详情适用于 Skill、插件和皮肤；签名有效不等于代码安全或功能完全兼容。",
+    "group": "界面"
+  },
+  {
+    "id": "67-knowledge-base",
+    "title": "58 / 知识库 · 来源与检索状态",
+    "description": "原文保留出处；向量与全文索引可重建。不是把所有聊天、权限和私人数据都自动做成 RAG。",
+    "group": "界面"
+  },
+  {
+    "id": "68-compat-off",
+    "title": "59 / DSH 兼容环境 · 默认关闭",
+    "description": "明确手动启用；检测到 Node 不等于完整兼容环境已就绪。未开启时不能通过商城或其他接口安装 DSH 包。",
+    "group": "界面"
+  },
+  {
+    "id": "68b-compat-detection",
+    "title": "59b / 检测已有环境 · 复用分支",
+    "description": "单一已验证托管环境可自动复用；多个候选或手选外部来源时展示路径与版本。缺件走下载，过低走升级预览。",
+    "group": "界面"
+  },
+  {
+    "id": "69-compat-download",
+    "title": "60 / 准备兼容环境 · 检测与下载",
+    "description": "用户开启后自动检查与补齐依赖；组件先暂存、校验和试启动，再原子启用，不开放半安装状态。",
+    "group": "界面"
+  },
+  {
+    "id": "69b-compat-download-failed",
+    "title": "60b / 兼容环境准备失败",
+    "description": "下载、摘要校验或试启动失败均不开放安装；重试仅复用已验证内容，不运行不完整的环境。",
+    "group": "界面"
+  },
+  {
+    "id": "69c-compat-upgrading",
+    "title": "60c / 升级进行中 · 保留原环境",
+    "description": "此示例从旧版不满足要求状态进入；取消或失败恢复进入前状态。新环境就绪前不开放 DSH 安装。",
+    "group": "界面"
+  },
+  {
+    "id": "69d-compat-upgrade-failed",
+    "title": "60d / 升级失败 · 不改变原状态",
+    "description": "新环境验证失败不接管 activeEnvironment；旧版过低仍过低，不能显示已就绪，也不误删原环境。",
+    "group": "界面"
+  },
+  {
+    "id": "70-compat-ready",
+    "title": "61 / 兼容环境就绪 · 复用已有组件",
+    "description": "现有完整环境通过版本、来源、平台与能力握手后直接复用；不是只检查 PATH 中的 Node 版本。",
+    "group": "界面"
+  },
+  {
+    "id": "71-compat-outdated",
+    "title": "62 / 兼容环境版本过低",
+    "description": "版本不满足当前兼容包要求时安装入口关闭；缺少版本声明不能视为验证通过。",
+    "group": "界面"
+  },
+  {
+    "id": "72-compat-upgrade",
+    "title": "63 / 升级影响 · 版本、插件与回退",
+    "description": "示例：由版本过低状态进入；取消或失败仍回原版本过低状态，不伪报就绪。具体清单由实际检测提供。",
+    "group": "界面"
+  },
+  {
+    "id": "73-plugin-disabled",
+    "title": "64 / 插件出错 · 自动停用与通知",
+    "description": "捕获到插件异常后阻止新调用，保留已发生工具的结算状态，错误日志绑定插件版本与故障编号。",
+    "group": "界面"
+  },
+  {
+    "id": "74-plugin-log",
+    "title": "65 / 插件日志 · 故障可追溯",
+    "description": "默认日志脱敏；记录包摘要、宿主版本、操作与错误，不记录密钥或完整对话。导出前预览。",
+    "group": "界面"
+  },
+  {
+    "id": "75-model-budget",
+    "title": "66 / 模型配置 · 有边界的上下文滑条",
+    "description": "示例模型能力已确认：总窗口 128K。滑条上限取模型与部署约束；预算涵盖输入、输出及安全余量。",
+    "group": "界面"
+  },
+  {
+    "id": "76-model-unknown",
+    "title": "67 / 模型能力未知 · 不伪造滑条范围",
+    "description": "能力不明时不能声称限制可靠；等待服务探测或用户提供可信部署上限，禁止无界滑条与猜测最大值。",
+    "group": "界面"
+  },
+  {
+    "id": "77-compaction-settings",
+    "title": "68 / 上下文压缩 · 统一配置",
+    "description": "一个主策略，辅助阶段单独列出；内置策略不依赖 DSH。语义压缩可能遗漏细节，原文保留不等于模型自动记得。",
+    "group": "界面"
+  },
+  {
+    "id": "78-compaction-strategies",
+    "title": "69 / 压缩策略 · 内置、下载与依赖",
+    "description": "可安装策略作为受控扩展，输出候选方案，由 C 验证提交；不允许直接修改聊天真源或权限。",
+    "group": "界面"
+  },
+  {
+    "id": "79-compaction-review",
+    "title": "70 / 压缩记录 · 查看来源与效果",
+    "description": "展示实际测量/估算标签；减少 token 数不等于保真证明。恢复原文要重新验证目标模型能否容纳。",
+    "group": "界面"
+  },
+  {
+    "id": "80-compaction-progress",
+    "title": "71 / 正在整理上下文",
+    "description": "达到阈值后在请求边界整理；消息草稿保留，未完成压缩不会替换当前上下文。",
+    "group": "界面"
+  },
+  {
+    "id": "81-compaction-failed",
+    "title": "72 / 压缩失败 · 保留上下文与草稿",
+    "description": "空摘要、截断、未缩小、权限/版本变化或仍超预算都不能报成功；不静默删历史或改用其他服务商。",
+    "group": "界面"
+  },
+  {
+    "id": "81b-compaction-cancelled",
+    "title": "72b / 已取消整理 · 原请求仍可用",
+    "description": "取消与摘要失败分开；此示例仍在硬预算内，因此恢复原投影与发送，不强制用户压缩或换模型。",
+    "group": "界面"
+  },
+  {
+    "id": "82-compaction-install",
+    "title": "73 / 安装压缩策略 · 依赖与适用范围",
+    "description": "LLMLingua-2 是可选外部 Python 策略候选，代码与权重分别核对许可；不能标为纯 C 或 ESP32 本地能力。",
+    "group": "界面"
+  },
+  {
+    "id": "83-dsh-cot-detail",
+    "title": "74 / DSH 详情 · 思考摘要翻译",
+    "description": "只读兼容详情，不提供绕过商城安装屏障的动作；此页不复用 Skill 安装详情。",
+    "group": "界面"
+  },
+  {
+    "id": "84-dsh-todo-detail",
+    "title": "75 / DSH 详情 · 任务清单",
+    "description": "只读兼容详情，不提供绕过商城安装屏障的动作；此页不复用 Skill 安装详情。",
+    "group": "界面"
+  },
+  {
+    "id": "85-dsh-window-detail",
+    "title": "76 / DSH 详情 · 窗口布局增强",
+    "description": "只读兼容详情，不提供绕过商城安装屏障的动作；此页不复用 Skill 安装详情。",
+    "group": "界面"
+  },
+  {
+    "id": "86-history-index",
+    "title": "77 / 聊天检索 · 本地整理与资源",
+    "description": "所有状态为设计示例。关键词与原文位置用于查找；索引占用和耗时待测，不承诺零空间或理解全部语义。",
+    "group": "界面"
+  },
+  {
+    "id": "87-history-search",
+    "title": "78 / 本地搜索 · 自由描述与原文命中",
+    "description": "支持用一句话发起本地词语与短语查找；未启用语义检索时，不保证同义改写命中。结果始终展示原文。",
+    "group": "界面"
+  },
+  {
+    "id": "88-history-source",
+    "title": "79 / 查看命中原文 · 保留否定、条件与补充",
+    "description": "关键词只负责定位；查看原文时带上顺序与相邻上下文，不从几个词推断用户最终决定。",
+    "group": "界面"
+  }
+]

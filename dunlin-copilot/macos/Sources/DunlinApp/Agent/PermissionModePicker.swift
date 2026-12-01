@@ -1,0 +1,285 @@
+import CDesktop
+import SwiftUI
+
+private struct PermissionSelection: Decodable { let mode: String }
+struct PermissionModePicker: View {
+  @EnvironmentObject var store: WorkspaceStore
+  @State private var mode = "request"
+  @State private var loading = true
+  @State private var requestID = UUID()
+  private let choices = [("request", "请求批准"), ("agent", "帮我批准"), ("full-access", "完全访问")]
+  var body: some View {
+    Menu {
+      ForEach(choices, id: \.0) { value, title in
+        Button { update(value) } label: {
+          if mode == value { Label(title, systemImage: "checkmark") } else { Text(title) }
+        }.accessibilityIdentifier("permissions.mode.\(value)")
+      }
+      Divider()
+      Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
+    } label: {
+      Label {
+        Text(choices.first(where: { $0.0 == mode })?.1 ?? "读取权限…")
+      } icon: {
+        NavigationSymbol(name: "lock.shield", slot: 16)
+      }
+    }
+    .disabled(loading || store.selected == nil || store.busy || store.creatingChat || store.selectedChat?.active == true)
+    .accessibilityIdentifier("permissions.mode")
+    .help("当前聊天的工具权限；只读操作在所有模式下直接执行")
+    .task(id: "\(store.identityEpoch):\(store.selected ?? "")") { update(nil) }
+    .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
+  }
+  private func update(_ target: String?) {
+    guard !store.busy, let handle = store.handle, let chat = store.selected else { return }
+    let epoch = store.identityEpoch, token = UUID()
+    requestID = token; loading = true
+    var body = ["op": target == nil ? "permissions.get" : "permissions.set", "chat": chat]
+    if let target { body["mode"] = target }
+    guard let data = try? JSONSerialization.data(withJSONObject: body), let raw = String(data: data, encoding: .utf8) else { loading = false; return }
+    store.queue.async {
+      let reply = store.decode(dc_workspace_request(handle.raw, raw), as: WorkspaceReply<PermissionSelection>.self)
+      DispatchQueue.main.async {
+        guard store.selected == chat, store.identityEpoch == epoch, requestID == token else { return }
+        loading = false
+        if reply?.ok == true, let value = reply?.data?.mode { mode = value }
+        else { store.error = "工具权限无法读取或保存；活动回合结束前不能切换权限。"; if target == nil { loading = true } }
+      }
+    }
+  }
+}
+
+private struct PlanModeSelection: Decodable {
+  let active: Bool
+  let wanted: Bool
+  let revision: Int64
+}
+
+struct PlanModeButton: View {
+  @EnvironmentObject var store: WorkspaceStore
+  @State private var selection: PlanModeSelection?
+  @State private var requestID = UUID()
+  @State private var showDraft = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Button { update(selection.map { !$0.wanted }) } label: {
+        Label { Text("计划模式") } icon: {
+          NavigationSymbol(name: selection?.wanted == true ? "list.clipboard.fill" : "list.clipboard", slot: 16)
+        }
+      }
+      .disabled(selection == nil || store.selected == nil || store.busy || store.creatingChat)
+      .accessibilityIdentifier("plan.mode")
+      .accessibilityValue(selection?.wanted == true ? "开启" : "关闭")
+      .help("回合进行时从下一模型步骤生效。工具操作继续遵循当前权限设置。")
+      Button("计划草稿…") { showDraft = true }
+        .disabled(store.selected == nil || store.busy || store.creatingChat)
+        .accessibilityIdentifier("plan.draft.open")
+    }
+    .sheet(isPresented: $showDraft, onDismiss: { update(nil) }) {
+      if let chat = store.selected {
+        PlanDraftPanel(chat: chat).id("\(store.identityEpoch):\(chat)")
+      }
+    }
+    .task(id: "\(store.identityEpoch):\(store.selected ?? "")") { update(nil) }
+    .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
+  }
+
+  private func update(_ target: Bool?) {
+    guard !store.busy, let handle = store.handle, let chat = store.selected else {
+      selection = nil
+      return
+    }
+    let epoch = store.identityEpoch, token = UUID()
+    var request: [String: Any] = ["op": "plan.status", "chat": chat]
+    if let target, let selection {
+      request["op"] = "plan.set"
+      request["enabled"] = target
+      request["revision"] = selection.revision
+    }
+    requestID = token
+    selection = nil
+    guard let data = try? JSONSerialization.data(withJSONObject: request),
+          let raw = String(data: data, encoding: .utf8) else { return }
+    store.queue.async {
+      let response = store.decode(dc_workspace_request(handle.raw, raw), as: WorkspaceReply<PlanModeSelection>.self)
+      DispatchQueue.main.async {
+        guard store.selected == chat, store.identityEpoch == epoch, requestID == token else { return }
+        if response?.ok == true { selection = response?.data }
+        else if target != nil {
+          store.error = "计划模式已变化，请核对后重试。"
+          update(nil)
+        }
+      }
+    }
+  }
+}
+
+struct DraftReview: Decodable, Identifiable {
+  let id: Int64
+  let draftRevision: Int64?
+  let plan: String
+  let sha256: String
+  let state: String
+  let feedback: String?
+  var label: String {
+    switch state {
+    case "submitted", "reviewing": return "待审核"
+    case "approved": return "已批准"
+    case "returned": return "已退回"
+    case "dismissed": return "已关闭"
+    case "superseded": return "已被替代"
+    case "interrupted": return "已中断"
+    default: return state
+    }
+  }
+}
+
+struct PlanDraft: Decodable {
+  let draftRevision: Int64
+  let plan: String
+  let pendingReview: DraftReview?
+}
+
+struct PlanDraftHistory: Decodable {
+  let items: [DraftReview]
+  let nextBefore: Int64?
+}
+
+private struct PlanDraftPanel: View {
+  @EnvironmentObject private var store: WorkspaceStore
+  @Environment(\.dismiss) private var dismiss
+  let chat: String
+  @State private var text = ""
+  @State private var saved: PlanDraft?
+  @State private var feedback = ""
+  @State private var history: [DraftReview] = []
+  @State private var before: Int64?
+  @State private var loading = false
+  @State private var issue = ""
+  private var dirty: Bool { text != saved?.plan }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("计划草稿").font(.title3.weight(.semibold))
+        if let saved { Text("版本 \(saved.draftRevision)").foregroundStyle(.secondary) }
+        Spacer()
+        Button("关闭") { dismiss() }.disabled(loading)
+      }
+      TextEditor(text: $text).font(.body.monospaced())
+        .disabled(saved == nil || loading)
+        .frame(minHeight: 125)
+        .accessibilityIdentifier("plan.draft.text")
+      HStack {
+        Button("保存草稿") { save() }.disabled(loading || saved == nil || !dirty)
+        Button("提交审核") { submit() }
+          .disabled(loading || dirty || (saved?.draftRevision ?? 0) == 0 || saved?.pendingReview != nil)
+      }
+      if let review = saved?.pendingReview {
+        GroupBox("审核草稿版本 \(review.draftRevision ?? 0)") {
+          VStack(alignment: .leading, spacing: 7) {
+            ScrollView {
+              Text(verbatim: review.plan).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 130)
+            TextField("退回反馈（可选）", text: $feedback)
+            HStack {
+              Button("批准计划") { decide(review, "approved") }
+              Button("退回修改") { decide(review, "returned") }
+              Button("关闭审核") { decide(review, "dismissed") }
+            }.disabled(loading || dirty)
+          }.padding(5)
+        }
+      }
+      if !issue.isEmpty { Text(issue).foregroundStyle(.secondary) }
+      DisclosureGroup("审核历史") {
+        ScrollView {
+          VStack(alignment: .leading) {
+            ForEach(history) { review in
+              DisclosureGroup(review.draftRevision.map { "草稿版本 \($0) · \(review.label)" } ?? "Agent 计划 · \(review.label)") {
+                Text(verbatim: review.plan).textSelection(.enabled)
+                if let feedback = review.feedback, !feedback.isEmpty {
+                  Text(verbatim: feedback).textSelection(.enabled).foregroundStyle(.secondary)
+                }
+              }
+            }
+            if let before { Button("加载更早记录") { loadHistory(before) }.disabled(loading) }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxHeight: 160)
+      }
+    }.padding(16).frame(minWidth: 560)
+      .task { load(initial: true); loadHistory(nil) }
+  }
+
+  private func request<T: Decodable>(_ op: String, _ values: [String: Any], as type: T.Type,
+        success: @escaping (T) -> Void) {
+    guard store.selected == chat else { return }
+    var body = values
+    body["op"] = op
+    body["chat"] = chat
+    loading = true
+    issue = ""
+    store.workspaceRequest(body, as: type) { response in
+      guard store.selected == chat else { return }
+      loading = false
+      if response.ok, let data = response.data { success(data) }
+      else {
+        let error = response.error ?? ""
+        switch error {
+        case "plan_draft_review_unavailable": issue = "开启计划模式后可以提交草稿。"
+        case "invalid_plan_draft_heading": issue = "提交的计划需要以一级 Markdown 标题开头。"
+        case "plan_draft_already_reviewed": issue = "此版本已有审核记录，保存新版本后可以再提交。"
+        case "plan_draft_changed", "plan_review_changed": issue = "计划已变化，请重新打开后核对。"
+        default: issue = "计划操作未完成。请检查草稿、反馈长度与当前回合状态。"
+        }
+      }
+    }
+  }
+
+  private func load(initial: Bool = false) {
+    request("plan.draft.get", [:], as: PlanDraft.self) { value in
+      if initial || !dirty { text = value.plan }
+      saved = value
+    }
+  }
+
+  private func save() {
+    guard let saved else { return }
+    request("plan.draft.save", ["draftRevision": saved.draftRevision, "plan":text], as: PlanDraft.self) { value in
+      self.saved = value
+      loadHistory(nil)
+    }
+  }
+
+  private func submit() {
+    guard let saved else { return }
+    request("plan.draft.submit", ["draftRevision": saved.draftRevision], as: DraftReview.self) { _ in
+      load()
+      loadHistory(nil)
+    }
+  }
+
+  private func decide(_ review: DraftReview, _ decision: String) {
+    guard let revision = review.draftRevision else { return }
+    var fields: [String: Any] = ["review":review.id, "draftRevision":revision,
+                                 "sha256":review.sha256, "decision":decision]
+    if decision == "returned", !feedback.isEmpty { fields["feedback"] = feedback }
+    request("plan.draft.decide", fields, as: DraftReview.self) { _ in
+      feedback = ""
+      load()
+      loadHistory(nil)
+    }
+  }
+
+  private func loadHistory(_ cursor: Int64?) {
+    var body: [String: Any] = ["op":"plan.reviews","chat":chat]
+    body["before"] = cursor
+    store.readLocalView(body, as: PlanDraftHistory.self) { response in
+      guard store.selected == chat, let data = response.data, response.ok else { return }
+      if cursor == nil { history = data.items }
+      else { history += data.items.filter { item in !history.contains { $0.id == item.id } } }
+      before = data.nextBefore
+    }
+  }
+}
