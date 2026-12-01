@@ -27,7 +27,8 @@ CORE_SRC := $(wildcard $(ROOT)/desktop/*.c $(ROOT)/modules/*/*.c $(ROOT)/compat/
 CORE_OBJ := $(patsubst $(ROOT)/%.c,$(BUILD)/obj/%.o,$(CORE_SRC))
 UI_SRC := $(wildcard *.c)
 UI_OBJ := $(patsubst %.c,$(BUILD)/gui/%.o,$(UI_SRC))
-PINS := packaging/prepare_deps.py $(ROOT)/vendor/native-macos/pins.json $(ROOT)/vendor/media-curl/pin.json $(ROOT)/vendor/native-macos/json-c-release-free.json $(ROOT)/scripts/patch-json-c.py
+DEPS_INPUTS := $(BUILD)/dunlin-deps-inputs
+PINS := packaging/prepare_deps.sh packaging/sqlite-pin.json $(DEPS_INPUTS) $(ROOT)/vendor/native-macos/pins.json $(ROOT)/vendor/media-curl/pin.json $(ROOT)/vendor/native-macos/json-c-release-free.json
 CORE_ARCHIVES := $(addprefix $(DEPS)/lib/,libjson-c.a libsqlite3.a libcurl.a libssl.a libcrypto.a)
 CORE_LIBS := $(CORE_ARCHIVES) -lz -ldl -lpthread -lutil -lm -lpcre2-8 $(shell pkg-config --libs gdk-pixbuf-2.0 libxml-2.0)
 
@@ -59,10 +60,12 @@ $(ASSETS)/assets.json: $(ASSET_INPUTS)
 	python3 $(ROOT)/scripts/prepare-dsh-assets.py $(ASSETS) --linux-arch $(LINUX_ARCH)
 endif
 
+$(DEPS_INPUTS): packaging/deps_inputs.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/include/dunlin/compact/json.h
+	@mkdir -p "$(@D)"
+	$(CC) $(CFLAGS) -I$(ROOT)/include $$(pkg-config --cflags json-c libcrypto) $(filter %.c,$^) $$(pkg-config --libs json-c libcrypto) -o "$@"
+
 $(DEPS)/ready: $(PINS)
-	@mkdir -p $(BUILD)
-	python3 packaging/prepare_deps.py $(DEPS) --cache $(CACHE) --jobs $(JOBS) $(if $(OFFLINE),--offline)
-	@touch $@
+	sh packaging/prepare_deps.sh "$(abspath $(DEPS_INPUTS))" "$(DEPS)" "$(CACHE)" "$(JOBS)" $(if $(OFFLINE),--offline)
 
 # One producer prepares the complete archive set, including on a cold parallel build.
 ifneq ($(filter-out $(wildcard $(CORE_ARCHIVES)),$(CORE_ARCHIVES)),)

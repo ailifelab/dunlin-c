@@ -7,11 +7,11 @@ The GTK 3 client uses the desktop C API in `include/dunlin/desktop.h`. It shares
 Build on the Ubuntu release used by the intended machine. Install the release's WebKitGTK and libedit development packages and the native build tools.
 
 ```sh
-sudo apt-get install build-essential cmake pkg-config python3 perl ca-certificates zlib1g-dev libgtk-3-dev libsecret-1-dev libxml2-dev libpcre2-dev dpkg-dev
+sudo apt-get install build-essential cmake pkg-config perl curl unzip ca-certificates libjson-c-dev libssl-dev zlib1g-dev libgtk-3-dev libsecret-1-dev libxml2-dev libpcre2-dev dpkg-dev
 # On Bionic install libwebkit2gtk-4.0-dev; on Noble install libwebkit2gtk-4.1-dev.
 ```
 
-The first build downloads and verifies the upstream SQLite amalgamation, json-c, OpenSSL and curl sources. The private desktop library links these versions so the application can use FTS5, the SQLite transaction APIs, curl URL validation and current TLS on either distribution. The build uses system GTK and Secret Service. For a build without network access, populate `CACHE` with the exact pinned archives first and set `OFFLINE=1`. Build products are written under `build/linux`; change `BUILD` to an absolute directory to keep outputs for different distributions or architectures separate.
+The dependency bootstrap uses the system json-c and OpenSSL to check the pin manifest and downloads. The first build downloads and verifies the upstream SQLite amalgamation, json-c, OpenSSL and curl sources. The private desktop library links these versions so the application can use FTS5, the SQLite transaction APIs, curl URL validation and current TLS on either distribution. The build uses system GTK and Secret Service. For a build without network access, populate `CACHE` with the exact pinned archives first and set `OFFLINE=1`. Build products are written under `build/linux`; change `BUILD` to an absolute directory to keep outputs for different distributions or architectures separate.
 
 ```sh
 make -C dunlin-copilot/linux deb
