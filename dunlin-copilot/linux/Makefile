@@ -125,7 +125,7 @@ endif
 	install -m644 $(ROOT)/vendor/libyaml/License $(DESTDIR)$(PREFIX)/share/doc/dunlin-copilot/libyaml.txt
 
 deb: all
-	python3 packaging/deb.py --build $(BUILD)
+	sh packaging/deb.sh "$(BUILD)"
 
 check-backend: all
 	sh tests/run-displays.sh $(BUILD)/dunlin-copilot

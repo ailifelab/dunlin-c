@@ -18,7 +18,8 @@ make -C dunlin-copilot/linux deb
 ```
 
 Set `DUNLIN_DEB_BUILD_NUMBER` to the release build number to package a
-numbered candidate without editing the shared Xcode configuration.
+numbered candidate without editing the shared Xcode configuration. The final
+DEB is published to `BUILD` after the archive is complete.
 
 When building the optional runtime assets locally, provide Python 3.9+, Node 26 and npm 11 as described below. On stock Ubuntu 18.04, prepare those assets on a modern build host and pass `DSH_ASSETS` to make. To run the development build use `./build/linux/dunlin-copilot`. The Debian package installs the GTK client, private desktop library, application launcher, icon, context strategy, DSH assets and third-party notices. Install the package for the release and architecture with `sudo apt install ./dunlin-copilot_VERSION_ARCH_ubuntuRELEASE.deb`.
 
