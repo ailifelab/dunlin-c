@@ -1,15 +1,14 @@
 """Signing policies and signed resource digests for nested macOS workspace helpers."""
-import hashlib
 import plistlib
 import re
 import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
 PLATFORM = Path(__file__).resolve().parents[1] / "dunlin-compact/platform/macos"
+DIGEST_TOOL = Path(__file__).resolve().with_name("macos-helper-digest.sh")
 
 
 class Helper(NamedTuple):
@@ -63,25 +62,14 @@ def verify_helper(path, helper):
         raise ValueError("wrong hardened runtime entitlements: " + helper.name)
 
 
-def sealed_bytes(app, path, helper):
-    digest = hashlib.sha256(path.read_bytes()).digest()
-    for name in helper.image_names:
-        image = app / "Contents/Resources" / name
-        info = image.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or image.resolve() != image
-                or not 0 < info.st_size <= 128 * 1024 * 1024):
-            raise ValueError("invalid worker guest image: " + name)
-        digest += hashlib.sha256(image.read_bytes()).digest()
-    return digest
+def run_digest_tool(operation, app, path, helper):
+    resources = app / "Contents/Resources"
+    subprocess.run(["/bin/sh", DIGEST_TOOL, operation, digest_file(app, helper), path,
+                    *(resources / name for name in helper.image_names)], check=True)
 
 
 def verify_digest(app, path, helper):
-    resource = digest_file(app, helper)
-    info = resource.lstat()
-    expected = sealed_bytes(app, path, helper)
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or resource.resolve() != resource
-            or info.st_size != len(expected) or resource.read_bytes() != expected):
-        raise ValueError("invalid sealed digest: " + helper.name)
+    run_digest_tool("verify", app, path, helper)
 
 
 def seal_helper(app, helper):
@@ -91,18 +79,10 @@ def seal_helper(app, helper):
         raise ValueError("nested workspace helper is missing: " + helper.name)
     verify_helper(path, helper)
     resource = digest_file(app, helper)
-    if (resource.parent.resolve() != resource.parent or resource.is_symlink()
-            or (resource.exists() and (not resource.is_file() or resource.stat().st_nlink != 1))):
+    if resource.parent.resolve() != resource.parent:
         raise ValueError("workspace helper digest path is aliased: " + helper.name)
     resource.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=resource.parent, delete=False) as output:
-        temporary = Path(output.name)
-    try:
-        temporary.write_bytes(sealed_bytes(app, path, helper))
-        temporary.chmod(0o644)
-        temporary.replace(resource)
-    finally:
-        temporary.unlink(missing_ok=True)
+    run_digest_tool("seal", app, path, helper)
 
 
 if __name__ == "__main__":
