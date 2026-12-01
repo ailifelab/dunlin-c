@@ -10,22 +10,29 @@ if dpkg-query -W dunlin-copilot >/dev/null 2>&1; then
 fi
 candidate=$1
 expected=$2
-export PYTHONDONTWRITEBYTECODE=1
+. /etc/os-release
+case $VERSION_ID in
+    18.04) other_series=24.04 ;;
+    24.04) other_series=18.04 ;;
+    *) exit 2 ;;
+esac
+series=$VERSION_ID
+arch=$(dpkg --print-architecture)
 work=$(mktemp -d)
 trap 'find "$work" -depth -delete' EXIT
 chmod 0755 "$work"
-installer=${3:-/src/scripts/dunlin-admin-install.py}
+installer=${3:-/usr/sbin/dunlin-admin-install}
 verify() {
-    /usr/bin/python3 -I "$installer" "$1" --ubuntu "$2" --approve-sha256 "$3"
+    "$installer" "$1" --ubuntu "$2" --approve-sha256 "$3"
 }
 apply() {
-    /usr/bin/python3 -I "$installer" "$1" --ubuntu 24.04 --approve-sha256 "$2" --apply
+    "$installer" "$1" --ubuntu "$series" --approve-sha256 "$2" --apply
 }
 make_package() {
     version=$1
     folder="$work/$version"
     mkdir -p "$folder/DEBIAN" "$folder/usr/share/dunlin-p2-fixture"
-    printf '%s\n' 'Package: dunlin-copilot' "Version: $version" 'Architecture: amd64' \
+    printf '%s\n' 'Package: dunlin-copilot' "Version: $version" "Architecture: ${4:-$arch}" \
         'Maintainer: Test <test@example.invalid>' 'Description: Disposable administrator boundary fixture' > "$folder/DEBIAN/control"
     if [ -n "${3:-}" ]; then
         printf 'X-Dunlin-Ubuntu-Series: %s\n' "$3" >> "$folder/DEBIAN/control"
@@ -35,7 +42,7 @@ make_package() {
         printf '%s\n' '#!/bin/sh' 'exit 21' > "$folder/DEBIAN/postinst"
         chmod 0755 "$folder/DEBIAN/postinst"
     fi
-    dpkg-deb --root-owner-group --build "$folder" "$folder.deb" >/dev/null
+    dpkg-deb --build "$folder" "$folder.deb" >/dev/null
 }
 sha() { sha256sum "$1" | cut -d ' ' -f 1; }
 reject() {
@@ -44,18 +51,30 @@ reject() {
         exit 1
     fi
 }
-verify "$candidate" 24.04 "$expected" | grep -F '"status": "verified-only"'
-reject verify "$candidate" 18.04 "$expected"
+verify "$candidate" "$series" "$expected" | grep -F '"status": "verified-only"'
+reject verify "$candidate" "$other_series" "$expected"
 grep -F 'host release differs' "$work/refusal.err"
-reject verify "$candidate" 24.04 "$(printf '%064d' 0)"
+reject verify "$candidate" "$series" "$(printf '%064d' 0)"
 grep -F 'do not match' "$work/refusal.err"
-make_package 1.0+fixture no-failure 18.04
+make_package 1.0+fixture no-failure "$other_series"
 foreign="$work/1.0+fixture.deb"
-reject verify "$foreign" 24.04 "$(sha "$foreign")"
+reject verify "$foreign" "$series" "$(sha "$foreign")"
 grep -F 'package metadata declares a different Ubuntu target' "$work/refusal.err"
+case $arch in
+    arm64) other_arch=amd64 ;;
+    amd64) other_arch=arm64 ;;
+    *) exit 2 ;;
+esac
+make_package 1.2+fixture no-failure "$series" "$other_arch"
+foreign="$work/1.2+fixture.deb"
+reject verify "$foreign" "$series" "$(sha "$foreign")"
+grep -F 'package or architecture' "$work/refusal.err"
 ln -s "$candidate" "$work/link.deb"
-reject verify "$work/link.deb" 24.04 "$expected"
-reject runuser -u nobody -- /usr/bin/python3 -I "$installer" "$candidate" --ubuntu 24.04 --approve-sha256 "$expected" --apply
+reject verify "$work/link.deb" "$series" "$expected"
+mkfifo "$work/fifo.deb"
+reject timeout 3 "$installer" "$work/fifo.deb" --ubuntu "$series" --approve-sha256 "$expected"
+grep -F 'bounded regular package' "$work/refusal.err"
+reject runuser -u nobody -- "$installer" "$candidate" --ubuntu "$series" --approve-sha256 "$expected" --apply
 grep -F 'requires an administrator' "$work/refusal.err"
 test ! -e /var/lib/dunlin-admin-install
 make_package 9.0+fixture
@@ -67,7 +86,13 @@ mkdir -m 0700 /var/lib/dunlin-admin-install
     grep -F 'another administrator install is active' "$work/refusal.err"
 ) 9>/var/lib/dunlin-admin-install/.lock
 test ! -e /usr/share/dunlin-p2-fixture/effect
+legacy=$(printf '%064d' 0)
+legacy_receipt="/var/lib/dunlin-admin-install/$legacy.json"
+printf '{"architecture": "%s", "installer_exit": 0, "package": "dunlin-copilot", "previous_version": null, "sha256": "%s", "status": "installed", "ubuntu": "%s", "version": "1.0+fixture"}\n' \
+    "$arch" "$legacy" "$series" > "$legacy_receipt"
+cp "$legacy_receipt" "$work/legacy.json"
 apply "$first" "$(sha "$first")" | grep -F '"status": "installed"'
+cmp "$work/legacy.json" "$legacy_receipt"
 test "$(cat /usr/share/dunlin-p2-fixture/effect)" = 9.0+fixture
 reject apply "$first" "$(sha "$first")"
 grep -F 'instead of replaying' "$work/refusal.err"

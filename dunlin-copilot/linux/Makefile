@@ -31,7 +31,9 @@ CORE_ARCHIVES := $(addprefix $(DEPS)/lib/,libjson-c.a libsqlite3.a libcurl.a lib
 CORE_LIBS := $(CORE_ARCHIVES) -lz -ldl -lpthread -lutil -lm -lpcre2-8 $(shell pkg-config --libs gdk-pixbuf-2.0 libxml-2.0)
 
 .PHONY: all deps core install deb check-backend FORCE
-all: $(BUILD)/dunlin-copilot $(BUILD)/command/dunlin $(BUILD)/dunlin-mcp $(BUILD)/dunlin-scoped-exec $(SCRIPT_EXEC) $(ASSETS)/assets.json $(STRATEGY_FILES)
+all: $(BUILD)/dunlin-copilot $(BUILD)/command/dunlin $(BUILD)/dunlin-mcp $(BUILD)/dunlin-scoped-exec $(BUILD)/dunlin-admin-install $(SCRIPT_EXEC) $(ASSETS)/assets.json $(STRATEGY_FILES)
+$(BUILD)/dunlin-admin-install: admin/install.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/include/dunlin/compact/json.h $(ROOT)/dunlin-compact/platform/closefrom.h $(DEPS)/lib/libjson-c.a $(DEPS)/lib/libcrypto.a
+	$(CC) $(CFLAGS) -I$(DEPS)/include -I$(ROOT)/include $(filter %.c,$^) $(filter %.a,$^) -ldl -lpthread -Wl,-z,relro,-z,now -o $@
 $(BUILD)/dunlin-mcp: $(ROOT)/dunlin-command/src/mcp/main.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/modules/local_transport/socket.c $(ROOT)/include/dunlin/local_transport.h $(ROOT)/include/dunlin/compact/json.h $(DEPS)/ready
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(ROOT)/dunlin-command/src/mcp/main.c $(ROOT)/dunlin-compact/runtime/json.c $(ROOT)/modules/local_transport/socket.c $(DEPS)/lib/libjson-c.a -o $@
 $(BUILD)/dunlin-scoped-exec: $(ROOT)/dunlin-compact/platform/scoped_exec.c $(ROOT)/dunlin-compact/platform/closefrom.h $(ROOT)/dunlin-compact/platform/script_seccomp.h $(ROOT)/dunlin-compact/platform/script_image.h
@@ -107,7 +109,7 @@ endif
 	install -Dm755 $(BUILD)/dunlin-copilot $(DESTDIR)$(PREFIX)/bin/dunlin-copilot
 	install -Dm755 $(BUILD)/command/dunlin $(DESTDIR)$(PREFIX)/bin/dunlin
 	install -Dm755 $(BUILD)/dunlin-mcp $(DESTDIR)$(PREFIX)/bin/dunlin-mcp
-	install -Dm755 $(ROOT)/scripts/dunlin-admin-install.py $(DESTDIR)$(PREFIX)/sbin/dunlin-admin-install
+	install -Dm755 $(BUILD)/dunlin-admin-install $(DESTDIR)$(PREFIX)/sbin/dunlin-admin-install
 	install -Dm644 $(BUILD)/lib/libdunlin-desktop.so.1 $(DESTDIR)$(PREFIX)/lib/dunlin-copilot/libdunlin-desktop.so.1
 	install -Dm644 packaging/org.dunlin.copilot.desktop $(DESTDIR)$(PREFIX)/share/applications/org.dunlin.copilot.desktop
 	install -Dm644 ../assets/DunlinCopilot.png $(DESTDIR)$(PREFIX)/share/pixmaps/org.dunlin.copilot.png

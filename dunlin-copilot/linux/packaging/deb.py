@@ -54,12 +54,14 @@ with tempfile.TemporaryDirectory(prefix='dunlin-deb-stage-') as tmp:
     subprocess.run(['strip', '--strip-unneeded', str(stage / 'usr/bin/dunlin-copilot'),
                     str(stage / 'usr/bin/dunlin'),
                     str(stage / 'usr/bin/dunlin-mcp'),
+                    str(stage / 'usr/sbin/dunlin-admin-install'),
                     str(lib / 'libdunlin-desktop.so.1'),
                     str(stage / 'usr/libexec/dunlin-scoped-exec')], check=True)
     deps = subprocess.check_output(['dpkg-shlibdeps', '-O', '-l' + str(lib), '-xdunlin-copilot',
           '-e' + str(stage / 'usr/bin/dunlin-copilot'), '-e' + str(lib / 'libdunlin-desktop.so.1'),
           '-e' + str(stage / 'usr/bin/dunlin'),
           '-e' + str(stage / 'usr/bin/dunlin-mcp'),
+          '-e' + str(stage / 'usr/sbin/dunlin-admin-install'),
           '-e' + str(stage / 'usr/libexec/dunlin-scoped-exec')],
           cwd=str(stage), universal_newlines=True).strip().split('=', 1)[1]
     shutil.rmtree(str(source))
@@ -71,7 +73,10 @@ with tempfile.TemporaryDirectory(prefix='dunlin-deb-stage-') as tmp:
     (meta / 'control').write_text('Package: dunlin-copilot\nVersion: ' + version + '\nArchitecture: ' + arch +
         '\nX-Dunlin-Ubuntu-Series: ' + series +
         '\nSection: utils\nPriority: optional\nMaintainer: AI Life Lab <ailifelab@users.noreply.github.com>\n' +
-        'Depends: ' + deps + ', ' + webp_package + ', libwebpdemux2, python3 (>= 3.6), ca-certificates, tzdata, libatomic1, libstdc++6, bubblewrap (>= 0.2.1), librsvg2-common, adwaita-icon-theme, shared-mime-info, fonts-wqy-microhei' + apparmor_dependency + '\nRecommends: gnome-keyring, xdg-desktop-portal, xdg-desktop-portal-gtk\nDescription: Dunlin Copilot GTK desktop client\n')
+        'Depends: ' + deps + ', ' + webp_package + ', libwebpdemux2, ca-certificates, tzdata, libatomic1, libstdc++6, bubblewrap (>= 0.2.1), librsvg2-common, adwaita-icon-theme, shared-mime-info, fonts-wqy-microhei' + apparmor_dependency + '\n'
+        'Recommends: gnome-keyring, xdg-desktop-portal, xdg-desktop-portal-gtk\n'
+        'Suggests: python3 (>= 3.8)\n'
+        'Description: Dunlin Copilot GTK desktop client\n')
     archive = output / ('dunlin-copilot_' + version + '_' + arch + '.deb')
     archive = archive.with_name(archive.stem + '_ubuntu' + series + '.deb')
     subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(stage), str(archive)], check=True)
