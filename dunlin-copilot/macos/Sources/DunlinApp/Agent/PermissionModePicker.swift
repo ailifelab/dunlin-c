@@ -9,30 +9,43 @@ struct PermissionModePicker: View {
   @State private var requestID = UUID()
   private let choices = [("request", "请求批准"), ("agent", "帮我批准"), ("full-access", "完全访问")]
   var body: some View {
+    let live = store.livePermissionSelection
+    let chat = store.selected
+    let epoch = store.identityEpoch
+    let selectedMode = live?.mode ?? mode
     Menu {
       ForEach(choices, id: \.0) { value, title in
-        Button { update(value) } label: {
-          if mode == value { Label(title, systemImage: "checkmark") } else { Text(title) }
+        Button {
+          if let live { store.switchLivePermissions(value, for: live) }
+          else { update(value, chat: chat, epoch: epoch) }
+        } label: {
+          if selectedMode == value { Label(title, systemImage: "checkmark") } else { Text(title) }
         }.accessibilityIdentifier("permissions.mode.\(value)")
       }
       Divider()
+      if live != nil {
+        Text("仅影响本次运行接下来需要判断权限的操作。正在等待的审批仍需单独处理。")
+      }
       Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
     } label: {
       Label {
-        Text(choices.first(where: { $0.0 == mode })?.1 ?? "读取权限…")
+        let title = choices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
+        Text(live == nil ? title : "\(title) · 本次运行")
       } icon: {
         NavigationSymbol(name: "lock.shield", slot: 16)
       }
     }
-    .disabled(loading || store.selected == nil || store.busy || store.creatingChat || store.selectedChat?.active == true)
+    .disabled(live == nil && (loading || chat == nil || store.busy || store.creatingChat || store.selectedChat?.active == true))
     .accessibilityIdentifier("permissions.mode")
     .help("当前聊天的工具权限；只读操作在所有模式下直接执行")
-    .task(id: "\(store.identityEpoch):\(store.selected ?? "")") { update(nil) }
-    .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
+    .task(id: "\(epoch):\(chat ?? "")") { update(nil, chat: chat, epoch: epoch) }
+    .onChange(of: store.busy) { _, busy in if !busy { update(nil, chat: chat, epoch: epoch) } }
   }
-  private func update(_ target: String?) {
-    guard !store.busy, let handle = store.handle, let chat = store.selected else { return }
-    let epoch = store.identityEpoch, token = UUID()
+  private func update(_ target: String?, chat requestedChat: String?, epoch: Int64) {
+    guard !store.busy, let handle = store.handle, let chat = requestedChat,
+          store.selected == chat, store.identityEpoch == epoch,
+          target == nil || store.selectedChat?.active != true else { return }
+    let token = UUID()
     requestID = token; loading = true
     var body = ["op": target == nil ? "permissions.get" : "permissions.set", "chat": chat]
     if let target { body["mode"] = target }
@@ -43,7 +56,7 @@ struct PermissionModePicker: View {
         guard store.selected == chat, store.identityEpoch == epoch, requestID == token else { return }
         loading = false
         if reply?.ok == true, let value = reply?.data?.mode { mode = value }
-        else { store.error = "工具权限无法读取或保存；活动回合结束前不能切换权限。"; if target == nil { loading = true } }
+        else { store.error = "无法读取或保存聊天的默认工具权限。"; if target == nil { loading = true } }
       }
     }
   }

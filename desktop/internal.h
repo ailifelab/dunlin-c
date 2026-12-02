@@ -21,6 +21,7 @@ struct dc_store {
     char *platform_bundle;
     void *agent_delivery;
     const dc_model_vault *ordinary_vault;
+    dc_live_permissions *live_permissions; /* Borrowed by one foreground invocation. */
     dl_trajectory *trajectory;
     dl_attachment_store *attachments;
     dl_live_stream *live_stream;

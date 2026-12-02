@@ -25,6 +25,23 @@ struct ScheduledWake: Sendable {
   let model: String
   let decision: Int64
 }
+// C owns the atomic mode. Swift retains the control across the worker call.
+private final class NativeLivePermissions: @unchecked Sendable {
+  let raw: OpaquePointer
+  init?() {
+    guard let control = dc_live_permissions_open() else { return nil }
+    raw = control
+  }
+  deinit { dc_live_permissions_close(raw) }
+}
+
+struct LivePermissionSelection {
+  let chat: String
+  let epoch: Int64
+  let run: UUID
+  let mode: String
+}
+
 @MainActor private final class ChatRun {
   let chat: String
   let workspace: String
@@ -32,6 +49,8 @@ struct ScheduledWake: Sendable {
   let remoteTask: String?
   let foreground: Bool
   let callbacks = Callbacks()
+  let epoch: Int64
+  let livePermissions: NativeLivePermissions?
   let id: UUID
   var cursor = ChatStreamCursor()
   var live = ""
@@ -42,8 +61,11 @@ struct ScheduledWake: Sendable {
   var compacting = false
   var approval: ToolApprovalPanel?
 
-  init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, after sequence: Int) {
+  init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, epoch: Int64,
+       livePermissions: NativeLivePermissions?, after sequence: Int) {
     self.chat = chat
+    self.epoch = epoch
+    self.livePermissions = livePermissions
     workspace = row?.workspace ?? ""
     title = row?.title ?? chat
     self.remoteTask = remoteTask
@@ -144,6 +166,22 @@ private struct ChatRunIssue {
   func isChatRunning(_ chat: String) -> Bool { chatRuns[chat] != nil }
   var hasChatRuns: Bool { !chatRuns.isEmpty }
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
+
+  var livePermissionSelection: LivePermissionSelection? {
+    guard let chat = selected, let run = chatRuns[chat], run.epoch == identityEpoch,
+          pendingIdentitySwitch == nil, !terminating, !run.callbacks.isCancelled(),
+          let control = run.livePermissions, let mode = dc_live_permissions_get(control.raw)
+    else { return nil }
+    return LivePermissionSelection(chat: chat, epoch: run.epoch, run: run.id, mode: String(cString: mode))
+  }
+
+  func switchLivePermissions(_ mode: String, for target: LivePermissionSelection) {
+    guard let current = livePermissionSelection, current.chat == target.chat,
+          current.epoch == target.epoch, current.run == target.run,
+          let control = chatRuns[target.chat]?.livePermissions
+    else { return }
+    if dc_live_permissions_set(control.raw, mode) != 0 { objectWillChange.send() }
+  }
 
   private func publishRun() {
     let run = selected.flatMap { chatRuns[$0] }
@@ -895,7 +933,10 @@ private struct ChatRunIssue {
       _ = input
     }
     activeAgentID = agent?.id
+    let livePermissions = foreground && goal == nil && retry == nil && input != nil && runRow?.active == false
+      ? NativeLivePermissions() : nil
     let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground,
+                      epoch: identityEpoch, livePermissions: livePermissions,
                       after: selected == id ? messages.compactMap(\.sequence).max() ?? -1 : -1)
     chatRuns[id] = run
     let uiRun = run.id
@@ -916,6 +957,10 @@ private struct ChatRunIssue {
     box.event = { name, text in
       DispatchQueue.main.async {
         guard self.identityEpoch == runEpoch, let run = self.chatRuns[id], run.id == uiRun else { return }
+        if name == "permissions.live" {
+          if self.selected == id { self.objectWillChange.send() }
+          return
+        }
         if name == "model.request" {
           _ = run.cursor.requested(uiRun)
           run.live = ""
@@ -1118,7 +1163,7 @@ private struct ChatRunIssue {
       var observer = nativeHooks.value
       var inputCommitted: Int32 = 0
       let checkpointFailed = remote.map { !$0.service.phase($0.task,"running") } ?? false
-      let raw: UnsafeMutablePointer<CChar>? = {
+      let raw: UnsafeMutablePointer<CChar>? = withExtendedLifetime(livePermissions) {
         if checkpointFailed || box.isCancelled() { return nil }
         if let task = agent { return dc_agent_execute(h.raw, task.id, json, secret, &observer) }
         let renewalReference = allowCredentialInteraction && p.authentication == "kimi-account"
@@ -1147,10 +1192,12 @@ private struct ChatRunIssue {
           return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
             if autoInbox {
               return withLocalEmbeddingVault(directory: credentialDirectory) { embedding in
-                dc_run_message_with_inbox_knowledge(h.raw,id,json,text,&observer,secret,draft,&inputCommitted,&vault,prepared,&embedding)
+                dc_run_message_with_live_permissions(h.raw, id, json, text, &observer, secret, draft,
+                  &inputCommitted, &vault, prepared, &embedding, livePermissions?.raw)
               }
             }
-            return dc_run_message_with_knowledge(h.raw,id,json,text,&observer,secret,draft,&inputCommitted,&vault,prepared)
+            return dc_run_message_with_live_permissions(h.raw, id, json, text, &observer, secret, draft,
+              &inputCommitted, &vault, prepared, nil, livePermissions?.raw)
           }
         }
         return input.map { value in
@@ -1162,7 +1209,7 @@ private struct ChatRunIssue {
           }
         }
         ?? send(nil,nil)
-      }()
+      }
       let acceptedInput = inputCommitted != 0
       var result: [String: String] = checkpointFailed
         ? ["status": "failed", "error": "Native durable execution checkpoint failed"]

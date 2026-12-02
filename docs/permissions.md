@@ -1,8 +1,13 @@
 # 聊天工具权限
 
 聊天输入区的权限菜单按聊天保存，由共享 C 数据域持久化。新聊天默认为“请求批准”。
-模型、提示词和工具返回内容不能改变权限。正在执行或有未结束检查点的回合不能切换权限；
-应先停止并处理原回合，避免恢复时静默提升权限。
+模型、提示词和工具返回内容不能改变权限。macOS 中，从输入区新发起的本地聊天回合
+在执行期间可切换本次运行的权限，聊天的默认值仍通过空闲时的菜单保存。新模式从
+下一次工具审批判断起生效，包括同一批工具中尚未开始判断的调用。已经等待确认的
+调用仍需单独决定。协作作业、计划任务、远程回合及继续未结束的回合沿用各自的授权流程。
+
+启用运行中切换的回合若中断，恢复时对需要审批的操作重新请求确认。已派发但结果
+未知的操作保留原检查点，按原恢复流程处理。
 
 | 模式 | 只读操作 | 工作区文件修改 | 其他需要审批的操作 |
 | --- | --- | --- | --- |
@@ -27,7 +32,10 @@ macOS Copilot 的工作区 `shell` 和 `exec` 需要已配置的 Dunlin 来宾�
 
 - `permissions.get`：`{"op":"permissions.get","chat":"<id>"}`。
 - `permissions.set`：`{"op":"permissions.set","chat":"<id>","mode":"request|agent|full-access"}`。
-- 接口通过 `dc_workspace_request` 使用，与其他桌面 C 接口相同，必须遵守宿主队列与单写入者租约。
+- 默认值通过 `dc_workspace_request` 读写。保存默认值仍要求回合已结束。
+- macOS 的本地聊天执行器通过 `dc_run_message_with_live_permissions` 绑定一次性控制。
+  控制只在该执行期间接受设置，并由宿主校验身份、聊天和运行标识。已启动的审批
+  继续使用原决定路径。
 - 通用模式解析和授权仍使用 `dunlin_permission_mode_parse`、`dunlin_permission_authorize`；
   Command 的 `--permissions` 和 `/permissions mode` 使用同一三档定义。
 - POSIX 命令分类在 `dunlin-compact/platform/readonly_command.c`，公开头文件为
