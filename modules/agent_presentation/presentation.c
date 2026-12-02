@@ -135,6 +135,7 @@ char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_obse
  else if(strstr(detail,"model connection or TLS"))reason="与模型的连接中断，未能完成本轮任务和最终回复。";
  else if(strstr(detail,"HTTP 429"))reason="服务商暂时限制了请求，本轮未完成。";
  else if(strstr(detail,"HTTP 401")||strstr(detail,"HTTP 403"))reason="服务商未接受此请求，需要核对账号权限或模型可用性。";
+ else if(status==AH_FAILED&&strstr(detail,"exec.executable must be an absolute path"))reason="命令的程序路径必须是绝对路径，相关命令未执行。";
  else if(strstr(detail,"Invalid arguments")||strstr(detail,"invalid arguments"))reason="工具参数没有通过检查，相关操作未执行。";
  char counts[256]="",last[320]="";
  if(o){
