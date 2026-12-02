@@ -187,6 +187,7 @@ extension WorkspaceStore {
       ["op": "chats.update", "id": chat.id, "field": field, "value": value], as: NoData.self
     ) {
       if $0.ok {
+        if field == "project" { self.refreshHistorySearchAfterMove() }
         if field == "archived", let archived = value as? Bool, archived, self.selected == chat.id {
           self.selected = nil
           self.messages = []

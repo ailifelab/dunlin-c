@@ -65,10 +65,11 @@ static J *clear_index(dc_store *s){
 /* Load a small source excerpt by ordinal. Never use the index's cached text
  * to display adjacent messages or substitute a different message after edits. */
 static J *source_excerpt(dc_store *s,J *request){
- const char *chat=str(request,"chat"),*expected=str(request,"text");
- J *seq=get(request,"sequence");
+ const char *chat=str(request,"chat"),*expected=str(request,"text"),*project=str(request,"project");
+ J *seq=get(request,"sequence"),*scope=get(request,"project");
  int64_t index=json_object_get_int64(seq);
- if(!chat||!expected||!json_object_is_type(seq,json_type_int)||index<0||index>INT32_MAX)
+ if(!chat||!expected||!json_object_is_type(seq,json_type_int)||index<0||index>INT32_MAX||
+    (scope&&(!project||!*project||strlen(project)!=(size_t)json_object_get_string_len(scope))))
   return reply(0,"invalid_source",NULL);
  /* Keep one preceding and two following visible messages. Tool traffic and
   * hidden model frames must not consume the excerpt's context allowance. */
@@ -77,12 +78,14 @@ static J *source_excerpt(dc_store *s,J *request){
       " coalesce(json_extract(m.value,'$._dunlin_display'),json_extract(m.value,'$.content')),"
       " json_extract(m.value,'$._dunlin_time') FROM chats c,json_each(c.state,'$.messages') m"
       " WHERE c.id=?1 AND coalesce(json_type(m.value,'$._dunlin_display'),json_type(m.value,'$.content'))='text'"
+      " AND (?3 IS NULL OR EXISTS(SELECT 1 FROM chat_properties p WHERE p.chat=c.id AND p.project=?3))"
       " AND (m.key=?2 OR json_extract(m.value,'$.role') IN ('user','assistant'))),"
       " preceding AS (SELECT * FROM visible WHERE seq<?2 ORDER BY seq DESC LIMIT 1),"
       " following AS (SELECT * FROM visible WHERE seq>=?2 ORDER BY seq LIMIT 3)"
       " SELECT * FROM preceding UNION ALL SELECT * FROM following ORDER BY seq");
  if(!q)return reply(0,"storage_error",NULL);
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(q,2,index);
+ if(project)sqlite3_bind_text(q,3,project,-1,SQLITE_TRANSIENT);
  J *rows=json_object_new_array();int matched=0,rc;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *text=(const char*)sqlite3_column_text(q,2),*role=(const char*)sqlite3_column_text(q,1);

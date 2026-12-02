@@ -320,13 +320,23 @@ private struct ChatRunIssue {
   @Published var fileDirectory = ""
   @Published var openedDocument: ProjectDocument?
   @Published var skillScope: SkillScope?
-  @Published var search = "" { didSet { if search != oldValue { hits = []; searchedQuery = nil; searchFailure = nil } } }
+  @Published var search = "" {
+    didSet {
+      if search != oldValue {
+        submittedHistoryQuery = nil
+        hits = []
+        searchedQuery = nil
+        searchFailure = nil
+      }
+    }
+  }
   @Published var searchProject = ""
   @Published var searchDays = 0
   @Published var searchedQuery: String?
   @Published var searchFailure: String?
   @Published var hits: [SearchHit] = []
   @Published private(set) var historySearchGeneration = UUID()
+  private var submittedHistoryQuery: String?
   @Published var profiles: [ModelProfile] = []
   @Published var providers: [ProviderProfile] = []
   @Published var configImportPlan: ConfigImportPlan?
@@ -868,14 +878,22 @@ private struct ChatRunIssue {
   }
   func invalidateHistorySearch() {
     historySearchGeneration = UUID()
+    submittedHistoryQuery = nil
     hits = []
     searchedQuery = nil
     searchFailure = nil
   }
 
+  func refreshHistorySearchAfterMove() {
+    let resubmit = submittedHistoryQuery == search
+    invalidateHistorySearch()
+    if resubmit { find() }
+  }
+
   func find() {
     guard !busy, let h = handle else { return }
     let query = search
+    submittedHistoryQuery = query
     let project = searchProject, days = searchDays
     let since = days == 0 ? 0 : Int64(Date().addingTimeInterval(-Double(days) * 86400).timeIntervalSince1970 * 1000)
     let epoch = identityEpoch
