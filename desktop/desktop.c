@@ -919,7 +919,9 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         sqlite3_finalize(q);
         if(bad)return AH_FAILED;
     }
-    if(l->input&&!l->synthesize_output){
+    /* A saved text follow-up belongs to its own submission. Keep any
+     * subsequently staged composer attachments available for a new send. */
+    if(l->input&&!l->synthesize_output&&!l->store->chat_followup){
         J *cfg=dunlin_json_parse(l->snapshot,strlen(l->snapshot));const char *expected=json_object_get_string(get(cfg,"desktop_attachment_queue"));
         int ok=dc_attachment_queue_prepare(l->store,l->id,expected,cfg,&l->queued);json_object_put(cfg);
         if(!ok||!dc_attachment_queue_inject(&j,l->queued,l->profile,&l->queued_start)){if(j!=l->original){json_object_put(l->original);l->original=j;}return AH_FAILED;}
@@ -2152,7 +2154,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     json_object_put(workspace_binding);
     /* An empty admitted queue still freezes its projection. There may be no
      * attachment message from which to rediscover it after a process restart. */
-    int queued_input=input&&get(cfg,"desktop_attachment_queue")!=NULL;
+    int queued_input=input&&!s->chat_followup&&get(cfg,"desktop_attachment_queue")!=NULL;
     J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||get(frozen,"_media_projection")!=NULL,history_images=0;
     int review_on_recovery=(prior_active||retry_run)&&get(prior_checkpoint,DC_LIVE_PERMISSION_CHECKPOINT);
     host.require_interaction|=review_on_recovery;

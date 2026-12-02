@@ -38,6 +38,7 @@ class Peer(BaseHTTPRequestHandler):
                 (server.root / "held").touch()
             else:
                 assert prompt == "Queued text."
+                assert "OWNED_UNSENT_ATTACHMENT" not in json.dumps(data)
                 (server.root / "held-followup").touch()
                 release = "release-followup" if server.mode in ("failure", "cross-chat") else None
             expires = time.monotonic() + 12
@@ -91,6 +92,14 @@ def fixture(mode):
             subprocess.run([host, server.root, mode, "--data-dir", data], env=env, check=True, timeout=34)
             if mode == "stop":
                 assert server.requests == ["First turn."], server.requests
+                unsent = server.root / "unsent.txt"
+                unsent.write_text("OWNED_UNSENT_ATTACHMENT")
+                owner = lib.dc_open(os.fsencode(data))
+                assert owner and lib.dc_bind_identity(owner, b"local")
+                try:
+                    sdk.get(owner, "attachments.queueFile", chat="running", path=str(unsent), format="text")
+                finally:
+                    lib.dc_close(owner)
                 subprocess.run([host, server.root, "cold", "--data-dir", data], env=env, check=True, timeout=34)
             if mode == "cross-chat":
                 with isolated_sqlite.connect(data / "conversations.sqlite") as sql:

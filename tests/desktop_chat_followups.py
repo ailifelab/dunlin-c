@@ -160,9 +160,6 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         path.write_text("Attachment stays staged.")
         sdk.get(owner, "attachments.queueFile", chat="chat", path=str(path), format="text")
         items = sdk.get(owner, "attachments.pendingList", chat="chat")
-        assert send(first)[1] == 0 and pending()["count"] == 2
-        assert sdk.get(owner, "attachments.pendingList", chat="chat") == items
-        sdk.get(owner, "attachments.removeQueued", chat="chat", id=items["items"][0]["id"], revision=items["revision"])
 
         db = isolated_sqlite.connect(state / "conversations.sqlite")
         try:
@@ -214,6 +211,8 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         assert send(second) == ("completed", 1) and pending()["count"] == 0
         assert len(server.requests) == 3
         assert [r["messages"][-1]["content"] for r in server.requests[-2:]] == [first["text"], second["text"]]
+        assert all("Attachment stays staged" not in json.dumps(r) for r in server.requests[-2:])
+        assert sdk.get(owner, "attachments.pendingList", chat="chat") == items
         with isolated_sqlite.connect(state / "conversations.sqlite") as db:
             rows = db.execute("SELECT id,canonical_seq,digest,body FROM chat_followups ORDER BY seq").fetchall()
             history = json.loads(db.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0])["messages"]
