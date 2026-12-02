@@ -1,11 +1,13 @@
 #include "workspace_guest_publication.h"
 #include "workspace_guest_operation.h"
+#include "workspace_guest_scope.h"
 #include "workspace_guest_settlement.h"
 #include "../workspace_snapshot_artifacts.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sys/acl.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -180,15 +182,24 @@ static int require_fresh_batch(const workspace_guest_publication *p,
     return result->state == WORKSPACE_BATCH_MISSING ? 0 : reject(EALREADY);
 }
 
-static int isolated_views(const workspace_sealed_worktree *p) {
-    const int views[] = {p->workspace, p->baseline, p->sealed, p->recovery};
-    struct stat scope[sizeof views / sizeof *views];
-    for (size_t i = 0; i < sizeof views / sizeof *views; ++i) {
+static int private_local_directory(int directory) {
+    struct stat info;
+    if (fstat(directory, &info)) return -1;
+    if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 07777) != 0700)
+        return reject(EACCES);
+    acl_t acl = acl_get_fd_np(directory, ACL_TYPE_EXTENDED);
+    if (acl) {
+        acl_free(acl);
+        return reject(EACCES);
+    }
+    return errno == ENOENT ? 0 : -1;
+}
+
+static int disjoint_directories(const int views[4]) {
+    struct stat scope[4];
+    for (size_t i = 0; i < 4; ++i) {
         if (fstat(views[i], &scope[i])) return -1;
         if (!S_ISDIR(scope[i].st_mode)) return reject(ENOTDIR);
-        if (i == 1 || i == 2) {
-            if (scope[i].st_uid != geteuid() || (scope[i].st_mode & 0777) != 0700) return reject(EACCES);
-        }
         for (size_t j = 0; j < i; ++j) {
             int above = has_ancestor(views[i], scope[j]);
             if (above < 0) return -1;
@@ -210,9 +221,98 @@ int workspace_publish_sealed_worktree(const workspace_sealed_worktree *p,
         .baseline = p->baseline, .recovery = p->recovery, .peers = p->peers,
         .peer_count = p->peer_count, .operation = p->operation, .workspace_path = p->workspace_path,
     };
-    if (isolated_views(p) || validate_scope(&scope, 1) ||
+    const int views[] = {p->workspace, p->baseline, p->sealed, p->recovery};
+    if (private_local_directory(p->baseline) || private_local_directory(p->sealed) ||
+        disjoint_directories(views) || validate_scope(&scope, 1) ||
         require_fresh_batch(&scope, limits, result)) return -1;
     return commit_tree(&scope, p->sealed, limits, result, 1);
+}
+
+static int validate_local_job(const workspace_local_worktree *p) {
+    /* Reject gate aliases before taking the workspace lock to avoid trying
+     * to acquire a shared gate lock on our own exclusive workspace. */
+    const int dirs[] = {p->workspace, p->job, p->recovery, p->gate};
+    if (private_local_directory(p->job) || private_local_directory(p->gate)) return -1;
+    return disjoint_directories(dirs);
+}
+
+static int make_local_view(int root, const char *name) {
+    if (mkdirat(root, name, 0700)) return -1;
+    return openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int local_worktree_transaction(const workspace_local_worktree *p, workspace_guest_scope *scope,
+    const workspace_snapshot_limits *limits, int (*run)(void *, int, int *), void *context,
+    workspace_local_worktree_result *result) {
+    workspace_guest_start_receipt previous;
+    if (workspace_guest_operation_inspect(p->recovery, p->operation, &previous)) return -1;
+    if (previous.state != WORKSPACE_GUEST_START_MISSING) {
+        if (require_fresh_batch(&scope->publication, limits, &result->publication)) return -1;
+        return reject(EALREADY);
+    }
+    int stage = -1, sealed = -1, reservation = -1;
+    int error = 0, code = -1;
+    int baseline = scope->publication.baseline = make_local_view(p->job, "baseline");
+    if (baseline < 0 || (stage = make_local_view(p->job, "stage")) < 0 ||
+        (sealed = make_local_view(p->job, "sealed")) < 0 ||
+        workspace_snapshot_copy(p->workspace, baseline, scope->peers.descriptors, scope->peers.count, limits) ||
+        workspace_snapshot_copy(baseline, stage, NULL, 0, limits)) goto fail;
+    if (workspace_guest_scope_cancelled((void *)limits)) { errno = ECANCELED; goto fail; }
+    if (target_still_approved(&scope->publication)) goto fail;
+
+    unsigned char attempt[workspace_guest_job_id_size];
+    arc4random_buf(attempt, sizeof attempt);
+    reservation = workspace_guest_operation_begin(p->recovery, p->operation, attempt);
+    if (reservation < 0) goto fail;
+    if (run(context, stage, &code)) goto fail;
+    if (code < 0 || code > 255) { errno = EPROTO; goto fail; }
+    result->exit_code = code;
+    if (workspace_snapshot_return_worktree(stage, sealed, geteuid(), limits)) goto fail;
+    if (workspace_guest_scope_cancelled((void *)limits)) { errno = ECANCELED; goto fail; }
+    if (workspace_guest_operation_finish(reservation, 1)) goto fail;
+    close(reservation);
+    reservation = -1;
+    const workspace_sealed_worktree publication = {
+        .workspace = p->workspace, .baseline = baseline, .sealed = sealed,
+        .recovery = p->recovery, .peers = scope->peers.descriptors, .peer_count = scope->peers.count,
+        .operation = p->operation, .workspace_path = p->workspace_path,
+    };
+    if (workspace_publish_sealed_worktree(&publication, limits, &result->publication)) goto fail;
+    if (result->publication.state != WORKSPACE_BATCH_COMPLETE) { errno = ECANCELED; goto fail; }
+    goto done;
+
+fail:
+    error = errno ? errno : EIO;
+done:
+    if (reservation >= 0) {
+        (void)workspace_guest_operation_finish(reservation, 0);
+        close(reservation);
+    }
+    if (stage >= 0) close(stage);
+    if (sealed >= 0) close(sealed);
+    return error ? reject(error) : 0;
+}
+
+int workspace_run_local_worktree(const workspace_local_worktree *p,
+    const workspace_snapshot_limits *limits, int (*run)(void *, int, int *), void *context,
+    workspace_local_worktree_result *result) {
+    if (result) *result = (workspace_local_worktree_result){
+        .exit_code = -1, .publication = {.state = WORKSPACE_BATCH_UNKNOWN}
+    };
+    int error = 0;
+    if (!p || !limits || !run || !result || !p->lock_timeout_ms) error = EINVAL;
+    else if (validate_local_job(p)) error = errno;
+    if (error) {
+        if (p && p->gate >= 0) close(p->gate);
+        return reject(error);
+    }
+    workspace_guest_scope scope;
+    if (workspace_guest_scope_begin(&scope, p->workspace, p->workspace_path, p->gate, p->job,
+            p->recovery, NULL, 0, p->operation, limits, p->lock_timeout_ms)) return -1;
+    int rc = local_worktree_transaction(p, &scope, limits, run, context, result);
+    error = errno;
+    workspace_guest_scope_end(&scope);
+    return rc ? reject(error) : 0;
 }
 
 static int publish(const workspace_guest_publication *p,
