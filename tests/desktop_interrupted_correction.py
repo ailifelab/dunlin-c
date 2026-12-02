@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Cold retry of a same-turn CSS correction using the production macOS Desktop C host."""
+import argparse
+from contextlib import closing
+import ctypes as C
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+
+from desktop_skill_draft_management import SDK, wire
+
+
+CHAT = b"css"
+PATH = "public/style.css"
+BEFORE = "/* 颜色 */\r\nbody { color: black; }\r\n"
+FIRST = BEFORE.replace("black", "green")
+FINAL = FIRST + "button { margin: 4px; }\r\n"
+PRIOR = "Keep the stylesheet in CRLF."
+PRIOR_REPLY = "I will preserve CRLF."
+PROMPT = "Change the text color, then add button spacing."
+ANSWER = "CSS correction completed."
+CONSUMED = "tool correction interrupted; retry already consumed"
+P, S = C.c_void_p, C.c_char_p
+Event = C.CFUNCTYPE(None, P, S, S)
+Approval = C.CFUNCTYPE(C.c_int, P, S, S)
+Cancel = C.CFUNCTYPE(C.c_int, P)
+
+
+class Hooks(C.Structure):
+    _fields_ = [("user", P), ("event", Event), ("approve", Approval), ("cancelled", Cancel)]
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def write_args(text, base):
+    return dict(path=PATH, text=text, expected_sha256=sha(base))
+
+
+def call(id, name, args):
+    return dict(id=id, type="function", function=dict(name=name, arguments=json.dumps(args)))
+
+
+def model_reply(calls=(), text=None):
+    message = dict(role="assistant", content=text)
+    if calls:
+        message["tool_calls"] = calls
+    return wire(dict(choices=[dict(index=0, message=message, finish_reason="tool_calls" if calls else "stop")]))
+
+
+def worker(library, root, port, mode, token=""):
+    sdk = SDK(library)
+    lib = sdk.lib
+    lib.dc_run_with_secret.argtypes, lib.dc_run_with_secret.restype = [P, S, S, S, P, S], P
+    lib.dc_retry_chat_turn.argtypes, lib.dc_retry_chat_turn.restype = [P, S, S, S, P, S], P
+    profile = wire(dict(base_url=f"http://127.0.0.1:{port}/v1", protocol="chat", model="fixture",
+                        desktop_auth="none", desktop_tools="ask",
+                        max_rounds=2 if root.name == "budget" else 5, timeout_ms=4000,
+                        stream=False))
+    work, target = root / "work", root / "work" / PATH
+    expected = {
+        "start": [(write_args(FIRST, BEFORE), BEFORE), (write_args(FINAL, BEFORE), FIRST)],
+        "retry": [(write_args(FINAL, FIRST), FIRST)],
+    }.get(mode, [])
+    approvals, starts, errors = [], [], []
+
+    @Approval
+    def approve(_, name, raw):
+        args = json.loads(raw)
+        index = len(approvals)
+        approvals.append(args)
+        if name != b"write_file" or index >= len(expected):
+            errors.append("unexpected approval")
+            return 0
+        proposal, current = expected[index]
+        if args != proposal or target.read_bytes() != current.encode():
+            errors.append("approval did not precede the exact proposed write")
+            return 0
+        return 1
+
+    @Event
+    def event(_, name, raw):
+        if name == b"tool.start":
+            starts.append(raw.decode())
+
+    hooks = Hooks(None, event, approve, Cancel())
+    store = lib.dc_open(os.fsencode(root / "state"))
+    assert store
+    try:
+        if mode == "start":
+            assert lib.dc_add_chat(store, CHAT, b"CSS fixture", os.fsencode(work))
+            prior = sdk.take(lib.dc_run_with_secret(store, CHAT, profile, PRIOR.encode(), C.byref(hooks), b""))
+            assert prior["status"] == "completed", prior
+            result = sdk.take(lib.dc_run_with_secret(store, CHAT, profile, PROMPT.encode(), C.byref(hooks), b""))
+        elif mode == "resume":
+            result = sdk.take(lib.dc_run_with_secret(store, CHAT, profile, None, C.byref(hooks), b""))
+        elif mode in {"retry", "stale"}:
+            result = sdk.take(lib.dc_retry_chat_turn(store, CHAT, profile, token.encode(), C.byref(hooks), b""))
+        else:
+            assert mode == "inspect"
+            result = None
+        assert not errors, errors
+        print(json.dumps(dict(result=result, approvals=approvals, starts=starts,
+                              messages=sdk.take(lib.dc_messages(store, CHAT)),
+                              receipts=sdk.get(store, "receipts.list", chat=CHAT.decode())["items"],
+                              outcomes=sdk.get(store, "chat.outcomes", chat=CHAT.decode()))))
+    finally:
+        lib.dc_close(store)
+
+
+def read_sql(root, statement):
+    db = root / "state" / "conversations.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        return conn.execute(statement).fetchall()
+
+
+def checkpoint(root):
+    [(state,)] = read_sql(root, "SELECT state FROM chats WHERE id='css'")
+    return json.loads(state)
+
+
+def file_stamp(target):
+    stat = target.stat()
+    return target.read_bytes(), stat.st_ino, stat.st_mtime_ns
+
+
+def check_prefix(messages, receipts=None):
+    assert [m["content"] for m in messages if m["role"] == "user"] == [PRIOR, PROMPT]
+    assert any(m["role"] == "assistant" and m["content"] == PRIOR_REPLY for m in messages)
+    calls = [c["id"] for m in messages for c in m.get("tool_calls", [])]
+    tools = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    assert calls == list(tools) and calls[:2] == ["first-write", "stale-write"], (calls, tools)
+    assert json.loads(tools["first-write"])["sha256"] == sha(FIRST), tools
+    conflict = json.loads(tools["stale-write"])
+    assert conflict["error"] == "file_version_conflict" and conflict["reason"] == "digest_mismatch", tools
+    assert conflict["path"] == PATH and conflict["effectApplied"] is False, tools
+    if receipts is not None:
+        assert [tools[key] for key in calls[:2]] == receipts
+    return tools
+
+
+class Peer(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        fixture = self.server
+        try:
+            assert self.path == "/v1/chat/completions" and not self.headers.get("Authorization")
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert not request.get("stream"), request
+            messages = request["messages"]
+            fixture.requests.append(messages)
+            step = len(fixture.requests)
+            body = self.reply(step, messages)
+            if body is None:
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            fixture.errors.append(traceback.format_exc())
+            self.send_error(400)
+
+    def reply(self, step, messages):
+        fixture = self.server
+        target = fixture.root / "work" / PATH
+        if step == 1:
+            assert messages[-1]["content"] == PRIOR
+            return model_reply(text=PRIOR_REPLY)
+        if step == 2:
+            assert messages[-1]["content"] == PROMPT
+            return model_reply([call("first-write", "write_file", write_args(FIRST, BEFORE)),
+                                call("stale-write", "write_file", write_args(FINAL, BEFORE))])
+
+        tools = check_prefix(messages, fixture.receipts)
+        if step == 3:
+            saved = checkpoint(fixture.root)
+            assert saved["active"] and not saved.get("pending"), saved
+            assert saved["repair"]["phase"] == "sent" and saved["repair"]["id"] == "stale-write", saved
+            fixture.receipts = [tools["first-write"], tools["stale-write"]]
+            fixture.interrupted_file = file_stamp(target)
+            assert fixture.interrupted_file[0] == FIRST.encode()
+            if fixture.scenario == "crash":
+                # The parent sends SIGKILL while this handler still owns the unanswered request.
+                fixture.sent.set()
+                assert fixture.release.wait(15), "parent did not finish crash injection"
+                return None
+            # Send a real truncated response after the correction request is durable.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "200")
+            self.end_headers()
+            self.wfile.write(b'{"choices":[')
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            fixture.sent.set()
+            return None
+        if step == 4:
+            assert list(tools) == ["first-write", "stale-write"]
+            assert file_stamp(target) == fixture.interrupted_file
+            return model_reply([call("retry-read", "read_file", dict(path=PATH))])
+        if step == 5:
+            read = json.loads(tools["retry-read"])
+            assert read["text"] == FIRST and read["sha256"] == sha(FIRST), read
+            assert file_stamp(target) == fixture.interrupted_file
+            return model_reply([call("retry-write", "write_file", write_args(FINAL, FIRST))])
+        assert step == 6, "retry exceeded the three-request read/write/final sequence"
+        assert json.loads(tools["retry-write"])["sha256"] == sha(FINAL), tools
+        assert target.read_bytes() == FINAL.encode()
+        return model_reply(text=ANSWER)
+
+
+def guard_receipts(root, inspect, retry, token, assert_inert):
+    # All Desktop owners have exited. Mutate only the fixture's audit row,
+    # leaving the real checkpoint, paired receipts and actual file intact.
+    db = root / "state" / "conversations.sqlite"
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute(
+            "SELECT id, call_id, stage, result_sequence FROM tool_records WHERE chat='css' ORDER BY id"
+        ).fetchall()
+        assert [row[1] for row in rows] == ["first-write", "stale-write"], rows
+        [(first_id, _, stage, sequence), (_, _, _, other_sequence)] = rows
+        assert stage == "committed" and sequence != other_sequence
+        for column, damaged, original in (("stage", "interrupted", stage),
+                                          ("result_sequence", other_sequence, sequence)):
+            try:
+                with conn:
+                    conn.execute(f"UPDATE tool_records SET {column}=? WHERE id=?", (damaged, first_id))
+                broken = inspect()
+                blocked = retry(token)
+                assert_inert()
+                assert not blocked["approvals"] and not blocked["starts"], blocked
+                if blocked["result"]["text"] == CONSUMED:
+                    print(f"RED guard: explicit retry admitted with damaged {column} audit", flush=True)
+                    return False
+                assert "retryRun" not in broken["outcomes"][-1], broken
+                assert blocked["result"]["status"] == "busy", blocked
+            finally:
+                with conn:
+                    conn.execute(f"UPDATE tool_records SET {column}=? WHERE id=?", (original, first_id))
+            assert inspect()["outcomes"][-1]["retryRun"] == token
+    print("PASS guard: interrupted stage and duplicate result sequence blocked projection and direct retry",
+          flush=True)
+    return True
+
+
+def scenario(library, root, name):
+    target = root / "work" / PATH
+    target.parent.mkdir(parents=True)
+    target.write_bytes(BEFORE.encode())
+    (root / "state").mkdir(mode=0o700)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
+        peer.root, peer.scenario = root, name
+        peer.requests, peer.errors, peer.receipts = [], [], None
+        peer.sent, peer.release = threading.Event(), threading.Event()
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        command = [sys.executable, "-Bu", __file__, library, "--worker", str(root), str(peer.server_port)]
+
+        def invoke(mode, *args):
+            out = subprocess.check_output([*command, mode, *args], text=True, timeout=25)
+            assert not peer.errors, peer.errors
+            return json.loads(out)
+
+        try:
+            if name == "crash":
+                with subprocess.Popen([*command, "start"], stdout=subprocess.DEVNULL) as start:
+                    try:
+                        assert peer.sent.wait(10), peer.errors
+                        start.kill()
+                        assert start.wait(timeout=5) == -signal.SIGKILL
+                    finally:
+                        if start.poll() is None:
+                            start.kill()
+                        peer.release.set()
+                active = checkpoint(root)
+                assert active["active"] and active["repair"]["phase"] == "sent", active
+                premature = invoke("stale", active["_dunlin_run"])
+                assert premature["result"]["status"] == "busy", premature
+                assert not premature["approvals"] and not premature["starts"]
+                assert checkpoint(root)["repair"]["phase"] == "sent"
+                settled = invoke("resume")
+                assert settled["result"]["status"] == "failed" and settled["result"]["text"] == CONSUMED, settled
+                assert not settled["approvals"] and not settled["starts"], settled
+            else:
+                initial = invoke("start")
+                assert initial["result"]["status"] == "failed" and initial["result"].get("retryRun"), initial
+                assert initial["approvals"] == [write_args(FIRST, BEFORE), write_args(FINAL, BEFORE)], initial
+                assert initial["starts"] == ["first-write", "stale-write"], initial
+                settled = invoke("inspect")
+
+            assert peer.sent.is_set() and len(peer.requests) == 3 and not peer.errors, peer.errors
+            assert file_stamp(target) == peer.interrupted_file
+            original = settled["messages"]
+            [first_receipt] = settled["receipts"]
+            assert first_receipt["call"] == "first-write" and first_receipt["state"] == "applied", first_receipt
+            saved = checkpoint(root)
+            assert not saved["active"] and not saved.get("pending"), saved
+            assert saved["rounds"] == 2 and saved["repair"]["phase"] == "sent", saved
+            check_prefix(saved["messages"], peer.receipts)
+            failed = settled["outcomes"][-1]
+            token = failed["retryRun"]
+            assert failed["canContinue"] and token == saved["_dunlin_run"], failed
+            print(f"{name}: durable sent checkpoint; cold outcome {failed['detail']!r}; "
+                  f"{saved['rounds']} rounds; retryRun available", flush=True)
+
+            def assert_inert():
+                assert len(peer.requests) == 3 and file_stamp(target) == peer.interrupted_file
+
+            wrong = ("0" if token[0] != "0" else "1") + token[1:]
+            assert invoke("stale", wrong)["result"]["status"] == "busy"
+            assert_inert()
+            if name == "guard" and not guard_receipts(
+                root, lambda: invoke("inspect"), lambda key: invoke("stale", key), token, assert_inert
+            ):
+                return False
+            result = invoke("retry", token)
+            if result["result"]["text"] == CONSUMED:
+                assert result["result"]["status"] == "failed"
+                assert result["messages"] == original and len(peer.requests) == 3
+                assert not result["approvals"] and not result["starts"]
+                assert result["receipts"] == settled["receipts"]
+                assert file_stamp(target) == peer.interrupted_file
+                print(f"RED {name}: explicit retry failed before model dispatch with {CONSUMED!r}", flush=True)
+                return False
+            if name == "budget":
+                assert result["result"]["status"] == "budget", result
+                assert result["messages"] == original and len(peer.requests) == 3
+                assert not result["approvals"] and not result["starts"]
+                assert result["receipts"] == settled["receipts"]
+                assert checkpoint(root)["rounds"] == 2 and file_stamp(target) == peer.interrupted_file
+                print("PASS budget: correction at the round cap made no request or effect", flush=True)
+                return True
+            assert result["result"]["status"] == "completed" and result["result"]["text"] == ANSWER, result
+            assert result["messages"][:len(original)] == original, result
+            assert result["approvals"] == [write_args(FINAL, FIRST)], result
+            assert result["starts"] == ["retry-read", "retry-write"], result
+            assert len(peer.requests) == 6 and checkpoint(root)["rounds"] == 5
+            receipts_by_call = {row["call"]: row for row in result["receipts"]}
+            assert len(result["receipts"]) == 2 and set(receipts_by_call) == {"first-write", "retry-write"}
+            assert receipts_by_call["first-write"] == first_receipt
+            assert receipts_by_call["retry-write"]["state"] == "applied"
+            assert target.read_bytes() == FINAL.encode()
+            grants = read_sql(root, "SELECT id,args,allowed FROM grant_records WHERE chat='css' ORDER BY id")
+            assert len(grants) == 3 and [json.loads(row[1]) for row in grants] == [
+                write_args(FIRST, BEFORE), write_args(FINAL, BEFORE), write_args(FINAL, FIRST)]
+            assert all(row[2] for row in grants), grants
+            final_stamp = file_stamp(target)
+            repeated = invoke("stale", token)
+            assert repeated["result"]["status"] == "busy" and repeated["messages"] == result["messages"]
+            assert len(peer.requests) == 6 and file_stamp(target) == final_stamp
+            print(f"PASS {name}: original messages and receipts, five rounds, one fresh write approval, "
+                  "no replay, stale retry inert", flush=True)
+            return True
+        finally:
+            peer.release.set()
+            peer.shutdown()
+            thread.join()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=lambda value: str(Path(value).resolve(strict=True)))
+    parser.add_argument("--scenario", choices=("transport", "crash", "budget", "guard", "all"), default="all")
+    parser.add_argument("--worker", nargs="+", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    assert sys.platform == "darwin"
+    if args.worker:
+        root, port, mode, *token = args.worker
+        worker(args.library, Path(root), int(port), mode, *token)
+        return 0
+    cases = ("transport", "crash", "budget", "guard") if args.scenario == "all" else (args.scenario,)
+    with tempfile.TemporaryDirectory(prefix="dunlin-interrupted-correction-") as tmp:
+        results = [scenario(args.library, Path(tmp) / case, case) for case in cases]
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
