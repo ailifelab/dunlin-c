@@ -11,6 +11,7 @@ enum {
     dc_command_lifetime_fd = 5,
     dc_command_settlement_fd = 6,
     dc_command_bookmark_limit = 65536,
+    dc_command_arg_limit = 65,
     dc_command_frame_size = 5,
     dc_command_started = 1,
     dc_command_exited = 2,

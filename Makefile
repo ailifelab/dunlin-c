@@ -10,7 +10,7 @@ ifeq ($(shell uname -s),Darwin)
 JSON_C_PREFIX ?= /opt/homebrew/opt/json-c
 DESKTOP_CFLAGS = -D_DARWIN_C_SOURCE -I$(JSON_C_PREFIX)/include
 DESKTOP_LIBS = $(JSON_C_PREFIX)/lib/libjson-c.a -lcurl -lm -framework Security -framework CoreFoundation
-MACOS_GUEST_SOURCES = $(addprefix dunlin-compact/platform/macos/,workspace_guest_command.c \
+MACOS_GUEST_SOURCES = $(addprefix dunlin-compact/platform/macos/,workspace_guest_command.c workspace_local_command.c \
 	workspace_guest_host_execute.c workspace_guest_host_route.c workspace_guest_host_launch.c workspace_guest_operation.c \
 	workspace_guest_settlement.c workspace_publish.c workspace_receipt.c workspace_runner_bundle.c workspace_runner_stage.c)
 endif
