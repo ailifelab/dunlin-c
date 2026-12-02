@@ -911,6 +911,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         *value=NULL;
         return AH_CANCELLED;
     }
+    if(!l->media)dc_compactor_journal(l->compactor,get(*value,"messages"));
     *out=l;
     return AH_DONE;
 }
@@ -1582,8 +1583,8 @@ static int session_save(void *ctx,J *value){
         if(tool_search_sequence>=0){free(l->tool_search_bytes);l->tool_search_bytes=NULL;}
         if(extension_attachment_settled)clear_extension_attachments(&l->extension_batch);
         if(input_sequence>=0){l->input_committed=1;l->queued_bound=1;}
+        J *runtime_messages=get(value,"messages");
         if(l->media){
-            J *runtime_messages=get(value,"messages");
             for(size_t i=0;i<json_object_array_length(runtime_messages);i++){
                 J *m=json_object_array_get_idx(runtime_messages,i);
                 json_object_object_del(m,"_dunlin_attachments");
@@ -1593,7 +1594,7 @@ static int session_save(void *ctx,J *value){
                 json_object_object_del(m,DC_TOOL_ATTACHMENT_CHILDREN);
                 json_object_object_add(m,"_dunlin_source_seq",json_object_new_int64((int64_t)i));
             }
-        }
+        }else if(before!=n)dc_compactor_journal(l->compactor,runtime_messages);
         if(l->trace)for(size_t i=before;i<n;i++){
             J *m=json_object_array_get_idx(messages,i),*v=json_object_new_object();
             const char *fields[]={"role","content","tool_calls","tool_call_id"};

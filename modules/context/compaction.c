@@ -27,6 +27,7 @@ struct dc_compactor {
  dc_extension_strategy_pin external_pin;uint64_t budget,maximum_input;unsigned retain,summary_output;
  double threshold;int automatic,shorten_tools,can_expand,recover_context;const dc_hooks *hooks;
  dunlin_context_projector_v1 service;
+ J *journal;size_t committed_rows;
  dc_recovered_context *recovered;
  unsigned recovery_requests;
 };
@@ -44,9 +45,26 @@ static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;retu
 static void bind(sqlite3_stmt *q,int i,const char *p){sqlite3_bind_text(q,i,p?p:"",-1,SQLITE_TRANSIENT);}
 int dc_compaction_schema(dc_store *s){return sqlite3_exec(s->db,"CREATE TABLE IF NOT EXISTS compaction_records(id INTEGER PRIMARY KEY,chat TEXT NOT NULL,source_hash TEXT NOT NULL,profile_hash TEXT NOT NULL,strategy TEXT NOT NULL,source_count INTEGER NOT NULL,summary TEXT NOT NULL,before_bytes INTEGER NOT NULL,after_bytes INTEGER NOT NULL,measure_kind TEXT NOT NULL DEFAULT 'utf8-byte-estimate',status TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL DEFAULT(unixepoch()));CREATE TABLE IF NOT EXISTS compact_sources(chat TEXT NOT NULL,source_hash TEXT NOT NULL,seq INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(chat,source_hash,seq));CREATE INDEX IF NOT EXISTS compact_cache ON compaction_records(chat,source_hash,profile_hash,strategy,status);",NULL,NULL,NULL)==SQLITE_OK;}
 static char *cached(dc_compactor *c,const char *hash,const char *profile){sqlite3_stmt *q=prep(c->store,"SELECT summary FROM compaction_records WHERE chat=? AND source_hash=? AND profile_hash=? AND strategy=? AND status='committed' ORDER BY id DESC LIMIT 1");if(!q)return NULL;bind(q,1,c->chat);bind(q,2,hash);bind(q,3,profile);bind(q,4,c->strategy);char *p=sqlite3_step(q)==SQLITE_ROW?strdup((const char*)sqlite3_column_text(q,0)):NULL;sqlite3_finalize(q);return p;}
+static J *projected_positions(dc_compactor *,J *);
+/* Bind the summary cache and its source manifest to the same resolved positions.
+ * Two byte-identical views can contain different canonical rows after eviction. */
+static int source_hash(dc_compactor *c,J *source,char hash[65]){
+ const char *raw=json_object_to_json_string_ext(source,JSON_C_TO_STRING_PLAIN);
+ dc_sha256(raw,strlen(raw),hash);
+ if(!c->journal)return 1;
+ J *positions=projected_positions(c,source);
+ if(!positions)return 0;
+ char identity[129];
+ memcpy(identity,hash,64);
+ raw=json_object_to_json_string_ext(positions,JSON_C_TO_STRING_PLAIN);
+ dc_sha256(raw,strlen(raw),identity+64);
+ dc_sha256(identity,128,hash);
+ json_object_put(positions);
+ return 1;
+}
 static char *matching_checkpoint(dc_compactor *c,J *source,size_t total,const char *profile,size_t *matched){
  sqlite3_stmt *q=prep(c->store,"SELECT source_count,source_hash,summary FROM compaction_records WHERE chat=? AND profile_hash=? AND strategy=? AND status='committed' ORDER BY source_count DESC,id DESC LIMIT 16");if(!q)return NULL;bind(q,1,c->chat);bind(q,2,profile);bind(q,3,c->strategy);char *answer=NULL;
- while(sqlite3_step(q)==SQLITE_ROW){sqlite3_int64 count=sqlite3_column_int64(q,0);if(count<1||(uint64_t)count>=total)continue;J *prefix=json_object_new_array();for(size_t i=0;i<(size_t)count;i++)json_object_array_add(prefix,json_object_get(json_object_array_get_idx(source,i)));const char *raw=json_object_to_json_string_ext(prefix,JSON_C_TO_STRING_PLAIN);char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(prefix);if(strcmp(hash,(const char*)sqlite3_column_text(q,1)))continue;
+ while(sqlite3_step(q)==SQLITE_ROW){sqlite3_int64 count=sqlite3_column_int64(q,0);if(count<1||(uint64_t)count>=total)continue;J *prefix=json_object_new_array();for(size_t i=0;i<(size_t)count;i++)json_object_array_add(prefix,json_object_get(json_object_array_get_idx(source,i)));char hash[65];int hashed=source_hash(c,prefix,hash);json_object_put(prefix);if(!hashed||strcmp(hash,(const char*)sqlite3_column_text(q,1)))continue;
   const char *summary=(const char*)sqlite3_column_text(q,2);
   if(summary&&*summary){answer=strdup(summary);*matched=(size_t)count;break;}
  }
@@ -281,18 +299,27 @@ static J *selected_quotes(dc_store *s,const char *chat,J *selection,const char *
  *failure=NULL;
  return quotes;
 }
-/* Map a canonical sequence to the projected messages that may name it. The
- * untagged path still requires matching content, even after rebasing history. */
-static J *projected_positions(J *source){
+/* Agent eviction keeps references for surviving ordinary text rows. Exact
+ * object identity can prove a position even when two rows have equal text. */
+static int64_t journal_sequence(dc_compactor *c,J *message){
+ for(size_t i=c->committed_rows;i>0;i--)
+  if(json_object_array_get_idx(c->journal,i-1)==message)return (int64_t)(i-1);
+ return -1;
+}
+/* Map canonical sequences to projected indexes. Legacy standalone views
+ * still require content validation, even after rebasing. */
+static J *projected_positions(dc_compactor *c,J *source){
  J *positions=json_object_new_object();
  if(!positions)return NULL;
  int64_t position=-role(json_object_array_get_idx(source,0),"system");
  for(size_t i=0;i<json_object_array_length(source);i++){
   J *m=json_object_array_get_idx(source,i),*tag=get(m,"_dunlin_source_seq");
   if(get(m,AH_TOOL_CONTEXT_MESSAGE_KEY))continue;
-  int64_t seq=tag?json_object_get_int64(tag):position;
-  position++;
-  if(seq<0||(!role(m,"user")&&!role(m,"assistant")))continue;
+  int64_t fallback=position++;
+  if(!role(m,"user")&&!role(m,"assistant"))continue;
+  if(c->journal&&(!visible_text(m)||get(m,AH_STEP_INPUT_MESSAGE_KEY)))continue;
+  int64_t seq=c->journal?journal_sequence(c,m):tag?json_object_get_int64(tag):fallback;
+  if(seq<0)continue;
   char key[32];snprintf(key,sizeof key,"%lld",(long long)seq);
   J *matches=get(positions,key);
   if(!matches){
@@ -330,11 +357,11 @@ static int same_source_message(J *message,J *original){
 }
 
 static int remember_sources(dc_compactor *c,const char *hash,J *source,J *history,const char **failure){
- J *positions=projected_positions(source),*digests=json_object_new_object();
+ J *positions=projected_positions(c,source),*digests=json_object_new_object();
  sqlite3_stmt *scan=NULL,*insert=NULL;
  *failure=source_read_error;
  if(!positions||!digests)goto done;
- size_t history_size=json_object_array_length(history),start=plain_history_start(history),matched=0;
+ size_t history_size=json_object_array_length(history),start=c->journal?history_size:plain_history_start(history),matched=0;
  int64_t suffix_length=(int64_t)(history_size-start);
  int suffix=0;
  scan=open_source_scan(c->store,c->chat,NULL,positions,suffix_length);
@@ -352,15 +379,17 @@ static int remember_sources(dc_compactor *c,const char *hash,J *source,J *histor
     matched++;
     proven=index<json_object_array_length(source);
    }
-  }else if(text){
+  }else if(text||c->journal){
    J *positions_for_seq=get(positions,key);
    for(size_t i=0;positions_for_seq&&i<json_object_array_length(positions_for_seq);i++){
     int64_t index=json_object_get_int64(json_object_array_get_idx(positions_for_seq,i));
     J *m=json_object_array_get_idx(source,(size_t)index),*tag=get(m,"_dunlin_source_seq");
-    if(tag&&json_object_is_type(tag,json_type_int)&&role(m,str(original,"role")))proven=1;
-    if(!tag&&sqlite3_column_int64(scan,0)<=legacy_source_limit&&same_source_message(m,original))proven=1;
+    if(c->journal)proven=same_source_message(m,original);
+    else if(tag&&json_object_is_type(tag,json_type_int)&&role(m,str(original,"role")))proven=1;
+    else if(!tag&&sqlite3_column_int64(scan,0)<=legacy_source_limit&&same_source_message(m,original))proven=1;
     if(proven)break;
    }
+   if(c->journal&&proven)matched++;
   }
   if(text&&proven){
    char digest[65];dc_sha256(json_object_get_string(text),(size_t)json_object_get_string_len(text),digest);
@@ -371,9 +400,11 @@ static int remember_sources(dc_compactor *c,const char *hash,J *source,J *histor
  }
  sqlite3_finalize(scan);scan=NULL;
  if(*failure)goto done;
- /* A candidate based on an unproven suffix must never commit as if its
-  * source manifest had been validated. */
- if(suffix&&matched!=(size_t)suffix_length){*failure=source_read_error;goto done;}
+ /* A committed manifest requires the complete promised alignment. */
+ if((suffix&&matched!=(size_t)suffix_length)||
+    (c->journal&&matched!=(size_t)json_object_object_length(positions))){
+  *failure=source_read_error;goto done;
+ }
  insert=prep(c->store,"INSERT OR IGNORE INTO compact_sources(chat,source_hash,seq,digest) VALUES(?,?,?,?)");
  *failure=source_read_error;
  if(!insert)goto done;
@@ -516,7 +547,12 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
  }
  size_t before=bytes(history);
  J *source=json_object_new_array();for(size_t i=0;i<cut;i++)json_object_array_add(source,json_object_get(json_object_array_get_idx(history,i)));
- const char *raw=json_object_to_json_string_ext(source,JSON_C_TO_STRING_PLAIN);char hash[65],profile[65];dc_sha256(raw,strlen(raw),hash);
+ char hash[65],profile[65];
+ if(!source_hash(c,source,hash)){
+  json_object_put(source);
+  error(err,size,"无法准备原文来源。");
+  return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);
+ }
  J *external_texts=c->external?external_messages(c,source):NULL;
  if(c->external){
   if(!external_texts){json_object_put(source);error(err,size,"外部策略当前没有可用的原文来源。");return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);}
@@ -525,7 +561,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   dc_sha256(messages,strlen(messages),source_identity+64);
   dc_sha256(source_identity,128,hash);
  }
- J *identity=json_object_new_object();json_object_object_add(identity,"endpoint",json_object_new_string(cfg->base_url));json_object_object_add(identity,"model",json_object_new_string(cfg->model));json_object_object_add(identity,"protocol",json_object_new_int(options->protocol));json_object_object_add(identity,"version",json_object_new_int(1));json_object_object_add(identity,"summaryOutput",json_object_new_int((int)c->summary_output));raw=json_object_to_json_string_ext(identity,JSON_C_TO_STRING_PLAIN);dc_sha256(raw,strlen(raw),profile);json_object_put(identity);
+ J *identity=json_object_new_object();json_object_object_add(identity,"endpoint",json_object_new_string(cfg->base_url));json_object_object_add(identity,"model",json_object_new_string(cfg->model));json_object_object_add(identity,"protocol",json_object_new_int(options->protocol));json_object_object_add(identity,"version",json_object_new_int(1));json_object_object_add(identity,"summaryOutput",json_object_new_int((int)c->summary_output));const char *raw=json_object_to_json_string_ext(identity,JSON_C_TO_STRING_PLAIN);dc_sha256(raw,strlen(raw),profile);json_object_put(identity);
  char *summary=cached(c,hash,profile);int reused=summary!=NULL;
  if(!c->external&&!summary&&!strcmp(c->failed_source,hash)&&reuse_checkpoint(c,history,cut,profile,before_tokens,schemas,out,err,size)){
   json_object_put(source);
@@ -1187,8 +1223,16 @@ dc_compactor *dc_compactor_open_recovery(dc_store *s,const char *chat,const dc_h
 }
 const dunlin_context_projector_v1 *dc_compactor_service(dc_compactor *c){return c?&c->service:NULL;}
 int dc_compactor_can_expand(const dc_compactor *c){return c&&c->can_expand;}
+void dc_compactor_journal(dc_compactor *c,J *messages){
+ if(!c)return;
+ J *prior=c->journal;
+ c->journal=json_object_is_type(messages,json_type_array)?json_object_get(messages):NULL;
+ c->committed_rows=c->journal?json_object_array_length(c->journal):0;
+ json_object_put(prior);
+}
 void dc_compactor_close(dc_compactor *c){
  if(!c)return;
+ json_object_put(c->journal);
  json_object_put(c->external);json_object_put(c->pins);
  while(c->recovered){
   dc_recovered_context *item=c->recovered;
