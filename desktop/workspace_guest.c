@@ -4,6 +4,7 @@
 #include "package_store.h"
 #include "project_files.h"
 #include "../dunlin-compact/platform/macos/workspace_guest_host_execute.h"
+#include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/content_hash.h"
 #include <json-c/json.h>
@@ -52,12 +53,27 @@ static int fill_random(void *user, void *bytes, size_t size) {
     return 1;
 }
 
+int dc_workspace_local_command_available(void) {
+    return workspace_local_bundle_available();
+}
+
 static ah_status execute(void *user, const ah_tool_service *tools, const char *operation,
     const char *name, struct json_object *args, const ah_hooks *hooks, size_t cap,
     unsigned timeout, char **out) {
     dc_workspace_guest_route *route = user;
     if (strcmp(name, "exec") && strcmp(name, "shell"))
         return tools->call(tools->ctx, name, args, hooks, cap, timeout, out);
+    if (!route->guest && route->project && route->local_state) {
+        workspace_guest_host_store local;
+        if (!workspace_local_host_store_open(&local, route->local_state)) {
+            *out = strndup("Could not open private local command storage", cap);
+            return *out ? AH_FAILED : AH_UNKNOWN;
+        }
+        ah_status status = dc_project_tools_approved_process(route->project, operation, name, args,
+            hooks, cap, timeout, workspace_local_host_execute, &local, out);
+        workspace_guest_host_store_close(&local);
+        return status;
+    }
     return workspace_guest_host_dispatch(&route->guest->store,
         route->project ? dc_project_tools_approved_process : ah_posix_approved_process,
         route->project ? route->project : tools, operation, name, args, hooks, cap, timeout, out);

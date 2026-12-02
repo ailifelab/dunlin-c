@@ -2600,7 +2600,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         !strcmp(model_workspace,workspace)&&!strcmp(model_device,workspace_device)&&!strcmp(model_inode,workspace_inode);
     if(disclose_workspace&&!dc_project_tools_bound_reads(&file_tools,model_workspace))adapter_ok=0;
 #ifdef __APPLE__
-    if(adapter_ok&&use_adapter&&s->workspace_guest)
+    int local_command=adapter_ok&&use_adapter&&!no_work_root&&!s->workspace_guest&&
+        dc_workspace_local_command_available();
+    if(adapter_ok&&use_adapter&&(s->workspace_guest||local_command))
         dc_project_tools_require_isolated_commands(&file_tools);
 #endif
     json_object_object_del(cfg,"desktop_tools");
@@ -3003,9 +3005,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         if(run_tools&&use_adapter&&!no_work_root&&!goal_round&&!schedule&&!round_slicing&&
            !ptc_only&&!ptc_pipeline&&!native_followup&&!dc_agents_job_input(s))
             run_tools=&exec_batch_adapter;
-        dc_workspace_guest_route guest_route={s->workspace_guest,use_adapter?&file_tools:NULL};
+        dc_workspace_guest_route guest_route={.guest=s->workspace_guest,.project=use_adapter?&file_tools:NULL,
+            .local_state=local_command?s->directory:NULL};
         ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
-        if(guest_route.guest)dunlin_set_approved_effects(r,&guest_effects);
+        if(guest_route.guest||local_command)dunlin_set_approved_effects(r,&guest_effects);
 #endif
         dunlin_set_model_trace(r,1);
         tool_records.inner=ak_get(dunlin_scope(r),"tool.pipeline",1);
