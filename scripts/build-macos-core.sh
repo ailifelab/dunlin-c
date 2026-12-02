@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-python3 -B scripts/check-macos-deprecated-apis.py
+sh scripts/check-macos-deprecated-apis.sh
 export MACOSX_DEPLOYMENT_TARGET=26.0
 native_deps="$(python3 -B scripts/build-macos-deps.py)"
 media_deps="$(python3 -B scripts/build-media-curl.py)"
