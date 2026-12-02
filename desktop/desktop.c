@@ -1852,6 +1852,12 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
             h->event(h->user,name,s);
             free(s);
         }
+#ifdef __APPLE__
+        if(o->session&&!strcmp(name,"tool.start")){
+            char *summary=dc_tool_records_running_summary(o->session->tool_records,text,n);
+            if(summary){h->event(h->user,"tool.running_summary",summary);free(summary);}
+        }
+#endif
     }
 }
 static void string_event(void *ctx,const char *name,const char *text){event(ctx,name,text,strlen(text));}

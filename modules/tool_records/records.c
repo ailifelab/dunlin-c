@@ -210,6 +210,42 @@ void dc_tool_records_event(dc_tool_record_run *r,const char *event,const char *i
   call->started_ms=ah_os_now_ms(NULL);sqlite3_stmt *q=prep(r->store,"UPDATE tool_records SET stage='running',started=unixepoch() WHERE id=? AND result_sequence IS NULL");if(q)sqlite3_bind_int64(q,1,call->record);done(q);
  }else{sqlite3_stmt *q=prep(r->store,"UPDATE tool_records SET stage='unknown' WHERE id=? AND result_sequence IS NULL");if(q)sqlite3_bind_int64(q,1,call->record);done(q);}
 }
+char *dc_tool_records_running_summary(dc_tool_record_run *r,const char *id,size_t length)
+{
+ if(!r||!id||!length||length>256||memchr(id,0,length))return NULL;
+ char key[257];
+ memcpy(key,id,length);
+ key[length]=0;
+ dc_tool_record_call *call=find_call(r,key);
+ if(!call||!call->record||call->returned||call->denied)return NULL;
+ sqlite3_stmt *q=prep(r->store,"SELECT name,arguments FROM tool_records WHERE id=? AND stage='running' AND result_sequence IS NULL");
+ if(!q)return NULL;
+ sqlite3_bind_int64(q,1,call->record);
+ char *summary=NULL;
+ if(sqlite3_step(q)==SQLITE_ROW)
+  summary=dc_agent_action_summary((const char *)sqlite3_column_text(q,0),
+                                  (const char *)sqlite3_column_text(q,1),NULL,"running");
+ sqlite3_finalize(q);
+ if(!summary)return NULL;
+ J *payload=json_object_new_object(),*call_id=json_object_new_string(key),
+   *label=json_object_new_string(summary);
+ free(summary);
+ char *encoded=NULL;
+ if(payload&&call_id&&label){
+  if(!json_object_object_add(payload,"callID",call_id)){
+   call_id=NULL;
+   if(!json_object_object_add(payload,"summary",label)){
+    label=NULL;
+    const char *raw=json_object_to_json_string_ext(payload,JSON_C_TO_STRING_PLAIN);
+    if(raw)encoded=strdup(raw);
+   }
+  }
+ }
+ json_object_put(call_id);
+ json_object_put(label);
+ json_object_put(payload);
+ return encoded;
+}
 const char *dc_tool_records_serial_id(const dc_tool_record_run *r,const char *name){
  const dc_tool_record_call *call=r?r->serial:NULL;
  return call&&call->started_ms&&!call->returned&&!call->denied&&eq(call->name,name)?call->call:NULL;

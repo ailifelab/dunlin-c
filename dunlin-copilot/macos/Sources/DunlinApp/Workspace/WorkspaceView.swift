@@ -398,14 +398,17 @@ struct MainView: View {
     let history = ChatToolHistory(visibleMessages)
     let outcomes = AgentTurnOutcome.placements(store.turnOutcomes, visibleSequences: history.messages.compactMap(\.sequence))
     let lastUser = history.messages.last { $0.role == "user" }
+    let liveTool = store.activeToolSummary
+    let liveToolAnchor = history.messages.last?.id ?? ""
     return ScrollViewReader { proxy in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 26) {
           ForEach(outcomes[-1] ?? []) { outcome in
             AgentTurnOutcomeView(store: store, outcome: outcome)
           }
-          if let tools = history.details[""] {
-            ChatToolHistorySection(anchor: "", messages: tools, focus: store.jumpToMessage)
+          if history.details[""] != nil || (liveToolAnchor.isEmpty && liveTool != nil) {
+            ChatToolHistorySection(anchor: "", messages: history.details[""] ?? [],
+                                   focus: store.jumpToMessage, active: liveToolAnchor.isEmpty ? liveTool : nil)
           }
           ForEach(history.messages) { m in
             Group {
@@ -483,8 +486,10 @@ struct MainView: View {
             ForEach(m.sequence.flatMap { outcomes[$0] } ?? []) { outcome in
               AgentTurnOutcomeView(store: store, outcome: outcome)
             }
-            if let tools = history.details[m.id] {
-              ChatToolHistorySection(anchor: m.id, messages: tools, focus: store.jumpToMessage)
+            let active = m.id == liveToolAnchor ? liveTool : nil
+            if history.details[m.id] != nil || active != nil {
+              ChatToolHistorySection(anchor: m.id, messages: history.details[m.id] ?? [],
+                                     focus: store.jumpToMessage, active: active)
             }
           }
           if let error = store.turnOutcomesError {
@@ -529,13 +534,16 @@ struct MainView: View {
           }
           if store.selectedChatBusy && (isCompacting || activityLabel != nil) {
             HStack(spacing: 10) {
-              ProgressView().controlSize(.small).accessibilityHidden(true)
               if isCompacting {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text("正在压缩上下文…").font(.caption).foregroundStyle(.secondary)
                   .accessibilityIdentifier("chat.context.compacting")
               } else {
-                Text(activityLabel ?? "正在处理…").font(.caption).foregroundStyle(.secondary)
-                  .lineLimit(1)
+                if liveTool == nil {
+                  ProgressView().controlSize(.small).accessibilityHidden(true)
+                  Text(activityLabel ?? "正在处理…").font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
                 Spacer()
                 Button("查看执行记录") { store.openToolRecords() }.font(.caption)
               }

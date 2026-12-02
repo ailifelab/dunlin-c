@@ -204,17 +204,59 @@ struct ChatToolHistory {
   }
 }
 
+struct ActiveToolSummary: Decodable, Equatable {
+  let callID: String
+  let summary: String
+
+  static let exitEvents: Set<String> = [
+    "tool.post_execute", "tool.outcome_unknown", "tool.finalized", "tool.result", "tool.execution_failed"
+  ]
+}
+
 struct ChatToolHistorySection: View {
   let anchor: String
   let messages: [Message]
   let focus: Int?
+  var active: ActiveToolSummary? = nil
   @State private var expanded = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var containsFocus: Bool { focus.map { target in messages.contains { $0.sequence == target } } ?? false }
+
+  private var summary: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(messages.isEmpty ? "工具记录" : "工具记录（\(messages.count)）")
+      if let active {
+        HStack(spacing: 7) {
+          Group {
+            if reduceMotion {
+              Circle().fill(Color.accentColor)
+            } else {
+              TimelineView(.animation(minimumInterval: 1.0 / 16.0)) { context in
+                let wave = sin(context.date.timeIntervalSinceReferenceDate * 4)
+                Circle().fill(Color.accentColor).opacity(0.65 + wave * 0.30)
+              }
+            }
+          }.frame(width: 6, height: 6).accessibilityHidden(true)
+          Text(verbatim: active.summary).lineLimit(1)
+            .accessibilityIdentifier("chat.tools.running")
+        }.font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
   var body: some View {
-    DisclosureGroup("工具记录（\(messages.count)）", isExpanded: $expanded) {
-      VStack(alignment: .leading, spacing: 12) {
-        ForEach(messages) { message in ToolChatCard(message: message) }
-      }.padding(.top, 8)
+    Group {
+      if messages.isEmpty {
+        summary
+      } else {
+        DisclosureGroup(isExpanded: $expanded) {
+          VStack(alignment: .leading, spacing: 12) {
+            ForEach(messages) { message in ToolChatCard(message: message) }
+          }.padding(.top, 8)
+        } label: {
+          summary
+        }
+      }
     }
     .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
     .id("tool-details:" + anchor)
