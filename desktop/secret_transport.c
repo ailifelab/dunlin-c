@@ -69,7 +69,35 @@ void dc_secret_transport_close(dc_secret_transport *t){drop_renewed(t);dc_plan_a
 static uint64_t monotonic_ms(void){
  struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000;
 }
+static int synthesis_request(const char *body,const char *instruction){
+ struct json_object *root=body?dunlin_json_parse(body,strlen(body)):NULL,*messages=NULL;
+ int permitted=json_object_is_type(root,json_type_object)&&
+  !json_object_object_get_ex(root,"tools",NULL)&&!json_object_object_get_ex(root,"tool_choice",NULL)&&
+  json_object_object_get_ex(root,"messages",&messages)&&json_object_is_type(messages,json_type_array);
+ int match=0;
+ struct json_object *first=permitted?json_object_array_get_idx(messages,0):NULL,*role=NULL,*content=NULL;
+ if(json_object_object_get_ex(first,"role",&role)&&json_object_is_type(role,json_type_string)&&
+    !strcmp(json_object_get_string(role),"system")&&
+    json_object_object_get_ex(first,"content",&content)&&json_object_is_type(content,json_type_string)){
+  const char *text=json_object_get_string(content);
+  size_t length=strlen(text),suffix=strlen(instruction);
+  if(length>=suffix&&length==(size_t)json_object_get_string_len(content)){
+   size_t offset=length-suffix;
+   match=(!offset||(offset>=2&&text[offset-2]=='\n'&&text[offset-1]=='\n'))&&
+     !memcmp(text+offset,instruction,suffix);
+  }
+ }
+ json_object_put(root);return match;
+}
 static dunlin_http_result kimi_post(dc_secret_transport *t,dunlin_http_request_v2 *r,long *status){
+ if(t->single_post_instruction){
+  /* Reject auxiliary summaries before they spend the single synthesis POST.
+   * A second cap or 401 cannot start another request in the automatic path. */
+  if(t->posted||!synthesis_request(r->request.json,t->single_post_instruction))return DUNLIN_HTTP_FAILED;
+  t->posted=1;
+  if(t->renewed_secret&&t->plan==2)r->request.bearer=t->renewed_secret;
+  return transport_post(t,r,status);
+ }
  if(t->plan!=2)return transport_post(t,r,status);
  uint64_t start=monotonic_ms();
  if(t->renewed_secret)r->request.bearer=t->renewed_secret;

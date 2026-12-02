@@ -8,6 +8,9 @@ typedef struct {
     const char *secret;
     char endpoint[2080];
     int header,rejected,plan;
+    /* Only the matching tool-free Chat request may use this one-shot route. */
+    const char *single_post_instruction;
+    int posted;
     char *renewed_secret;
     dc_plan_account *kimi_account;
     char kimi_reference[80];

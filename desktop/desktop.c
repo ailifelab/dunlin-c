@@ -148,6 +148,7 @@ typedef struct {
     const dc_goal_round *goal_round;
     const dc_schedule_batch *schedule;
     void *step_delivery;
+    int synthesize_output;
     int media,input_committed,preserve_draft,live_permission_recovery;
 }
 lease;
@@ -845,6 +846,38 @@ int dc_chat_retryable_input(J *state){
     return role&&!strcmp(role,"user")&&!get(last,AH_STEP_INPUT_MESSAGE_KEY)
         &&(status==AH_FAILED||status==AH_BUDGET||status==AH_TIMEOUT||status==AH_CANCELLED);
 }
+/* This recovery belongs to the fresh owner that just settled the cap.
+ * A durable receipt and its tool record must both exist before it can start. */
+static int settled_output_cap(lease *l)
+{
+    J *state=l->original,*messages=get(state,"messages");
+    const char *run=json_object_get_string(get(state,"_dunlin_run"));
+    size_t n=message_count(state);
+    if(!n||!l->input_committed||!run||strcmp(run,l->run)||
+       !dc_chat_foreground_turn(l->store,l->id,state)||!dc_chat_retryable_input(state)||
+       !dc_agent_output_token_limit(json_object_get_int(get(state,"status")),
+                                   json_object_get_string(get(state,"detail"))))return 0;
+    size_t receipts=0;
+    for(size_t i=n;i>0;i--){
+        J *message=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(!role||(i==n&&strcmp(role,"tool")))return 0;
+        if(!strcmp(role,"user")&&!get(message,AH_STEP_INPUT_MESSAGE_KEY))break;
+        if(!strcmp(role,"tool"))receipts++;
+    }
+    sqlite3_stmt *q=prepare(l->store,
+        "SELECT count(*),count(CASE WHEN result_sequence IS NOT NULL AND "
+        "stage IN('committed','denied','not_executed') THEN 1 END) "
+        "FROM tool_records WHERE chat=? AND run=?");
+    if(!q)return 0;
+    bind(q,1,l->id);
+    bind(q,2,l->run);
+    int settled=sqlite3_step(q)==SQLITE_ROW&&receipts>0&&
+        sqlite3_column_int64(q,0)==(sqlite3_int64)receipts&&
+        sqlite3_column_int64(q,1)==(sqlite3_int64)receipts;
+    sqlite3_finalize(q);
+    return settled;
+}
 static int set_host_deferred_tool_context(J *runtime,J *messages){
     json_object_object_del(runtime,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
     for(size_t i=json_object_array_length(messages);i>0;i--){
@@ -871,7 +904,12 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     lease *l=ctx;
     (void)id;
     J *j=state(l->store,l->id);
-    l->original=j;
+    if(l->synthesize_output){
+        int same=j&&json_object_equal(j,l->original);
+        json_object_put(j);
+        if(!same||!settled_output_cap(l))return AH_BUSY;
+        j=l->original;
+    }else l->original=j;
     if(!j){
         sqlite3_stmt *q=prepare(l->store,"SELECT state IS NOT NULL FROM chats WHERE id=?");
         if(!q)return AH_FAILED;
@@ -881,7 +919,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         sqlite3_finalize(q);
         if(bad)return AH_FAILED;
     }
-    if(l->input){
+    if(l->input&&!l->synthesize_output){
         J *cfg=dunlin_json_parse(l->snapshot,strlen(l->snapshot));const char *expected=json_object_get_string(get(cfg,"desktop_attachment_queue"));
         int ok=dc_attachment_queue_prepare(l->store,l->id,expected,cfg,&l->queued);json_object_put(cfg);
         if(!ok||!dc_attachment_queue_inject(&j,l->queued,l->profile,&l->queued_start)){if(j!=l->original){json_object_put(l->original);l->original=j;}return AH_FAILED;}
@@ -907,7 +945,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         json_object_object_del(*value,DC_LIVE_PERMISSION_CHECKPOINT);
         /* Reuse the committed question in the private request copy. A new run
          * records its own outcome. A stale selection never reopens history. */
-        if(l->retry_run)json_object_object_add(*value,"active",json_object_new_boolean(1));
+        if(l->retry_run||l->synthesize_output)json_object_object_add(*value,"active",json_object_new_boolean(1));
         J *m=get(*value,"messages");
         if(json_object_is_type(m,json_type_array)&&!set_host_deferred_tool_context(*value,m)){
             json_object_put(*value);*value=NULL;
@@ -940,6 +978,11 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         }
     }
     else *value=NULL;
+    if(l->synthesize_output){
+        if(!l->media)dc_compactor_journal(l->compactor,get(*value,"messages"));
+        *out=l;
+        return AH_DONE;
+    }
     l->trace=dc_trajectory_begin(l->store,l->id,l->run,l->trace_model?l->trace_model:"",l->trace_protocol?l->trace_protocol:"",(long long)message_count(j),l->trace_secret);
     const char *start_kind=l->retry_run?"retry":json_object_get_boolean(get(j,"active"))?"resume":"input";
     dl_trajectory_event(l->trace,"turn.start",start_kind,strlen(start_kind));
@@ -1337,11 +1380,49 @@ static ah_status step_finish(void *ctx,int committed)
     l->step_delivery=NULL;
     return dc_agents_step_finish(l->store,delivery,committed);
 }
+/* The response's first line is a small host/model contract. A free-form
+ * progress report cannot settle the cap. The remainder is the visible answer. */
+static const char *synthesis_answer(const char *text)
+{
+    static const char marker[]="DUNLIN_OUTPUT_STATUS: COMPLETE";
+    if(!text||strncmp(text,marker,sizeof marker-1))return NULL;
+    const char *body=text+sizeof marker-1;
+    if(*body=='\r')body++;
+    if(*body++!='\n')return NULL;
+    return body[strspn(body," \t\r\n")]?body:NULL;
+}
 static int session_save(void *ctx,J *value){
     lease *l=ctx;
     dc_store *s=l->store;
+    const char *synthesized=NULL;
+    if(l->synthesize_output){
+        size_t before=message_count(l->original),n=message_count(value);
+        /* The old terminal cap is the crash boundary. A second cap, failed
+         * proposal or cancellation leaves it available for explicit retry. */
+        if(n==before)return 0;
+        J *last=json_object_array_get_idx(get(value,"messages"),before);
+        const char *role=json_object_get_string(get(last,"role"));
+        if(n!=before+1||!role||strcmp(role,"assistant")||get(last,"tool_calls"))return -1;
+        if(json_object_get_boolean(get(value,"active"))||
+           json_object_get_int(get(value,"status"))!=AH_DONE)return 0;
+        if(l->hooks&&l->hooks->cancelled&&l->hooks->cancelled(l->hooks->user))return -1;
+        J *content=get(last,"content");
+        const char *text=json_object_is_type(content,json_type_string)?json_object_get_string(content):NULL;
+        if(text&&strlen(text)==(size_t)json_object_get_string_len(content))synthesized=synthesis_answer(text);
+        if(!synthesized)return -1;
+    }
     J *saved=clone_json(value);
     if(!saved)return -1;
+    if(synthesized){
+        J *last=json_object_array_get_idx(get(saved,"messages"),message_count(saved)-1);
+        J *body=json_object_new_string(synthesized);
+        if(!body||json_object_object_add(last,"content",body)){
+            json_object_put(body);json_object_put(saved);return -1;
+        }
+        if(json_object_object_add(saved,"detail",json_object_get(body))){
+            json_object_put(body);json_object_put(saved);return -1;
+        }
+    }
     json_object_object_del(saved,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
     if(l->live_permission_recovery){
         J *marker=json_object_new_boolean(1);
@@ -1538,8 +1619,25 @@ static int session_save(void *ctx,J *value){
        &&json_object_get_int(get(saved,"status"))==AH_BUDGET)
         json_object_object_add(saved,"_dunlin_context_retry",json_object_new_boolean(1));
     if(!dc_outcomes_save(saved,l->original,l->run)){json_object_put(saved);return -1;}
+    if(l->synthesize_output){
+        J *rows=get(saved,"_dunlin_turn_outcomes");
+        size_t count=json_object_array_length(rows);
+        J *row=count?json_object_array_get_idx(rows,count-1):NULL;
+        const char *run=json_object_get_string(get(row,"run"));
+        if(run&&!strcmp(run,l->run)&&json_object_get_int64(get(row,"through"))==(int64_t)before-1&&
+           dc_agent_output_token_limit(json_object_get_int(get(row,"status")),
+                                       json_object_get_string(get(row,"detail")))){
+            json_object_array_del_idx(rows,count-1,1);
+            if(count==1)json_object_object_del(saved,"_dunlin_turn_outcomes");
+        }
+    }
     int ok=exec(s,"BEGIN IMMEDIATE");
     int began=ok;
+    if(ok&&l->synthesize_output){
+        J *current=state(s,l->id);
+        ok=current&&json_object_equal(current,l->original);
+        json_object_put(current);
+    }
     int title_changed=0;
     if(ok)ok=dc_ptc_bind_attachments(s,l->id,messages,before);
     if(ok)ok=set_host_deferred_tool_context(value,messages);
@@ -1725,6 +1823,9 @@ static int cancelled(void *ctx){
 }
 static void event(void *ctx,const char *name,const char *text,size_t n){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
+    /* The discriminator and discarded progress stay out of the live chat. */
+    if(o->session&&o->session->synthesize_output&&
+       (!strcmp(name,"delta")||!strcmp(name,"reasoning.delta")))return;
     if(o->session){
         const char *run=o->session->run;
         if(!strcmp(name,"model.request"))dl_live_stream_begin(o->store->live_stream,o->chat,run,(long long)message_count(o->session->original));
@@ -1816,6 +1917,124 @@ static J *native_run_basis(dc_store *s,const char *chat,J *profile)
     return basis;
 }
 
+#ifdef __APPLE__
+static const char synthesis_instruction[]=
+    "The preceding model response reached its output limit. Using the original question "
+    "and settled tool receipts below, give a concise final answer within this response. "
+    "Use exactly DUNLIN_OUTPUT_STATUS: COMPLETE as the first line only if the original "
+    "request can be fully answered from the verified receipts and no requested work remains. "
+    "Otherwise use exactly DUNLIN_OUTPUT_STATUS: INCOMPLETE as the first line. On the "
+    "following lines, give the answer or identify what remains. Do not call tools, repeat "
+    "operations, or claim unverified results.";
+
+static J *synthesis_schema(void *unused)
+{
+    (void)unused;
+    return json_object_new_array();
+}
+static ah_status synthesis_check(void *unused,const char *name,J *args,
+                                 int *approve,int *effect,char *error,size_t size)
+{
+    (void)unused;(void)name;(void)args;(void)approve;(void)effect;
+    snprintf(error,size,"Tools are disabled for output synthesis");
+    return AH_DENIED;
+}
+static ah_status synthesis_call(void *unused,const char *name,J *args,
+                               const ah_hooks *hooks,size_t limit,unsigned timeout,char **result)
+{
+    (void)unused;(void)name;(void)args;(void)hooks;(void)limit;(void)timeout;
+    *result=NULL;
+    return AH_DENIED;
+}
+static dunlin_model_status synthesis_project(void *ctx,const dunlin_model_config *model,
+    const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
+    J **out,char *error,size_t size)
+{
+    const dunlin_context_projector_v1 *next=ctx;
+    J *view=json_object_new_array();
+    J *first=json_object_array_get_idx(history,0);
+    const char *first_role=json_object_get_string(get(first,"role"));
+    int existing_system=first_role&&!strcmp(first_role,"system");
+    J *guide=existing_system?clone_json(first):json_object_new_object();
+    J *first_content=get(first,"content");
+    const char *original=json_object_is_type(first_content,json_type_string)?
+        json_object_get_string(first_content):NULL;
+    J *content=NULL;
+    if(!existing_system)content=json_object_new_string(synthesis_instruction);
+    else if(original){
+        size_t length=(size_t)json_object_get_string_len(first_content);
+        if(strlen(original)==length&&length<=(size_t)INT_MAX-sizeof synthesis_instruction-2){
+            char *joined=malloc(length+2+sizeof synthesis_instruction);
+            if(joined){
+                memcpy(joined,original,length);
+                memcpy(joined+length,"\n\n",2);
+                memcpy(joined+length+2,synthesis_instruction,sizeof synthesis_instruction);
+                content=json_object_new_string_len(joined,(int)(length+1+sizeof synthesis_instruction));
+                free(joined);
+            }
+        }
+    }
+    int ok=view&&guide&&content;
+    if(!existing_system){
+        J *role=json_object_new_string("system");
+        if(!ok||!role||json_object_object_add(guide,"role",role)){json_object_put(role);ok=0;}
+    }
+    if(ok&&!json_object_object_add(guide,"content",content))content=NULL;
+    else ok=0;
+    if(ok&&!json_object_array_add(view,guide))guide=NULL;
+    else ok=0;
+    for(size_t i=(size_t)existing_system;ok&&i<json_object_array_length(history);i++){
+        J *message=json_object_get(json_object_array_get_idx(history,i));
+        if(json_object_array_add(view,message)){json_object_put(message);ok=0;}
+    }
+    json_object_put(guide);
+    json_object_put(content);
+    dunlin_model_status status=DUNLIN_MODEL_LIMIT;
+    if(ok){
+        if(next)status=next->project(next->user,model,options,view,tools,events,out,error,size);
+        else{*out=json_object_get(view);status=DUNLIN_MODEL_OK;}
+    }else if(size)snprintf(error,size,"Cannot prepare output synthesis request");
+    json_object_put(view);
+    return status;
+}
+static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_secret_transport *transport,
+    const ah_hooks *observer,const ah_session_service *store,const dunlin_clock_v1 *clock,
+    const dunlin_context_projector_v1 *projection,ah_limits limits,uint64_t started,ah_result *result)
+{
+    lease *l=host->session;
+    if(cancelled(host)||!dc_agent_output_token_limit(result->status,result->text)||
+       !settled_output_cap(l))return;
+    if(limits.task_timeout_ms){
+        uint64_t elapsed=desktop_now(host)-started;
+        if(elapsed>=limits.task_timeout_ms)return;
+        limits.task_timeout_ms-=(unsigned)elapsed;
+    }
+    /* Do not give the retry a new round allowance. Compact still enforces the
+     * saved counter. A separate wire guard covers internal proposal retries. */
+    const ah_tool_service tools={NULL,synthesis_schema,synthesis_check,synthesis_call};
+    const dunlin_context_projector_v1 projector={(void *)projection,synthesis_project};
+    dunlin_set_context_projector(r,&projector);
+    dunlin_set_context_recovery(r,NULL);
+    dunlin_set_step_input(r,NULL);
+    dunlin_set_parallel_tools(r,NULL);
+    dunlin_set_approved_effects(r,NULL);
+    dunlin_set_tool_pipeline(r,NULL);
+    dunlin_set_tool_result_pipeline(r,NULL);
+    l->synthesize_output=1;
+    transport->single_post_instruction=synthesis_instruction;
+    dl_trajectory_event(l->trace,"model.output_synthesis","start",5);
+    ah_result recovery=dunlin_turn_with_coordinator(dunlin_scope(r),&limits,observer,l->id,NULL,
+        &tools,store,clock,NULL,0);
+    const char *status=ah_status_name(recovery.status);
+    dl_trajectory_event(l->trace,"model.output_synthesis.end",status,strlen(status));
+    const char *answer=recovery.status==AH_DONE?synthesis_answer(recovery.text):NULL;
+    if(answer)memmove(recovery.text,answer,strlen(answer)+1);
+    if(answer||recovery.status==AH_CANCELLED){
+        free(result->text);
+        *result=recovery;
+    }else free(recovery.text);
+}
+#endif
 static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions){
     if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
     if(dc_media_chat_busy(s,id))return strdup("{\"status\":\"failed\",\"text\":\"请先结束当前通话\"}");
@@ -2545,12 +2764,21 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         }
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
+#ifdef __APPLE__
+        uint64_t started=desktop_now(&host);
+#endif
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
         if(host.live_permissions){
             dc_live_permissions_retire(control);
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
         }
+#ifdef __APPLE__
+        if(host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
+           l.trace_protocol&&!strcmp(l.trace_protocol,"chat"))
+            synthesize_settled_output(r,&host,&transport,&observer,&store,&clock,
+                plan.next,*limits,started,&result);
+#endif
         dunlin_close(r);
         json_object_put(audit);
     }
@@ -2567,7 +2795,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         result.status=AH_UNKNOWN;
     if(schedule&&l.input_committed&&!dc_schedule_settle(s,id,l.run,result.status))
         result.status=AH_UNKNOWN;
-    if(semantic_title&&result.status==AH_DONE&&l.input_committed&&!cancelled(&host))
+    if(semantic_title&&!l.synthesize_output&&result.status==AH_DONE&&l.input_committed&&!cancelled(&host))
         summarize_chat_title(&l,trace_config,&transport,&traced_hooks);
     if(!l.trace){l.trace=dc_trajectory_begin(s,id,l.run,l.trace_model?l.trace_model:"",l.trace_protocol?l.trace_protocol:"",-1,secret);const char *detail=*error?error:"no admitted run or trace unavailable";dl_trajectory_event(l.trace,"admission.result",detail,strlen(detail));}
     dl_trajectory_finish(l.trace,ah_status_name(result.status),(long long)message_count(l.original));l.trace=NULL;json_object_put(trace_config);
@@ -2586,8 +2814,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
     if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(l.original)&&
        dc_chat_foreground_turn(s,id,l.original)){
-        json_object_object_add(out,"retryRun",json_object_new_string(saved_run));
-        if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
+        J *current=l.synthesize_output?state(s,id):NULL;
+        if(!l.synthesize_output||(current&&json_object_equal(current,l.original))){
+            json_object_object_add(out,"retryRun",json_object_new_string(saved_run));
+            if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
+        }
+        json_object_put(current);
     }
     char *answer=copyjson(out);
     json_object_put(out);

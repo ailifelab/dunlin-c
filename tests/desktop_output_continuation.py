@@ -3,10 +3,13 @@ import ctypes as C
 import http.server
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import sys
 import tempfile
 import threading
+
+from desktop_fixture_sqlite import connect
 
 
 lib = C.CDLL(sys.argv[1])
@@ -14,6 +17,8 @@ P, S = C.c_void_p, C.c_char_p
 for name, arguments, result in (
     ("dc_open", [S], P), ("dc_close", [P], None), ("dc_free", [P], None),
     ("dc_add_chat", [P, S, S, S], C.c_int),
+    ("dc_open_chat_worker", [P, S], P),
+    ("dc_run_message_with_live_permissions", [P, S, S, S, P, S, S, C.POINTER(C.c_int), P, S, P, P], P),
     ("dc_run_with_secret", [P, S, S, S, P, S], P),
     ("dc_retry_chat_turn", [P, S, S, S, P, S], P),
     ("dc_workspace_request", [P, S], P),
@@ -287,6 +292,285 @@ def inspect_retry(root, output=True):
           "paired read; edit draft forks with unchanged parent")
 
 
+Event = C.CFUNCTYPE(None, P, S, S)
+Approval = C.CFUNCTYPE(C.c_int, P, S, S)
+Cancel = C.CFUNCTYPE(C.c_int, P)
+
+
+class Hooks(C.Structure):
+    _fields_ = [("user", P), ("event", Event), ("approve", Approval), ("cancel", Cancel)]
+
+
+def inspect_settled_recovery(root, mode, stream=True):
+    """Use separate foreground worker and owner handles, as macOS does."""
+    state, folder = root / "state", root / "workspace"
+    state.mkdir(parents=True, mode=0o700)
+    folder.mkdir()
+    (folder / "evidence.txt").write_text(READ_MARKER)
+    effect = folder / "effect.txt"
+    marker = "The preceding model response reached its output limit."
+    original_system = "Owned original system instruction."
+    tool_ids = [f"settled_{i:02}" for i in range(18)]
+    approvals = []
+    dispatch_events = []
+    visible_deltas = []
+    cancelled = threading.Event()
+    evidence = {}
+    terminal_events = []
+    calls = [dict(type="tool_use", id=cid, name="read_file", input=dict(path="evidence.txt"))
+             for cid in tool_ids[:17]]
+    calls.append(dict(type="tool_use", id=tool_ids[-1], name="write_file",
+                      input=dict(path=effect.name, text=READ_MARKER, expected_sha256="new")))
+    refused = dict(type="tool_use", id="unsolicited", name="write_file",
+                   input=dict(path="never.txt", text="never", expected_sha256="new"))
+    manual_modes = {"synthesis-cap", "synthesis-tool", "synthesis-http", "unfinished",
+                    "malformed-status", "missing-status", "empty-answer"}
+    complete = "DUNLIN_OUTPUT_STATUS: COMPLETE"
+
+    @Approval
+    def approve(_, name, arguments):
+        approvals.append((name, json.loads(arguments)))
+        return int(name == b"write_file" and approvals[-1][1]["path"] == effect.name)
+
+    def change_checkpoint():
+        with closing(connect(state / "conversations.sqlite")) as db, db:
+            db.execute("UPDATE chats SET state=json_set(state,'$._dunlin_run',?) WHERE id='owned'", ("a"*64,))
+
+    @Event
+    def event(_, kind, body):
+        if kind == b"tool.pre_execute":
+            dispatch_events.append(kind)
+        if kind == b"delta":
+            visible_deltas.append(body)
+        if kind == b"turn.end":
+            terminal_events.append(body)
+            if mode == "cancel-before-synthesis" and body == b"budget":
+                cancelled.set()
+        if mode == "stale-checkpoint" and kind == b"turn.start" and terminal_events == [b"budget"]:
+            try:
+                change_checkpoint()
+            except Exception as error:
+                evidence["checkpoint_fault"] = repr(error)
+
+    @Cancel
+    def cancel(_):
+        return int(cancelled.is_set())
+
+    hooks = Hooks(None, event, approve, cancel)
+
+    def capped():
+        message = {"role": "assistant"}
+        if mode == "empty":
+            message["content"] = " \t"
+        elif mode == "partial":
+            message.update(content="提案未完成。",
+                           tool_calls=[dict(id="fragment", type="function",
+                                           function=dict(name="write_file", arguments='{"path":'))])
+        else:
+            message["reasoning_content"] = "PRIVATE_REASONING_SENTINEL"
+            if not stream:
+                message["content"] = None
+        usage = dict(prompt_tokens=70, completion_tokens=128,
+                     completion_tokens_details=dict(reasoning_tokens=125))
+        if not stream:
+            return wire(dict(choices=[dict(index=0, message=message, finish_reason="length")], usage=usage))
+        for call in message.get("tool_calls", []):
+            call["index"] = 0
+        frames = [dict(choices=[dict(index=0, delta=message, finish_reason=None)]),
+                  dict(choices=[dict(index=0, delta={}, finish_reason="length")]),
+                  dict(choices=[], usage=usage)]
+        body = b"".join(b"data: " + wire(frame) + b"\n\n" for frame in frames)
+        return body if mode == "interrupted" else body + b"data: [DONE]\n\n"
+
+    class SettledPeer(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert self.path == "/v1/chat/completions"
+                assert request["model"] == "fixture" and request["max_tokens"] == 128
+                index = len(self.server.requests)
+                self.server.requests.append(request)
+                if index < 2:
+                    assert request["tools"]
+                    batch = calls[:9] if index == 0 else calls[9:]
+                    response = chat_reply(batch, "tool_use", 9, stream)
+                elif index == 2:
+                    evidence["mtime"] = effect.stat().st_mtime_ns
+                    if mode == "input":
+                        body = wire(dict(error=dict(code="context_length_exceeded")))
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if mode == "http":
+                        self.send_error(503)
+                        return
+                    if mode == "transport":
+                        self.close_connection = True
+                        return
+                    response = b" " * 8192 if mode == "bytes" else capped()
+                elif index == 3:
+                    assert not request.get("tools") and "tool_choice" not in request, request
+                    messages = request["messages"]
+                    [system] = [m["content"] for m in messages if m["role"] == "system"]
+                    assert original_system in system and marker in system, system
+                    assert [m["content"] for m in messages if m["role"] == "user"] == [PROMPT]
+                    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == tool_ids
+                    assert "PRIVATE_REASONING_SENTINEL" not in wire(messages).decode()
+                    assert "fragment" not in wire(messages).decode()
+                    if mode == "cancel":
+                        cancelled.set()
+                    if mode == "stale-commit":
+                        change_checkpoint()
+                    if mode == "synthesis-http":
+                        self.send_error(503)
+                        return
+                    if mode == "synthesis-cap":
+                        response = chat_reply([text_block(FIRST)], "max_tokens", 128, stream)
+                    elif mode == "synthesis-tool":
+                        response = chat_reply([refused], "tool_use", 10, stream)
+                    else:
+                        answer = {
+                            "unfinished": "DUNLIN_OUTPUT_STATUS: INCOMPLETE\n" + LAST,
+                            "malformed-status": complete + " (probably)\n" + LAST,
+                            "missing-status": LAST,
+                            "empty-answer": complete + "\n \t",
+                        }.get(mode, complete + "\n" + LAST)
+                        response = chat_reply([text_block(answer)], "end_turn", 9, stream)
+                elif index == 4 and mode in manual_modes:
+                    assert request["tools"]
+                    assert not any(marker in (m.get("content") or "") for m in request["messages"] if m["role"] == "system")
+                    assert [m["tool_call_id"] for m in request["messages"] if m["role"] == "tool"] == tool_ids
+                    response = chat_reply([text_block(LAST)], "end_turn", 9, stream)
+                else:
+                    raise AssertionError(f"Unexpected request {index}")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+            except (BrokenPipeError, ConnectionResetError):
+                if mode not in ("cancel", "bytes"):
+                    self.server.errors.append("Unexpected disconnect")
+            except Exception as error:
+                self.server.errors.append(repr(error))
+                self.send_error(500)
+
+    directory = os.fsencode(state)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SettledPeer) as peer:
+        peer.requests, peer.errors = [], []
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        owner = worker = None
+        try:
+            config = wire(dict(base_url=f"http://127.0.0.1:{peer.server_port}/v1", model="fixture",
+                               protocol="chat", stream=stream, desktop_tools="ask", max_tokens=128,
+                               desktop_context_recovery=False, desktop_topic_title=True,
+                               system_prompt=original_system, max_response_bytes=4096 if mode == "bytes" else 1048576))
+            owner = lib.dc_open(directory)
+            assert owner and lib.dc_add_chat(owner, b"owned", b"Settled cap", os.fsencode(folder))
+            if mode == "unknown":
+                # The last tool really writes, then its receipt transaction fails.
+                with closing(connect(state / "conversations.sqlite")) as db, db:
+                    db.execute("""CREATE TRIGGER fail_owned_receipt BEFORE UPDATE OF state ON chats
+                        WHEN json_extract(NEW.state,'$.messages[#-1].tool_call_id')='settled_17'
+                        BEGIN SELECT RAISE(ABORT,'owned result commit fault'); END""")
+            worker = lib.dc_open_chat_worker(owner, b"owned")
+            assert worker
+            committed = C.c_int()
+            result = take(lib.dc_run_message_with_live_permissions(
+                worker, b"owned", config, PROMPT.encode(), C.byref(hooks), b"", None, C.byref(committed),
+                None, None, None, None))
+            assert committed.value and "checkpoint_fault" not in evidence, evidence
+            lib.dc_close(worker)
+            worker = None
+            lib.dc_close(owner)
+            owner = lib.dc_open(directory)
+            assert owner
+            def outcome_view():
+                return take(lib.dc_read_view(directory, wire(dict(op="chat.outcomes", chat="owned"))))["data"]
+
+            outcomes = outcome_view()
+            expected = {"input": ("budget", "model context window exceeded"),
+                        "bytes": ("budget", "model response exceeds byte limit"),
+                        "interrupted": ("failed", "incomplete SSE stream"),
+                        "http": ("failed", "model HTTP 503"),
+                        "transport": ("failed", "model connection or TLS transfer failed")}
+            if mode == "unknown":
+                assert result["status"] == "unknown" and "retryRun" not in result, result
+                assert len(peer.requests) == 2 and effect.read_text() == READ_MARKER
+                [outcome] = outcomes
+                assert not outcome["canContinue"] and not outcome.get("retryRun"), outcome
+                refused_retry = take(lib.dc_retry_chat_turn(
+                    owner, b"owned", config, b"f"*64, C.byref(hooks), b""))
+                assert refused_retry["status"] == "busy" and len(peer.requests) == 2
+                assert len(approvals) == 1 and len(dispatch_events) == 18 and not peer.errors
+                print("PASS native owner: dispatched write with unknown result stays in recovery")
+                return
+            if mode in ("stale-checkpoint", "stale-commit", "cancel-before-synthesis"):
+                assert result["status"] == "budget" and len(peer.requests) == (4 if mode == "stale-commit" else 3), (mode, result)
+                [outcome] = outcomes
+                assert outcome["budgetKind"] == "model_output", outcome
+                if mode.startswith("stale-"):
+                    assert not outcome.get("retryRun") and not result.get("retryRun"), (outcome, result)
+                    with closing(connect(state / "conversations.sqlite")) as db, db:
+                        run = db.execute("SELECT json_extract(state,'$._dunlin_run') FROM chats").fetchone()
+                    assert run == ("a"*64,), run
+            elif mode in expected:
+                status, detail = expected[mode]
+                assert result["status"] == status and detail in result["text"], (mode, result)
+                assert not result.get("budgetKind") and len(peer.requests) == 3, (mode, result)
+            elif mode in manual_modes or mode == "cancel":
+                assert len(peer.requests) == 4, (mode, result, peer.errors)
+                [outcome] = outcomes
+                assert outcome["budgetKind"] == "model_output" and outcome["canContinue"], outcome
+                assert "18 次工具结果" in outcome["text"] and "0 次结果待核对" in outcome["text"], outcome
+                assert result["status"] == ("cancelled" if mode == "cancel" else "budget"), result
+                if mode != "cancel":
+                    token = outcome["retryRun"].encode()
+                    assert result["retryRun"] == outcome["retryRun"], result
+                    history = take(lib.dc_read_view(directory, wire(dict(op="chat.messages", chat="owned"))))["data"]
+                    assert not any(m.get("content") == LAST for m in history), history
+                    refused_retry = take(lib.dc_retry_chat_turn(owner, b"owned", config, b"f"*64, C.byref(hooks), b""))
+                    assert refused_retry["status"] == "busy" and len(peer.requests) == 4
+                    continued = take(lib.dc_retry_chat_turn(owner, b"owned", config, token, C.byref(hooks), b""))
+                    assert continued == dict(status="completed", text=LAST), continued
+                    stale = take(lib.dc_retry_chat_turn(owner, b"owned", config, token, C.byref(hooks), b""))
+                    assert stale["status"] == "busy" and len(peer.requests) == 5
+            else:
+                assert result == dict(status="completed", text=LAST), (mode, result, peer.errors)
+                assert len(peer.requests) == 4 and not outcomes, (mode, outcomes)
+                resumed = take(lib.dc_run_with_secret(owner, b"owned", config, None, C.byref(hooks), b""))
+                assert resumed == result and len(peer.requests) == 4, resumed
+            messages = take(lib.dc_read_view(directory, wire(dict(op="chat.messages", chat="owned"))))["data"]
+            assert [m["content"] for m in messages if m["role"] == "user"] == [PROMPT]
+            if mode in manual_modes or mode in ("reasoning", "partial", "empty"):
+                assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == LAST
+            assert not any(marker in (m.get("content") or "") for m in messages)
+            assert b"DUNLIN_OUTPUT_STATUS:" not in b"".join(visible_deltas)
+            assert not any("DUNLIN_OUTPUT_STATUS:" in (m.get("content") or "") for m in messages)
+            with closing(connect(state / "conversations.sqlite")) as db, db:
+                rows = db.execute("SELECT call_id,stage FROM tool_records WHERE chat='owned' ORDER BY id").fetchall()
+            assert rows == [(cid, "committed") for cid in tool_ids], rows
+            assert len(approvals) == 1 and len(dispatch_events) == 18, (approvals, dispatch_events)
+            assert effect.read_text() == READ_MARKER and effect.stat().st_mtime_ns == evidence["mtime"]
+            assert not (folder / "never.txt").exists()
+            assert not peer.errors, peer.errors
+            print(f"PASS native owner: {mode} stream={stream}, 18 receipts and one original write")
+        finally:
+            if worker:
+                lib.dc_close(worker)
+            if owner:
+                lib.dc_close(owner)
+            peer.shutdown()
+            thread.join(3)
+
+
 with tempfile.TemporaryDirectory(prefix="dunlin-output-continuation-") as temporary:
     root = Path(temporary)
     for stream in (False, True):
@@ -321,3 +605,12 @@ with tempfile.TemporaryDirectory(prefix="dunlin-output-continuation-") as tempor
     print("PASS an interrupted SSE response never starts continuation")
     inspect_retry(root / "manual-retry")
     inspect_retry(root / "manual-retry-503", output=False)
+
+
+    if PROTOCOL == "chat" and sys.platform == "darwin":
+        for mode in ("reasoning", "empty", "partial", "synthesis-cap", "synthesis-tool", "synthesis-http", "cancel",
+                     "input", "bytes", "http", "transport", "interrupted", "cancel-before-synthesis",
+                     "stale-checkpoint", "stale-commit", "unknown", "unfinished",
+                     "malformed-status", "missing-status", "empty-answer"):
+            inspect_settled_recovery(root / mode, mode)
+        inspect_settled_recovery(root / "plain-reasoning", "reasoning", stream=False)
