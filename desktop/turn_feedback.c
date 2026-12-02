@@ -72,12 +72,22 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  J *messages=get(state,"messages");unsigned paired=0;
  for(int64_t i=first;i<=through;i++)if(same(str(json_object_array_get_idx(messages,(size_t)i),"role"),"tool"))paired++;
  observed.records_complete=paired==observed.executed+observed.denied+observed.not_executed+observed.unknown;observed.last_action=last;
- int status=json_object_get_int(get(row,"status"));char *body=dc_agent_run_summary(status,str(row,"detail"),&observed);free(last);if(!body)return NULL;
+ int status=json_object_get_int(get(row,"status"));
+ int terminal_foreground=through==(int64_t)json_object_array_length(messages)-1&&
+     !json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
+     status!=AH_UNKNOWN&&dc_chat_foreground_turn(s,chat,state);
+ int receipts_blocked=terminal_foreground&&run&&same(run,str(state,"_dunlin_run"))&&
+     dc_chat_correction_receipts_blocked(s,chat,state);
+ char *body=receipts_blocked?
+     strdup("这轮工具纠错需要先核对回执。已保存的聊天和文件操作仍保留。请打开工具记录，确认哪些操作已完成。"):
+     dc_agent_run_summary(status,str(row,"detail"),&observed);
+ free(last);if(!body)return NULL;
  J *out=json_object_new_object();if(!out){free(body);return NULL;}
  char id[144];snprintf(id,sizeof id,"%s:%lld:%lld",run?run:"legacy",(long long)first,(long long)through);
  json_object_object_add(out,"id",json_object_new_string(id));json_object_object_add(out,"message",json_object_new_int64(first));json_object_object_add(out,"through",json_object_new_int64(through));
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
+ if(receipts_blocked)json_object_object_add(out,"retryBlocked",json_object_new_string("tool_receipts"));
  const char *detail=str(row,"detail");
  if(status==AH_UNKNOWN&&run&&same(str(state,"_dunlin_run"),run)&&
     json_object_get_boolean(get(state,"active"))&&through==(int64_t)json_object_array_length(messages)-1)
@@ -92,8 +102,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));
  }
- int continue_ok=through==(int64_t)json_object_array_length(messages)-1&&!json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&status!=AH_UNKNOWN&&observed.unknown==0&&
-     dc_chat_foreground_turn(s,chat,state);
+ int continue_ok=terminal_foreground&&!receipts_blocked&&!observed.unknown;
  if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(s,chat,state)){
   json_object_object_add(out,"retryRun",json_object_new_string(run));
   json_object_object_add(out,"expandContext",json_object_new_boolean(json_object_get_boolean(get(state,"_dunlin_context_retry"))));

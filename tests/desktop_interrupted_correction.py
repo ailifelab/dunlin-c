@@ -233,10 +233,31 @@ def guard_receipts(root, inspect, retry, token, assert_inert):
             "SELECT id, call_id, stage, result_sequence FROM tool_records WHERE chat='css' ORDER BY id"
         ).fetchall()
         assert [row[1] for row in rows] == ["first-write", "stale-write"], rows
-        [(first_id, _, stage, sequence), (_, _, _, other_sequence)] = rows
+        [(first_id, _, stage, sequence), (second_id, _, _, other_sequence)] = rows
         assert stage == "committed" and sequence != other_sequence
+        try:
+            with conn:
+                conn.executemany("UPDATE tool_records SET result_sequence=? WHERE id=?",
+                                 [(other_sequence, first_id), (sequence, second_id)])
+            broken = inspect()["outcomes"][-1]
+            if "retryRun" in broken:
+                print("RED guard: count matched but swapped receipt sequences still offered retry", flush=True)
+                return False
+            check_blocked_correction(broken)
+            blocked = retry(token)
+            assert blocked["result"]["status"] == "busy", blocked
+            assert not blocked["approvals"] and not blocked["starts"], blocked
+            assert_inert()
+        finally:
+            with conn:
+                conn.executemany("UPDATE tool_records SET result_sequence=? WHERE id=?",
+                                 [(sequence, first_id), (other_sequence, second_id)])
+        assert inspect()["outcomes"][-1]["retryRun"] == token
+        [(name, result)] = conn.execute("SELECT name,result FROM tool_records WHERE id=?", (first_id,)).fetchall()
         for column, damaged, original in (("stage", "interrupted", stage),
-                                          ("result_sequence", other_sequence, sequence)):
+                                          ("result_sequence", other_sequence, sequence),
+                                          ("name", "read_file", name),
+                                          ("result", result + " ", result)):
             try:
                 with conn:
                     conn.execute(f"UPDATE tool_records SET {column}=? WHERE id=?", (damaged, first_id))
@@ -247,15 +268,21 @@ def guard_receipts(root, inspect, retry, token, assert_inert):
                 if blocked["result"]["text"] == CONSUMED:
                     print(f"RED guard: explicit retry admitted with damaged {column} audit", flush=True)
                     return False
-                assert "retryRun" not in broken["outcomes"][-1], broken
+                check_blocked_correction(broken["outcomes"][-1])
                 assert blocked["result"]["status"] == "busy", blocked
             finally:
                 with conn:
                     conn.execute(f"UPDATE tool_records SET {column}=? WHERE id=?", (original, first_id))
             assert inspect()["outcomes"][-1]["retryRun"] == token
-    print("PASS guard: interrupted stage and duplicate result sequence blocked projection and direct retry",
+    print("PASS guard: swapped/duplicate sequence, interrupted stage, wrong tool and changed bytes blocked retry",
           flush=True)
     return True
+
+
+def check_blocked_correction(outcome):
+    assert "retryRun" not in outcome and not outcome["canContinue"], outcome
+    assert outcome["retryBlocked"] == "tool_receipts", outcome
+    assert "工具记录" in outcome["text"] and "下一步：依据已有结果继续" not in outcome["text"], outcome
 
 
 def scenario(library, root, name):

@@ -35,11 +35,13 @@ struct AgentTurnOutcomeView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Label(outcome.requiresRecovery == true ? "工具结果尚未确认" :
+              outcome.needsReceiptCheck ? "工具纠错续跑待核对" :
               outcome.isOutputLimit ? "模型达到本次输出上限" :
               outcome.isFileConflict ? "文件版本冲突" :
               outcome.resumeRun != nil ? "模型请求中断" :
               outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
-            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil || outcome.requiresRecovery == true
+            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil ||
+              outcome.requiresRecovery == true || outcome.needsReceiptCheck
               ? "exclamationmark.circle" : "info.circle")
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
@@ -54,6 +56,10 @@ struct AgentTurnOutcomeView: View {
         Button("核对未决结果", action: openRecovery)
           .disabled(store.selectedChatBusy || store.selectedChat?.active != true)
           .accessibilityIdentifier("chat.outcome.recovery")
+      } else if outcome.needsReceiptCheck {
+        Button("查看工具记录", action: store.openToolRecords)
+          .disabled(store.selectedChatBusy)
+          .accessibilityIdentifier("chat.outcome.receipt-check")
       } else if outcome.resumeRun != nil {
         Button("继续本轮") { store.resumeInterruptedTurn(outcome) }
           .disabled(!store.canResumeInterruptedTurn(outcome))
