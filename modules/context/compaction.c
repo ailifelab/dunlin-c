@@ -143,56 +143,251 @@ static dunlin_model_status summarize(dc_compactor *c,const dunlin_model_config *
 }
 /* Index only canonical, visible text. Hidden tool/reasoning fields and expanded
  * attachment/reference payloads are never candidates for a user quotation. */
-static const char *visible(J *m){
+static J *visible_text(J *m){
  if(!role(m,"user")&&!role(m,"assistant"))return NULL;
  J *v=get(m,"_dunlin_display");if(!v)v=get(m,"content");
  if(!json_object_is_type(v,json_type_string))return NULL;
- const char *t=json_object_get_string(v);return *t&&strlen(t)==(size_t)json_object_get_string_len(v)?t:NULL;
+ const char *t=json_object_get_string(v);
+ return *t&&strlen(t)==(size_t)json_object_get_string_len(v)?v:NULL;
 }
-static int remember_sources(dc_compactor *c,const char *hash,J *source){
- J *canonical=dc_preparation_messages(c->store,c->chat);
- sqlite3_stmt *q=prep(c->store,"INSERT OR IGNORE INTO compact_sources(chat,source_hash,seq,digest) VALUES(?,?,?,?)");
- int ok=q!=NULL;int64_t position=-role(json_object_array_get_idx(source,0),"system");
- for(size_t i=0;ok&&canonical&&i<json_object_array_length(source);i++){
-  J *m=json_object_array_get_idx(source,i),*tag=get(m,"_dunlin_source_seq");
-  if(get(m,AH_TOOL_CONTEXT_MESSAGE_KEY))continue;
-  int64_t seq=tag?json_object_get_int64(tag):position;
-  position++;
-  if(seq<0||(uint64_t)seq>=json_object_array_length(canonical))continue;
-  J *original=json_object_array_get_idx(canonical,(size_t)seq);const char *t=visible(original);
-  if(!t||!role(m,str(original,"role"))||(!tag&&(!str(m,"content")||!str(original,"content")||strcmp(str(m,"content"),str(original,"content")))))continue;
-  char digest[65];dc_sha256(t,strlen(t),digest);
-  bind(q,1,c->chat);bind(q,2,hash);sqlite3_bind_int64(q,3,seq);bind(q,4,digest);
-  ok=sqlite3_step(q)==SQLITE_DONE;sqlite3_reset(q);
- }
- sqlite3_finalize(q);json_object_put(canonical);return ok;
+static const char *visible(J *m){
+ return json_object_get_string(visible_text(m));
 }
-static J *source_options(dc_store *s,const char *chat,int64_t record_id){
- sqlite3_stmt *q=prep(s,"SELECT s.seq,s.digest FROM compaction_records r JOIN compact_sources s ON s.chat=r.chat AND s.source_hash=r.source_hash WHERE r.chat=? AND r.id=? AND r.status='committed' ORDER BY s.seq");
+/* The scan ceiling matches desktop checkpoint recovery. The response keeps
+ * the old 4 MiB envelope independently of the size of the stored checkpoint. */
+enum { source_scan_limit = 8 * 1024 * 1024, source_reply_limit = 4 * 1024 * 1024, legacy_source_limit = 4 * 1024 * 1024 };
+static const char source_budget_error[] = "context_source_budget";
+static const char source_stale_error[] = "context_source_stale";
+static const char source_read_error[] = "context_source_unavailable";
+
+static int source_order(const void *a,const void *b){
+ int64_t x=json_object_get_int64(get(*(J *const *)a,"seq"));
+ int64_t y=json_object_get_int64(get(*(J *const *)b,"seq"));
+ return (x>y)-(x<y);
+}
+
+static int source_field(J *row,const char *key,J *value){
+ if(value&&json_object_object_add(row,key,value)==0)return 1;
+ json_object_put(value);
+ return 0;
+}
+
+/* A record scan validates its stored manifest. Before a record exists, scan
+ * only the canonical positions in the projected prefix. Both use one snapshot
+ * and one JSON scan. SQLite can materialize the checkpoint and its parse tree.
+ * The CASE bounds parser input, not the cost of reading the SQL value. */
+static sqlite3_stmt *open_source_scan(dc_store *s,const char *chat,const int64_t *record_id,J *keys,int64_t suffix_length){
+ sqlite3_stmt *q=prep(s,
+  "SELECT source.state_bytes,m.key,cs.digest,m.value,source.message_count FROM ("
+   "SELECT c.id AS chat,r.source_hash,c.state,length(CAST(c.state AS BLOB)) AS state_bytes,"
+    "CASE WHEN ?5>0 AND length(CAST(c.state AS BLOB)) BETWEEN ?6+1 AND ?3 "
+     "THEN COALESCE(json_array_length(c.state,'$.messages'),0) END AS message_count "
+   "FROM chats c LEFT JOIN compaction_records r ON r.chat=c.id AND r.id=?2 AND r.status='committed' "
+   "WHERE c.id=?1 AND (?2 IS NULL OR EXISTS("
+    "SELECT 1 FROM compact_sources WHERE chat=c.id AND source_hash=r.source_hash)) LIMIT 1"
+  ") source LEFT JOIN json_each(CASE WHEN source.state_bytes<=?3 AND "
+   "(source.message_count IS NULL OR source.message_count>=?5) THEN source.state END,'$.messages') m "
+   "ON typeof(m.key)='integer' AND m.type='object' "
+  "LEFT JOIN compact_sources cs ON cs.chat=source.chat AND cs.source_hash=source.source_hash AND cs.seq=m.key "
+  "WHERE source.state_bytes>?3 OR (source.message_count IS NOT NULL AND m.key IS NULL) "
+   "OR CASE WHEN ?2 IS NULL THEN "
+   "CASE WHEN source.message_count IS NOT NULL THEN source.message_count>=?5 AND m.key>=source.message_count-?5 "
+    "ELSE CAST(m.key AS TEXT) IN (SELECT key FROM json_each(?4)) END "
+  "ELSE cs.digest IS NOT NULL AND (?4 IS NULL OR "
+   "printf('%lld:%s',m.key,cs.digest) IN (SELECT value FROM json_each(?4))) END");
+ if(q&&sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+    (!record_id||sqlite3_bind_int64(q,2,*record_id)==SQLITE_OK)&&
+    sqlite3_bind_int(q,3,source_scan_limit)==SQLITE_OK&&
+    sqlite3_bind_int64(q,5,suffix_length)==SQLITE_OK&&sqlite3_bind_int(q,6,legacy_source_limit)==SQLITE_OK&&
+    (!keys||sqlite3_bind_text(q,4,json_object_to_json_string_ext(keys,JSON_C_TO_STRING_PLAIN),-1,SQLITE_TRANSIENT)==SQLITE_OK))return q;
+ sqlite3_finalize(q);
+ return NULL;
+}
+static J *next_source(sqlite3_stmt *q,const char **failure){
+ *failure=source_read_error;
  if(!q)return NULL;
- bind(q,1,chat);sqlite3_bind_int64(q,2,record_id);
- J *messages=dc_preparation_messages(s,chat),*rows=json_object_new_array();int rc;
- while((rc=sqlite3_step(q))==SQLITE_ROW&&messages){
-  int64_t seq=sqlite3_column_int64(q,0);if(seq<0||(uint64_t)seq>=json_object_array_length(messages))continue;
-  J *m=json_object_array_get_idx(messages,(size_t)seq);const char *t=visible(m);if(!t)continue;
-  char hash[65];dc_sha256(t,strlen(t),hash);if(strcmp(hash,(const char*)sqlite3_column_text(q,1)))continue;
-  J *row=json_object_new_object();json_object_object_add(row,"seq",json_object_new_int64(seq));json_object_object_add(row,"text",json_object_new_string(t));json_object_object_add(row,"digest",json_object_new_string(hash));json_object_array_add(rows,row);
- }
- sqlite3_finalize(q);json_object_put(messages);if(rc!=SQLITE_DONE){json_object_put(rows);return NULL;}return rows;
+ int rc=sqlite3_step(q);
+ if(rc==SQLITE_DONE){*failure=NULL;return NULL;}
+ if(rc!=SQLITE_ROW)return NULL;
+ if(sqlite3_column_int64(q,0)>source_scan_limit){*failure=source_budget_error;return NULL;}
+ const char *raw=(const char*)sqlite3_column_text(q,3);
+ J *m=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(q,3)):NULL;
+ if(m)*failure=NULL;
+ return m;
 }
-static J *selected_quotes(dc_store *s,const char *chat,J *selection){
- J *rows=source_options(s,chat,json_object_get_int64(get(selection,"record"))),*ids=get(selection,"digests"),*quotes=json_object_new_array();
- int ok=rows&&json_object_is_type(ids,json_type_array)&&json_object_array_length(ids)>0&&json_object_array_length(ids)<=32;
+
+static J *source_options(dc_store *s,const char *chat,int64_t record_id,J *ids,const char **failure){
+ sqlite3_stmt *q=open_source_scan(s,chat,&record_id,ids,0);
+ J *rows=json_object_new_array(),*m;
+ *failure=source_read_error;
+ if(!rows)goto fail;
+ size_t result_size=2;
+ while((m=next_source(q,failure))){
+  const char *expected=(const char*)sqlite3_column_text(q,2);
+  if(!expected){json_object_put(m);*failure=source_read_error;goto fail;}
+  J *text=visible_text(m);
+  char hash[65];
+  if(text)dc_sha256(json_object_get_string(text),(size_t)json_object_get_string_len(text),hash);
+  if(text&&!strcmp(hash,expected)){
+   J *row=json_object_new_object();
+   int ok=row&&source_field(row,"seq",json_object_new_int64(sqlite3_column_int64(q,1)))&&
+    source_field(row,"text",json_object_get(text))&&source_field(row,"digest",json_object_new_string(hash));
+   size_t length=ok?bytes(row)+(json_object_array_length(rows)!=0):0;
+   if(length>source_reply_limit-result_size){*failure=source_budget_error;ok=0;}
+   if(!ok||json_object_array_add(rows,row)!=0){
+    if(!*failure)*failure=source_read_error;
+    json_object_put(row);json_object_put(m);goto fail;
+   }
+   result_size+=length;
+  }
+  json_object_put(m);
+ }
+ if(*failure)goto fail;
+ sqlite3_finalize(q);
+ json_object_array_sort(rows,source_order);
+ *failure=NULL;
+ return rows;
+fail:
+ sqlite3_finalize(q);
+ json_object_put(rows);
+ return NULL;
+}
+static J *selected_quotes(dc_store *s,const char *chat,J *selection,const char **failure){
+ J *ids=get(selection,"digests");
+ *failure=source_stale_error;
+ if(!json_object_is_type(ids,json_type_array)||!json_object_array_length(ids)||json_object_array_length(ids)>32)return NULL;
+ J *rows=source_options(s,chat,json_object_get_int64(get(selection,"record")),ids,failure);
+ if(!rows)return NULL;
+ J *quotes=json_object_new_array();
+ int ok=quotes!=NULL;
+ size_t result_size=2;
+ *failure=ok?source_stale_error:source_read_error;
  for(size_t i=0;ok&&i<json_object_array_length(ids);i++){
   J *id=json_object_array_get_idx(ids,i);ok=0;
   for(size_t j=0;json_object_is_type(id,json_type_string)&&j<json_object_array_length(rows);j++){
    J *row=json_object_array_get_idx(rows,j);char key[96];
    snprintf(key,sizeof key,"%lld:%s",(long long)json_object_get_int64(get(row,"seq")),str(row,"digest"));
    if(strcmp(key,json_object_get_string(id)))continue;
-   json_object_array_add(quotes,json_object_get(get(row,"text")));ok=1;break;
+   J *text=get(row,"text");
+   size_t length=bytes(text)+(i!=0);
+   if(length>source_reply_limit-result_size){*failure=source_budget_error;break;}
+   if(json_object_array_add(quotes,json_object_get(text))==0){result_size+=length;ok=1;}
+   else{json_object_put(text);*failure=source_read_error;}
+   break;
   }
  }
- json_object_put(rows);if(!ok){json_object_put(quotes);return NULL;}return quotes;
+ json_object_put(rows);
+ if(!ok){json_object_put(quotes);return NULL;}
+ *failure=NULL;
+ return quotes;
+}
+/* Map a canonical sequence to the projected messages that may name it. The
+ * untagged path still requires matching content, even after rebasing history. */
+static J *projected_positions(J *source){
+ J *positions=json_object_new_object();
+ if(!positions)return NULL;
+ int64_t position=-role(json_object_array_get_idx(source,0),"system");
+ for(size_t i=0;i<json_object_array_length(source);i++){
+  J *m=json_object_array_get_idx(source,i),*tag=get(m,"_dunlin_source_seq");
+  if(get(m,AH_TOOL_CONTEXT_MESSAGE_KEY))continue;
+  int64_t seq=tag?json_object_get_int64(tag):position;
+  position++;
+  if(seq<0||(!role(m,"user")&&!role(m,"assistant")))continue;
+  char key[32];snprintf(key,sizeof key,"%lld",(long long)seq);
+  J *matches=get(positions,key);
+  if(!matches){
+   matches=json_object_new_array();
+   if(!source_field(positions,key,matches))goto fail;
+  }
+  J *index=json_object_new_int64((int64_t)i);
+  if(!index||json_object_array_add(matches,index)!=0){json_object_put(index);goto fail;}
+ }
+ return positions;
+fail:
+ json_object_put(positions);return NULL;
+}
+
+/* Untagged ordinary text can be rebased only after matching the entire
+ * projected history suffix. Never guess an offset in a mixed projection. */
+static size_t plain_history_start(J *history){
+ size_t n=json_object_array_length(history),start=role(json_object_array_get_idx(history,0),"system");
+ for(size_t i=start;i<n;i++){
+  J *m=json_object_array_get_idx(history,i);
+  if((!role(m,"user")&&!role(m,"assistant"))||!str(m,"content")||get(m,"tool_calls")||
+     get(m,"_dunlin_source_seq")||get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)||get(m,AH_STEP_INPUT_MESSAGE_KEY))return n;
+ }
+ return start;
+}
+
+static int same_source_message(J *message,J *original){
+ const char *kind=str(original,"role");
+ J *projected=get(message,"content"),*canonical=get(original,"content");
+ if(!kind||!role(message,kind)||!json_object_is_type(projected,json_type_string)||
+    !json_object_is_type(canonical,json_type_string))return 0;
+ size_t length=(size_t)json_object_get_string_len(canonical);
+ return (size_t)json_object_get_string_len(projected)==length&&
+    !memcmp(json_object_get_string(projected),json_object_get_string(canonical),length);
+}
+
+static int remember_sources(dc_compactor *c,const char *hash,J *source,J *history,const char **failure){
+ J *positions=projected_positions(source),*digests=json_object_new_object();
+ sqlite3_stmt *scan=NULL,*insert=NULL;
+ *failure=source_read_error;
+ if(!positions||!digests)goto done;
+ size_t history_size=json_object_array_length(history),start=plain_history_start(history),matched=0;
+ int64_t suffix_length=(int64_t)(history_size-start);
+ int suffix=0;
+ scan=open_source_scan(c->store,c->chat,NULL,positions,suffix_length);
+ J *original;
+ while((original=next_source(scan,failure))){
+  int64_t seq=sqlite3_column_int64(scan,1);
+  char key[32];snprintf(key,sizeof key,"%lld",(long long)seq);
+  J *text=visible_text(original);
+  int proven=0;
+  if(sqlite3_column_type(scan,4)!=SQLITE_NULL){
+   suffix=1;
+   int64_t count=sqlite3_column_int64(scan,4);
+   size_t index=(size_t)(seq-count+suffix_length)+start;
+   if(index<history_size&&same_source_message(json_object_array_get_idx(history,index),original)){
+    matched++;
+    proven=index<json_object_array_length(source);
+   }
+  }else if(text){
+   J *positions_for_seq=get(positions,key);
+   for(size_t i=0;positions_for_seq&&i<json_object_array_length(positions_for_seq);i++){
+    int64_t index=json_object_get_int64(json_object_array_get_idx(positions_for_seq,i));
+    J *m=json_object_array_get_idx(source,(size_t)index),*tag=get(m,"_dunlin_source_seq");
+    if(tag&&json_object_is_type(tag,json_type_int)&&role(m,str(original,"role")))proven=1;
+    if(!tag&&sqlite3_column_int64(scan,0)<=legacy_source_limit&&same_source_message(m,original))proven=1;
+    if(proven)break;
+   }
+  }
+  if(text&&proven){
+   char digest[65];dc_sha256(json_object_get_string(text),(size_t)json_object_get_string_len(text),digest);
+   if(!source_field(digests,key,json_object_new_string(digest)))*failure=source_read_error;
+  }
+  json_object_put(original);
+  if(*failure)goto done;
+ }
+ sqlite3_finalize(scan);scan=NULL;
+ if(*failure)goto done;
+ /* A candidate based on an unproven suffix must never commit as if its
+  * source manifest had been validated. */
+ if(suffix&&matched!=(size_t)suffix_length){*failure=source_read_error;goto done;}
+ insert=prep(c->store,"INSERT OR IGNORE INTO compact_sources(chat,source_hash,seq,digest) VALUES(?,?,?,?)");
+ *failure=source_read_error;
+ if(!insert)goto done;
+ bind(insert,1,c->chat);bind(insert,2,hash);
+ json_object_object_foreach(digests,key,value){
+  if(sqlite3_bind_int64(insert,3,strtoll(key,NULL,10))!=SQLITE_OK||
+     sqlite3_bind_text(insert,4,json_object_get_string(value),-1,SQLITE_TRANSIENT)!=SQLITE_OK||
+     sqlite3_step(insert)!=SQLITE_DONE||sqlite3_reset(insert)!=SQLITE_OK)goto done;
+ }
+ *failure=NULL;
+done:
+ sqlite3_finalize(scan);sqlite3_finalize(insert);
+ json_object_put(positions);json_object_put(digests);
+ return !*failure;
 }
 static J *external_messages(dc_compactor *c,J *source){
  J *canonical=dc_preparation_messages(c->store,c->chat);
@@ -405,7 +600,13 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
       status==DUNLIN_MODEL_CANCELLED?status:DUNLIN_MODEL_LIMIT,err,size);
  }
  if(recovered){json_object_put(result);result=recovered;}
- if(!reused&&!remember_sources(c,hash,source)){free(summary);json_object_put(source);json_object_put(result);error(err,size,"无法保存原文来源。");return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);}
+ const char *source_failure=NULL;
+ if(!reused&&!remember_sources(c,hash,source,history,&source_failure)){
+  const char *reason=source_failure==source_budget_error?"原文读取超出预算，未应用整理结果。":"无法保存原文来源。";
+  record(c,hash,profile,cut,"",before,before,"failed",reason);
+  free(summary);json_object_put(source);json_object_put(result);error(err,size,reason);
+  return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);
+ }
  if(!reused&&!record(c,hash,profile,cut,summary,before,after,"committed","")){free(summary);json_object_put(source);json_object_put(result);error(err,size,"无法保存整理记录，未应用候选摘要。");return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);}
  event(c,"context.compacted",reused?"已复用带来源校验的摘要。":"已整理较早回合，完整原文仍保留在本地。");free(summary);json_object_put(source);*out=result;return DUNLIN_MODEL_OK;
 }
@@ -958,7 +1159,16 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
   char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(identity);
   snprintf(c->strategy,sizeof c->strategy,"external:%s",hash);
  }
- if(get(settings,"reinclude")){c->pins=selected_quotes(s,chat,get(settings,"reinclude"));if(!c->pins){dc_compactor_close(c);error(err,size,"所选原文来源不再可用。");return NULL;}}
+ if(get(settings,"reinclude")){
+  const char *failure=NULL;
+  c->pins=selected_quotes(s,chat,get(settings,"reinclude"),&failure);
+  if(!c->pins){
+   dc_compactor_close(c);
+   error(err,size,failure==source_budget_error?"所选原文读取超出预算。":
+    failure==source_stale_error?"所选原文来源不再可用。":"暂时无法读取所选原文。");
+   return NULL;
+  }
+ }
  uint64_t maximum=range.maximum-range.output;
  if(input_limit&&input_limit<maximum)maximum=input_limit;
  c->maximum_input=maximum-caps.overhead_reserve;
@@ -988,7 +1198,15 @@ void dc_compactor_close(dc_compactor *c){
 }
 J *dc_compaction_request(dc_store *s,J *request){
  const char *op=str(request,"op");
- if(op&&!strcmp(op,"context.sources")&&str(request,"chat")){J *rows=source_options(s,str(request,"chat"),json_object_get_int64(get(request,"id")));J *out=json_object_new_object();json_object_object_add(out,"ok",json_object_new_boolean(rows!=NULL));if(rows)json_object_object_add(out,"data",rows);return out;}
+ if(op&&!strcmp(op,"context.sources")&&str(request,"chat")){
+  const char *failure=NULL;
+  J *rows=source_options(s,str(request,"chat"),json_object_get_int64(get(request,"id")),NULL,&failure);
+  J *out=json_object_new_object();
+  json_object_object_add(out,"ok",json_object_new_boolean(rows!=NULL));
+  if(rows)json_object_object_add(out,"data",rows);
+  else json_object_object_add(out,"error",json_object_new_string(failure));
+  return out;
+ }
  if(op&&!strcmp(op,"context.record")){
   J *result=json_object_new_object();
   sqlite3_stmt *q=prep(s,"SELECT summary FROM compaction_records WHERE chat=? AND id=?");
