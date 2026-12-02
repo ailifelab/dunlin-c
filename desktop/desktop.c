@@ -917,6 +917,57 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
 }
 
 #ifdef __APPLE__
+typedef struct {
+    const ah_tool_service *base;
+    lease *session;
+} dc_exec_batch_tools;
+
+static int ordinary_tool_batch(J *state)
+{
+    if(!json_object_get_boolean(get(state,"active"))||get(state,"pending")||
+       get(state,AH_PENDING_OPERATION_KEY)||get(state,"sealed")||get(state,"parallel_reads")||
+       get(state,"repair")||get(state,"required_retry")||get(state,"proposal_retry")||
+       get(state,"model_retry"))return 0;
+    J *messages=get(state,"messages");
+    for(size_t i=message_count(state);i>0;i--){
+        J *message=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(role&&!strcmp(role,"tool"))continue;
+        J *calls=get(message,"tool_calls");
+        return role&&!strcmp(role,"assistant")&&json_object_is_type(calls,json_type_array)&&
+            json_object_array_length(calls)>1;
+    }
+    return 0;
+}
+
+static J *exec_batch_schema(void *ctx)
+{
+    dc_exec_batch_tools *route=ctx;
+    return route->base->schema(route->base->ctx);
+}
+
+static ah_status exec_batch_check(void *ctx,const char *name,J *args,int *approval,int *effect,
+                                 char *error,size_t size)
+{
+    dc_exec_batch_tools *route=ctx;
+    ah_status status=route->base->check(route->base->ctx,name,args,approval,effect,error,size);
+    if(status!=AH_INVALID_ARGUMENTS||strcmp(name,"exec")||!size||
+       strcmp(error,"exec.executable must be an absolute path")||
+       !ordinary_tool_batch(route->session->original))return status;
+    /* There is no admitted executable for this proposal. The host's
+     * unavailable-resource receipt is paired before the next sibling. */
+    *approval=*effect=0;
+    snprintf(error,size,"INVALID_ARGS: exec.executable must be an absolute path.");
+    return AH_TOOL_UNAVAILABLE;
+}
+
+static ah_status exec_batch_call(void *ctx,const char *name,J *args,const ah_hooks *hooks,
+                                size_t cap,unsigned timeout,char **out)
+{
+    dc_exec_batch_tools *route=ctx;
+    return route->base->call(route->base->ctx,name,args,hooks,cap,timeout,out);
+}
+
 /* The frozen loop can end this batch before it sends the first correction
  * request. Explicit retry may drop only that unused request restriction. */
 static int legacy_exec_batch_validation(J *state)
@@ -2287,6 +2338,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         return NULL;
     }
     J *followup_basis=get(cfg,"desktop_followup_basis");
+#ifdef __APPLE__
+    int native_followup=followup_basis!=NULL;
+#endif
     J *ptc_option=get(cfg,"desktop_ptc_only");
     if(json_object_object_get_ex(cfg,"desktop_ptc_only",NULL)&&!json_object_is_type(ptc_option,json_type_boolean)){
         json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"Invalid PTC presentation setting\"}");
@@ -2944,6 +2998,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(!temporary_ready)snprintf(error,sizeof error,"无法初始化默认工作区工具");
     if(r&&temporary_ready&&agent_adapter_ok&&extension_adapter_ok&&mcp_adapter_ok&&progress_ok&&background_ok&&shell_ok&&((!ptc_only&&!ptc_pipeline)||ptc_adapter.ctx)){
 #ifdef __APPLE__
+        dc_exec_batch_tools exec_batch={run_tools,&l};
+        ah_tool_service exec_batch_adapter={&exec_batch,exec_batch_schema,exec_batch_check,exec_batch_call};
+        if(run_tools&&use_adapter&&!no_work_root&&!goal_round&&!schedule&&!round_slicing&&
+           !ptc_only&&!ptc_pipeline&&!native_followup&&!dc_agents_job_input(s))
+            run_tools=&exec_batch_adapter;
         dc_workspace_guest_route guest_route={s->workspace_guest,use_adapter?&file_tools:NULL};
         ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
         if(guest_route.guest)dunlin_set_approved_effects(r,&guest_effects);
