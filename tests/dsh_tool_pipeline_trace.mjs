@@ -147,3 +147,34 @@ const batch = await run('batch-context', fixtures.get('batch'), ctx => {
 
 console.log(JSON.stringify(projection));
 console.log(JSON.stringify(batch));
+
+if (fixtures.has('validation')) {
+  const validation = await run('validation-batch', fixtures.get('validation'), ctx => {
+    const executions = [];
+    ctx.tools.register(defineTool({
+      name: 'read_file', description: 'fixture validation tool',
+      parameters: { path: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_, result) => text(result) },
+      async execute({ path }) {
+        assert.equal(path, 'owned.txt');
+        executions.push(path);
+        return 'owned content';
+      },
+    }));
+    return (messages, events) => {
+      const receipts = events.filter(event => event.type === 'tool/result').map(({ data }) => ({
+        call: data.message.toolCallId, error: data.error?.code ?? null,
+      }));
+      const nextRequest = messages.filter(message => message.role === 'tool').map(message => message.toolCallId);
+      assert.deepEqual(executions, ['owned.txt']);
+      assert.deepEqual(receipts, [
+        { call: 'invalid-first', error: 'INVALID_ARGS' },
+        { call: 'invalid-second', error: 'INVALID_ARGS' },
+        { call: 'valid-third', error: null },
+      ]);
+      assert.deepEqual(nextRequest, receipts.map(result => result.call));
+      return { id: 'validation', executions, receipts, nextRequest };
+    };
+  });
+  console.log(JSON.stringify(validation));
+}
