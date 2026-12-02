@@ -4,6 +4,7 @@
 #include "../../desktop/extensions.h"
 #include "../../desktop/preparation.h"
 #include "dunlin/context_budget.h"
+#include "dunlin/context_checkpoint_candidate.h"
 #include "dunlin/context_excerpt.h"
 #include "dunlin/context_originals.h"
 #include "dunlin/context_recent_turns.h"
@@ -89,7 +90,7 @@ static J *incremental_source(dc_compactor *c,J *source,const char *profile){
  return answer;
 }
 static int record(dc_compactor *c,const char *hash,const char *profile,size_t count,const char *summary,size_t before,size_t after,const char *status,const char *error){
- sqlite3_stmt *q=prep(c->store,"INSERT INTO compaction_records(chat,source_hash,profile_hash,strategy,source_count,summary,before_bytes,after_bytes,status,error) VALUES(?,?,?,?,?,?,?,?,?,?)");if(!q)return 0;bind(q,1,c->chat);bind(q,2,hash);bind(q,3,profile);bind(q,4,c->strategy);sqlite3_bind_int64(q,5,(sqlite3_int64)count);bind(q,6,summary);sqlite3_bind_int64(q,7,(sqlite3_int64)before);sqlite3_bind_int64(q,8,(sqlite3_int64)after);bind(q,9,status);bind(q,10,error);int ok=sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;
+ sqlite3_stmt *q=prep(c->store,"INSERT INTO compaction_records(chat,source_hash,profile_hash,strategy,source_count,summary,before_bytes,after_bytes,status,error) VALUES(?,?,?,?,?,?,?,?,?,?)");if(!q)return 0;bind(q,1,c->chat);bind(q,2,hash);bind(q,3,profile);bind(q,4,c->strategy);sqlite3_bind_int64(q,5,(sqlite3_int64)count);bind(q,6,summary);sqlite3_bind_int64(q,7,(sqlite3_int64)before);sqlite3_bind_int64(q,8,(sqlite3_int64)after);bind(q,9,status);bind(q,10,error);int ok=sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(c->store->db)==1;sqlite3_finalize(q);return ok;
 }
 static J *view(J *history,size_t cut,const char *summary,J *pins){
  J *a=json_object_new_array();size_t n=json_object_array_length(history);for(size_t i=0;i<cut;i++){J *v=json_object_array_get_idx(history,i);if(role(v,"system"))json_object_array_add(a,json_object_get(v));}
@@ -468,6 +469,30 @@ done:
  json_object_put(positions);json_object_put(digests);
  return !*failure;
 }
+static int checkpoint_cancelled(const dc_compactor *c,const dunlin_model_events *events){
+ return (events&&events->cancelled&&events->cancelled(events->user))||
+    (c->hooks&&c->hooks->cancelled&&c->hooks->cancelled(c->hooks->user));
+}
+static dunlin_model_status save_checkpoint(dc_compactor *c,const dunlin_model_events *events,
+    J *source,J *history,const char *hash,const char *profile,size_t cut,const char *summary,
+    size_t before,size_t after,const char **source_failure){
+ sqlite3 *db=c->store->db;
+ if(checkpoint_cancelled(c,events))return DUNLIN_MODEL_CANCELLED;
+ if(sqlite3_exec(db,"SAVEPOINT context_checkpoint",NULL,NULL,NULL)!=SQLITE_OK)
+  return DUNLIN_MODEL_LIMIT;
+ int cancelled=0;
+ if(remember_sources(c,hash,source,history,source_failure)){
+  cancelled=checkpoint_cancelled(c,events);
+  if(!cancelled&&record(c,hash,profile,cut,summary,before,after,"committed","")){
+   cancelled=checkpoint_cancelled(c,events);
+   if(!cancelled&&sqlite3_exec(db,"RELEASE context_checkpoint",NULL,NULL,NULL)==SQLITE_OK)
+    return DUNLIN_MODEL_OK;
+  }
+ }
+ if(sqlite3_exec(db,"ROLLBACK TO context_checkpoint",NULL,NULL,NULL)==SQLITE_OK)
+  sqlite3_exec(db,"RELEASE context_checkpoint",NULL,NULL,NULL);
+ return cancelled||checkpoint_cancelled(c,events)?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_LIMIT;
+}
 static J *external_messages(dc_compactor *c,J *source){
  J *canonical=dc_preparation_messages(c->store,c->chat);
  if(!canonical)return NULL;
@@ -518,9 +543,9 @@ static dunlin_model_status keep_fitting_history(dc_compactor *c,J *history,size_
  *out=json_object_get(history);
  return DUNLIN_MODEL_OK;
 }
-static int reuse_checkpoint(dc_compactor *c,J *history,size_t cut,const char *profile,
-    size_t full_tokens,size_t schemas,J **out,char *err,size_t size){
- if(c->hooks&&c->hooks->cancelled&&c->hooks->cancelled(c->hooks->user))return 0;
+static int reuse_checkpoint(dc_compactor *c,const dunlin_model_events *events,J *history,size_t cut,
+    const char *profile,size_t full_tokens,size_t schemas,J **out,char *err,size_t size){
+ if(checkpoint_cancelled(c,events))return 0;
  size_t matched=0;
  char *summary=matching_checkpoint(c,history,cut,profile,&matched);
  if(!summary)return 0;
@@ -528,7 +553,8 @@ static int reuse_checkpoint(dc_compactor *c,J *history,size_t cut,const char *pr
  free(summary);
  if(!result)return 0;
  size_t reduced=dc_context_text_tokens(result);
- if(reduced>=full_tokens||reduced+schemas>=c->budget){json_object_put(result);return 0;}
+ if(dc_context_checkpoint_verdict(full_tokens,reduced,reduced,schemas,c->budget,
+    checkpoint_cancelled(c,events))!=DC_CHECKPOINT_ACCEPT){json_object_put(result);return 0;}
  if(err&&size)*err=0;
  event(c,"context.compacted","增量整理未完成，继续使用已校验的历史摘要和之后的完整消息。");
  *out=result;
@@ -542,7 +568,15 @@ static int external_pin_matches(dc_compactor *c){
 }
 static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_config *cfg,
  const dunlin_protocol_options *options,J *attempted,J *tools,const dunlin_model_events *events,
- J **out,char *err,size_t size,int local_budget);
+ J **out,char *err,size_t size,int local_budget,dc_recovered_context **pending);
+static void cache_recovery(dc_compactor *c,dc_recovered_context *item){
+ dc_recovered_context **tail=&c->recovered;
+ while(*tail)tail=&(*tail)->next;
+ *tail=item;
+}
+static void free_recovery(dc_recovered_context *item){
+ if(item){json_object_put(item->wire);free(item);}
+}
 static void apply_recovered(dc_compactor *c,J **view);
 
 typedef struct {
@@ -608,7 +642,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   if(c->recover_context&&!strcmp(c->strategy,"semantic")){
    char recovery_error[256]={0};
    dunlin_model_status status=recover_context(c,cfg,options,history,tools,events,
-       out,recovery_error,sizeof recovery_error,1);
+       out,recovery_error,sizeof recovery_error,1,NULL);
    if(status==DUNLIN_MODEL_OK){if(err&&size)*err=0;return status;}
    if(status==DUNLIN_MODEL_CANCELLED){
     if(err&&size)snprintf(err,size,"已取消上下文整理。");
@@ -636,7 +670,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
  }
  J *identity=json_object_new_object();json_object_object_add(identity,"endpoint",json_object_new_string(cfg->base_url));json_object_object_add(identity,"model",json_object_new_string(cfg->model));json_object_object_add(identity,"protocol",json_object_new_int(options->protocol));json_object_object_add(identity,"version",json_object_new_int(1));json_object_object_add(identity,"summaryOutput",json_object_new_int((int)c->summary_output));const char *raw=json_object_to_json_string_ext(identity,JSON_C_TO_STRING_PLAIN);dc_sha256(raw,strlen(raw),profile);json_object_put(identity);
  char *summary=cached(c,hash,profile);int reused=summary!=NULL;
- if(!c->external&&!summary&&!strcmp(c->failed_source,hash)&&reuse_checkpoint(c,history,cut,profile,before_tokens,schemas,out,err,size)){
+ if(!c->external&&!summary&&!strcmp(c->failed_source,hash)&&reuse_checkpoint(c,events,history,cut,profile,before_tokens,schemas,out,err,size)){
   json_object_put(source);
   return DUNLIN_MODEL_OK;
  }
@@ -662,14 +696,14 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   if(status!=DUNLIN_MODEL_OK){
    record(c,hash,profile,cut,"",before,before,status==DUNLIN_MODEL_CANCELLED?"cancelled":"failed",err&&*err?err:"summary failed");
    json_object_put(source);
-   if(status!=DUNLIN_MODEL_CANCELLED&&reuse_checkpoint(c,history,cut,profile,before_tokens,schemas,out,err,size)){
+   if(status!=DUNLIN_MODEL_CANCELLED&&reuse_checkpoint(c,events,history,cut,profile,before_tokens,schemas,out,err,size)){
     memcpy(c->failed_source,hash,sizeof c->failed_source);
     return DUNLIN_MODEL_OK;
    }
    if(status!=DUNLIN_MODEL_CANCELLED&&input>=c->budget&&c->recover_context&&!strcmp(c->strategy,"semantic")){
     char recovery_error[256]={0};
     dunlin_model_status recovery=recover_context(c,cfg,options,history,tools,events,
-        out,recovery_error,sizeof recovery_error,1);
+        out,recovery_error,sizeof recovery_error,1,NULL);
     if(recovery==DUNLIN_MODEL_OK&&err&&size)*err=0;
     if(recovery==DUNLIN_MODEL_OK||recovery==DUNLIN_MODEL_CANCELLED)return recovery;
    }
@@ -683,15 +717,27 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
  size_t after=bytes(result);
  size_t after_tokens=result?dc_context_text_tokens(result):0;
  J *recovered=NULL;
+ dc_recovered_context *pending=NULL;
+ dc_checkpoint_verdict verdict=dc_context_checkpoint_verdict(before_tokens,
+    result?after_tokens:before_tokens,after_tokens,schemas,c->budget,checkpoint_cancelled(c,events));
  dunlin_model_status status=DUNLIN_MODEL_LIMIT;
- if(input>=c->budget&&(!result||after_tokens>=before_tokens||after_tokens+schemas>=c->budget)&&
+ if(verdict!=DC_CHECKPOINT_ACCEPT&&verdict!=DC_CHECKPOINT_CANCELLED&&input>=c->budget&&
     c->recover_context&&!strcmp(c->strategy,"semantic")){
-  if(result&&after_tokens<before_tokens){
+  if(verdict==DC_CHECKPOINT_OVER_BUDGET){
    apply_recovered(c,&result);
-   if(dc_context_text_tokens(result)+schemas<c->budget)status=DUNLIN_MODEL_OK;
-   else status=recover_context(c,cfg,options,result,tools,events,&recovered,err,size,1);
+   after_tokens=dc_context_text_tokens(result);
+   verdict=dc_context_checkpoint_verdict(before_tokens,after_tokens,after_tokens,schemas,c->budget,
+       checkpoint_cancelled(c,events));
+   if(verdict==DC_CHECKPOINT_OVER_BUDGET)
+    status=recover_context(c,cfg,options,result,tools,events,&recovered,err,size,1,&pending);
+   if(recovered){
+    json_object_put(result);result=recovered;
+    after_tokens=dc_context_text_tokens(result);
+    verdict=dc_context_checkpoint_verdict(before_tokens,after_tokens,after_tokens,schemas,c->budget,
+        checkpoint_cancelled(c,events));
+   }
   }else{
-   status=recover_context(c,cfg,options,history,tools,events,out,err,size,1);
+   status=recover_context(c,cfg,options,history,tools,events,out,err,size,1,NULL);
    if(status==DUNLIN_MODEL_OK){
     if(!reused)record(c,hash,profile,cut,summary?summary:"",before,after,"failed","no useful safe reduction");
     free(summary);json_object_put(source);json_object_put(result);
@@ -699,24 +745,33 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
    }
   }
  }
- if(!result||after_tokens>=before_tokens||(after_tokens+schemas>=c->budget&&status!=DUNLIN_MODEL_OK)){
-  if(!reused)record(c,hash,profile,cut,summary?summary:"",before,after,
-      status==DUNLIN_MODEL_CANCELLED?"cancelled":"failed","no useful safe reduction");
-  free(summary);json_object_put(source);json_object_put(result);
-  if(status!=DUNLIN_MODEL_CANCELLED)
-   error(err,size,"整理后的上下文仍无法安全交给模型，原始聊天和工具结果已保留。");
-  return keep_fitting_history(c,history,input,out,
-      status==DUNLIN_MODEL_CANCELLED?status:DUNLIN_MODEL_LIMIT,err,size);
- }
- if(recovered){json_object_put(result);result=recovered;}
+ const char *reason="整理后的上下文仍无法安全交给模型，原始聊天和工具结果已保留。";
  const char *source_failure=NULL;
- if(!reused&&!remember_sources(c,hash,source,history,&source_failure)){
-  const char *reason=source_failure==source_budget_error?"原文读取超出预算，未应用整理结果。":"无法保存原文来源。";
-  record(c,hash,profile,cut,"",before,before,"failed",reason);
-  free(summary);json_object_put(source);json_object_put(result);error(err,size,reason);
-  return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);
+ if(verdict==DC_CHECKPOINT_CANCELLED||status==DUNLIN_MODEL_CANCELLED){
+  status=DUNLIN_MODEL_CANCELLED;
+ }else if(verdict==DC_CHECKPOINT_ACCEPT){
+  if(reused)status=checkpoint_cancelled(c,events)?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_OK;
+  else{
+   status=save_checkpoint(c,events,source,history,hash,profile,cut,summary,before,after,&source_failure);
+   reason=source_failure==source_budget_error?"原文读取超出预算，未应用整理结果。":
+       source_failure?"无法保存原文来源。":"无法保存整理记录，未应用候选摘要。";
+  }
+ }else{
+  status=DUNLIN_MODEL_LIMIT;
  }
- if(!reused&&!record(c,hash,profile,cut,summary,before,after,"committed","")){free(summary);json_object_put(source);json_object_put(result);error(err,size,"无法保存整理记录，未应用候选摘要。");return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);}
+ if(status!=DUNLIN_MODEL_OK){
+  if(!reused){
+   if(status==DUNLIN_MODEL_CANCELLED)
+    record(c,hash,profile,cut,"",before,after,"cancelled","context checkpoint cancelled");
+   else if(source_failure)record(c,hash,profile,cut,"",before,before,"failed",reason);
+   else if(verdict!=DC_CHECKPOINT_ACCEPT)
+    record(c,hash,profile,cut,summary?summary:"",before,after,"failed","no useful safe reduction");
+  }
+  free_recovery(pending);free(summary);json_object_put(source);json_object_put(result);
+  error(err,size,status==DUNLIN_MODEL_CANCELLED?"已取消上下文整理。":reason);
+  return keep_fitting_history(c,history,input,out,status,err,size);
+ }
+ if(pending)cache_recovery(c,pending);
  event(c,"context.compacted",reused?"已复用带来源校验的摘要。":"已整理较早回合，完整原文仍保留在本地。");free(summary);json_object_put(source);*out=result;return DUNLIN_MODEL_OK;
 }
 static dunlin_model_status project_text(dc_compactor *c,const dunlin_model_config *cfg,
@@ -1082,7 +1137,7 @@ static dunlin_model_status compact_latest_batch(dc_compactor *c,const dunlin_mod
 }
 static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_config *cfg,
  const dunlin_protocol_options *options,J *attempted,J *tools,const dunlin_model_events *events,
- J **out,char *err,size_t size,int local_budget){
+ J **out,char *err,size_t size,int local_budget,dc_recovered_context **pending){
  *out=NULL;
  if(!c||!c->automatic||strcmp(c->strategy,"semantic")||
     !json_object_is_type(attempted,json_type_array))return DUNLIN_MODEL_LIMIT;
@@ -1175,26 +1230,38 @@ static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_co
   view=recovery_view(attempted,first,last,replacement);
  }
 commit:
- if(events&&events->cancelled&&events->cancelled(events->user)){status=DUNLIN_MODEL_CANCELLED;goto done;}
- if(!view||bytes(view)>=bytes(attempted)||
-    (c->budget&&dc_context_text_tokens(view)+dc_context_tool_tokens(tools)>=c->budget))goto done;
+ if(checkpoint_cancelled(c,events)){status=DUNLIN_MODEL_CANCELLED;goto done;}
+ if(!view)goto done;
+ /* Recovery requires fewer serialized bytes. The Desktop limit still uses
+  * estimated tokens, including schema cost when that limit is configured. */
+ size_t smaller_bytes=bytes(view);
+ size_t attempted_bytes=bytes(attempted);
+ size_t input_cost=c->budget?dc_context_text_tokens(view):0;
+ size_t schema_cost=c->budget?dc_context_tool_tokens(tools):0;
+ dc_checkpoint_verdict verdict=dc_context_checkpoint_verdict(attempted_bytes,smaller_bytes,
+     input_cost,schema_cost,c->budget,checkpoint_cancelled(c,events));
+ if(verdict!=DC_CHECKPOINT_ACCEPT){
+  if(verdict==DC_CHECKPOINT_CANCELLED)status=DUNLIN_MODEL_CANCELLED;
+  goto done;
+ }
  dc_recovered_context *item=calloc(1,sizeof *item);
  if(!item)goto done;
  item->wire=json_object_get(replacement);item->first=first;item->end=last;
  memcpy(item->source,digest,sizeof item->source);
- dc_recovered_context **tail=&c->recovered;
- while(*tail)tail=&(*tail)->next;
- *tail=item;
+ if(pending)*pending=item;
+ else{
+  cache_recovery(c,item);
+  event(c,"context.compacted",previous?"已整理先前已完成的回合，保留原始消息并继续当前回合。":
+        "已整理本轮已结算的工具回执，保留原始结果并继续当前回合。");
+ }
  *out=view;view=NULL;status=DUNLIN_MODEL_OK;
- event(c,"context.compacted",previous?"已整理先前已完成的回合，保留原始消息并继续当前回合。":
-       "已整理本轮已结算的工具回执，保留原始结果并继续当前回合。");
 done:
  json_object_put(reference);json_object_put(view);json_object_put(replacement);json_object_put(summaries);return status;
 }
 dunlin_model_status dc_compactor_recover(void *ctx,const dunlin_model_config *cfg,
  const dunlin_protocol_options *options,J *attempted,J *tools,const dunlin_model_events *events,
  J **out,char *err,size_t size){
- return recover_context(ctx,cfg,options,attempted,tools,events,out,err,size,0);
+ return recover_context(ctx,cfg,options,attempted,tools,events,out,err,size,0,NULL);
 }
 /* Shorten completed tool results in the request copy only. Current tool chains
  * remain exact, including retries after interruption. Preserve UTF-8 boundaries. */
@@ -1324,7 +1391,7 @@ void dc_compactor_close(dc_compactor *c){
  json_object_put(c->external);json_object_put(c->pins);
  while(c->recovered){
   dc_recovered_context *item=c->recovered;
-  c->recovered=item->next;json_object_put(item->wire);free(item);
+  c->recovered=item->next;free_recovery(item);
  }
  free(c->chat);free(c);
 }

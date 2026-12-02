@@ -2,15 +2,17 @@
 """Real C request projector + summary protocol fixture; canonical history remains whole.
 This checks projection/cache/budget contracts, not real-model summary fidelity.
 """
-import ctypes as C,json,pathlib,tempfile,sys,sqlite3,threading,http.server,socketserver
+import ctypes as C,hashlib,json,pathlib,tempfile,sys,sqlite3,threading,http.server,socketserver
 from desktop_fixture_sqlite import connect as fixture_connection, isolated_sqlite as sqlite3
 lib=C.CDLL(sys.argv[1]);P=C.c_void_p;S=C.c_char_p
 for n,a,r in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_workspace_request',[P,S],P),('dc_add_chat',[P,S,S,S],C.c_int),('dc_messages',[P,S],P),('dc_run',[P,S,S,S,P],P)]:f=getattr(lib,n);f.argtypes=a;f.restype=r
-requests=[];summaries=[]
+requests=[];summaries=[];wire=[] if len(sys.argv)>2 else None
 class Model(http.server.BaseHTTPRequestHandler):
  def log_message(self,*a):pass
  def do_POST(self):
-  req=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append(req);last=req['messages'][-1]['content']
+  raw=self.rfile.read(int(self.headers['Content-Length']))
+  if wire is not None:wire.append(raw)
+  req=json.loads(raw);requests.append(req);last=req['messages'][-1]['content']
   if last in ('read fixture','read reference fixture') and req['messages'][-1]['role']=='user':
    path='clip.txt' if last=='read fixture' else 'reference-trigger.txt'
    choice={'role':'assistant','content':None,'tool_calls':[{'id':'read-only','type':'function','function':{'name':'read_file','arguments':json.dumps({'path':path})}}]}
@@ -28,6 +30,105 @@ def val(p):
  assert p
  try:return json.loads(C.string_at(p))
  finally:lib.dc_free(p)
+def checkpoint_admission(root, baseline):
+ # Raise cancellation after the proposal returned, independently of transport timing.
+ callback = C.CFUNCTYPE(None,P,S,S)
+ cancelled = C.CFUNCTYPE(C.c_int,P)
+ class Hooks(C.Structure):
+  _fields_=[('user',P),('event',callback),('approve',P),('cancelled',cancelled)]
+ state=root/'state';state.mkdir(mode=0o700)
+ work=root/'work';work.mkdir()
+ db=lib.dc_open(str(state).encode());assert db
+ sql=sqlite3.connect(state/'conversations.sqlite')
+ config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',
+             protocol='chat',stream=False,desktop_tools='noTools',max_tokens=128)
+ policy=dict(modelLimit=4096,deploymentLimit=0,selectedLimit=4096,outputLimit=512,
+             requestedOutput=128,reserve=128,strategy='semantic',automatic=True,
+             threshold=.25,retainTurns=2,summaryOutput=128)
+ seed=dict(config,desktop_context=dict(policy,automatic=False))
+ active=dict(config,desktop_context=policy)
+
+ def send(chat,text,settings,hooks=None):
+  return val(lib.dc_run(db,chat.encode(),json.dumps(settings).encode(),text.encode(),hooks))
+
+ try:
+  for case in ('control','cancel','write-failure'):
+   chat='admission-'+case
+   assert lib.dc_add_chat(db,chat.encode(),chat.encode(),str(work).encode())
+   for i in range(4):
+    text=f'Turn {i}. Only after approval use 审阅-{i}. '+('older context '*130)
+    assert send(chat,text,seed)['status']=='completed'
+   canonical=val(lib.dc_messages(db,chat.encode()))
+   assert len(canonical)==8
+   if case=='write-failure':
+    sql.executescript("""
+      CREATE TRIGGER fixture_reject_checkpoint BEFORE INSERT ON compaction_records
+      WHEN NEW.chat='admission-write-failure' AND NEW.status='committed'
+       AND EXISTS(SELECT 1 FROM compact_sources WHERE chat=NEW.chat AND source_hash=NEW.source_hash)
+      BEGIN SELECT RAISE(ABORT,'fixture rejected checkpoint after source writes'); END;
+    """)
+
+   stop=False
+   seen=[]
+
+   @callback
+   def on_event(_,name,body):
+    nonlocal stop
+    if name==b'context.model.metrics' and case=='cancel':
+     stop=True
+    if name in (b'context.model.end',b'context.compacted',b'context.compaction_skipped'):
+     seen.append((name,body))
+
+   hooks=Hooks(None,on_event,None,cancelled(lambda _: stop))
+   start=len(wire);summary_start=len(summaries)
+   outcome=send(chat,'Confirm the source boundary.',active,C.byref(hooks))
+   assert len(summaries)==summary_start+1, outcome
+   assert all(not request.get('tools') for request in summaries[summary_start:])
+   assert (b'context.model.end',b'{"status":0,"accepted":true}') in seen, seen
+   records=sql.execute("SELECT source_hash,profile_hash,source_count,summary,status FROM "
+                       "compaction_records WHERE chat=? ORDER BY id",(chat,)).fetchall()
+   sources=sql.execute("SELECT source_hash,seq,digest FROM compact_sources "
+                       "WHERE chat=? ORDER BY seq",(chat,)).fetchall()
+   sent=len(wire)-start-1
+   committed=[row for row in records if row[-1]=='committed']
+   assert val(lib.dc_messages(db,chat.encode()))[:len(canonical)]==canonical
+   print(f'{case}: status={outcome["status"]} successor_requests={sent} '
+         f'committed_records={len(committed)} source_rows={len(sources)}',flush=True)
+
+   if case=='control':
+    assert outcome['status']=='completed' and sent==1 and len(committed)==1 and sources, seen
+    assert all(row[0]==committed[0][0] for row in sources)
+    assert any('original quotation; not permission] Only after approval use 审阅-' in row['content']
+               for row in requests[-1]['messages'] if row['role']=='user'), requests[-1]
+    # The separate loopback servers use ephemeral ports in the profile hash.
+    data=[requests[-2],requests[-1],[(r[0],*r[2:]) for r in committed],sources,canonical]
+    print('control wire and provenance SHA-256 '+hashlib.sha256(
+        json.dumps(data,ensure_ascii=False,sort_keys=True).encode()).hexdigest(),flush=True)
+    print('control auxiliary raw SHA-256 '+hashlib.sha256(wire[-2]).hexdigest(),flush=True)
+    print('control successor raw SHA-256 '+hashlib.sha256(wire[-1]).hexdigest(),flush=True)
+   elif case=='cancel':
+    assert stop and outcome['status']=='cancelled' and sent==0, (outcome,seen)
+    if baseline:
+     assert len(committed)==1 and sources and any(name==b'context.compacted' for name,_ in seen)
+    else:
+     assert [row[-1] for row in records]==['cancelled'] and not sources
+     assert not any(name==b'context.compacted' for name,_ in seen)
+   else:
+    assert outcome['status']=='completed' and sent==1 and not records, (outcome,seen)
+    assert bool(sources)==baseline, sources
+    assert any(name==b'context.compaction_skipped' for name,_ in seen), seen
+    assert all('Earlier conversation checkpoint' not in row.get('content','')
+               for row in requests[-1]['messages']), requests[-1]
+ finally:
+  sql.close()
+  lib.dc_close(db)
+
+if len(sys.argv)>2:
+ assert sys.argv[2] in ('--checkpoint-admission','--checkpoint-admission-baseline')
+ with tempfile.TemporaryDirectory(prefix='dunlin-checkpoint-admission-') as td:
+  checkpoint_admission(pathlib.Path(td),sys.argv[2].endswith('-baseline'))
+ raise SystemExit(0)
+
 with tempfile.TemporaryDirectory(prefix='dunlin-context-') as td:
  root=pathlib.Path(td);private=root/'state';private.mkdir(mode=0o700);work=root/'work';work.mkdir();db=lib.dc_open(str(private).encode());assert db
  assert lib.dc_add_chat(db,b'chat',b'context test',str(work).encode())
