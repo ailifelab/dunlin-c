@@ -6,6 +6,7 @@
 #include "dunlin/context_budget.h"
 #include "dunlin/context_excerpt.h"
 #include "dunlin/context_originals.h"
+#include "dunlin/context_recent_turns.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/compact/protocol.h"
 #include "dunlin/compact/json.h"
@@ -544,6 +545,32 @@ static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_co
  J **out,char *err,size_t size,int local_budget);
 static void apply_recovered(dc_compactor *c,J **view);
 
+typedef struct {
+ J *history;
+ size_t count;
+ const dc_hooks *hooks;
+} recent_turn_history;
+
+static int read_recent_turn(void *user,size_t index,dc_recent_turn_row *row){
+ const recent_turn_history *source=user;
+ if(index>=source->count)return 0;
+ J *m=json_object_array_get_idx(source->history,index);
+ J *seq=get(m,"_dunlin_source_seq"),*parent=get(m,DC_QUEUED_ATTACHMENT_PARENT);
+ *row=(dc_recent_turn_row){
+  .user_role=role(m,"user"),
+  .tool_attribution=get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)!=NULL,
+  .step_input=get(m,AH_STEP_INPUT_MESSAGE_KEY)!=NULL,
+  .has_source_sequence=seq!=NULL,.has_attachment_parent=parent!=NULL,
+  .source_sequence=json_object_get_int64(seq),.attachment_parent=json_object_get_int64(parent)
+ };
+ return 1;
+}
+
+static int recent_turn_cancelled(void *user){
+ const recent_turn_history *source=user;
+ return source->hooks->cancelled(source->hooks->user);
+}
+
 static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
  dc_compactor *c=ctx;*out=NULL;size_t n=json_object_array_length(history);
  for(size_t i=0;i<n;i++){
@@ -562,22 +589,21 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   * is sent verbatim. The quotation is needed only for a reduced projection. */
  if(input<c->budget*c->threshold){*out=json_object_get(history);return DUNLIN_MODEL_OK;}
  if(!c->automatic){if(input<c->budget){*out=json_object_get(history);return DUNLIN_MODEL_OK;}return error(err,size,"上下文已超过所设预算，自动压缩已关闭。请调整模型预算或启用整理策略。");}
- size_t cut=0;unsigned seen=0;
- for(size_t i=n;i>0;i--){
-  J *m=json_object_array_get_idx(history,i-1);
-  if(role(m,"user")&&!get(m,DC_QUEUED_ATTACHMENT_PARENT)&&!get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)
-     &&!get(m,AH_STEP_INPUT_MESSAGE_KEY)&&++seen==c->retain)cut=i-1;
+ recent_turn_history source_history={history,n,c->hooks};
+ dc_recent_turn_reader reader={&source_history,read_recent_turn,
+    c->hooks&&c->hooks->cancelled?recent_turn_cancelled:NULL};
+ /* One read per visited row. The existing request length is the work budget. */
+ size_t cut;
+ dc_recent_turns_status selection=dc_context_recent_turns(&reader,n,c->retain,n,&cut);
+ if(selection==DC_RECENT_TURNS_CANCELLED){
+  if(err&&size)snprintf(err,size,"已取消上下文整理。");
+  return DUNLIN_MODEL_CANCELLED;
  }
- /* The retained question owns its queued attachment rows. These rows are
-  * user-role for model transport, but do not form separate conversation turns. */
- J *seq=get(json_object_array_get_idx(history,cut),"_dunlin_source_seq");
- while(cut&&seq){
-  J *parent=get(json_object_array_get_idx(history,cut-1),DC_QUEUED_ATTACHMENT_PARENT);
-  if(!parent||json_object_get_int64(parent)!=json_object_get_int64(seq))break;
-  --cut;
- }
- unsigned older_users=0;for(size_t i=0;i<cut;i++)if(role(json_object_array_get_idx(history,i),"user"))older_users++;
- if(!cut||!older_users){
+ if(selection==DC_RECENT_TURNS_EXHAUSTED)
+  return error(err,size,"最近回合读取超出预算，未应用整理结果。");
+ if(selection!=DC_RECENT_TURNS_OK)
+  return error(err,size,"无法读取最近回合，未应用整理结果。");
+ if(!cut){
   if(input<c->budget){*out=json_object_get(history);return DUNLIN_MODEL_OK;}
   if(c->recover_context&&!strcmp(c->strategy,"semantic")){
    char recovery_error[256]={0};
