@@ -47,9 +47,15 @@ extension WorkspaceStore {
     refreshPluginPages()
     extensionRequest(["op":"extensions.themes"],as:[InstalledTheme].self) { result in
       guard result.ok, let themes=result.data else {return}
-      let activeWasInstalled=self.installedThemes.contains(where:{$0.id==self.theme})
-      self.installedThemes=themes
-      if activeWasInstalled && !themes.contains(where:{$0.id==self.theme}) {self.theme="system";self.saveSettings()}
+      let selected = self.theme
+      // Native packages are listed without starting an optional plugin host.
+      let canCheckSelection = selected.hasPrefix("extension:")
+        || self.installedThemes.contains(where: { $0.id == selected })
+      self.installedThemes = themes
+      if canCheckSelection && !themes.contains(where: { $0.id == selected }) {
+        self.theme = "system"
+        self.saveSettings()
+      }
     }
   }
 }
