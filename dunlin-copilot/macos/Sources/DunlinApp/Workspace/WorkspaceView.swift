@@ -1322,6 +1322,7 @@ private struct HistorySearchView: View {
     previewError = ""
     var args: [String: Any] = ["op": "index.source", "chat": hit.chat, "sequence": hit.sequence,
                                "text": hit.text, "role": hit.role]
+    if !store.searchProject.isEmpty { args["project"] = store.searchProject }
     if let time = hit.time { args["time"] = time }
     store.workspaceRequest(args, as: [SourceLine].self) { reply in
       guard store.historySearchGeneration == generation, preview?.id == hit.id, sourceRequest == request else { return }
