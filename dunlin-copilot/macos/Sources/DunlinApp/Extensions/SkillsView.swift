@@ -20,6 +20,7 @@ struct PrivateSkillDraft: Decodable, Identifiable {
   let checks: [String]
   let redactions: [String]
   let version: String?
+  let installed: Bool?
 }
 
 struct SkillDraftFields: Decodable {
@@ -56,6 +57,17 @@ struct SkillDraftSuggestion: Decodable, Equatable {
 }
 
 extension WorkspaceStore {
+  func uninstallLearnedSkill(_ skill: SkillRow, completion: @escaping (WorkspaceReply<NoData>) -> Void) {
+    guard let version = skill.selected else {
+      completion(WorkspaceReply(ok: false, error: "skill_uninstall_changed", data: nil))
+      return
+    }
+    workspaceRequest(["op": "skills.uninstallLearned", "scope": "global", "scopeID": "",
+                      "source": skill.source, "package": skill.package,
+                      "version": version.version, "digest": version.digest],
+                     as: NoData.self, completion: completion)
+  }
+
   func findSkillDraftSuggestion(chat: String, completion: @escaping (SkillDraftSuggestion?) -> Void) {
     workspaceRequest(["op": "skills.drafts.suggest", "chat": chat], as: SkillDraftSuggestion.self) {
       completion($0.ok ? $0.data : nil)
@@ -135,6 +147,7 @@ extension WorkspaceStore {
   func skillDraftError(_ code: String?) -> String {
     switch code {
     case "skill_draft_source_unavailable": return "请选择来源仍可读取的已完成回合的最终回复。"
+    case "skill_draft_uninstalled": return "此技能已卸载，原审核记录仍可查看。"
     case "skill_draft_changed": return "草稿已更新，请从原回复重新打开。"
     case "skill_draft_not_found": return "草稿已丢弃或不可用，请刷新列表。"
     case "skill_draft_list_unavailable": return "暂时无法读取私有草稿。"
@@ -213,7 +226,11 @@ struct SkillDraftEditor: View {
         multiline("私有脱敏备注（每行一项）", text: $redactions)
       }.disabled(saving || savedVersion != nil || proposalCancellation != nil)
       if let savedVersion {
-        Text("已保存版本 \(savedVersion)。可在 Skills 中选择启用范围。")
+        if draft.installed == false {
+          Text("版本 \(savedVersion) 已卸载。此处保留审核记录。")
+        } else {
+          Text("已保存版本 \(savedVersion)。可在 Skills 中选择启用范围。")
+        }
       } else if !status.isEmpty {
         Text(status).foregroundStyle(.secondary)
       }
@@ -400,6 +417,12 @@ struct SkillsView: View {
   @State private var sharedPackage: SharedSkillPackage?
   @State private var importingShared = false
   @State private var versionReview: VersionReview?
+  @State private var uninstallReview: UninstallReview?
+  @State private var uninstallingLearned = false
+  private struct UninstallReview {
+    let skill: SkillRow
+    let epoch: Int64
+  }
   private struct VersionReview {
     let skill: SkillRow
     let version: String
@@ -463,6 +486,10 @@ struct SkillsView: View {
               Spacer()
               Button("更新") { update(skill) }.accessibilityIdentifier("skill.update.\(skill.package)")
               Button("详情") { detail=skill.selected }
+              if scope == "global", skill.source.hasPrefix("learned:"), skill.selected != nil {
+                Button("卸载…") { uninstallReview = UninstallReview(skill: skill, epoch: store.identityEpoch) }
+                  .accessibilityIdentifier("skill.uninstall.\(skill.package)")
+              }
             }.font(.caption)
             HStack {
               if let dependency = skill.dependencyIssue {
@@ -479,7 +506,9 @@ struct SkillsView: View {
       }
       if !error.isEmpty {Text(error).foregroundStyle(.red).textSelection(.enabled)}
       Text("Skills 提供操作说明，不增加文件、命令或网络权限。运行中的回合使用启动时冻结的版本。").font(.caption).foregroundStyle(.secondary)
-    }.disabled(store.busy).onAppear(perform:reload).onChange(of:store.identityEpoch) {_,_ in
+    }.disabled(store.busy || uninstallingLearned).onAppear(perform:reload).onChange(of:store.identityEpoch) {_,_ in
+      uninstallReview = nil
+      uninstallingLearned = false
       rows=[];error="";detail=nil;versionReview=nil;versionList=nil;library=false;librarySelection=[];applyingSelection=false;shop=false;sharedPackage=nil;importingShared=false;reload()
     }
       .sheet(item: $versionList) { skill in
@@ -513,6 +542,13 @@ struct SkillsView: View {
             Button("完成") { versionList = nil }
           }
         }.padding(28).frame(width:620,height:420)
+      }
+      .alert("卸载此 Skill？", isPresented: Binding(get: { uninstallReview != nil },
+        set: { if !$0 { uninstallReview = nil } }), presenting: uninstallReview) { review in
+        Button("卸载", role: .destructive) { uninstall(review) }
+        Button("取消", role: .cancel) { uninstallReview = nil }
+      } message: { review in
+        Text("将从当前身份移除「\(review.skill.package)」版本 \(review.skill.version) 及全局、项目和聊天绑定。审核记录仍可查看。")
       }
       .alert("切换 Skills 版本？",isPresented:Binding(get:{versionReview != nil},set:{if !$0 {versionReview=nil}}),presenting:versionReview) { review in
         Button("应用版本") {
@@ -619,6 +655,8 @@ struct SkillsView: View {
     switch code {
     case "immutable_version_conflict": return "来源的相同版本内容已改变。请在 SKILL.md 中升级版本号，再重新导入；已有版本保留。"
     case "unsafe_or_oversized_skill_snapshot":return "无法导入：请检查 SKILL.md、链接、资源文件大小或目录层级。单文件最多 1 MiB，总量最多 8 MiB。"
+    case "skill_uninstall_changed": return "该 Skill 版本已变化或已卸载，请重新打开 Skills。"
+    case "invalid_skill_uninstall": return "当前版本不能从此入口卸载。"
     case "version_missing_or_quarantined":return "目标版本不存在或已隔离，原配置保留。"
     case "source_unavailable":return "原始本地目录不可用，已安装版本仍可使用。"
     default:return code ?? "Skills 操作失败"
@@ -667,6 +705,21 @@ struct SkillsView: View {
       else { error = "导入失败，请检查分享文件或已安装版本。" }
     }
   }
+  private func uninstall(_ review: UninstallReview) {
+    uninstallReview = nil
+    guard review.epoch == store.identityEpoch, !uninstallingLearned else { return }
+    uninstallingLearned = true
+    store.uninstallLearnedSkill(review.skill) { result in
+      uninstallingLearned = false
+      if result.ok {
+        rows.removeAll { $0.id == review.skill.id }
+        reload()
+      } else {
+        error = message(result.error)
+      }
+    }
+  }
+
   private func bind(_ skill:SkillRow,mode:String,version:String,completion:(()->Void)?=nil) {
     store.workspaceRequest(["op":"skills.bind","scope":scope,"scopeID":scopeID,"source":skill.source,"package":skill.package,"mode":mode,"version":version],as:NoData.self) { result in
       if result.ok {reload();completion?()} else {error=message(result.error)}
