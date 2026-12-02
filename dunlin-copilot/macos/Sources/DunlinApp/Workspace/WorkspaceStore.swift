@@ -58,6 +58,7 @@ struct LivePermissionSelection {
   var reasoningKind = "reasoning"
   var model: String?
   var activity: [String] = []
+  var runningTools: [ActiveToolSummary] = []
   var compacting = false
   var approval: ToolApprovalPanel?
 
@@ -158,6 +159,7 @@ private struct ChatRunIssue {
   @Published var liveReasoning = ""
   @Published var liveReasoningKind = "reasoning"
   @Published var liveModelName: String?
+  @Published private(set) var activeToolSummary: ActiveToolSummary?
   private var chatRuns: [String: ChatRun] = [:]
   private var chatRunIssues: [String: ChatRunIssue] = [:]
   var canNavigateChats: Bool { !busy || chatRuns.values.contains(where: \.foreground) }
@@ -191,6 +193,8 @@ private struct ChatRunIssue {
     liveReasoningKind = run?.reasoningKind ?? "reasoning"
     liveModelName = run?.model
     activity = run?.activity ?? []
+    let currentTool = run?.runningTools.last
+    if activeToolSummary != currentTool { activeToolSummary = currentTool }
     compactingChat = run?.compacting == true ? run?.chat : nil
   }
   private func publishRunIssue() {
@@ -961,6 +965,7 @@ private struct ChatRunIssue {
         }
         if name == "model.request" {
           _ = run.cursor.requested(uiRun)
+          run.runningTools.removeAll()
           run.live = ""
           run.reasoning = ""
           run.reasoningKind = "reasoning"
@@ -968,6 +973,13 @@ private struct ChatRunIssue {
             (text.data(using: .utf8).flatMap {
               (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
             })?["model"] as? String
+        } else if name == "tool.running_summary" {
+          guard let tool = try? JSONDecoder().decode(ActiveToolSummary.self, from: Data(text.utf8)) else { return }
+          run.runningTools.removeAll { $0.callID == tool.callID }
+          run.runningTools.append(tool)
+        } else if ActiveToolSummary.exitEvents.contains(name) {
+          run.runningTools.removeAll { $0.callID == text }
+          if let label = agentActivityLabel(for: name, payload: text) { run.activity.append(label) }
         } else if name == "agent.child.progress" {
           if Date().timeIntervalSince(self.agentProgressReadAt)>0.5 {
             self.agentProgressReadAt = Date();self.reloadAgentJobs()

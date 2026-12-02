@@ -18,6 +18,8 @@ int dc_tool_records_import(dc_store *);
 ah_tool_pipeline_v1 dc_tool_records_pipeline(dc_tool_record_run *);
 ah_parallel_tool_audit_v1 dc_tool_records_parallel_audit(dc_tool_record_run *);
 void dc_tool_records_event(dc_tool_record_run *,const char *,const char *,size_t);
+/* Owned JSON projection of the current call's running summary. */
+char *dc_tool_records_running_summary(dc_tool_record_run *, const char *id, size_t length);
 const char *dc_tool_records_serial_id(const dc_tool_record_run *,const char *name);
 typedef enum {
  DC_TOOL_APPROVAL_PENDING, DC_TOOL_APPROVAL_REFUSED,

@@ -245,6 +245,14 @@ with tempfile.TemporaryDirectory(prefix='dunlin-tool-records-') as tmp:
   assert r['status']==('completed' if allowed else 'denied'),r
   assert events.index((b'tool.start',b'local-b'))<events.index((b'tool.post_execute',b'local-a')),events
   assert events.index((b'tool.result',b'local-a'))<events.index((b'tool.result',b'local-b')),events
+  if sys.platform=='darwin':
+   live = [(index, json.loads(text)) for index, (name, text) in enumerate(events)
+           if name == b'tool.running_summary']
+   assert [item['callID'] for _, item in live] == ['local-a', 'local-b'] + (['local-write'] if allowed else []), live
+   for (index, item), path in zip(live, ['repeat.txt', 'second.txt', chat + '.txt']):
+    call_id = item['callID'].encode()
+    assert path in item['summary'] and '执行中' in item['summary'], item
+    assert events.index((b'tool.start', call_id)) < index < events.index((b'tool.post_execute', call_id)), events
   if allowed:
    assert events.index((b'tool.result',b'local-b'))<events.index((b'tool.pre_execute',b'local-write')),events
   assert len(approvals)==1 and approvals[0][0]==b'write_file',approvals
