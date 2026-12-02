@@ -48,6 +48,7 @@ struct LivePermissionSelection {
   let title: String
   let remoteTask: String?
   let foreground: Bool
+  let allowsChatNavigation: Bool
   let callbacks = Callbacks()
   let epoch: Int64
   let livePermissions: NativeLivePermissions?
@@ -63,7 +64,7 @@ struct LivePermissionSelection {
   var approval: ToolApprovalPanel?
   var checkpointRun: String?
 
-  init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, epoch: Int64,
+  init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, scheduled: Bool, epoch: Int64,
        livePermissions: NativeLivePermissions?, after sequence: Int) {
     self.chat = chat
     self.epoch = epoch
@@ -72,6 +73,7 @@ struct LivePermissionSelection {
     title = row?.title ?? chat
     self.remoteTask = remoteTask
     self.foreground = foreground
+    allowsChatNavigation = foreground || scheduled
     id = cursor.start(after: sequence)
   }
 
@@ -164,7 +166,7 @@ private struct ChatRunIssue {
   @Published private(set) var activeToolSummary: ActiveToolSummary?
   private var chatRuns: [String: ChatRun] = [:]
   private var chatRunIssues: [String: ChatRunIssue] = [:]
-  var canNavigateChats: Bool { !busy || chatRuns.values.contains(where: \.foreground) }
+  var canNavigateChats: Bool { !busy || chatRuns.values.contains(where: \.allowsChatNavigation) }
   var selectedChatBusy: Bool { selected.map(isChatRunning) == true || (busy && !canNavigateChats) }
   var selectedChatStopping: Bool { selected.flatMap { chatRuns[$0] }?.callbacks.isCancelled() ?? stopping }
   func isChatRunning(_ chat: String) -> Bool { chatRuns[chat] != nil }
@@ -1000,7 +1002,7 @@ private struct ChatRunIssue {
     let livePermissions = foreground && retry == nil && (runRow?.active == false || followup != nil) &&
       (visibleGoal || (goal == nil && input != nil)) ? NativeLivePermissions() : nil
     let nextPermission = foreground && input != nil && retry == nil ? futurePermission(for: id) : nil
-    let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground,
+    let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground, scheduled: scheduled != nil,
                       epoch: identityEpoch, livePermissions: livePermissions,
                       after: selected == id ? messages.compactMap(\.sequence).max() ?? -1 : -1)
     chatRuns[id] = run
