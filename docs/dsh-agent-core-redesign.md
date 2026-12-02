@@ -11,7 +11,7 @@
 | 接纳、驱动与终止 | `packages/core/agent-loop/src/agent.ts` 的 `preStep`、`step`、`agent/turn-stopping` 和 wakeup | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`。核对无输入唤醒、同轮多个模型步骤、正常结束、停止和继续的持久边界。待跑。 |
 | 流和模型提议 | 原版 `assistant-stream.ts` 的 `AssistantStreamAttempt`，及 `agent.ts` 的 `step` | `dunlin-compact/plugins/model/protocol*.c`、`desktop/turn_feedback.c`。逐个核对临时增量与已提交 assistant、连接中断、截断和非法工具参数。部分 macOS 单边回环已有证据，双边待跑。 |
 | Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。分别证明传输重试、限流、输出上限、上下文上限、轮次与截止时间。18 项 Kimi 式回执场景已有 macOS 单边回环，双边及真实模型待跑。 |
-| 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。本次已复现同一批三条裸 `node` 提议，首条消耗参数纠正，批次未执行，25 个前序结果完好。须比较批次内重复无效参数、有效兄弟项、并行只读、取消及失败后的下一模型步。 |
+| 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。滚动并行与取消的调度轨迹一致。混合有效和无效参数的双边实测存在差异，见下文。 |
 | 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
 | 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。区分从未派发和结果未知。现有快照和审计关联可保留，按真实持久边界比较重启、分支、旧档和未知效果。 |
 | 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。核对 next-step / next-turn、重复 ID、满队列、停止竞态及已发送私有上下文。Mac 已有单边运行时和冷开证据。 |
@@ -19,6 +19,10 @@
 | 原生控制与发布 | `packages/api/session-controller/src/agent.ts`、`client/sessions/assistant-stream.ts` 和 `projection-store.ts` | 共享 C 配置、事件、收据与 macOS 原生 Store。验证运行中输入与权限、历史滚动、动态步骤、原位续跑和最近消息编辑。保留人工确认的原生界面。 |
 
 ## 当前复现的决策
+
+相同模型提议依次提供数字路径、缺失路径和有效路径。固定 DSH 将前两条分别结算为 `INVALID_ARGS`，只派发合法项，三条有序结果进入下一模型请求。冻结 Dunlin 在第二条参数错误时结束，合法项未派发，模型只收到首次请求。比较使用 [DSH 工具管线夹具](../tests/dsh_tool_pipeline_trace.mjs) 和当前 macOS C 宿主。DSH 端注入受控的 `read_file` 工具，所以此结果证明的是注册验参、调度和结果回填，不推导文件沙箱行为。
+
+候选验收要求每条不合法的提议在派发前保存自己的校验结果，每个独立且合法的兄弟项按原有审批与执行策略处理。重用原批次 ID 和顺序，在下一模型步骤携带完整的成对结果。中止、未知效果、审批失败、回执保存失败仍分别走安全终止路径。后续的纠正提议是新调用，仍须验证参数、绑定批准和保存执行结果。已有的滚动并行和取消轨迹作为回归使用。
 
 DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行文件路径和字面参数，命令环境是 macOS Workspace Guest。两种调用在冻结 Compact 中都已有明确的边界。用户报告中的三个 Node 检查在同一个模型工具批次中。每条都提供了裸程序名。首条被校验器拒绝，随后冻结循环的单回合纠正预算耗尽，没有任何命令被派发。该路径应独立记录工具参数错误、批次结算与后端是否可用。后续模型应收到真实的未执行回执和原任务。命令环境不可用时，最终结果应明确哪些验证仍待完成。
 
