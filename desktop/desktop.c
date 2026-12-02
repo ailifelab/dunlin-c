@@ -860,9 +860,9 @@ static int receipt_text_matches(sqlite3_stmt *q,int column,J *value)
         !memcmp(text,json_object_get_string(value),(size_t)size);
 }
 
-/* The provider's correction request can be repeated only before it yields
- * any new tool proposal. Every original proposal must already have a
- * distinct durable receipt, including effects that were skipped or denied. */
+/* Check each closed canonical batch in the order used by Compact's
+ * checkpoint. Every proposal needs its own durable receipt, including
+ * operations that were not executed or were denied. */
 int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
 {
     size_t count=message_count(state),first=count;
@@ -886,32 +886,31 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
     sqlite3_bind_int64(q,2,(sqlite3_int64)first);
     sqlite3_bind_int64(q,3,(sqlite3_int64)count);
     J *calls=NULL;
-    size_t proposal=first;
+    size_t proposal=first,paired=0;
     int settled=1;
     for(size_t i=first+1;i<count&&settled;i++){
         J *message=json_object_array_get_idx(messages,i);
         const char *role=json_object_get_string(get(message,"role"));
         if(!role){settled=0;break;}
-        if(!strcmp(role,"assistant")&&json_object_is_type(get(message,"tool_calls"),json_type_array)){
+        if(strcmp(role,"tool")){
+            if(calls&&paired!=json_object_array_length(calls)){settled=0;break;}
             proposal=i;
-            calls=get(message,"tool_calls");
+            paired=0;
+            calls=!strcmp(role,"assistant")?get(message,"tool_calls"):NULL;
+            if(calls&&!json_object_is_type(calls,json_type_array)){settled=0;break;}
+            continue;
         }
-        if(strcmp(role,"tool"))continue;
-        settled=calls&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,5)&&
+        J *call=calls?json_object_array_get_idx(calls,paired):NULL;
+        settled=call&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,5)&&
             sqlite3_column_int64(q,0)==(sqlite3_int64)proposal&&
             sqlite3_column_type(q,1)==SQLITE_INTEGER&&sqlite3_column_int64(q,1)==(sqlite3_int64)i&&
-            receipt_text_matches(q,2,get(message,"tool_call_id"))&&receipt_text_matches(q,4,get(message,"content"));
-        if(!settled)break;
-        settled=0;
-        for(size_t j=0;j<json_object_array_length(calls);j++){
-            J *call=json_object_array_get_idx(calls,j);
-            if(receipt_text_matches(q,2,get(call,"id"))&&receipt_text_matches(q,3,get(get(call,"function"),"name"))){
-                settled=1;
-                break;
-            }
-        }
+            receipt_text_matches(q,2,get(call,"id"))&&
+            receipt_text_matches(q,2,get(message,"tool_call_id"))&&
+            receipt_text_matches(q,3,get(get(call,"function"),"name"))&&
+            receipt_text_matches(q,4,get(message,"content"));
+        if(settled)paired++;
     }
-    settled=settled&&sqlite3_step(q)==SQLITE_DONE;
+    settled=settled&&(!calls||paired==json_object_array_length(calls))&&sqlite3_step(q)==SQLITE_DONE;
     sqlite3_finalize(q);
     return settled;
 }
