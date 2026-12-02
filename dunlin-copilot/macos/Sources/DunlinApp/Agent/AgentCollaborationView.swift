@@ -51,20 +51,39 @@ extension WorkspaceStore {
       }
     }
   }
-  func createAgent(project:String, model:String, task:String, parent:String="", chat:String="", forkChat:String?=nil, liveFork:Bool=false) {
-    guard (!busy || liveFork), !agentLoading, configurationReady else { return }
+  func createAgent(project:String, model:String, task:String, parent:String="", chat:String="",
+                   forkChat:String?=nil, liveFork:Bool=false, completion:@escaping (Bool) -> Void) {
+    guard (!busy || liveFork), !agentLoading, configurationReady else {
+      agentError="当前无法创建协作任务，请确认本地配置和运行状态后重试。"
+      completion(false)
+      return
+    }
     agentLoading=true; agentError=""
+    let revision=configRevision
     var request:[String:Any]=["op":liveFork ? "agents.forkActive" : "agents.create", "id":UUID().uuidString,
-      "project":project,"model":model,"task":task,"parent":parent,"chat":chat,"revision":configRevision]
+      "project":project,"model":model,"task":task,"parent":parent,"chat":chat,"revision":revision]
     if let forkChat {request["forkChat"]=forkChat}
     workspaceRequest(request,as:[AgentJob].self,mailbox:liveFork) { result in
+        if result.error=="agent_model_configuration_changed" {
+          self.readLocalView(["op":"config.list"],as:ConfigRegistry.self) { registry in
+            if registry.ok, let latest=registry.data, self.configRevision==revision, !self.configSaving {
+              self.acceptConfiguration(latest)
+            }
+            self.agentLoading=false
+            self.agentError=registry.ok ? "模型配置已更新，请核对所选模型后重试。" : "无法刷新模型配置，请稍后重试。"
+            completion(false)
+          }
+          return
+        }
         self.agentLoading=false
         if result.ok, let rows=result.data {
           self.agentJobs=rows
           if !liveFork { self.reload() }
+          completion(true)
         } else {
           self.agentError=result.error=="agent_fork_source_not_live" ?
-            "来源聊天没有正在等待模型回复的回合。请刷新后重试。" : result.error ?? "无法创建协作任务"
+            "来源聊天没有正在等待模型回复的回合。" : result.error ?? "无法创建协作任务"
+          completion(false)
         }
       }
   }
@@ -118,9 +137,18 @@ extension WorkspaceStore {
 }
 
 struct AgentCollaborationView:View {
+  private struct TaskForm:Identifiable {
+    let id=UUID()
+    let project:String
+    let parent:String
+    let liveFork:Bool
+  }
+
   @EnvironmentObject var store:WorkspaceStore
   @State private var project=""
   @State private var model=""
+  @State private var taskModel=""
+  @State private var creationError=""
   @State private var task=""
   @State private var sender=""
   @State private var receiver=""
@@ -130,9 +158,7 @@ struct AgentCollaborationView:View {
   @State private var deliveryStatus=""
   @State private var followupChat=""
   @State private var forkHistory=false
-  @State private var liveFork=false
-  @State private var creatingTask=false
-  @State private var parent=""
+  @State private var taskForm:TaskForm?
   @State private var sharedMessages:[AgentSharedMessage]=[]
   @State private var members:[AgentMember]=[]
   @State private var inviting=false
@@ -143,6 +169,11 @@ struct AgentCollaborationView:View {
   @State private var showingProgress=false
   @State private var editingMessage:AgentSharedMessage?
   @State private var revisedMessage=""
+  private func showTaskForm(model initialModel:String,parent:String="",liveFork:Bool=false) {
+    taskModel=initialModel
+    creationError=""
+    taskForm=TaskForm(project:project,parent:parent,liveFork:liveFork)
+  }
   private func reloadMembers() {
     guard !project.isEmpty else {members=[];return}
     let requested=project
@@ -210,7 +241,7 @@ struct AgentCollaborationView:View {
           }
           Button("刷新"){store.reloadAgentJobs();reloadMessages();reloadMembers()}
           Button(liveSource != nil ? "从运行中聊天分支" : project.isEmpty ? "从聊天分支" : "添加任务"){
-            parent="";liveFork=liveSource != nil;followupChat=liveSource?.id ?? "";creatingTask=true
+            followupChat=liveSource?.id ?? "";showTaskForm(model:model,liveFork:liveSource != nil)
           }.disabled((store.busy && liveSource==nil) || (project.isEmpty && sources.isEmpty))
           if store.busy { Button("停止当前任务",role:.destructive){store.stop()} }
           else if !project.isEmpty { Button("运行队列"){store.startAgentQueue(project:project)}
@@ -242,7 +273,7 @@ struct AgentCollaborationView:View {
               Text("协作会话 · 只共享主动发送的消息").foregroundStyle(.secondary)
               HStack {
                 Button("查看聊天"){_ = store.openChat(member.id)}.disabled(store.busy)
-                Button("安排任务"){followupChat=member.id;parent="";task="";creatingTask=true}.disabled(store.busy)
+                Button("安排任务"){followupChat=member.id;task="";showTaskForm(model:model)}.disabled(store.busy)
               }
             }.padding(20).frame(maxWidth:.infinity,alignment:.leading)
           }
@@ -262,10 +293,10 @@ struct AgentCollaborationView:View {
               if job.ordinary != true {
                 HStack {
                   if job.state=="succeeded" {
-                    Button("从此任务分支"){followupChat=job.chat;project=job.project;model=job.model;parent=job.id;task="";forkHistory=true;creatingTask=true}.disabled(store.busy)
+                    Button("从此任务分支"){followupChat=job.chat;task="";forkHistory=true;showTaskForm(model:job.model,parent:job.id)}.disabled(store.busy)
                   }
                   if ["queued","running","waiting"].contains(job.state) {
-                    Button("添加子任务"){parent=job.id;followupChat="";task="";model=job.model;creatingTask=true}.disabled(store.busy)
+                    Button("添加子任务"){followupChat="";task="";showTaskForm(model:job.model,parent:job.id)}.disabled(store.busy)
                   }
                 }.fixedSize(horizontal:false,vertical:true)
               }
@@ -362,10 +393,12 @@ struct AgentCollaborationView:View {
         }
         }
       }.padding(48)
-    }.sheet(isPresented:$creatingTask,onDismiss:{forkHistory=false;liveFork=false}) {
+    }.sheet(item:$taskForm,onDismiss:{forkHistory=false}) { form in
+      let project=form.project
+      let liveFork=form.liveFork
       VStack(alignment:.leading,spacing:20) {
-        HStack {Text(project.isEmpty ? "从普通聊天分支" : parent.isEmpty ? "安排任务" : "添加子 Agent").font(.title2.bold());Spacer();Button("取消"){creatingTask=false}}
-        Picker("模型",selection:$model){Text("选择模型").tag("");ForEach(store.profiles){Text($0.name).tag($0.id)}}
+        HStack {Text(project.isEmpty ? "从普通聊天分支" : form.parent.isEmpty ? "安排任务" : "添加子 Agent").font(.title2.bold());Spacer();Button("取消"){taskForm=nil}}
+        Picker("模型",selection:$taskModel){Text("选择模型").tag("");ForEach(store.profiles){Text($0.name).tag($0.id)}}
         if liveFork {
           LabeledContent("来源聊天", value:sources.first{$0.id==followupChat}?.title ?? followupChat)
         } else {
@@ -385,15 +418,28 @@ struct AgentCollaborationView:View {
               if !project.isEmpty && !followupChat.isEmpty { Button("改为新任务"){followupChat=""} }
               Button("添加任务") {
                 let fork=(project.isEmpty || forkHistory) && !followupChat.isEmpty
-                store.createAgent(project:project,model:model,task:task,parent:parent,
-                    chat:fork ? "" : followupChat,forkChat:fork ? followupChat : nil,liveFork:liveFork)
-                creatingTask=false
-              }.disabled((store.busy && !liveFork) || store.agentLoading || (project.isEmpty && followupChat.isEmpty) || model.isEmpty || task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                creationError=""
+                store.createAgent(project:project,model:taskModel,task:task,parent:form.parent,
+                    chat:fork ? "" : followupChat,forkChat:fork ? followupChat : nil,liveFork:liveFork) { created in
+                  guard taskForm?.id==form.id else{return}
+                  if created {
+                    if form.parent.isEmpty {model=taskModel}
+                    taskForm=nil
+                  } else {
+                    creationError=store.agentError
+                  }
+                }
+              }.disabled((store.busy && !liveFork) || store.agentLoading || !store.configurationReady ||
+                (project.isEmpty && followupChat.isEmpty) || !store.profiles.contains(where:{$0.id==taskModel}) ||
+                task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("agents.create")
             }
+            if !creationError.isEmpty {Text(creationError).foregroundStyle(.red).textSelection(.enabled)}
           }.padding(10)
         }
       }.padding(24).frame(width:620)
+        .disabled(store.agentLoading)
+        .interactiveDismissDisabled(store.agentLoading)
     }.sheet(item:$continuingTask) { job in
       AgentContinuation(job:job).environmentObject(store)
     }.sheet(isPresented:$inviting) {
