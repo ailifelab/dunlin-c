@@ -1,5 +1,7 @@
 # DSH 后续能力的兼容设计选项
 
+当前项目的核心对照、C 重写顺序及切换验收见 [Agent 核心对照与重写设计](dsh-agent-core-redesign.md)。本文保留先前的接口备选记录。
+
 对照仍锁定 `dsh-v0.2.1-rc.3`。本轮只读检查了 HomeView 保存的固定来源清单、
 `packages/core/agent-loop` 的 inbox/projection 接缝索引，以及 Dunlin C 当前 Loop、
 会话和模型请求路径。下面三项不能仅通过增加事件名称获得 DSH 语义。
