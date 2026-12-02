@@ -4,6 +4,7 @@
 #include "../../desktop/extensions.h"
 #include "../../desktop/preparation.h"
 #include "dunlin/context_budget.h"
+#include "dunlin/context_originals.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/compact/protocol.h"
 #include "dunlin/compact/json.h"
@@ -177,6 +178,7 @@ enum { source_scan_limit = 8 * 1024 * 1024, source_reply_limit = 4 * 1024 * 1024
 static const char source_budget_error[] = "context_source_budget";
 static const char source_stale_error[] = "context_source_stale";
 static const char source_read_error[] = "context_source_unavailable";
+static const char source_cancel_error[] = "context_source_cancelled";
 
 static int source_order(const void *a,const void *b){
  int64_t x=json_object_get_int64(get(*(J *const *)a,"seq"));
@@ -270,33 +272,77 @@ fail:
  json_object_put(rows);
  return NULL;
 }
-static J *selected_quotes(dc_store *s,const char *chat,J *selection,const char **failure){
+typedef struct {
+ J *rows,*ids;
+ const dc_hooks *hooks;
+ size_t remaining_json;
+} dc_quote_reader;
+
+static int quotes_cancelled(void *user){
+ const dc_quote_reader *reader=user;
+ return reader->hooks&&reader->hooks->cancelled&&reader->hooks->cancelled(reader->hooks->user);
+}
+
+static dc_originals_status read_quote(void *user,size_t position,dc_original_source *out){
+ dc_quote_reader *reader=user;
+ J *id=json_object_array_get_idx(reader->ids,position);
+ if(!json_object_is_type(id,json_type_string))return DC_ORIGINALS_STALE;
+ for(size_t i=0;i<json_object_array_length(reader->rows);i++){
+  J *row=json_object_array_get_idx(reader->rows,i);
+  int64_t sequence=json_object_get_int64(get(row,"seq"));
+  const char *digest=str(row,"digest");
+  char key[96];
+  snprintf(key,sizeof key,"%" PRId64 ":%s",sequence,digest);
+  if(strcmp(key,json_object_get_string(id)))continue;
+  J *text=get(row,"text");
+  size_t length=bytes(text)+(position!=0);
+  if(length>reader->remaining_json)return DC_ORIGINALS_EXHAUSTED;
+  reader->remaining_json-=length;
+  *out=(dc_original_source){.sequence=sequence,.text=json_object_get_string(text),
+                             .length=(size_t)json_object_get_string_len(text)};
+  memcpy(out->sha256,digest,sizeof out->sha256);
+  return DC_ORIGINALS_OK;
+ }
+ return DC_ORIGINALS_STALE;
+}
+
+static J *selected_quotes(dc_store *s,const char *chat,J *selection,const dc_hooks *hooks,const char **failure){
  J *ids=get(selection,"digests");
+ enum { max_quotes=32 };
+ size_t count=json_object_is_type(ids,json_type_array)?json_object_array_length(ids):0;
  *failure=source_stale_error;
- if(!json_object_is_type(ids,json_type_array)||!json_object_array_length(ids)||json_object_array_length(ids)>32)return NULL;
- J *rows=source_options(s,chat,json_object_get_int64(get(selection,"record")),ids,failure);
- if(!rows)return NULL;
- J *quotes=json_object_new_array();
- int ok=quotes!=NULL;
- size_t result_size=2;
- *failure=ok?source_stale_error:source_read_error;
- for(size_t i=0;ok&&i<json_object_array_length(ids);i++){
-  J *id=json_object_array_get_idx(ids,i);ok=0;
-  for(size_t j=0;json_object_is_type(id,json_type_string)&&j<json_object_array_length(rows);j++){
-   J *row=json_object_array_get_idx(rows,j);char key[96];
-   snprintf(key,sizeof key,"%lld:%s",(long long)json_object_get_int64(get(row,"seq")),str(row,"digest"));
-   if(strcmp(key,json_object_get_string(id)))continue;
-   J *text=get(row,"text");
-   size_t length=bytes(text)+(i!=0);
-   if(length>source_reply_limit-result_size){*failure=source_budget_error;break;}
-   if(json_object_array_add(quotes,json_object_get(text))==0){result_size+=length;ok=1;}
-   else{json_object_put(text);*failure=source_read_error;}
-   break;
+ if(!count||count>max_quotes)return NULL;
+
+ dc_quote_reader reader={.ids=ids,.hooks=hooks,.remaining_json=source_reply_limit-2};
+ if(quotes_cancelled(&reader)){*failure=source_cancel_error;return NULL;}
+ reader.rows=source_options(s,chat,json_object_get_int64(get(selection,"record")),ids,failure);
+ if(!reader.rows)return NULL;
+
+ char *text=malloc(source_reply_limit-2);
+ dc_original_span spans[max_quotes];
+ size_t written;
+ /* The Desktop request has historically accepted repeated tickets and charged
+  * each occurrence to the JSON limit. Native review uses unique selections. */
+ const dc_original_reader_v1 originals={.user=&reader,.read=read_quote,
+                                        .cancelled=quotes_cancelled,.allow_repeats=1};
+ dc_originals_status status=text?dc_context_originals_v1(&originals,count,max_quotes,
+     text,source_reply_limit-2,spans,max_quotes,&written):DC_ORIGINALS_UNAVAILABLE;
+ json_object_put(reader.rows);
+
+ J *quotes=NULL;
+ if(status==DC_ORIGINALS_OK){
+  quotes=json_object_new_array();
+  for(size_t i=0;quotes&&i<count;i++){
+   J *row=json_object_new_string_len(text+spans[i].offset,(int)spans[i].length);
+   if(!row||json_object_array_add(quotes,row)){
+    json_object_put(row);json_object_put(quotes);quotes=NULL;
+   }
   }
  }
- json_object_put(rows);
- if(!ok){json_object_put(quotes);return NULL;}
- *failure=NULL;
+ free(text);
+ *failure=quotes?NULL:status==DC_ORIGINALS_STALE?source_stale_error:
+    status==DC_ORIGINALS_EXHAUSTED?source_budget_error:
+    status==DC_ORIGINALS_CANCELLED?source_cancel_error:source_read_error;
  return quotes;
 }
 /* Agent eviction keeps references for surviving ordinary text rows. Exact
@@ -1197,11 +1243,12 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
  }
  if(get(settings,"reinclude")){
   const char *failure=NULL;
-  c->pins=selected_quotes(s,chat,get(settings,"reinclude"),&failure);
+  c->pins=selected_quotes(s,chat,get(settings,"reinclude"),hooks,&failure);
   if(!c->pins){
    dc_compactor_close(c);
    error(err,size,failure==source_budget_error?"所选原文读取超出预算。":
-    failure==source_stale_error?"所选原文来源不再可用。":"暂时无法读取所选原文。");
+    failure==source_stale_error?"所选原文来源不再可用。":
+    failure==source_cancel_error?"已取消读取所选原文。":"暂时无法读取所选原文。");
    return NULL;
   }
  }
