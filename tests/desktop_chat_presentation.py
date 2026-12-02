@@ -35,12 +35,16 @@ class Hooks(C.Structure):_fields_=[('user',P),('event',EV),('approve',AP),('canc
 spec=importlib.util.spec_from_file_location('protocol_fixtures',pathlib.Path(__file__).with_name('protocol_e2e.py'));fixtures=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixtures)
 requests=[];errors=[];events=[];commits=[];protocol='chat';stream=False;stage=0;current_root=None;current_chat=None
 block_final=False;blocked=threading.Event();release=threading.Event()
+overflow_at=0
 class Model(http.server.BaseHTTPRequestHandler):
  def log_message(self,*_):pass
  def do_POST(self):
   global stage
   try:
    request=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append((protocol,request));selected_stage=1 if stage==0 else 2;stage+=1
+   if stage==overflow_at:
+    body=enc(dict(error=dict(code='context_length_exceeded',message='Owned fixture input too large')))
+    self.send_response(400);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
    if block_final and selected_stage==2:blocked.set();assert release.wait(10)
    if protocol=='chat':
     message=dict(role='assistant',content=None if selected_stage==1 else fixtures.TEXT,reasoning_content=fixtures.THINKING)
@@ -106,6 +110,32 @@ try:
     with fixture_sqlite.connect(root/'conversations.sqlite') as sql:after=json.loads(sql.execute('SELECT state FROM chats WHERE id=?',(current_chat,)).fetchone()[0])['messages']
     assert after[:len(canonical_before)]==canonical_before;assert not errors,errors
     print('PASS actual '+protocol+(' stream' if stream else ' JSON')+': public reasoning, live durable tool/answer commits, hidden reasoning toggle, private continuation and portable model switch')
+  (work/'observed.txt').write_text('Owned receipt start. '+('Complete synthetic observation. '*340)+' Owned receipt end.')
+  for protocol in ('responses','anthropic','gemini'):
+   stream=False;stage=0;overflow_at=2;events.clear();commits.clear();requests.clear()
+   current_chat=protocol+'-private-overflow'
+   assert lib.dc_add_chat(db,current_chat.encode(),b'Private overflow',str(work).encode())
+   config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',protocol=protocol,
+               stream=False,max_tokens=256,desktop_tools='readOnly')
+   result=run(config,'Read the owned fixture and summarize it')
+   assert not errors,errors
+   request_count=len(requests)
+   assert request_count>=2
+   sent=json.dumps(requests[1][1])
+   assert all(text in sent for text in (fixtures.OPAQUE,'Owned receipt start.','Owned receipt end.'))
+   with fixture_sqlite.connect(root/'conversations.sqlite') as sql:
+    saved=json.loads(sql.execute('SELECT state FROM chats WHERE id=?',(current_chat,)).fetchone()[0])
+    [(stage_name,receipt)]=sql.execute('SELECT stage,result FROM tool_records WHERE chat=?',(current_chat,))
+   assert stage_name=='committed' and json.loads(receipt)['text']==(work/'observed.txt').read_text()
+   assert fixtures.OPAQUE in json.dumps(saved['messages'])
+   assert [row['content'] for row in saved['messages'] if row['role']=='tool']==[receipt]
+   print(f'Private {protocol} overflow: {request_count} requests; terminal status {result["status"]}',flush=True)
+   assert request_count==2 and result['status']=='budget',(request_count,result)
+   assert fixtures.OPAQUE not in json.dumps(read(root,chat=current_chat))
+   assert any(name=='context.compaction_skipped' and '续接状态' in body for name,body in events)
+   print(f'PASS active {protocol} continuation and exact paired receipt retained with no auxiliary or reduced request')
+  (work/'observed.txt').write_text(fixtures.TEXT)
+  overflow_at=0
   protocol='chat';stream=False;stage=0;events.clear();commits.clear();requests.clear();current_chat='live-prefix';assert lib.dc_add_chat(db,current_chat.encode(),b'Live prefix',str(work).encode());block_final=True;blocked.clear();release.clear();answers=[]
   config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',protocol='chat',stream=False,show_reasoning=True,desktop_tools='readOnly')
   worker=threading.Thread(target=lambda:answers.append(run(config,'Read while final answer is blocked')));worker.start()
