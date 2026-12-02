@@ -13,7 +13,7 @@
 | Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。首次 C 候选与固定 DSH 的限流、重试耗尽、过长等待、认证错误、空回复和等待取消六组轨迹一致。输出、上下文、轮次和截止时间仍分别验收。 |
 | 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。滚动并行与取消的调度轨迹一致。混合有效和无效参数的双边实测存在差异，见下文。 |
 | 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
-| 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。区分从未派发和结果未知。现有快照和审计关联可保留，按真实持久边界比较重启、分支、旧档和未知效果。 |
+| 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。模型派发后杀死进程的双边结果见下文。分支、旧档和其他未知效果继续按同一提交边界对照。 |
 | 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。工具结果和纯文本两条路径的模型消息顺序一致。固定 DSH 自动开启队列中的下一轮，当前对照的 C 宿主需显式提交下一轮。这项差异需结合 macOS 已确认的队列交互、原生 owner 与重新审批一起验收。 |
 | Goal、协作与进度 | `packages/goal/goal-round-driver/src/index.ts` 的同会话轮次，`packages/subagent/subagent/src/continuation-messages.ts` 的来源标记，`packages/todo/tool-todo/src/index.ts` | `modules/agent_goal`、`modules/agent_scheduler`、`modules/agent_progress` 和桌面 owner。分别核对预算、停止／续跑、子任务消息、租约、稳定进度及冷恢复。进度事件不具备执行授权。 |
 | 原生控制与发布 | `packages/api/session-controller/src/agent.ts`、`client/sessions/assistant-stream.ts` 和 `projection-store.ts` | 共享 C 配置、事件、收据与 macOS 原生 Store。验证运行中输入与权限、历史滚动、动态步骤、原位续跑和最近消息编辑。保留人工确认的原生界面。 |
@@ -32,7 +32,15 @@ DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行�
 
 [批次边界测试](../tests/macos_agent_batch_boundaries.py) 验证连续两批参数错误耗尽显式两轮额度，仍保存成对的六条结果且零派发。对第一条已提交校验回执后杀死进程，以及首条回执事务回滚两种故障，新进程各自从原提交点继续，只派发一次合法读取。
 
-使用正常 Xcode scheme 在候选源码的独立目录构建实际 macOS 窗口，已通过新会话的 25+3、旧失败卡「重试」和回执错配的原生核对入口。新会话和旧轮续跑均只保留原问题。已完成写入、旧回执及批准记录可在退出后读回。错配时没有新增模型请求。验收范围为无认证回环和合成工作区。未配置轮次上限时的长期无进展、模型请求已派发后的恢复、真实 Kimi 和 Workspace Guest 仍需各自验收。
+使用正常 Xcode scheme 在候选源码的独立目录构建实际 macOS 窗口，已通过新会话的 25+3、旧失败卡「重试」和回执错配的原生核对入口。新会话和旧轮续跑均只保留原问题。已完成写入、旧回执及批准记录可在退出后读回。错配时没有新增模型请求。验收范围为无认证回环和合成工作区。未配置轮次上限时的长期无进展、真实 Kimi 和 Workspace Guest 仍需各自验收。
+
+## 已派发模型请求的中断
+
+[DSH 中断日志夹具](../tests/dsh_interrupted_model_boundary.mjs) 在先前工具已结算、第二个模型步骤仍开放的前缀上调用原版恢复器。它只追加 `step/end` 和 `turn/end`（`interrupted`），关闭后再次恢复为空。对于工具记录，原版区分 `TOOL_NOT_STARTED` 与 `TOOL_OUTCOME_UNKNOWN`。
+
+[macOS 回环夹具](../tests/macos_dispatched_model_boundary.py) 实际执行一次写入并提交回执，确认第二个 SSE 请求产生临时增量后杀死进程。冻结宿主与隔离 C 候选冷开时保留活动检查点和旧 `running` 行，未自动发包，原会话下也没有传输中断的内联恢复记录。明确续跑后，只重发一次相同模型请求，已有写入没有重跑，增量不进入规范历史。剩余轮次为零时，明确续跑也不发包。
+
+后续实现需要区分拥有运行租约的请求、已结束的传输与进程丢失后的未决请求。记录至少绑定会话、原运行、轮次及持久消息位置。冷开仅建立可核对的终止或继续入口，明确验证权限、预算及回执后才允许再次请求模型。普通模型重发、已经消费的模型重试、已批准但未结算的工具是不同边界。是否自动关闭会话应以原生用户流程验收，不能从 DSH 的尾部闭合函数直接类推。
 
 ## C 重写边界与验收顺序
 
