@@ -12,6 +12,7 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let budgetKind: String?
   let hasToolResults: Bool?
   let retryRun: String?
+  let retryBlocked: String?
   let resumeRun: String?
   let requiresRecovery: Bool?
   let expandContext: Bool?
@@ -19,6 +20,7 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
 
   var isOutputLimit: Bool { budgetKind == "model_output" }
   var isFileConflict: Bool { continuationKind == "file_version_conflict" }
+  var needsReceiptCheck: Bool { retryBlocked == "tool_receipts" }
 
   // A committed prefix can end at a hidden tool-call message. Anchor its
   // outcome to the last visible message, not just an exact sequence match.

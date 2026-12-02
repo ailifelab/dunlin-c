@@ -847,12 +847,21 @@ static J *sent_correction(J *state)
     return phase&&!strcmp(phase,"sent")?correction:NULL;
 }
 
+static int receipt_text_matches(sqlite3_stmt *q,int column,J *value)
+{
+    if(!json_object_is_type(value,json_type_string)||sqlite3_column_type(q,column)!=SQLITE_TEXT)return 0;
+    const char *text=(const char*)sqlite3_column_text(q,column);
+    int size=sqlite3_column_bytes(q,column);
+    return text&&size==json_object_get_string_len(value)&&
+        !memcmp(text,json_object_get_string(value),(size_t)size);
+}
+
 /* The provider's correction request can be repeated only before it yields
  * any new tool proposal. Every original proposal must already have a
  * distinct durable receipt, including effects that were skipped or denied. */
 static int correction_receipts_settled(dc_store *s,const char *chat,J *state)
 {
-    size_t count=message_count(state),receipts=0,first=count;
+    size_t count=message_count(state),first=count;
     J *messages=get(state,"messages");
     int has_user=0;
     while(first){
@@ -863,27 +872,55 @@ static int correction_receipts_settled(dc_store *s,const char *chat,J *state)
             has_user=1;
             break;
         }
-        if(!strcmp(role,"tool"))receipts++;
     }
     if(!has_user)return 0;
     sqlite3_stmt *q=prepare(s,
-        "SELECT count(*),count(DISTINCT CASE WHEN stage IN('committed','denied','not_executed') "
-        "AND result_sequence>proposal AND result_sequence<?3 THEN result_sequence END) "
-        "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3");
+        "SELECT proposal,result_sequence,call_id,name,result,stage IN('committed','denied','not_executed') "
+        "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3 ORDER BY result_sequence");
     if(!q)return 0;
     bind(q,1,chat);
     sqlite3_bind_int64(q,2,(sqlite3_int64)first);
     sqlite3_bind_int64(q,3,(sqlite3_int64)count);
-    int settled=sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int64(q,0)==(sqlite3_int64)receipts&&
-        sqlite3_column_int64(q,1)==(sqlite3_int64)receipts;
+    J *calls=NULL;
+    size_t proposal=first;
+    int settled=1;
+    for(size_t i=first+1;i<count&&settled;i++){
+        J *message=json_object_array_get_idx(messages,i);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(!role){settled=0;break;}
+        if(!strcmp(role,"assistant")&&json_object_is_type(get(message,"tool_calls"),json_type_array)){
+            proposal=i;
+            calls=get(message,"tool_calls");
+        }
+        if(strcmp(role,"tool"))continue;
+        settled=calls&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,5)&&
+            sqlite3_column_int64(q,0)==(sqlite3_int64)proposal&&
+            sqlite3_column_type(q,1)==SQLITE_INTEGER&&sqlite3_column_int64(q,1)==(sqlite3_int64)i&&
+            receipt_text_matches(q,2,get(message,"tool_call_id"))&&receipt_text_matches(q,4,get(message,"content"));
+        if(!settled)break;
+        settled=0;
+        for(size_t j=0;j<json_object_array_length(calls);j++){
+            J *call=json_object_array_get_idx(calls,j);
+            if(receipt_text_matches(q,2,get(call,"id"))&&receipt_text_matches(q,3,get(get(call,"function"),"name"))){
+                settled=1;
+                break;
+            }
+        }
+    }
+    settled=settled&&sqlite3_step(q)==SQLITE_DONE;
     sqlite3_finalize(q);
     return settled;
+}
+
+int dc_chat_correction_receipts_blocked(dc_store *s,const char *chat,J *state)
+{
+    return sent_correction(state)&&!correction_receipts_settled(s,chat,state);
 }
 
 int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
     size_t n=message_count(state);
     if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
-    if(sent_correction(state)&&!correction_receipts_settled(s,chat,state))return 0;
+    if(dc_chat_correction_receipts_blocked(s,chat,state))return 0;
     J *last=json_object_array_get_idx(get(state,"messages"),n-1);
     const char *role=json_object_get_string(get(last,"role"));
     int status=json_object_get_int(get(state,"status"));
