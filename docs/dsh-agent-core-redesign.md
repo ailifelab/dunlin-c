@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 接纳、驱动与终止 | `packages/core/agent-loop/src/agent.ts` 的 `preStep`、`step`、`agent/turn-stopping` 和 wakeup | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`。核对无输入唤醒、同轮多个模型步骤、正常结束、停止和继续的持久边界。待跑。 |
 | 流和模型提议 | 原版 `assistant-stream.ts` 的 `AssistantStreamAttempt`，及 `agent.ts` 的 `step` | `dunlin-compact/plugins/model/protocol*.c`、`desktop/turn_feedback.c`。逐个核对临时增量与已提交 assistant、连接中断、截断和非法工具参数。部分 macOS 单边回环已有证据，双边待跑。 |
-| Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。首次 C 候选与固定 DSH 的限流、重试耗尽、过长等待、认证错误、空回复和等待取消六组轨迹一致。输出、上下文、轮次和截止时间仍分别验收。 |
+| Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。首次 C 候选与固定 DSH 的限流、重试耗尽、过长等待、认证错误、空回复和等待取消六组轨迹一致。工具提议被截断的输出边界见下文，上下文、轮次和截止时间分别验收。 |
 | 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。滚动并行与取消的调度轨迹一致。混合有效和无效参数的双边实测存在差异，见下文。 |
 | 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
 | 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。模型派发后杀死进程的双边结果见下文。分支、旧档和其他未知效果继续按同一提交边界对照。 |
@@ -47,6 +47,12 @@ DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行�
 macOS 共享 C 桌面宿主在普通前台 `model.request` 边界记录会话、原运行、实际轮次、规范消息位置和剩余轮次。记录覆盖从请求开始到宿主完成处理的窗口。重新取得桌面写租约时，宿主把上次留下的请求标记为中断。只有位置与活动检查点一致时，原消息下才显示相应结果。冷开和只读查询不会派发。点击「继续本轮」前沿用原生路由检查，C 入口再次核对该轮工具回执，原运行继续使用冻结的模型路由和预算。
 
 轮次用尽时只显示中断说明。回执不一致时要求先核对。工具效果未知、工具纠错、模型重试、Goal 和后台运行分别沿用既有恢复路径。旧版已经中断且没有这条宿主记录的会话沿用原恢复入口。Compact 检查点和旧 `run_records` 的终结规则保持原样。
+
+## 工具回执保存后的模型输出上限
+
+用固定 DSH Agent Loop 和 macOS Chat SSE 执行等价的两个步骤。第一步读取文件并保存回执，第二步返回草稿文字和写入提议，同时报告模型输出上限。两端都只发出两次模型请求，第二次包含原读取回执。两端均没有派发或保存被截断的写入提议。
+
+固定 DSH 把已成形的文字保存为 assistant 事件，回合状态仍为 `max-tokens`。本例的 Dunlin 将截断响应留在临时流，规范会话只保留原问题和完整读取回执，结果显示为输出上限。这个直接调用未经过原生聊天所有者的精简收尾。原生所有者是否能够生成收尾仍按同一回合的现有条件单独验证。两份结果均不用于推断真实 Kimi 的回答或配额。
 
 ## 项目收件箱与下一轮归属
 
