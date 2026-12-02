@@ -1,13 +1,17 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <copyfile.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
 #include <limits.h>
+#include <sqlite3.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -211,11 +215,205 @@ static int publish(const char *stage, const char *target) {
     return 1;
 }
 
+static char *read_package_json(int directory, const char *name) {
+    int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat info;
+    char *json = NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= 1024 * 1024) {
+        size_t size = (size_t)info.st_size;
+        json = malloc(size + 1);
+        if (json) {
+            size_t offset = 0;
+            ssize_t count;
+            while (offset < size && (count = read_retry(fd, json + offset, size - offset)) > 0)
+                offset += (size_t)count;
+            if (offset != size || read_retry(fd, json + offset, 1) != 0 || memchr(json, 0, size)) {
+                free(json);
+                json = NULL;
+            } else json[size] = 0;
+        }
+    }
+    close(fd);
+    return json;
+}
+
+static const int notice_directory_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+static int open_package(int web, const char *relative, char label[PATH_MAX]) {
+    if (strncmp(relative, "node_modules/", 13) != 0 || strlen(relative) >= PATH_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    char path[PATH_MAX];
+    strcpy(path, relative);
+    char *cursor = path;
+    size_t used = 0;
+    int directory = dup(web);
+    while (directory >= 0 && cursor) {
+        const char *part = strsep(&cursor, "/");
+        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) {
+            close(directory);
+            errno = EINVAL;
+            return -1;
+        }
+        if (strcmp(part, "node_modules") || !cursor) {
+            int written = snprintf(label + used, PATH_MAX - used, "%s%s", used ? "__" : "", part);
+            if (written < 0 || (size_t)written >= PATH_MAX - used) {
+                close(directory);
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            used += (size_t)written;
+        }
+        int next = openat(directory, part, notice_directory_flags);
+        int error = errno;
+        close(directory);
+        directory = next;
+        errno = error;
+    }
+    return directory;
+}
+
+static bool installed_version(sqlite3_stmt *query, int package, const char *version) {
+    char *json = read_package_json(package, "package.json");
+    bool ok = json && sqlite3_bind_text(query, 1, json, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW;
+    if (ok) {
+        const unsigned char *text = sqlite3_column_text(query, 0);
+        ok = text && strlen(version) == (size_t)sqlite3_column_bytes(query, 0) &&
+             !strcmp((const char *)text, version);
+    }
+    sqlite3_reset(query);
+    free(json);
+    return ok;
+}
+
+static bool notice_name(const char *name) {
+    return !strncasecmp(name, "license", 7) || !strncasecmp(name, "licence", 7) ||
+        !strncasecmp(name, "copying", 7) || !strncasecmp(name, "notice", 6);
+}
+
+static bool copy_notice(int package, const char *name, int notices, const char *output) {
+    int source = openat(package, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (source < 0) return false;
+    struct stat info;
+    int destination = fstat(source, &info) == 0 && S_ISREG(info.st_mode) ?
+        openat(notices, output, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666) : -1;
+    bool ok = destination >= 0 && fcopyfile(source, destination, NULL, COPYFILE_DATA) == 0;
+    if (destination >= 0 && close(destination) != 0) ok = false;
+    close(source);
+    return ok;
+}
+
+static bool write_package_notices(FILE *index, int package, int notices, const char *label) {
+    int copy = dup(package);
+    if (copy < 0) return false;
+    DIR *directory = fdopendir(copy);
+    if (!directory) {
+        close(copy);
+        return false;
+    }
+    bool first = true, ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            ok = errno == 0;
+            break;
+        }
+        if (!notice_name(entry->d_name)) continue;
+        struct stat info;
+        if (fstatat(package, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            ok = false;
+            break;
+        }
+        if (S_ISDIR(info.st_mode)) continue;
+        char output[PATH_MAX];
+        int length = snprintf(output, sizeof output, "%s__%s", label, entry->d_name);
+        ok = length > 0 && (size_t)length < sizeof output && copy_notice(package, entry->d_name, notices, output);
+        if (ok) {
+            fputs(first ? "\n      " : ",\n      ", index);
+            ok = json_string(index, output);
+            first = false;
+        }
+    }
+    closedir(directory);
+    return ok && fputs(first ? "]\n  }" : "\n    ]\n  }", index) != EOF;
+}
+
+static bool write_notices(FILE *index, int web, int notices, const char *lock) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *packages = NULL, *version_query = NULL;
+    const char *rows = "SELECT key,json_extract(value,'$.version'),json_extract(value,'$.license'),"
+        "json_type(value,'$.optional')='true' FROM json_each(?1,'$.packages') "
+        "WHERE key<>'' AND json_valid(?1) AND json_type(?1,'$.packages')='object'";
+    const char *version = "SELECT json_extract(?1,'$.version') "
+        "WHERE json_valid(?1) AND json_type(?1,'$.version')='text'";
+    bool ok = sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, rows, -1, &packages, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, version, -1, &version_query, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(packages, 1, lock, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        fputc('[', index) != EOF;
+    bool first = true;
+    int result = SQLITE_ERROR;
+    while (ok && (result = sqlite3_step(packages)) == SQLITE_ROW) {
+        const char *relative = (const char *)sqlite3_column_text(packages, 0);
+        const char *expected = (const char *)sqlite3_column_text(packages, 1);
+        const char *license = (const char *)sqlite3_column_text(packages, 2);
+        if (!relative || strlen(relative) != (size_t)sqlite3_column_bytes(packages, 0) ||
+            !expected || sqlite3_column_type(packages, 1) != SQLITE_TEXT ||
+            strlen(expected) != (size_t)sqlite3_column_bytes(packages, 1) ||
+            (license && (sqlite3_column_type(packages, 2) != SQLITE_TEXT ||
+             strlen(license) != (size_t)sqlite3_column_bytes(packages, 2)))) {
+            ok = false;
+            break;
+        }
+        char label[PATH_MAX];
+        int package = open_package(web, relative, label);
+        if (package < 0 && errno == ENOENT && sqlite3_column_int(packages, 3)) continue;
+        ok = package >= 0 && installed_version(version_query, package, expected);
+        if (ok) {
+            fputs(first ? "\n  {\n    \"package\": " : ",\n  {\n    \"package\": ", index);
+            ok = json_string(index, relative) && fputs(",\n    \"version\": ", index) != EOF &&
+                json_string(index, expected) && fputs(",\n    \"license\": ", index) != EOF &&
+                (license ? json_string(index, license) : fputs("null", index) != EOF) &&
+                fputs(",\n    \"files\": [", index) != EOF && write_package_notices(index, package, notices, label);
+            first = false;
+        }
+        if (!ok) fprintf(stderr, "DSH browser package or notice differs from the locked input: %s\n", relative);
+        if (package >= 0) close(package);
+    }
+    sqlite3_finalize(version_query);
+    sqlite3_finalize(packages);
+    sqlite3_close(db);
+    return ok && result == SQLITE_DONE && !first && fputs("\n]\n", index) != EOF;
+}
+
+static int notices(const char *root, const char *lock_path, const char *output) {
+    if (root[0] != '/' || lock_path[0] != '/' || output[0] != '/') return 2;
+    char *lock = read_package_json(AT_FDCWD, lock_path);
+    int web = open(root, notice_directory_flags);
+    int directory = open(output, notice_directory_flags);
+    int fd = lock && web >= 0 && directory >= 0 ?
+        openat(directory, "index.json", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666) : -1;
+    FILE *index = fd >= 0 ? fdopen(fd, "w") : NULL;
+    bool ok = index && write_notices(index, web, directory, lock);
+    if (index ? fclose(index) != 0 : fd >= 0 && close(fd) != 0) ok = false;
+    if (directory >= 0) close(directory);
+    if (web >= 0) close(web);
+    free(lock);
+    if (!ok) fputs("Unable to assemble DSH browser license notices\n", stderr);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "notices")) return notices(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "publish")) return publish(argv[2], argv[3]);
     if (argc != 6 || argv[1][0] != '/' || argv[2][0] != '/') {
         fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n"
-              "       macos-dsh-asset-manifest publish /stage /destination\n", stderr);
+              "       macos-dsh-asset-manifest publish /stage /destination\n"
+              "       macos-dsh-asset-manifest notices /web-toolchain /lock-file /notice-directory\n", stderr);
         return 2;
     }
     const char *output = argv[2];

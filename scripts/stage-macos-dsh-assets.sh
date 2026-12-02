@@ -25,7 +25,7 @@ cache_stage=$(mktemp -d "$core/.dunlin-extension-assets.XXXXXXXX")
 product_stage=$(mktemp -d "$product/.dunlin-extension-assets.XXXXXXXX")
 manifest="$cache_stage/manifest"
 xcrun --sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror \
-    -framework CoreFoundation scripts/macos-dsh-asset-manifest.c -o "$manifest"
+    -framework CoreFoundation scripts/macos-dsh-asset-manifest.c -lsqlite3 -o "$manifest"
 python3 -B scripts/prepare-dsh-assets.py "$cache_stage/extension-assets" --macos-manifest-tool "$manifest"
 cp -R "$cache_stage/extension-assets" "$product_stage/ExtensionAssets"
 "$manifest" publish "$cache_stage/extension-assets" "$core/extension-assets"
