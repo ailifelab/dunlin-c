@@ -13,11 +13,14 @@ struct PermissionModePicker: View {
     let live = store.livePermissionSelection
     let chat = store.selected
     let epoch = store.identityEpoch
-    let selectedMode = live?.mode ?? mode
+    let next = store.futurePermission(for: chat)
+    let futureOnly = live == nil && (store.busy || store.selectedChat?.active == true || next != nil)
+    let selectedMode = live?.mode ?? next?.mode ?? mode
     Menu {
       ForEach(permissionModeChoices, id: \.0) { value, title in
         Button {
           if let live { store.switchLivePermissions(value, for: live) }
+          else if futureOnly, let chat { store.stageFuturePermission(value, chat: chat, epoch: epoch) }
           else { update(value, chat: chat, epoch: epoch) }
         } label: {
           if selectedMode == value { Label(title, systemImage: "checkmark") } else { Text(title) }
@@ -26,21 +29,27 @@ struct PermissionModePicker: View {
       Divider()
       if live != nil {
         Text("仅影响本次运行接下来需要判断权限的操作。正在等待的审批仍需单独处理。")
+      } else if futureOnly {
+        Text("从下一条新消息起生效。当前回合及恢复审批仍按原规则处理。")
       }
       Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
     } label: {
       Label {
         let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
-        Text(live == nil ? title : "\(title) · 本次运行")
+        Text(live != nil ? "\(title) · 本次运行" : futureOnly ? "\(title) · 下一次新回合" : title)
       } icon: {
         NavigationSymbol(name: "lock.shield", slot: 16)
       }
     }
-    .disabled(live == nil && (loading || chat == nil || store.busy || store.creatingChat || store.selectedChat?.active == true))
+    .disabled(chat == nil || store.handle == nil || store.creatingChat || store.pendingIdentitySwitch != nil
+      || store.terminating || (live == nil && !futureOnly && loading))
     .accessibilityIdentifier("permissions.mode")
     .help("当前聊天的工具权限；只读操作在所有模式下直接执行")
     .task(id: "\(epoch):\(chat ?? "")") { update(nil, chat: chat, epoch: epoch) }
     .onChange(of: store.busy) { _, busy in if !busy { update(nil, chat: chat, epoch: epoch) } }
+    .onChange(of: next?.revision) { _, revision in
+      if revision == nil && !store.busy { update(nil, chat: chat, epoch: epoch) }
+    }
   }
   private func update(_ target: String?, chat requestedChat: String?, epoch: Int64) {
     guard !store.busy, let handle = store.handle, let chat = requestedChat,
@@ -82,7 +91,8 @@ struct PlanModeButton: View {
           NavigationSymbol(name: selection?.wanted == true ? "list.clipboard.fill" : "list.clipboard", slot: 16)
         }
       }
-      .disabled(selection == nil || store.selected == nil || store.busy || store.creatingChat)
+      .disabled(selection == nil || store.selected == nil || store.creatingChat
+        || (store.busy && store.livePlanCheckpoint == nil))
       .accessibilityIdentifier("plan.mode")
       .accessibilityValue(selection?.wanted == true ? "开启" : "关闭")
       .help("回合进行时从下一模型步骤生效。工具操作继续遵循当前权限设置。")
@@ -95,33 +105,39 @@ struct PlanModeButton: View {
         PlanDraftPanel(chat: chat).id("\(store.identityEpoch):\(chat)")
       }
     }
-    .task(id: "\(store.identityEpoch):\(store.selected ?? "")") { update(nil) }
+    .task(id: "\(store.identityEpoch):\(store.selected ?? ""):\(store.livePlanCheckpoint ?? "")") { update(nil) }
     .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
   }
 
   private func update(_ target: Bool?) {
-    guard !store.busy, let handle = store.handle, let chat = store.selected else {
-      selection = nil
-      return
-    }
+    guard let handle = store.handle, let chat = store.selected,
+          store.pendingIdentitySwitch == nil, !store.terminating else { return }
+    let checkpoint = store.livePlanCheckpoint
+    guard !store.busy || checkpoint != nil else { selection = nil; return }
     let epoch = store.identityEpoch, token = UUID()
     var request: [String: Any] = ["op": "plan.status", "chat": chat]
     if let target, let selection {
-      request["op"] = "plan.set"
+      request["op"] = checkpoint == nil ? "plan.set" : "plan.setActive"
       request["enabled"] = target
       request["revision"] = selection.revision
+      if let checkpoint { request["run"] = checkpoint }
     }
     requestID = token
     selection = nil
     guard let data = try? JSONSerialization.data(withJSONObject: request),
           let raw = String(data: data, encoding: .utf8) else { return }
-    store.queue.async {
-      let response = store.decode(dc_workspace_request(handle.raw, raw), as: WorkspaceReply<PlanModeSelection>.self)
+    let concurrent = checkpoint != nil
+    let queue = concurrent ? store.draftQueue : store.queue
+    queue.async {
+      let result = concurrent ? dc_chat_draft_request(handle.raw, raw) : dc_workspace_request(handle.raw, raw)
+      let response = store.decode(result, as: WorkspaceReply<PlanModeSelection>.self)
       DispatchQueue.main.async {
-        guard store.selected == chat, store.identityEpoch == epoch, requestID == token else { return }
+        guard store.selected == chat, store.identityEpoch == epoch, requestID == token,
+              store.livePlanCheckpoint == checkpoint else { return }
         if response?.ok == true { selection = response?.data }
         else if target != nil {
-          store.error = "计划模式已变化，请核对后重试。"
+          store.error = response?.error == "plan_live_scope_changed"
+            ? "当前回合已变化或计划仍待审核，请稍后重试。" : "计划模式已变化，请核对后重试。"
           update(nil)
         }
       }

@@ -14,6 +14,7 @@
 #include "mcp_tools.h"
 #include "catalog.h"
 #include "internal.h"
+#include "chat_followups.h"
 #include "turn_feedback.h"
 #include "task_progress.h"
 #include "media_records.h"
@@ -65,7 +66,7 @@ int dc_workspace_schema(dc_store *s){
  "CREATE INDEX IF NOT EXISTS chat_updated ON chats(updated DESC);"
  "CREATE UNIQUE INDEX IF NOT EXISTS project_directory_identity ON projects(device,inode) WHERE device<>'' AND inode<>'';"))return 0;
  if(!add_column(s,"active","INTEGER NOT NULL DEFAULT 0")||!add_column(s,"last_profile","TEXT NOT NULL DEFAULT ''")||!add_column(s,"project_explicit","INTEGER NOT NULL DEFAULT 0")||!dc_project_reference_schema(s)||!dc_goal_schema(s))return 0;
- return sql(s,
+ return dc_chat_followups_schema(s)&&sql(s,
  "CREATE TRIGGER IF NOT EXISTS dunlin_chat_insert AFTER INSERT ON chats BEGIN INSERT OR IGNORE INTO chat_properties(chat,project) VALUES(NEW.id,COALESCE((SELECT id FROM projects WHERE path=NEW.workspace),''));END;"
  "CREATE TRIGGER IF NOT EXISTS dunlin_chat_state AFTER UPDATE OF state ON chats BEGIN INSERT OR IGNORE INTO chat_properties(chat) VALUES(NEW.id);UPDATE chat_properties SET active=CASE WHEN NEW.state IS NULL THEN 0 WHEN json_valid(NEW.state) THEN CASE WHEN json_type(NEW.state,'$.active')='false' THEN 0 ELSE 1 END ELSE 1 END,last_profile=CASE WHEN json_valid(NEW.state) THEN COALESCE(json_extract(NEW.state,'$._dunlin_profile'),'') ELSE '' END WHERE chat=NEW.id;END;"
  "INSERT OR IGNORE INTO chat_properties(chat,project) SELECT c.id,COALESCE((SELECT p.id FROM projects p WHERE p.path=c.workspace),'') FROM chats c;"
@@ -200,6 +201,8 @@ static J *chat_update(dc_store *s,J *r){
 }
 J *dc_chat_draft_update(dc_store *s,J *r){
  const char *op=str(r,"op"),*field=str(r,"field");
+ if(op&&(!strcmp(op,"plan.status")||!strcmp(op,"plan.setActive")))return dc_plan_review_request(s,r);
+ if(op&&(!strcmp(op,"chat.followups.list")||!strcmp(op,"chat.followups.enqueue")))return dc_chat_followups_request(s,r);
  if(!op||strcmp(op,"chats.update")||!field||strcmp(field,"draft"))return fail("unsupported_operation");
  return chat_update(s,r);
 }

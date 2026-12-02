@@ -233,6 +233,13 @@ char *dc_run_message_with_live_permissions(dc_store *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *attachment,int *input_committed,
     const dc_model_vault *,const char *prepared,const dc_model_vault *embedding_vault,
     dc_live_permissions *);
+/* Claim the exact FIFO head on a dedicated chat worker. The canonical input
+ * transaction consumes the row before model I/O. All arguments are borrowed
+ * synchronously. This entry preserves the separate composer draft. */
+char *dc_run_chat_followup(dc_store *,const char *chat,const char *profile,const char *id,
+    const char *settings,const char *text,const dc_hooks *,const char *secret,
+    int *input_committed,const dc_model_vault *,const char *prepared,dc_live_permissions *);
+
 #ifdef __APPLE__
 /* Synchronous explicit Execute on a serialized dc_open_agent_worker.
  * Borrow all arguments for this call. Supply the owner UI’s exact offered job,

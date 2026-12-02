@@ -222,6 +222,12 @@ extension WorkspaceStore {
         self.chatCatalogLoaded = false
         self.stopping = false
         self.drafts = [:]
+        self.draftRevisions = [:]
+        self.followupQueues = [:]
+        self.followupSubmissions = [:]
+        self.followupRetrySubmissions = [:]
+        self.followupChecks = [:]
+        self.futureChatPermissions = [:]
         self.projectReferences = []
         self.selectedProjectReferences = [:]
         self.referencePreviews = [:]

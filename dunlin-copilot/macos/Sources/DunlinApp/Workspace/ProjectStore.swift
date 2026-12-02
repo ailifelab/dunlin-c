@@ -202,6 +202,7 @@ extension WorkspaceStore {
   func editDraft(_ value: String) {
     guard draft != value else { return }
     draft = value
+    if let selected { draftRevisions[selected] = UUID() }
     scheduleDraftSave()
   }
   private func scheduleDraftSave() {
@@ -220,6 +221,8 @@ extension WorkspaceStore {
     guard chats.contains(where: { $0.id == id }) else { return }
     let value = text ?? draft
     drafts[id] = value
+    if let submission = followupSubmission(for: id),
+       submission.text == value && submission.draftRevision == draftRevisions[id] { return }
     let body = ["op": "chats.update", "id": id, "field": "draft", "value": value]
     guard let handle, let data = try? JSONSerialization.data(withJSONObject: body) else {
       error = "草稿未保存，本地存储尚未就绪。"

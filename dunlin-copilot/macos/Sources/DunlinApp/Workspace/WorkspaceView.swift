@@ -762,16 +762,39 @@ struct MainView: View {
         }
         HStack(spacing: 8) {
           Text(store.generalPreferences.sendKey.hint).font(.caption).foregroundStyle(.secondary)
-          if store.selectedChatBusy {
+          if store.selectedChatBusy || store.selectedFollowupsChecking {
             Button(store.selectedChatStopping ? "正在停止…" : "停止", action: store.stopSelectedChat)
               .disabled(store.selectedChatStopping)
               .accessibilityIdentifier("chat.stop")
-          } else {
-            Button("发送", action: store.send).buttonStyle(.borderedProminent)
-              .disabled(!store.canSendMessage).accessibilityIdentifier("chat.send")
           }
+          Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
+            .buttonStyle(.borderedProminent)
+            .disabled(!store.canSendMessage).accessibilityIdentifier("chat.send")
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
+      if store.selectedChatBusy {
+        Text("运行期间仅可排队发送文字，附件需在回合结束后发送。")
+          .font(.caption).foregroundStyle(.secondary)
+          .accessibilityIdentifier("chat.followups.textOnly")
+      }
+      if let queue = store.selectedFollowupQueue, queue.count > 0 {
+        HStack {
+          Text("已排队 \(queue.count) 条文字消息")
+            .font(.caption).foregroundStyle(.secondary)
+          if !store.selectedChatBusy && !store.selectedFollowupsChecking {
+            Button("继续发送队列", action: store.continueQueuedFollowups)
+              .disabled(!store.canContinueFollowups)
+              .accessibilityIdentifier("chat.followups.continue")
+            if store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
+              Text("请先移除待发附件。").font(.caption).foregroundStyle(.secondary)
+            }
+          }
+        }.accessibilityIdentifier("chat.followups.pending")
+      } else if !store.selectedChatBusy && !store.selectedFollowupsChecking
+                  && store.selectedFollowupQueue == nil, let chat = store.selected {
+        Button("重新读取发送队列") { store.readFollowups(chat) }
+          .font(.caption).accessibilityIdentifier("chat.followups.reload")
+      }
     }.padding(14).background(
       store.themeSurface, in: RoundedRectangle(cornerRadius: 12)
     ).overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.14), lineWidth: 1))
