@@ -41,4 +41,21 @@ int workspace_guest_publish_artifacts(const workspace_guest_publication *publica
 int workspace_guest_publish_worktree(const workspace_guest_publication *publication,
     const workspace_snapshot_limits *limits, workspace_batch_receipt *result);
 
+/* Commit a host-owned immutable worktree copy after validating live state
+ * against the approved baseline. The host must already have authenticated
+ * command settlement and must never grant the command access to sealed,
+ * baseline or recovery. The caller retains the workspace and registration
+ * locks and the borrowed descriptors through the entire synchronous call.
+ * An operation with an existing journal is reported without replay. */
+typedef struct {
+    int workspace, baseline, sealed, recovery;
+    const int *peers;
+    size_t peer_count;
+    const char *operation;
+    const char *workspace_path;
+} workspace_sealed_worktree;
+
+int workspace_publish_sealed_worktree(const workspace_sealed_worktree *publication,
+    const workspace_snapshot_limits *limits, workspace_batch_receipt *result);
+
 #endif

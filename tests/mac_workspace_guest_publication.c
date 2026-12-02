@@ -120,6 +120,44 @@ static void worktree_publication(int root, const char *root_path) {
     puts("PASS: whole-tree update, deletion and known failure preserve inherited links, live additions and peers");
 }
 
+static void sealed_worktree_publication(int root, const char *root_path) {
+    int live = directory(root, "sealed-live");
+    int baseline = directory(root, "sealed-baseline");
+    int sealed = directory(root, "sealed-result");
+    int recovery = directory(root, "sealed-journal");
+    int nested = directory(live, "nested");
+    put(live, "change", "before", 0600);
+    workspace_snapshot_limits limits = {.bytes = 65536, .entries = 256, .depth = 16};
+    assert(!workspace_snapshot_copy(live, baseline, NULL, 0, &limits));
+    assert(!workspace_snapshot_copy(baseline, sealed, NULL, 0, &limits));
+    put(sealed, "change", "from the sealed snapshot", 0600);
+    char path[1024];
+    assert(snprintf(path, sizeof path, "%s/sealed-live", root_path) < (int)sizeof path);
+    workspace_sealed_worktree p = {
+        .workspace = live, .workspace_path = path, .baseline = baseline, .sealed = sealed,
+        .recovery = recovery, .operation = approved,
+    };
+    workspace_batch_receipt receipt;
+    p.sealed = nested;
+    assert(workspace_publish_sealed_worktree(&p, &limits, &receipt) == -1 && errno == EACCES);
+    p.sealed = baseline;
+    assert(workspace_publish_sealed_worktree(&p, &limits, &receipt) == -1 && errno == EACCES);
+    p.sealed = sealed;
+    put(live, "change", "external modification", 0600);
+    assert(workspace_publish_sealed_worktree(&p, &limits, &receipt) == -1 && errno == ESTALE);
+    expect(live, "change", "external modification", 0600);
+    put(live, "change", "before", 0600);
+    assert(!workspace_publish_sealed_worktree(&p, &limits, &receipt));
+    assert(receipt.state == WORKSPACE_BATCH_COMPLETE && receipt.applied == 1);
+    expect(live, "change", "from the sealed snapshot", 0600);
+    put(sealed, "change", "later change", 0600);
+    assert(workspace_publish_sealed_worktree(&p, &limits, &receipt) == -1 && errno == EALREADY);
+    assert(receipt.state == WORKSPACE_BATCH_COMPLETE && receipt.applied == 1);
+    expect(live, "change", "from the sealed snapshot", 0600);
+    assert(!close(nested) && !close(live) && !close(baseline) && !close(sealed) && !close(recovery));
+    puts("PASS: disjoint immutable worktree, live-byte conflict, original receipt and no replay");
+}
+
 typedef struct {
     int container;
     int recovery;
@@ -260,6 +298,7 @@ int main(int argc, char **argv) {
     assert(receipt.state == WORKSPACE_BATCH_STOPPED);
     puts("PASS: scoped artifact overlay, receipt binding, external conflicts, late target replacement and no replay");
     worktree_publication(root, argv[1]);
+    sealed_worktree_publication(root, argv[1]);
     assert(!close(root));
     return 0;
 }

@@ -157,14 +157,70 @@ static int validate_changed_links(int staged, const workspace_change_plan *plan)
     return 0;
 }
 
+static int commit_tree(const workspace_guest_publication *p, int staged,
+    const workspace_snapshot_limits *limits, workspace_batch_receipt *result, int worktree) {
+    workspace_change_plan plan;
+    int rc = worktree
+        ? workspace_plan_changes(p->baseline, staged, p->approved_target, p->peers, p->peer_count, limits, &plan)
+        : workspace_plan_overlay(p->baseline, staged, p->approved_target, limits, &plan);
+    if (rc) return -1;
+    if (worktree) rc = validate_changed_links(staged, &plan);
+    if (!rc) rc = target_still_approved((void *)p);
+    if (!rc) rc = workspace_commit_plan_guarded(p->approved_target, staged, p->recovery,
+        p->operation, &plan, limits, target_still_approved, (void *)p, result);
+    int error = errno;
+    workspace_change_plan_free(&plan);
+    return rc ? reject(error) : 0;
+}
+
+static int require_fresh_batch(const workspace_guest_publication *p,
+    const workspace_snapshot_limits *limits, workspace_batch_receipt *result) {
+    uint32_t cap = limits->entries > UINT32_MAX ? UINT32_MAX : (uint32_t)limits->entries;
+    if (workspace_batch_inspect(p->recovery, p->operation, cap, result)) return -1;
+    return result->state == WORKSPACE_BATCH_MISSING ? 0 : reject(EALREADY);
+}
+
+static int isolated_views(const workspace_sealed_worktree *p) {
+    const int views[] = {p->workspace, p->baseline, p->sealed, p->recovery};
+    struct stat scope[sizeof views / sizeof *views];
+    for (size_t i = 0; i < sizeof views / sizeof *views; ++i) {
+        if (fstat(views[i], &scope[i])) return -1;
+        if (!S_ISDIR(scope[i].st_mode)) return reject(ENOTDIR);
+        if (i == 1 || i == 2) {
+            if (scope[i].st_uid != geteuid() || (scope[i].st_mode & 0777) != 0700) return reject(EACCES);
+        }
+        for (size_t j = 0; j < i; ++j) {
+            int above = has_ancestor(views[i], scope[j]);
+            if (above < 0) return -1;
+            int below = has_ancestor(views[j], scope[i]);
+            if (below < 0) return -1;
+            if (above || below) return reject(EACCES);
+        }
+    }
+    return 0;
+}
+
+int workspace_publish_sealed_worktree(const workspace_sealed_worktree *p,
+    const workspace_snapshot_limits *limits, workspace_batch_receipt *result) {
+    if (!result) return reject(EINVAL);
+    *result = (workspace_batch_receipt){.state = WORKSPACE_BATCH_UNKNOWN};
+    if (!p || !limits || (p->peer_count && !p->peers)) return reject(EINVAL);
+    const workspace_guest_publication scope = {
+        .workspace = p->workspace, .approved_target = p->workspace,
+        .baseline = p->baseline, .recovery = p->recovery, .peers = p->peers,
+        .peer_count = p->peer_count, .operation = p->operation, .workspace_path = p->workspace_path,
+    };
+    if (isolated_views(p) || validate_scope(&scope, 1) ||
+        require_fresh_batch(&scope, limits, result)) return -1;
+    return commit_tree(&scope, p->sealed, limits, result, 1);
+}
+
 static int publish(const workspace_guest_publication *p,
     const workspace_snapshot_limits *limits, workspace_batch_receipt *result, int worktree) {
     if (!result) return reject(EINVAL);
     *result = (workspace_batch_receipt){.state = WORKSPACE_BATCH_UNKNOWN};
     if (!p || !limits || !p->job || (p->peer_count && !p->peers)) return reject(EINVAL);
-    uint32_t cap = limits->entries > UINT32_MAX ? UINT32_MAX : (uint32_t)limits->entries;
-    if (workspace_batch_inspect(p->recovery, p->operation, cap, result)) return -1;
-    if (result->state != WORKSPACE_BATCH_MISSING) return reject(EALREADY);
+    if (require_fresh_batch(p, limits, result)) return -1;
 
     workspace_guest_start_receipt start;
     if (workspace_guest_operation_inspect(p->recovery, p->operation, &start)) return -1;
@@ -184,17 +240,7 @@ static int publish(const workspace_guest_publication *p,
     const char *tree = worktree ? "worktree" : "artifacts";
     int staged = openat(p->guest_output, tree, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (staged < 0) return -1;
-    workspace_change_plan plan;
-    int rc = worktree
-        ? workspace_plan_changes(p->baseline, staged, p->approved_target, p->peers, p->peer_count, limits, &plan)
-        : workspace_plan_overlay(p->baseline, staged, p->approved_target, limits, &plan);
-    if (!rc) {
-        if (worktree) rc = validate_changed_links(staged, &plan);
-        if (!rc) rc = target_still_approved((void *)p);
-        if (!rc) rc = workspace_commit_plan_guarded(p->approved_target, staged, p->recovery,
-            p->operation, &plan, limits, target_still_approved, (void *)p, result);
-        workspace_change_plan_free(&plan);
-    }
+    int rc = commit_tree(p, staged, limits, result, worktree);
     int error = errno;
     close(staged);
     return rc ? reject(error) : 0;
