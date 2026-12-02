@@ -348,6 +348,7 @@ struct AgentCollaborationView:View {
             Text(job.statusLabel).font(.caption).padding(.horizontal,12).padding(.vertical,6).background(Color.accentColor.opacity(0.1),in:Capsule())
             closedForkButton(job)
             Button("查看消息"){if store.busy {inspecting=job}else{_ = store.openChat(job.chat)}}
+              .accessibilityIdentifier("agents.inspect."+job.id)
             if job.state=="queued" { Button("执行"){store.runAgent(job, explicit: true)}.disabled(store.busy) }
             if job.canInterrupt {
               Button("中断此轮"){store.interruptAgent(job)}.accessibilityIdentifier("agents.interrupt."+job.id)
