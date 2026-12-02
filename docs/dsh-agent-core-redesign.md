@@ -1,0 +1,35 @@
+# Dunlin C Agent 核心对照与重写设计
+
+固定对照使用 DSH `dsh-v0.2.1-rc.3`，提交 `1f81c047fc48fa190a683e469daa699857e9afe8`。本工作从保存的官方源码归档读取，已重算归档 SHA-256 为 `fc671f856222bef95c7f6bd65b5adfb6c09770ffd5b1f3f61b7b1e1cbe582c60`。当前 Dunlin 参照源码为 `9f9731d`。本表把核心行为和测试入口对齐，双边运行结果按 [DSH 行为验收标准](dsh-behavior-standard.md) 单独登记。
+
+目前先完成源码对照与复现。**源代码说明某条路径如何实现，不能代替双边行为试验。** “待跑”表示还需在隔离环境以相同受控模型、输入、策略和故障重放原版与候选。
+
+## 核心对照
+
+| 核心行为 | 固定 DSH 源码 | Dunlin C 当前入口与需要证明的差异 |
+| --- | --- | --- |
+| 接纳、驱动与终止 | `packages/core/agent-loop/src/agent.ts` 的 `preStep`、`step`、`agent/turn-stopping` 和 wakeup | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`。核对无输入唤醒、同轮多个模型步骤、正常结束、停止和继续的持久边界。待跑。 |
+| 流和模型提议 | 原版 `assistant-stream.ts` 的 `AssistantStreamAttempt`，及 `agent.ts` 的 `step` | `dunlin-compact/plugins/model/protocol*.c`、`desktop/turn_feedback.c`。逐个核对临时增量与已提交 assistant、连接中断、截断和非法工具参数。部分 macOS 单边回环已有证据，双边待跑。 |
+| Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。分别证明传输重试、限流、输出上限、上下文上限、轮次与截止时间。18 项 Kimi 式回执场景已有 macOS 单边回环，双边及真实模型待跑。 |
+| 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。本次已复现同一批三条裸 `node` 提议，首条消耗参数纠正，批次未执行，25 个前序结果完好。须比较批次内重复无效参数、有效兄弟项、并行只读、取消及失败后的下一模型步。 |
+| 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
+| 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。区分从未派发和结果未知。现有快照和审计关联可保留，按真实持久边界比较重启、分支、旧档和未知效果。 |
+| 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。核对 next-step / next-turn、重复 ID、满队列、停止竞态及已发送私有上下文。Mac 已有单边运行时和冷开证据。 |
+| Goal、协作与进度 | `packages/goal/goal-round-driver/src/index.ts` 的同会话轮次，`packages/subagent/subagent/src/continuation-messages.ts` 的来源标记，`packages/todo/tool-todo/src/index.ts` | `modules/agent_goal`、`modules/agent_scheduler`、`modules/agent_progress` 和桌面 owner。分别核对预算、停止／续跑、子任务消息、租约、稳定进度及冷恢复。进度事件不具备执行授权。 |
+| 原生控制与发布 | `packages/api/session-controller/src/agent.ts`、`client/sessions/assistant-stream.ts` 和 `projection-store.ts` | 共享 C 配置、事件、收据与 macOS 原生 Store。验证运行中输入与权限、历史滚动、动态步骤、原位续跑和最近消息编辑。保留人工确认的原生界面。 |
+
+## 当前复现的决策
+
+DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行文件路径和字面参数，命令环境是 macOS Workspace Guest。两种调用在冻结 Compact 中都已有明确的边界。用户报告中的三个 Node 检查在同一个模型工具批次中。每条都提供了裸程序名。首条被校验器拒绝，随后冻结循环的单回合纠正预算耗尽，没有任何命令被派发。该路径应独立记录工具参数错误、批次结算与后端是否可用。后续模型应收到真实的未执行回执和原任务。命令环境不可用时，最终结果应明确哪些验证仍待完成。
+
+同轮恢复先核对前序回执和原输入，再决定如何继续。可执行路径必须来自真实命令环境。要使用程序名搜索时，走现有批准的命令字符串入口；副作用与审批绑定到最终工具和实际参数。任何新的命令入口都需要拒绝通用宿主路径推断，覆盖命令注入、跨工作区和权限升级负例。25+3 的合成回归保存在开发清单的 `p0-macos-exec-path-continuation` 报告中，等待候选。
+
+## C 重写边界与验收顺序
+
+1. 固定可执行对照。对上表逐项编写或复用独立输入，先记录 DSH 的事件和持久状态，再录 Dunlin 当前同输入的轨迹。比较结果、调度顺序、审批对象和磁盘效果。记录原版与产品约束有意不同的决策。
+2. 先重写工具批次和终止判定。给候选 C 循环分别表示参数无效、未派发、审批拒绝、已派发、已结算与结果未知。校验失败依据工具和批次规则生成独立结果，取消或安全边界按原策略停止派发。保留已结算的回执，让剩余逻辑根据实际结果推进。以 25+3、文件版本冲突和未知效果等故障测试验收。
+3. 完成模型步骤与恢复。区分临时流、已提交模型提议、已结算工具和四类预算。持久提交与下一请求之间有明确的恢复点。压缩只改变已授权的请求投影，同轮私有续传、规范正文和回执保持可核对；提交失败时不得提前宣告成功。
+4. 接入同轮输入、计划、Goal 和子任务服务。复用现有 C 模型、配置、审批、持久存储与事件契约；候选运行时通过显式宿主接口接收传输、时钟、审批、取消和存储。用独立 C 宿主和 macOS 正常入口分别验证同一实现。Swift 只负责呈现与用户交互。
+5. 候选先在隔离数据根运行。现行工作区、公开 Compact ABI 与已确认的入口作为回归基准。同一会话始终只有一个写入者。候选完成双边矩阵、原生回归与可回滚迁移验收后，再安排接管现行入口。发布和其他平台验证按用户另行安排执行。
+
+完成以受控原版与 C 候选的双边记录、原生运行证据和存储恢复证明为准。每次提交与停顿更新本设计、验收台账和 AI Memory，写明未验证范围和下一次可运行命令。
