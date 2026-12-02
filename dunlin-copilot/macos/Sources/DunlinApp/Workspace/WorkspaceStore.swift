@@ -963,7 +963,7 @@ private struct ChatRunIssue {
       error = "请先配置当前模型的上下文预算，以便核对所选原文能否放入请求。"
       return
     }
-    if scheduled == nil {
+    if scheduled == nil && followup == nil {
       jumpToMessage = nil
       credentialFailure = nil
       credentialRecovery = nil
