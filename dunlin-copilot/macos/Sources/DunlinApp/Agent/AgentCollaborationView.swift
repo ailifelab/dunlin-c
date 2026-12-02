@@ -142,6 +142,7 @@ struct AgentCollaborationView:View {
     let project:String
     let parent:String
     let liveFork:Bool
+    let forkSource:String?
   }
 
   @EnvironmentObject var store:WorkspaceStore
@@ -169,10 +170,18 @@ struct AgentCollaborationView:View {
   @State private var showingProgress=false
   @State private var editingMessage:AgentSharedMessage?
   @State private var revisedMessage=""
-  private func showTaskForm(model initialModel:String,parent:String="",liveFork:Bool=false) {
+  private func showTaskForm(model initialModel:String,parent:String="",liveFork:Bool=false,forkSource:String?=nil) {
     taskModel=initialModel
     creationError=""
-    taskForm=TaskForm(project:project,parent:parent,liveFork:liveFork)
+    taskForm=TaskForm(project:project,parent:parent,liveFork:liveFork,forkSource:forkSource)
+  }
+  @ViewBuilder private func closedForkButton(_ job:AgentJob)->some View {
+    if job.state=="succeeded" {
+      Button("从此任务分支") {
+        task=""
+        showTaskForm(model:job.model,parent:job.id,forkSource:job.chat)
+      }.disabled(store.busy).accessibilityIdentifier("agents.fork."+job.id)
+    }
   }
   private func reloadMembers() {
     guard !project.isEmpty else {members=[];return}
@@ -292,9 +301,7 @@ struct AgentCollaborationView:View {
               }
               if job.ordinary != true {
                 HStack {
-                  if job.state=="succeeded" {
-                    Button("从此任务分支"){followupChat=job.chat;task="";forkHistory=true;showTaskForm(model:job.model,parent:job.id)}.disabled(store.busy)
-                  }
+                  closedForkButton(job)
                   if ["queued","running","waiting"].contains(job.state) {
                     Button("添加子任务"){followupChat="";task="";showTaskForm(model:job.model,parent:job.id)}.disabled(store.busy)
                   }
@@ -335,6 +342,7 @@ struct AgentCollaborationView:View {
             }
             Spacer()
             Text(job.statusLabel).font(.caption).padding(.horizontal,12).padding(.vertical,6).background(Color.accentColor.opacity(0.1),in:Capsule())
+            closedForkButton(job)
             Button("查看消息"){if store.busy {inspecting=job}else{_ = store.openChat(job.chat)}}
             if job.state=="queued" { Button("执行"){store.runAgent(job)}.disabled(store.busy) }
             if job.canInterrupt {
@@ -396,31 +404,33 @@ struct AgentCollaborationView:View {
     }.sheet(item:$taskForm,onDismiss:{forkHistory=false}) { form in
       let project=form.project
       let liveFork=form.liveFork
+      let fixedFork=form.forkSource != nil
+      let source=form.forkSource ?? followupChat
       VStack(alignment:.leading,spacing:20) {
         HStack {Text(project.isEmpty ? "从普通聊天分支" : form.parent.isEmpty ? "安排任务" : "添加子 Agent").font(.title2.bold());Spacer();Button("取消"){taskForm=nil}}
         Picker("模型",selection:$taskModel){Text("选择模型").tag("");ForEach(store.profiles){Text($0.name).tag($0.id)}}
-        if liveFork {
-          LabeledContent("来源聊天", value:sources.first{$0.id==followupChat}?.title ?? followupChat)
+        if liveFork || fixedFork {
+          LabeledContent("来源聊天", value:sources.first{$0.id==source}?.title ?? source)
         } else {
           Picker("来源聊天",selection:$followupChat) {
             Text(project.isEmpty ? "选择已完成一轮对话的聊天" : "新聊天").tag("")
             ForEach(sources) {Text($0.title).tag($0.id)}
           }
         }
-        if !project.isEmpty && !followupChat.isEmpty {Toggle("将闭合历史分支到独立聊天",isOn:$forkHistory)}
-        GroupBox(project.isEmpty ? "分支任务" : followupChat.isEmpty ? "新任务" : "继续任务") {
+        if !fixedFork && !project.isEmpty && !source.isEmpty {Toggle("将闭合历史分支到独立聊天",isOn:$forkHistory)}
+        GroupBox(project.isEmpty || fixedFork ? "分支任务" : source.isEmpty ? "新任务" : "继续任务") {
           VStack(alignment:.leading,spacing:12) {
             TextEditor(text:$task).font(.body).frame(minHeight:80,maxHeight:120)
               .accessibilityIdentifier("agents.task")
             HStack {
               Text(liveFork ? "分支只使用此前完成的回合，添加后等待执行。" : project.isEmpty ? "分支可使用已提交的对话，执行时关闭工具。" : "每个任务拥有独立聊天；文件和命令仍逐次请求授权。").font(.caption).foregroundStyle(.secondary)
               Spacer()
-              if !project.isEmpty && !followupChat.isEmpty { Button("改为新任务"){followupChat=""} }
+              if !fixedFork && !project.isEmpty && !source.isEmpty { Button("改为新任务"){followupChat=""} }
               Button("添加任务") {
-                let fork=(project.isEmpty || forkHistory) && !followupChat.isEmpty
+                let fork=(fixedFork || project.isEmpty || forkHistory) && !source.isEmpty
                 creationError=""
                 store.createAgent(project:project,model:taskModel,task:task,parent:form.parent,
-                    chat:fork ? "" : followupChat,forkChat:fork ? followupChat : nil,liveFork:liveFork) { created in
+                    chat:fork ? "" : source,forkChat:fork ? source : nil,liveFork:liveFork) { created in
                   guard taskForm?.id==form.id else{return}
                   if created {
                     if form.parent.isEmpty {model=taskModel}
@@ -430,7 +440,7 @@ struct AgentCollaborationView:View {
                   }
                 }
               }.disabled((store.busy && !liveFork) || store.agentLoading || !store.configurationReady ||
-                (project.isEmpty && followupChat.isEmpty) || !store.profiles.contains(where:{$0.id==taskModel}) ||
+                (project.isEmpty && source.isEmpty) || !store.profiles.contains(where:{$0.id==taskModel}) ||
                 task.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("agents.create")
             }
