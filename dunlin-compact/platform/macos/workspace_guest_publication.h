@@ -58,4 +58,26 @@ typedef struct {
 int workspace_publish_sealed_worktree(const workspace_sealed_worktree *publication,
     const workspace_snapshot_limits *limits, workspace_batch_receipt *result);
 
+/* Transaction for an already approved local command. The trusted host pins
+ * workspace, an empty private job directory, and stable private recovery.
+ * The registry gate is consumed even on failure. All other values are
+ * borrowed. The callback receives only the writable stage and returns 0
+ * with the real exit code after authenticated settlement, or -1 with errno.
+ * Keep unpublished staging diagnostics under host control on failure.
+ * An existing launch reservation is never used to dispatch again. */
+typedef struct {
+    int workspace, job, recovery, gate;
+    const char *workspace_path, *operation;
+    unsigned lock_timeout_ms;
+} workspace_local_worktree;
+
+typedef struct {
+    int exit_code; /* -1 until authenticated settlement */
+    workspace_batch_receipt publication;
+} workspace_local_worktree_result;
+
+int workspace_run_local_worktree(const workspace_local_worktree *,
+    const workspace_snapshot_limits *, int (*run)(void *, int, int *), void *,
+    workspace_local_worktree_result *);
+
 #endif
