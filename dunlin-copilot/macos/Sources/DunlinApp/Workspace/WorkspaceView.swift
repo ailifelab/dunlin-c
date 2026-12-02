@@ -142,7 +142,7 @@ struct MainView: View {
         }.padding(12).background(.orange.opacity(0.1))
       }
           if store.route == "search" {
-            HistorySearchView().id(store.identityEpoch)
+            HistorySearchView().id(store.identityEpoch).id(store.historySearchGeneration)
           } else if store.route == "plugin" {
             PluginPageView(pageID:store.pluginPageID)
           } else if store.route == "agents" {
@@ -1316,6 +1316,7 @@ private struct HistorySearchView: View {
 
   private func readSource(_ hit: SearchHit, open: Bool = false) {
     let request = UUID()
+    let generation = store.historySearchGeneration
     sourceRequest = request
     loadingSource = true
     previewError = ""
@@ -1323,7 +1324,7 @@ private struct HistorySearchView: View {
                                "text": hit.text, "role": hit.role]
     if let time = hit.time { args["time"] = time }
     store.workspaceRequest(args, as: [SourceLine].self) { reply in
-      guard preview?.id == hit.id, sourceRequest == request else { return }
+      guard store.historySearchGeneration == generation, preview?.id == hit.id, sourceRequest == request else { return }
       loadingSource = false
       guard reply.ok, let lines = reply.data, lines.contains(where: { $0.sequence == hit.sequence }) else {
         excerpt = []

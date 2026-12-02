@@ -19,6 +19,10 @@ extension WorkspaceStore {
     var body:[String:Any]=["op":op]
     if let value {body[op == "index.quota" ? "bytes":"value"]=value}
     workspaceRequest(body,as:HistoryIndexStatus.self) {result in
+      // A pending cache cleanup already has a committed source-side clear intent.
+      if op == "index.clear", result.ok || result.error == "index_cleanup_pending" {
+        self.invalidateHistorySearch()
+      }
       if result.ok {self.indexStatus=result.data;self.indexWarning="";self.prepareIndex()}
       else {self.indexWarning="索引操作未完成："+(result.error ?? "本地服务错误")}
       completion()
