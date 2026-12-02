@@ -61,6 +61,7 @@ struct LivePermissionSelection {
   var runningTools: [ActiveToolSummary] = []
   var compacting = false
   var approval: ToolApprovalPanel?
+  var checkpointRun: String?
 
   init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, epoch: Int64,
        livePermissions: NativeLivePermissions?, after sequence: Int) {
@@ -128,7 +129,7 @@ private struct ChatRunIssue {
       (canSendMessage || (savedAction && selectedChatReadyToSend && !selectedChatBusy))
   }
   func authorizeAndSend() {
-    guard canRecoverCredential else { return }
+    guard canRecoverCredential, !selectedChatBusy else { return }
     if let failedTurn, failedTurn.chat == selected {
       run(input: nil, retry: failedTurn.run, expandContext: failedTurn.expandContext, allowCredentialInteraction: true)
     } else if let selected, let goal = chatRunIssues[selected]?.credentialGoal {
@@ -168,6 +169,13 @@ private struct ChatRunIssue {
   func isChatRunning(_ chat: String) -> Bool { chatRuns[chat] != nil }
   var hasChatRuns: Bool { !chatRuns.isEmpty }
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
+
+  var livePlanCheckpoint: String? {
+    guard route == "chat", conversationPage == "chat", pendingIdentitySwitch == nil, !terminating,
+          let chat = selected, let run = chatRuns[chat], run.foreground, run.epoch == identityEpoch,
+          !run.callbacks.isCancelled() else { return nil }
+    return run.checkpointRun
+  }
 
   var livePermissionSelection: LivePermissionSelection? {
     guard route == "chat", conversationPage == "chat",
@@ -410,6 +418,12 @@ private struct ChatRunIssue {
     return sessions
   }
   var drafts: [String: String] = [:]
+  var draftRevisions: [String: UUID] = [:]
+  @Published var followupQueues: [String: (epoch: Int64, queue: ChatFollowupQueue)] = [:]
+  @Published var followupSubmissions: [String: ChatFollowupSubmission] = [:]
+  var followupRetrySubmissions: [String: ChatFollowupSubmission] = [:]
+  @Published var followupChecks: [String: UUID] = [:]
+  @Published var futureChatPermissions: [String: FutureChatPermission] = [:]
   var draftSave: DispatchWorkItem?
   var currentGrants: [GrantRecord] { grants.filter { $0.chat == selected } }
   var workspaceTransitioning: Bool { deletingChats || workspacePlanning || workspaceSaving || workspaceReview != nil }
@@ -418,16 +432,37 @@ private struct ChatRunIssue {
     guard let chat = selectedChat else { return false }
     return !profiles.contains(where: { $0.id == chat.model })
   }
-  var canSendMessage: Bool {
-    !selectedChatBusy && !creatingChat && !switchingModel && !checkingConnection && !configSaving
+  private var composerAvailable: Bool {
+    !creatingChat && !switchingModel && !checkingConnection && !configSaving
       && !workspaceTransitioning && pendingIdentitySwitch == nil && !terminating
-      && configurationReady
-      && handle != nil
-      && selectedChatReadyToSend
-      && profiles.contains(where: { $0.id == profileID })
-      && !requiresModelSelection && !messagesLoading && messageReadError == nil
-      && attachmentsLoaded && !attachmentInteraction
+      && configurationReady && handle != nil && !requiresModelSelection
+  }
+
+  var canSendMessage: Bool {
+    guard composerAvailable, let chat = selected,
+          followupSubmission(for: chat) == nil else { return false }
+    if selectedChatBusy {
+      guard let run = chatRuns[chat], run.foreground, run.epoch == identityEpoch,
+            !run.callbacks.isCancelled(), route == "chat", conversationPage == "chat",
+            !attachmentInteraction, pendingAttachment == nil, queuedAttachments.isEmpty else { return false }
+      return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
+    }
+    return !selectedFollowupsChecking && selectedFollowupQueue?.count == 0
+      && selectedChatReadyToSend && profiles.contains(where: { $0.id == profileID })
+      && !messagesLoading && messageReadError == nil && attachmentsLoaded && !attachmentInteraction
       && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingAttachment != nil || !queuedAttachments.isEmpty)
+  }
+
+  var canContinueFollowups: Bool {
+    composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
+      && selectedFollowupQueue?.head != nil && attachmentsLoaded && !attachmentInteraction
+      && pendingAttachment == nil && queuedAttachments.isEmpty
+  }
+
+  func continueQueuedFollowups() {
+    guard canContinueFollowups, let chat = selected, let head = selectedFollowupQueue?.head else { return }
+    run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
   }
   private var selectedChatReadyToSend: Bool {
     guard let chat = selectedChat else { return false }
@@ -842,6 +877,10 @@ private struct ChatRunIssue {
   }
   func send() {
     guard canSendMessage else { return }
+    if selectedChatBusy, let chat = selected {
+      enqueueFollowup(chat)
+      return
+    }
     if let chat = selected, let objective = GoalComposerRequest.objective(in: draft) {
       guard pendingAttachment == nil, queuedAttachments.isEmpty else {
         error = "请先移除待发附件，再使用 /goal。"
@@ -898,13 +937,16 @@ private struct ChatRunIssue {
   }
   func run(input: String?, agent: AgentJob? = nil, retry:String? = nil, remote:NativeMCPRun? = nil,
            expandContext:Bool = false, allowCredentialInteraction:Bool = false,
-           goal: GoalContinuation? = nil, scheduled: ScheduledWake? = nil) {
+           goal: GoalContinuation? = nil, scheduled: ScheduledWake? = nil,
+           followup: ChatFollowupTarget? = nil) {
     let foreground = agent == nil && remote == nil && scheduled == nil
     guard (foreground ? canNavigateChats : !busy), !switchingModel, !checkingConnection,
       !configSaving, configurationReady, !workspaceTransitioning, pendingIdentitySwitch == nil,
       !terminating, !creatingChat, let owner = handle,
-      let id = scheduled?.chat ?? selected, chatRuns[id] == nil,
-      let p = profiles.first(where: { $0.id == (scheduled?.model ?? profileID) })
+      let id = scheduled?.chat ?? followup?.chat ?? selected, chatRuns[id] == nil, followupChecks[id] == nil,
+      let p = profiles.first(where: {
+        $0.id == (scheduled?.model ?? (followup == nil ? profileID : chats.first { $0.id == id }?.model))
+      })
     else { return }
     let runRow = chats.first { $0.id == id }
     let backgroundSchedule = scheduled != nil && selected != id
@@ -927,7 +969,7 @@ private struct ChatRunIssue {
       credentialRecovery = nil
       draftSave?.cancel()
     }
-    if let input, agent == nil, remote?.followupBasis == nil {
+    if let input, agent == nil, remote?.followupBasis == nil, followup == nil {
       persistDraft(id)
       drafts[id] = ""
       draft = ""
@@ -935,8 +977,9 @@ private struct ChatRunIssue {
     }
     activeAgentID = agent?.id
     let visibleGoal = goal != nil && input == nil && route == "chat" && conversationPage == "chat"
-    let livePermissions = foreground && retry == nil && runRow?.active == false &&
+    let livePermissions = foreground && retry == nil && (runRow?.active == false || followup != nil) &&
       (visibleGoal || (goal == nil && input != nil)) ? NativeLivePermissions() : nil
+    let nextPermission = foreground && input != nil && retry == nil ? futurePermission(for: id) : nil
     let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground,
                       epoch: identityEpoch, livePermissions: livePermissions,
                       after: selected == id ? messages.compactMap(\.sequence).max() ?? -1 : -1)
@@ -994,6 +1037,10 @@ private struct ChatRunIssue {
           let commit = try? JSONDecoder().decode(ChatCommit.self, from: data), commit.chat == id,
           let ticket = run.cursor.ticket(uiRun, through: commit.through, settlesModel: commit.settlesModel)
         {
+          if run.checkpointRun != commit.run {
+            run.checkpointRun = commit.run
+            if self.selected == id { self.objectWillChange.send() }
+          }
           if commit.titleChanged == true { self.reload(refreshMessages: false) }
           self.readLocalView(
             ["op": "chat.messages", "chat": id, "through": commit.through], as: [Message].self
@@ -1070,7 +1117,7 @@ private struct ChatRunIssue {
     let runProject = projects.first { $0.id == runRow?.project }
     let selfRunTools = remote.map { $0.tools == "ask" ? "ask" : "noTools" } ?? (runProject?.policy ?? "ask")
     let explicitReferences =
-      isProject && remote == nil && goal == nil && scheduled == nil
+      isProject && remote == nil && goal == nil && scheduled == nil && followup == nil
       ? selectedProjectReferences.keys.sorted().map {
         ["path": $0, "sha256": selectedProjectReferences[$0]!]
       } : []
@@ -1078,15 +1125,15 @@ private struct ChatRunIssue {
     let ptcOnly = remote?.ptcOnly == true || (
       projectTurn && generalPreferences.projectPTCOnly && remote == nil && scheduled == nil && selfRunTools != "noTools")
     let autoInbox = generalPreferences.projectInboxAutoTurn && projectTurn && input != nil
-      && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil && !ptcOnly
-    let sourceSelection = remote == nil && goal == nil && scheduled == nil ? reincludeSelections[id] : nil
+      && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil && !ptcOnly && followup == nil
+    let sourceSelection = remote == nil && goal == nil && scheduled == nil && followup == nil ? reincludeSelections[id] : nil
     let contextPolicy = contextPreferences
     let knowledgePolicy = knowledgePreferences
     let configurationRevision = configRevision
     let turnTimeoutSeconds = input != nil && agent == nil && remote == nil && goal == nil && scheduled == nil
       ? generalPreferences.turnTimeoutSeconds : nil
-    let attachmentID = input == nil || remote != nil ? nil : pendingAttachment?.id
-    let queueRevision = input == nil || remote != nil ? nil : attachmentQueueRevision
+    let attachmentID = input == nil || remote != nil || followup != nil ? nil : pendingAttachment?.id
+    let queueRevision = input == nil || remote != nil || followup != nil ? nil : attachmentQueueRevision
     let preparesKnowledge = knowledgePolicy.rag && input != nil && runRow?.active != true
       && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil
     let pendingDrafts = draftQueue
@@ -1098,7 +1145,7 @@ private struct ChatRunIssue {
         if let remote { remote.service.finish(remote.task,state:"failed",text:"Native model configuration unavailable") }
         DispatchQueue.main.async {
           self.finishRunAdmission(id: id, runID: uiRun, input: input,
-            restoreDraft: scheduled == nil && agent == nil && remote?.followupBasis == nil,
+            restoreDraft: scheduled == nil && agent == nil && remote?.followupBasis == nil && followup == nil,
             issue: backgroundSchedule ? nil : ChatRunIssue(message: self.configurationError(mapped.error)))
         }
         return
@@ -1127,7 +1174,7 @@ private struct ChatRunIssue {
             issue = failure
           }
           self.finishRunAdmission(id: id, runID: uiRun, input: input,
-            restoreDraft: scheduled == nil && agent == nil && remote?.followupBasis == nil, issue: issue)
+            restoreDraft: scheduled == nil && agent == nil && remote?.followupBasis == nil && followup == nil, issue: issue)
         }
         return
       }
@@ -1201,6 +1248,10 @@ private struct ChatRunIssue {
             }
           }
           return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
+            if let followup {
+              return dc_run_chat_followup(h.raw, id, p.id, followup.item.id, json, text,
+                &observer, secret, &inputCommitted, &vault, prepared, livePermissions?.raw)
+            }
             if autoInbox {
               return withLocalEmbeddingVault(directory: credentialDirectory) { embedding in
                 dc_run_message_with_live_permissions(h.raw, id, json, text, &observer, secret, draft,
@@ -1240,6 +1291,8 @@ private struct ChatRunIssue {
         if result["status"] == "unknown" || result["status"] == nil {
           self.pendingIdentitySwitch = nil
         }
+        let drainID = foreground && result["status"] == "completed" && !box.isCancelled() ? UUID() : nil
+        if let drainID { self.followupChecks[id] = drainID }
         self.endChatRun(id)
         var issue = ChatRunIssue()
         let outputLimit = result["budgetKind"] == "model_output"
@@ -1279,8 +1332,8 @@ private struct ChatRunIssue {
           case "cancelled": issue.message = issue.compactionFailed ? "已取消整理，原始聊天保留。" : "本次请求已停止，聊天与已完成的操作保留。"
           default: issue.message = "请求未完成：" + (result["text"] ?? "请检查连接后重试")
           }
-          if scheduled == nil && agent == nil && remote?.followupBasis == nil && !acceptedInput { self.restoreUnsentDraft(input, chat: id) }
-        } else if remote?.followupBasis == nil && goal == nil && scheduled == nil {
+          if scheduled == nil && agent == nil && remote?.followupBasis == nil && followup == nil && !acceptedInput { self.restoreUnsentDraft(input, chat: id) }
+        } else if remote?.followupBasis == nil && goal == nil && scheduled == nil && followup == nil {
           self.reincludeSelections.removeValue(forKey:id)
           if self.selected == id { self.selectedProjectReferences = [:] }
         }
@@ -1292,14 +1345,24 @@ private struct ChatRunIssue {
           self.reloadGrants(chat: id)
           self.reloadReceipts()
         }
-        if scheduled == nil { self.persistDraft(id, text: self.selected == id ? self.draft : self.drafts[id] ?? "") }
+        if scheduled == nil && followup == nil { self.persistDraft(id, text: self.selected == id ? self.draft : self.drafts[id] ?? "") }
         self.reload(refreshMessages: false)
         self.reloadProjects()
         self.prepareIndex()
-        if checkGoal {
-          self.continueGoalAfterRun(owner: owner, worker: h, chat: id, epoch: runEpoch, finishedRun: uiRun)
-        } else if !((goal != nil || scheduled != nil) && result["status"] == "busy") {
-          self.notifyCompletion(run: uiRun, succeeded: result["status"] == "completed")
+        let finish: (Bool) -> Void = { followed in
+          if followed { return }
+          if checkGoal && self.followupQueue(for: id)?.count == 0 {
+            self.continueGoalAfterRun(owner: owner, worker: h, chat: id, epoch: runEpoch, finishedRun: uiRun)
+          } else if !((goal != nil || scheduled != nil) && result["status"] == "busy") {
+            self.notifyCompletion(run: uiRun, succeeded: result["status"] == "completed")
+          }
+        }
+        if let drainID {
+          self.finishAndCheckFollowups(id, epoch: runEpoch, attempt: drainID, owner: owner,
+                                       worker: h, handoffGoal: checkGoal, completion: finish)
+        } else {
+          if followup != nil { self.readFollowups(id) }
+          finish(false)
         }
         self.activeAgentID = nil
         if agent != nil {
@@ -1322,9 +1385,29 @@ private struct ChatRunIssue {
     // Goal activation belongs to the serialized owner's SQLite connection.
     if foreground && goal == nil {
       queue.async {
+        if let nextPermission {
+          let request = ["op": "permissions.set", "chat": id, "mode": nextPermission.mode]
+          let data = try? JSONSerialization.data(withJSONObject: request)
+          let reply = data.flatMap {
+            self.decode(dc_workspace_request(owner.raw, String(decoding: $0, as: UTF8.self)),
+                        as: WorkspaceReply<NoData>.self)
+          }
+          guard reply?.ok == true else {
+            DispatchQueue.main.async {
+              self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: followup == nil,
+                issue: ChatRunIssue(message: "未能保存下一回合的工具权限，请核对聊天状态后继续。"))
+            }
+            return
+          }
+          DispatchQueue.main.async {
+            if self.futurePermission(for: id)?.revision == nextPermission.revision {
+              self.futureChatPermissions.removeValue(forKey: id)
+            }
+          }
+        }
         guard let raw = dc_open_chat_worker(owner.raw, id) else {
           DispatchQueue.main.async {
-            self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: true,
+            self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: followup == nil,
               issue: ChatRunIssue(message: box.isCancelled() ? "本次请求已停止。"
                 : "无法建立聊天执行连接，请重试。"))
           }
@@ -1334,6 +1417,35 @@ private struct ChatRunIssue {
       }
     } else {
       dispatch(owner, queue)
+    }
+  }
+
+  private func finishAndCheckFollowups(_ chat: String, epoch: Int64, attempt: UUID,
+                                       owner: NativeStoreReference, worker: NativeStoreReference,
+                                       handoffGoal: Bool, completion: @escaping (Bool) -> Void) {
+    readFollowups(chat) { queue in
+      guard self.identityEpoch == epoch, self.followupChecks[chat] == attempt else { return }
+      guard let head = queue?.head else {
+        self.followupChecks.removeValue(forKey: chat)
+        completion(false)
+        return
+      }
+      let start: (Bool) -> Void = { allowed in
+        guard self.identityEpoch == epoch, self.followupChecks[chat] == attempt else { return }
+        self.followupChecks.removeValue(forKey: chat)
+        if allowed {
+          self.run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
+        }
+        completion(self.isChatRunning(chat))
+      }
+      if handoffGoal && owner !== worker {
+        self.queue.async {
+          let allowed = dc_chat_worker_handoff_goal(owner.raw, worker.raw) != 0
+          DispatchQueue.main.async { start(allowed) }
+        }
+      } else {
+        start(true)
+      }
     }
   }
 
@@ -1451,6 +1563,7 @@ private struct ChatRunIssue {
 
   func stopSelectedChat() {
     if let selected, isChatRunning(selected) { stopChatRun(selected) }
+    else if let selected, followupChecks.removeValue(forKey: selected) != nil { return }
     else if !canNavigateChats { stop() }
   }
 
@@ -1490,7 +1603,7 @@ private struct ChatRunIssue {
       }
       alert.buttons[0].keyEquivalent = ""
       alert.window.defaultButtonCell = nil
-      presentChatReview(alert, run: run, attachToWorkspace: true) { response in
+      presentChatReview(alert, run: run) { response in
         let choice: Int32 = run.callbacks.isCancelled() ? 0 :
           (response == .alertFirstButtonReturn ? 1 : (response == .alertThirdButtonReturn ? 2 : 0))
         if self.selected == run.chat {
@@ -1531,14 +1644,13 @@ private struct ChatRunIssue {
   }
 
   private func presentChatReview(_ alert: ToolApprovalPanel, run: ChatRun,
-                                 attachToWorkspace: Bool = false,
                                  completion: @escaping (NSApplication.ModalResponse) -> Void) {
     if let task = run.remoteTask { alert.informativeText += "\n来源：本机 MCP 任务 " + task }
     alert.informativeText += "\n聊天：" + run.title
     alert.window.setAccessibilityIdentifier("chat.approval." + run.chat)
     run.approval = alert
     // A foreground review is independent of the workspace window and other chats.
-    let parent = run.foreground && !attachToWorkspace ? nil :
+    let parent = run.foreground ? nil :
       NSApp.windows.first { $0.isVisible && !($0 is NSPanel) && $0.identifier?.rawValue.hasPrefix("workspace") == true }
         ?? NSApp.windows.first { $0.isVisible && !($0 is NSPanel) }
     alert.present(for: parent) { [weak run] response in
@@ -1877,7 +1989,10 @@ private struct ChatRunIssue {
     reloadPendingAttachment()
     reloadReceipts()
     if let new { reloadGrants(chat: new) }
-    if let new { restoreChatMetadata(new) }
+    if let new {
+      restoreChatMetadata(new)
+      readFollowups(new)
+    }
     if let project = currentProject { reloadProjectReferences(project) }
   }
 

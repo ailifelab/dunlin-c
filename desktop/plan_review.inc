@@ -198,25 +198,44 @@ static J *dc_plan_history(dc_store *s,const char *chat,J *request)
     return dc_plan_reply(data,NULL);
 }
 
+/* The live control changes wanted for the exact running checkpoint. Leave
+ * submitted drafts and in-flight reviews on their existing decision path. */
+static int dc_plan_live_scope(dc_store *s,const char *chat,const char *run)
+{
+    if(!run||strlen(run)!=64||strspn(run,"0123456789abcdef")!=64)return 0;
+    sqlite3_stmt *q=prepare(s,"SELECT 1 FROM chats c WHERE c.id=?1 AND"
+        " CASE WHEN json_valid(c.state) THEN json_type(c.state,'$.active')='true'"
+        " AND json_extract(c.state,'$._dunlin_run')=?2 ELSE 0 END"
+        " AND NOT EXISTS(SELECT 1 FROM chat_plan_reviews r WHERE r.chat=?1"
+        " AND r.state IN('submitted','reviewing'))");
+    if(q){bind(q,1,chat);bind(q,2,run);}
+    int ok=q&&sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);
+    return ok;
+}
+
 J *dc_plan_review_request(dc_store *s,J *request)
 {
     const char *chat=dc_plan_string(get(request,"chat"));
     const char *op=dc_plan_string(get(request,"op"));
     dc_plan_mode mode;
     if(!valid(chat)||!op)return dc_plan_reply(NULL,"invalid_plan_request");
-    if(!strcmp(op,"plan.set")){
+    int live=!strcmp(op,"plan.setActive");
+    if(live||!strcmp(op,"plan.set")){
         J *revision=get(request,"revision"),*enabled=get(request,"enabled");
         if(!dc_plan_integer(revision,0)||!json_object_is_type(enabled,json_type_boolean))
             return dc_plan_reply(NULL,"invalid_plan_request");
         if(!exec(s,"BEGIN IMMEDIATE"))return dc_plan_reply(NULL,"plan_storage_error");
         const char *error=NULL;
         int wanted=json_object_get_boolean(enabled);
-        if(!dc_plan_read(s,chat,&mode))error="plan_chat_unavailable";
+        if(live&&!dc_plan_live_scope(s,chat,dc_plan_string(get(request,"run"))))
+            error="plan_live_scope_changed";
+        else if(!dc_plan_read(s,chat,&mode))error="plan_chat_unavailable";
         else if(mode.revision!=json_object_get_int64(revision))error="plan_revision_changed";
         else if(mode.wanted!=wanted){
             if(!dc_plan_set(s,chat,wanted,mode.revision)||!dc_plan_read(s,chat,&mode))
                 error="plan_storage_error";
-            else if(dc_plan_idle(s,chat)&&!dc_plan_activate(s,chat,&mode))
+            else if(!live&&dc_plan_idle(s,chat)&&!dc_plan_activate(s,chat,&mode))
                 error="plan_storage_error";
         }
         if(!error&&!exec(s,"COMMIT"))error="plan_storage_error";

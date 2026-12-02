@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "chat_followups.h"
 #include "agents.h"
 #include "chat_workspace.h"
 #include "extensions.h"
@@ -795,6 +796,7 @@ J *dc_agents_request(dc_store *s,J *r){
 const char *dc_agents_original_input(dc_store *s){delivery *d=s?s->agent_delivery:NULL;return d?d->native_text:NULL;}
 int dc_agents_job_input(const dc_store *s){const delivery *d=s?s->agent_delivery:NULL;return d&&d->job;}
 dc_live_permissions *dc_agents_live_permissions(const dc_store *s,const char *chat){
+    if(s->chat_followup&&!strcmp(s->goal_chat,chat))return s->live_permissions;
     const delivery *d=s->agent_delivery;
     return d&&d->generation>0&&!strcmp(d->chat,chat)?d->live_permissions:NULL;
 }
@@ -814,7 +816,7 @@ const char *dc_agents_structured_instruction(const dc_store *s){
         "Submit the completed answer with the structured_output tool. Match its parameter schema. "
         "Only a successful call to that tool completes the requested structured result.":NULL;
 }
-int dc_agents_source_message(dc_store *s,J *message){delivery *d=s?s->agent_delivery:NULL;if(d&&d->native_id)text(message,"_dunlin_message_id",d->native_id);return 1;}
+int dc_agents_source_message(dc_store *s,J *message){delivery *d=s?s->agent_delivery:NULL;if(d&&d->native_id)text(message,"_dunlin_message_id",d->native_id);return dc_chat_followup_source(s,message);}
 /* A bounded derived view of only this job's newly COMMITTED assistant/tool
  * output. It shares the source transaction and never consumes a model cursor. */
 int dc_agents_commit_output(dc_store *s,J *messages,size_t before){
@@ -841,6 +843,7 @@ static int consume_input(delivery *d,int64_t sequence,J *message)
     return 1;
 }
 int dc_agents_commit_input(dc_store *s,const char *chat,int64_t sequence,J *message,int preserve_draft){
+    if(!dc_chat_followup_commit(s,chat,sequence,message))return 0;
     delivery *d=s->agent_delivery;if(!d||d->committed)return 1;
     if(strcmp(chat,d->chat)||!consume_input(d,sequence,message))return 0;
     if(d->original_text&&!preserve_draft){sqlite3_stmt *q=prep(s,"UPDATE chat_properties SET draft='' WHERE chat=? AND draft=?");if(q){bind(q,1,chat);bind(q,2,d->original_text);}int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);if(!ok)return 0;}
@@ -1005,7 +1008,7 @@ ah_status dc_agents_chat_prepare_queued_turn(dc_store *s,const char *chat,char *
 int dc_agents_chat_queued_turn(const dc_store *s)
 {
     const delivery *d=s->agent_delivery;
-    return d&&d->queued_turn;
+    return s->chat_followup||(d&&d->queued_turn);
 }
 
 static int inbox_member(dc_store *s,const delivery *d)
