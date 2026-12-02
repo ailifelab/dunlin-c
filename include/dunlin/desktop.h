@@ -234,6 +234,19 @@ char *dc_run_message_with_live_permissions(dc_store *,const char *,const char *,
     const dc_model_vault *,const char *prepared,const dc_model_vault *embedding_vault,
     dc_live_permissions *);
 #ifdef __APPLE__
+/* Synchronous explicit Execute on a serialized dc_open_agent_worker.
+ * Borrow all arguments for this call. Supply the owner UI’s exact offered job,
+ * chat, project, queue sequence and preclaim generation with a fresh non-NULL
+ * control. The claim transaction revalidates the offer.
+ * A live control emits permissions.live with job/chat/project/generation on
+ * entry and exit. The host may use get/set concurrently until this call returns
+ * and must keep the control alive throughout. Free the reply with dc_free.
+ * Automatic jobs, delegated descendants and interrupted turns receive no
+ * live control. A busy result has not dispatched a model request. */
+char *dc_agent_execute_manual_with_live_permissions(dc_store *,const char *job,
+    const char *chat,const char *project,int64_t sequence,int64_t offered_generation,
+    const char *settings,const char *secret,const dc_hooks *,const dc_model_vault *model_vault,const dc_model_vault *embedding_vault,
+    dc_live_permissions *);
 /* Drive one fresh Goal round from the visible macOS chat on its serialized
  * owner connection. The control is borrowed through return and is single-use.
  * Goal ID/revision, admission and per-effect checks still apply.

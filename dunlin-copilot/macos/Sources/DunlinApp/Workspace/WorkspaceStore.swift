@@ -26,7 +26,7 @@ struct ScheduledWake: Sendable {
   let decision: Int64
 }
 // C owns the atomic mode. Swift retains the control across the worker call.
-private final class NativeLivePermissions: @unchecked Sendable {
+final class NativeLivePermissions: @unchecked Sendable {
   let raw: OpaquePointer
   init?() {
     guard let control = dc_live_permissions_open() else { return nil }
@@ -228,6 +228,7 @@ private struct ChatRunIssue {
   @Published var agentSourceRevision:[String:Int] = [:]
   @Published var agentRunningIDs:Set<String> = []
   var agentWorkers:[String:Callbacks] = [:]
+  @Published var manualAgentPermissions: ManualAgentPermissions?
   var helperWorkers:[String:Callbacks] = [:]
   var helperReading=false
   var agentQueueReadToken=UUID()
@@ -242,7 +243,7 @@ private struct ChatRunIssue {
   var nativeAgentEpoch:Int64 = -1
   var agentApprovalRequests:[AgentApprovalRequest] = []
   var agentApprovalPresenting = false
-  var agentActiveApproval:(AgentApprovalRequest,NSAlert)?
+  var agentActiveApproval: (request: AgentApprovalRequest, window: NSWindow, cancel: () -> Void)?
   @Published var agentLoading = false
   @Published var agentError = ""
   @Published var activeAgentID: String?

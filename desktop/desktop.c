@@ -81,6 +81,15 @@ dc_live_permissions *dc_live_permissions_open(void){
 
 void dc_live_permissions_close(dc_live_permissions *control){free(control);}
 
+int dc_live_permissions_arm(dc_live_permissions *control){
+    int unused=PERMISSION_NEW;
+    return control&&atomic_compare_exchange_strong(&control->mode,&unused,PERMISSION_ARMED);
+}
+
+void dc_live_permissions_retire(dc_live_permissions *control){
+    atomic_store(&control->mode,PERMISSION_CLOSED);
+}
+
 const char *dc_live_permissions_get(const dc_live_permissions *control){
     int mode=control?atomic_load(&control->mode):PERMISSION_CLOSED;
     return mode<0?NULL:dunlin_permission_mode_name((dunlin_permission_mode)mode);
@@ -496,6 +505,7 @@ dc_store *dc_open_agent_worker(dc_store *owner){
     s->workspace_guest=dc_workspace_guest_retain(owner->workspace_guest);
 #endif
     dc_roots_share(s,owner);
+    s->agent_worker=1;
     if(!dc_extensions_share(owner,s)){dc_close(s);return NULL;}
     return s;
 }
@@ -1684,8 +1694,12 @@ static int approval(void *ctx,const char *name,const char *args){
     const char *raw=json_object_to_json_string_ext(review,JSON_C_TO_STRING_PLAIN);dl_trajectory_event(o->session?o->session->trace:NULL,"approval.request",raw,strlen(raw));json_object_put(review);
     uint64_t start=ah_linux_now_ms(NULL);
     dunlin_permission_adapter_v1 adapter={NULL,desktop_permission_decide};
+    int collaboration_consent=dc_agents_live_permissions(o->store,o->chat)&&
+        (!strcmp(name,"workflow")||!strcmp(name,"send_agent_message")||
+         !strcmp(name,"send_child_message")||!strcmp(name,"send_parent_message")||
+         !strcmp(name,"interrupt_agent"));
     dunlin_permission_v2 permission={h?h->user:NULL,h?h->approve:NULL,
-        o->require_interaction||!strcmp(name,"delegate_agent")||!strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name)?
+        o->require_interaction||collaboration_consent||!strcmp(name,"delegate_agent")||!strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name)?
         DUNLIN_PERMISSION_REQUEST:mode,&adapter};
     int path_review=!strcmp(name,"temporary_path_access");
     int result=path_review?(h&&h->approve?h->approve(h->user,name,args):0):
@@ -2534,7 +2548,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
         if(host.live_permissions){
-            atomic_store(&control->mode,PERMISSION_CLOSED);
+            dc_live_permissions_retire(control);
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
         }
         dunlin_close(r);
@@ -2679,7 +2693,7 @@ static char *run(dc_store *s,const char *id,const char *settings,const char *inp
  char *expanded=NULL,*result=NULL;
  void *delivery_context=NULL;
  if(active||dc_agents_chat_prepare(s,id,input,&expanded,&delivery_context))
-    result=run_impl(s,id,effective,expanded?expanded:input,hooks,secret,host_secret,saved?frozen:NULL,!active||saved!=NULL,attachment,input_committed,NULL,NULL,NULL,ptc_pipeline,active?NULL:knowledge_query,NULL);
+    result=run_impl(s,id,effective,expanded?expanded:input,hooks,secret,host_secret,saved?frozen:NULL,!active||saved!=NULL,attachment,input_committed,NULL,NULL,NULL,ptc_pipeline,active?NULL:knowledge_query,active?NULL:dc_agents_live_permissions(s,id));
  else result=strdup("{\"status\":\"failed\",\"text\":\"协作收件箱准备失败，未发送模型请求。\"}");
  if(!dc_agents_chat_finish(s,delivery_context)){
     free(result);
@@ -2740,11 +2754,10 @@ char *dc_goal_continue_with_live_permissions(dc_store *s,const char *chat,const 
     const dc_model_vault *embedding_vault,dc_live_permissions *control)
 {
     if(!control)return dc_goal_continue_with_knowledge(s,chat,settings,goal_id,revision,hooks,secret,embedding_vault);
-    int unused=PERMISSION_NEW;
     if(!s||s->goal_owner||s->live_permissions||!sqlite3_get_autocommit(s->db)||
-       !atomic_compare_exchange_strong(&control->mode,&unused,PERMISSION_ARMED))return NULL;
+       !dc_live_permissions_arm(control))return NULL;
     char *out=goal_continue(s,chat,settings,goal_id,revision,hooks,secret,embedding_vault,control);
-    atomic_store(&control->mode,PERMISSION_CLOSED);
+    dc_live_permissions_retire(control);
     return out;
 }
 #endif
@@ -2946,14 +2959,13 @@ char *dc_run_message_with_live_permissions(dc_store *s,const char *id,const char
     if(!control)return dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,
         attachment,input_committed,vault,prepared,embedding_vault);
     if(input_committed)*input_committed=0;
-    int unused=PERMISSION_NEW;
     if(!s||!s->goal_owner||!id||strcmp(s->goal_chat,id)||!input||s->live_permissions||
-       !atomic_compare_exchange_strong(&control->mode,&unused,PERMISSION_ARMED))return NULL;
+       !dc_live_permissions_arm(control))return NULL;
     s->live_permissions=control;
     char *result=dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,
         attachment,input_committed,vault,prepared,embedding_vault);
     s->live_permissions=NULL;
-    atomic_store(&control->mode,PERMISSION_CLOSED);
+    dc_live_permissions_retire(control);
     return result;
 }
 char *dc_run_message_with_vault(dc_store *s,const char *id,const char *settings,const char *input,

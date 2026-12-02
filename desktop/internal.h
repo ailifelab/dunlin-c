@@ -17,6 +17,7 @@ struct dc_store {
     char *directory;
     int lock;
     int index_fault;
+    int agent_worker;
     void *extensions;
     char *platform_bundle;
     void *agent_delivery;
@@ -36,6 +37,8 @@ struct dc_store {
 #endif
     char file_cleanup_cursor[65];
 };
+int dc_live_permissions_arm(dc_live_permissions *);
+void dc_live_permissions_retire(dc_live_permissions *);
 #define DC_HAS_WORKSPACE_ROOT_LEASES 1
 int dc_roots_open(dc_store *);
 struct root_lease *dc_root_reserve(const char *path);

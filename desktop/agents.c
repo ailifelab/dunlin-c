@@ -18,9 +18,20 @@
 #include <time.h>
 typedef struct json_object J;
 typedef struct {unsigned remaining;uint64_t deadline;const dc_model_vault *vault;const char *ordinary_run;const dc_model_vault *embedding_vault;} delegation_budget;
-typedef struct {dl_agent_mailbox *mail;dl_agent_message *messages;size_t count,claimed;char claim[96],workflow_stage[65];const char *chat,*project,*input;int committed,ordinary,queued_turn;const char *job,*model,*settings,*secret,*original_text,*task,*native_text,*native_id,*knowledge_text;int64_t generation;const dc_hooks *hooks;delegation_budget *budget;J *structured_schema,*structured_value;} delivery;
+typedef struct {dl_agent_mailbox *mail;dl_agent_message *messages;size_t count,claimed;char claim[96],workflow_stage[65];const char *chat,*project,*input;int committed,ordinary,queued_turn;const char *job,*model,*settings,*secret,*original_text,*task,*native_text,*native_id,*knowledge_text;int64_t generation;const dc_hooks *hooks;delegation_budget *budget;J *structured_schema,*structured_value;dc_live_permissions *live_permissions;} delivery;
+typedef struct {
+    const char *chat,*project;
+    int64_t sequence,generation;
+    dc_live_permissions *control;
+} manual_launch;
+static const char delegated_prefix[]="child-";
 static uint64_t now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;}
-static char *execute(dc_store *,const char *,const char *,const char *,const dc_hooks *,delegation_budget *,J *);
+static char *execute_job(dc_store *,const char *,const char *,const char *,const dc_hooks *,
+    delegation_budget *,J *,const manual_launch *);
+static char *execute(dc_store *s,const char *job,const char *settings,const char *secret,
+    const dc_hooks *hooks,delegation_budget *budget,J *schema){
+    return execute_job(s,job,settings,secret,hooks,budget,schema,NULL);
+}
 static const char structured_receipt[]="{\"recorded\":true}";
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
@@ -783,6 +794,10 @@ J *dc_agents_request(dc_store *s,J *r){
 }
 const char *dc_agents_original_input(dc_store *s){delivery *d=s?s->agent_delivery:NULL;return d?d->native_text:NULL;}
 int dc_agents_job_input(const dc_store *s){const delivery *d=s?s->agent_delivery:NULL;return d&&d->job;}
+dc_live_permissions *dc_agents_live_permissions(const dc_store *s,const char *chat){
+    const delivery *d=s->agent_delivery;
+    return d&&d->generation>0&&!strcmp(d->chat,chat)?d->live_permissions:NULL;
+}
 const char *dc_agents_inbox_prompt(const dc_store *s){
     const delivery *d=s?s->agent_delivery:NULL;
     return d?d->knowledge_text:NULL;
@@ -1051,11 +1066,28 @@ ah_status dc_agents_step_finish(dc_store *s,void *context,int committed)
     return dc_agents_chat_finish(s,d)?AH_DONE:AH_UNKNOWN;
 }
 typedef struct {delivery *delivery;const dc_hooks *outer;dc_store *store;uint64_t checked;int stopped;} observer;
-static void event(void *raw,const char *name,const char *data){observer *o=raw;if(o->outer&&o->outer->event)o->outer->event(o->outer->user,name,data);}
+static void job_event(observer *o,const char *name){
+    const delivery *d=o->delivery;
+    J *origin=json_object_new_object();
+    if(!origin)return;
+    text(origin,"job",d->job);
+    text(origin,"chat",d->chat);
+    text(origin,"project",d->project);
+    text(origin,"task",d->task);
+    json_object_object_add(origin,"generation",json_object_new_int64(d->generation));
+    o->outer->event(o->outer->user,name,json_object_to_json_string_ext(origin,JSON_C_TO_STRING_PLAIN));
+    json_object_put(origin);
+}
+static void event(void *raw,const char *name,const char *data){
+    observer *o=raw;
+    if(!o->outer||!o->outer->event)return;
+    if(!strcmp(name,"permissions.live"))job_event(o,name);
+    else o->outer->event(o->outer->user,name,data);
+}
 static int cancelled(void *raw);
 static int approve(void *raw,const char *tool,const char *args){
  observer *o=raw;if(!o->outer||!o->outer->approve)return 0;
- if(o->outer->event){J *origin=json_object_new_object();text(origin,"job",o->delivery->job);text(origin,"chat",o->delivery->chat);text(origin,"task",o->delivery->task);o->outer->event(o->outer->user,"agent.approval",json_object_to_json_string_ext(origin,JSON_C_TO_STRING_PLAIN));json_object_put(origin);}
+ if(o->outer->event)job_event(o,"agent.approval");
  int allowed=o->outer->approve(o->outer->user,tool,args);
  o->checked=0;
  return allowed&&!cancelled(o);
@@ -1099,6 +1131,20 @@ char *dc_agent_execute_with_knowledge(dc_store *s,const char *job,const char *se
     delegation_budget budget={.remaining=8,.deadline=now_ms()+300000,.vault=vault,.embedding_vault=embedding_vault};
     return execute(s,job,settings,secret,hooks,&budget,NULL);
 }
+#ifdef __APPLE__
+char *dc_agent_execute_manual_with_live_permissions(dc_store *s,const char *job,
+    const char *chat,const char *project,int64_t sequence,int64_t generation,
+    const char *settings,const char *secret,const dc_hooks *hooks,const dc_model_vault *vault,const dc_model_vault *embedding_vault,
+    dc_live_permissions *control){
+    if(!s||!s->agent_worker||s->goal_owner||s->agent_delivery||!id(chat)||!id(project)||
+       !dc_live_permissions_arm(control))return NULL;
+    manual_launch launch={chat,project,sequence,generation,control};
+    delegation_budget budget={.remaining=8,.deadline=now_ms()+300000,.vault=vault,.embedding_vault=embedding_vault};
+    char *out=execute_job(s,job,settings,secret,hooks,&budget,NULL,&launch);
+    dc_live_permissions_retire(control);
+    return out;
+}
+#endif
 static int native_job_input(dc_store *s,const char *job,const char *user,char **submitted,char **message_id){
  *submitted=NULL;*message_id=NULL;sqlite3_stmt *q=prep(s,"SELECT message FROM extension_agent_jobs WHERE job=?");if(q)bind(q,1,job);int rc=q?sqlite3_step(q):SQLITE_ERROR;if(rc==SQLITE_ROW)*message_id=strdup((const char*)sqlite3_column_text(q,0));sqlite3_finalize(q);if(rc==SQLITE_DONE)return 1;if(rc!=SQLITE_ROW||!*message_id)return 0;
  J *parts=json_object_new_array();q=prep(s,"SELECT body FROM extension_agent_inputs WHERE job=? AND kind='inject' AND status='queued' ORDER BY rowid");if(q)bind(q,1,job);size_t size=strlen(user)+40;
@@ -1125,7 +1171,11 @@ static int ordinary_launch_owned(dc_store *s,const char *job,const char *origin)
     sqlite3_finalize(q);
     return allowed;
 }
-static char *execute(dc_store *s,const char *job,const char *settings,const char *secret,const dc_hooks *hooks,delegation_budget *budget,J *schema){
+static int matches_manual(const manual_launch *manual,const dl_agent_job *job){
+    return !strcmp(manual->chat,job->chat)&&!strcmp(manual->project,job->project);
+}
+static char *execute_job(dc_store *s,const char *job,const char *settings,const char *secret,
+    const dc_hooks *hooks,delegation_budget *budget,J *schema,const manual_launch *manual){
     if(!s||s->agent_delivery||!id(job)||!settings||strlen(settings)>262144)return NULL;
     J *cfg=dunlin_json_parse(settings,strlen(settings));dl_agent_scheduler *queue=scheduler(s);dl_agent_job j={0};dl_sched_status status=queue?dl_agent_job_get(queue,job,&j):DL_SCHED_STORAGE;
     int ordinary=ordinary_job(s,job);
@@ -1138,6 +1188,7 @@ static char *execute(dc_store *s,const char *job,const char *settings,const char
         ordinary>=0&&dc_extensions_agent_ready(s,job)&&status==DL_SCHED_OK&&
         !strcmp(j.state,"queued")&&profile&&!strcmp(profile,j.model)&&
         (ordinary?(ordinary_chat(s,j.chat)&&ordinary_launch_owned(s,job,budget->ordinary_run)):member(s,j.project,j.chat));
+    valid=valid&&(!manual||(!ordinary&&matches_manual(manual,&j)));
     J *workspace=valid?dc_chat_workspace_view(s,j.chat):NULL;
     char resource[129]="";
     valid=valid&&chat_resource(resource,j.chat,workspace,ordinary>0)&&!strcmp(resource,j.resource);
@@ -1183,7 +1234,9 @@ static char *execute(dc_store *s,const char *job,const char *settings,const char
         }
     }
     if(!valid){json_object_put(workflow);json_object_put(cfg);dl_agent_job_clear(&j);dl_agent_scheduler_close(queue);return strdup("{\"status\":\"failed\",\"text\":\"协作任务、模型或工作区已变化，未发送请求。\"}");}
-    dl_agent_job_clear(&j);status=dl_agent_claim_id(queue,job,&j);
+    dl_agent_job_clear(&j);
+    status=manual?dl_agent_claim_offer(queue,job,manual->chat,manual->project,
+        manual->sequence,manual->generation,&j):dl_agent_claim_id(queue,job,&j);
     if(status!=DL_SCHED_OK){json_object_put(workflow);json_object_put(cfg);dl_agent_scheduler_close(queue);return strdup("{\"status\":\"busy\",\"text\":\"任务尚未取得执行资格。\"}");}
     int64_t wake=0;
     int wake_ready=ordinary||mail_wake(s,job,&wake);
@@ -1196,6 +1249,11 @@ static char *execute(dc_store *s,const char *job,const char *settings,const char
     int ready=continuation_ready&&!project_basis_changed&&wake_ready&&native_ready&&d.mail&&
         dl_agent_mailbox_member(d.mail,j.project,j.chat,1)==DL_MAIL_OK;
     char *input=workflow?NULL:ordinary?strdup(j.task):ready?(wake?claim_inbox(&d,"",0,wake):claim_input(&d,native_input?native_input:j.task,1)):NULL;
+    /* The switch belongs to this claimed generation, never to the store or
+     * shared delegation budget. Model-created children use a reserved prefix. */
+    if(manual&&!wake&&!workflow&&!native_id&&
+       strncmp(j.id,delegated_prefix,sizeof delegated_prefix-1))
+        d.live_permissions=manual->control;
     if(ordinary)d.input=input;
     char *result=NULL;
     if(!continuation_ready)
@@ -1418,7 +1476,7 @@ static void free_child_secret(char *secret){
 static int admit_child(dc_store *s,delivery *d,const char *task,int fork,const char *model,J *revision,char job[49]){
     J *registry=revision?NULL:agent_registry(s);
     if(!revision)revision=get(get(registry,"data"),"revision");
-    unsigned char random[16];sqlite3_randomness(sizeof random,random);char digest[65];dc_sha256(random,sizeof random,digest);snprintf(job,49,"child-%.32s",digest);
+    unsigned char random[16];sqlite3_randomness(sizeof random,random);char digest[65];dc_sha256(random,sizeof random,digest);snprintf(job,49,"%s%.32s",delegated_prefix,digest);
     J *query=json_object_new_object();text(query,"op","agents.create");text(query,"id",job);text(query,"project",d->project);text(query,"model",model);text(query,"parent",d->job);text(query,"task",task);json_object_object_add(query,"revision",json_object_get(revision));
     if(d->ordinary)text(query,"context",fork?"fork":"fresh");
     J *created=create(s,query,(fork||d->ordinary)?d:NULL,0);

@@ -39,6 +39,10 @@ dl_sched_status dl_agent_enqueue_fork(dl_agent_scheduler *,const dl_agent_job *)
  * Output is owned; initialize/reset with {0}, then clear after use. */
 dl_sched_status dl_agent_claim(dl_agent_scheduler *,dl_agent_job *);
 dl_sched_status dl_agent_claim_id(dl_agent_scheduler *,const char *id,dl_agent_job *);
+/* Revalidate the offered queue row in the claim transaction. On success,
+ * output contains the newly allocated generation (not the offered one). */
+dl_sched_status dl_agent_claim_offer(dl_agent_scheduler *,const char *id,const char *chat,
+    const char *project,int64_t sequence,int64_t offered_generation,dl_agent_job *);
 dl_sched_status dl_agent_job_get(dl_agent_scheduler *,const char *id,dl_agent_job *);
 void dl_agent_job_clear(dl_agent_job *);
 /* Generation-bound completion accepts succeeded/failed. A cancellation or
