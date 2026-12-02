@@ -1165,14 +1165,8 @@ private struct ChatRunIssue {
       }
       if let remote { remote.finish(result,secret:secret) }
       if result["error"] == "account_token_expired" { rejectDeepSeekCredential(p,directory:credentialDirectory,secret:secret) }
-      let nextGoal: GoalContinuation? = {
-        guard agent == nil, remote == nil, retry == nil, (goal != nil || acceptedInput),
-              result["status"] == "completed", !box.isCancelled() else { return nil }
-        var revision: Int64 = 0
-        guard let raw = dc_goal_next(h.raw, id, &revision) else { return nil }
-        defer { dc_free(raw) }
-        return GoalContinuation(id: String(cString: raw), revision: revision)
-      }()
+      let checkGoal = agent == nil && remote == nil && retry == nil &&
+        (goal != nil || acceptedInput) && result["status"] == "completed" && !box.isCancelled()
       DispatchQueue.main.async {
         guard self.identityEpoch == runEpoch, let run = self.chatRuns[id], run.id == uiRun else { return }
         if result["status"] == "unknown" || result["status"] == nil {
@@ -1234,16 +1228,15 @@ private struct ChatRunIssue {
         self.reload(refreshMessages: false)
         self.reloadProjects()
         self.prepareIndex()
-        if nextGoal == nil && !((goal != nil || scheduled != nil) && result["status"] == "busy") {
+        if checkGoal && self.selected == id {
+          self.continueGoalAfterRun(owner: owner, chat: id, epoch: runEpoch, finishedRun: uiRun)
+        } else if !((goal != nil || scheduled != nil) && result["status"] == "busy") {
           self.notifyCompletion(run: uiRun, succeeded: result["status"] == "completed")
         }
         self.activeAgentID = nil
         if agent != nil {
           if result["status"] != "completed" { self.agentQueueRunning = false }
           self.reloadAgentJobs(startNext: self.agentQueueRunning)
-        }
-        if let nextGoal, self.selected == id, !box.isCancelled() {
-          self.scheduleGoal(nextGoal, chat: id, epoch: runEpoch)
         }
       }
     }
@@ -1273,6 +1266,27 @@ private struct ChatRunIssue {
       }
     } else {
       dispatch(owner, queue)
+    }
+  }
+
+  private func continueGoalAfterRun(owner: NativeStoreReference, chat: String, epoch: Int64, finishedRun: UUID) {
+    // Goal activation is connection-local. A foreground chat worker commits the
+    // transcript, but only the owner can decide whether the next round is armed.
+    queue.async {
+      var revision: Int64 = 0
+      let next: GoalContinuation? = dc_goal_next(owner.raw, chat, &revision).map { raw in
+        defer { dc_free(raw) }
+        return GoalContinuation(id: String(cString: raw), revision: revision)
+      }
+      DispatchQueue.main.async {
+        guard self.identityEpoch == epoch else { return }
+        guard let next, self.selected == chat else {
+          self.notifyCompletion(run: finishedRun, succeeded: true)
+          return
+        }
+        guard self.chatRuns[chat] == nil, self.goalWake == nil else { return }
+        self.scheduleGoal(next, chat: chat, epoch: epoch)
+      }
     }
   }
 
