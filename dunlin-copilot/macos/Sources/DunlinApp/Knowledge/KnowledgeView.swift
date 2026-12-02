@@ -2,25 +2,12 @@ import CDesktop
 import AppKit
 import SwiftUI
 
-struct KnowledgeBody:Decodable {
-  let text:String?;let subject:String?;let kind:String?;let status:String?;let speaker:String?;let speakerType:String?;let sourceRole:String?;let sourceQuote:String?;let quote:String?;let expiresAt:Int64?;let sha256:String?;let document:String?;let start:Int?;let end:Int?
-}
-struct KnowledgeNode:Decodable,Identifiable {
-  let id:String;let sequence:Int64;let owner:String;let kind:String;let scope:String;let scopeID:String;let name:String;let body:KnowledgeBody;let revision:Int64;let state:String;let sourceChat:String;let sourceSequence:Int;let sourceHash:String;let independent:Bool;let created:Int64;let updated:Int64
-  let relatedTo:String?
-}
 struct KnowledgePage:Decodable {let rows:[KnowledgeNode];let next:Int64;let hasMore:Bool}
 private struct KnowledgeSearchPage:Decodable {
   let rows, related:[KnowledgeNode]
   let next:String?
   let semantic:String?
   let vectorPartial, lexicalPartial, resultPartial, indexing:Bool?
-}
-private struct KnowledgeSourceLocation:Decodable {
-  let document:String
-  let documentRevision:Int64
-  let startByte,endByte:Int
-  let text,sourceHash:String
 }
 struct MemorySubject:Decodable,Identifiable {let id:String;let name:String;let kind:String}
 struct MemorySelection:Identifiable {
@@ -403,24 +390,47 @@ struct KnowledgeDetailView: View {
   @State private var related: [KnowledgeNode] = []
   @State private var source:KnowledgeSourceLocation?
   @State private var document:KnowledgeNode?
-  @State private var sourceError=""
+  @State private var sourceError = ""
+  @State private var openingDocument = false
 
-  private func readSource(){
+  private func invalidateSource() {
+    source = nil
+    document = nil
+    sourceError = "knowledge_source_changed"
+  }
+
+  private func resolveSource(_ completion: @escaping (KnowledgeSourceLocation?) -> Void) {
     store.knowledgeRequest(["op":"knowledge.source","id":node.id,"revision":node.revision,
-      "sourceHash":node.sourceHash,"scope":node.scope,"scopeID":node.scopeID],as:KnowledgeSourceLocation.self){result in
-      if result.ok {source=result.data}
-      else {sourceError=result.error ?? "knowledge_source_changed"}
+      "sourceHash":node.sourceHash,"scope":node.scope,"scopeID":node.scopeID],as:KnowledgeSourceLocation.self) { result in
+      completion(result.ok ? result.data : nil)
     }
   }
 
-  private func readDocument(_ source:KnowledgeSourceLocation){
-    store.knowledgeRequest(["op":"graph.get","id":source.document],as:KnowledgeNode.self){result in
-      guard result.ok,let value=result.data,value.revision==source.documentRevision,
-            value.scope==node.scope,value.scopeID==node.scopeID,value.sourceHash==source.sourceHash else {
-        sourceError="knowledge_source_changed"
+  private func readDocument(_ location: KnowledgeSourceLocation? = nil) {
+    openingDocument = true
+    store.knowledgeRequest(["op":"graph.get","id":location?.document ?? node.id],as:KnowledgeNode.self) { result in
+      guard result.ok, let current = result.data else {
+        openingDocument = false
+        invalidateSource()
         return
       }
-      document=value
+      if let location {
+        resolveSource { fresh in
+          openingDocument = false
+          guard let verified = node.verifiedDocument(current, from: location, revalidated: fresh) else {
+            invalidateSource()
+            return
+          }
+          document = verified
+        }
+      } else {
+        openingDocument = false
+        guard let verified = node.verifiedDocument(current) else {
+          invalidateSource()
+          return
+        }
+        document = verified
+      }
     }
   }
 
@@ -442,16 +452,24 @@ struct KnowledgeDetailView: View {
                 Text("资料修订 \(source.documentRevision) · UTF-8 字节 \(source.startByte)–\(source.endByte)")
                   .font(.caption.monospaced()).foregroundStyle(.secondary)
                 Spacer()
-                if document==nil {Button("查看完整资料"){readDocument(source)}}
+                if document == nil {
+                  Button("查看完整资料") { readDocument(source) }.disabled(openingDocument)
+                }
               }
             } else if sourceError.isEmpty {ProgressView().controlSize(.small)}
             if let document {
               GroupBox(document.name) {Text(document.body.text ?? "").textSelection(.enabled)}
             }
-            if !sourceError.isEmpty {Text(knowledgeReason(sourceError)).foregroundStyle(.red)}
+          } else if node.kind == "document" {
+            if let document, let body = document.body.text {
+              Text(body).textSelection(.enabled)
+            } else if sourceError.isEmpty {
+              ProgressView().controlSize(.small)
+            }
           } else {
             Text(node.body.text ?? node.body.quote ?? "").textSelection(.enabled)
           }
+          if !sourceError.isEmpty { Text(knowledgeReason(sourceError)).foregroundStyle(.red) }
           if !node.sourceChat.isEmpty {
             GroupBox("聊天来源") {
               VStack(alignment: .leading, spacing: 8) {
@@ -476,8 +494,13 @@ struct KnowledgeDetailView: View {
       Text("SHA-256 · \(node.sourceHash)").font(.caption2.monospaced()).textSelection(.enabled)
     }.padding(28).frame(width: 800, height: 650)
       .onAppear {
-        if node.kind=="chunk" {readSource()}
-        else if node.kind=="memory" {
+        if node.kind == "chunk" {
+          resolveSource { fresh in
+            if let fresh { source = fresh } else { invalidateSource() }
+          }
+        } else if node.kind == "document" {
+          readDocument()
+        } else if node.kind == "memory" {
           store.knowledgeRequest(["op":"graph.neighbors","id":node.id,"type":"derivedFrom"],as:[KnowledgeNode].self) {
             related=$0.data ?? []
           }
