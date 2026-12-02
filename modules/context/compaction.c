@@ -4,6 +4,7 @@
 #include "../../desktop/extensions.h"
 #include "../../desktop/preparation.h"
 #include "dunlin/context_budget.h"
+#include "dunlin/context_excerpt.h"
 #include "dunlin/context_originals.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/compact/protocol.h"
@@ -1189,14 +1190,28 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,cons
   if(role(m,"user")&&!get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(m,AH_STEP_INPUT_MESSAGE_KEY))last_user=i;
  }
  J *view=json_object_new_array();
+ if(!view)return error(err,size,"无法准备工具结果摘录。");
+ enum { excerpt_threshold=4096, excerpt_edge=1536 };
+ static const char excerpt_notice[]="\n[Tool output shortened. Complete result retained in local chat.]\n";
  for(size_t i=0;i<count;i++){
   J *original=json_object_array_get_idx(history,i),*m=json_object_get(original);
   const char *t=str(m,"content");
-  if(i<last_user&&role(m,"tool")&&t&&strlen(t)>4096){
-   size_t head=1536,tail=strlen(t)-1536;
-   while(head&&((unsigned char)t[head]&0xc0)==0x80)head--;
-   while(((unsigned char)t[tail]&0xc0)==0x80)tail++;
-   char clipped[3300];snprintf(clipped,sizeof clipped,"%.*s\n[Tool output shortened. Complete result retained in local chat.]\n%s",(int)head,t,t+tail);
+  size_t length=i<last_user&&role(m,"tool")&&t?strlen(t):0;
+  if(length>excerpt_threshold){
+   dc_context_excerpt excerpt;
+   const dc_hooks *hooks=c->hooks;
+   dc_context_excerpt_status extracted=dc_context_excerpt_v1(
+       t,length,excerpt_edge,length,hooks?hooks->cancelled:NULL,hooks?hooks->user:NULL,&excerpt);
+   if(extracted!=DC_CONTEXT_EXCERPT_CLIPPED){
+    json_object_put(m);json_object_put(view);
+    if(extracted==DC_CONTEXT_EXCERPT_CANCELLED){
+     if(err&&size)snprintf(err,size,"已取消工具结果摘录。");
+     return DUNLIN_MODEL_CANCELLED;
+    }
+    return error(err,size,"无法准备工具结果摘录。");
+   }
+   char clipped[2*excerpt_edge+sizeof excerpt_notice];
+   snprintf(clipped,sizeof clipped,"%.*s%s%s",(int)excerpt.head_length,t,excerpt_notice,t+excerpt.tail_start);
    json_object_put(m);m=NULL;
    if(json_object_deep_copy(original,&m,NULL)!=0||!m){json_object_put(view);return error(err,size,"无法准备工具结果摘录。");}
    json_object_object_add(m,"content",json_object_new_string(clipped));
