@@ -168,7 +168,8 @@ private struct ChatRunIssue {
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
 
   var livePermissionSelection: LivePermissionSelection? {
-    guard let chat = selected, let run = chatRuns[chat], run.epoch == identityEpoch,
+    guard route == "chat", conversationPage == "chat",
+          let chat = selected, let run = chatRuns[chat], run.epoch == identityEpoch,
           pendingIdentitySwitch == nil, !terminating, !run.callbacks.isCancelled(),
           let control = run.livePermissions, let mode = dc_live_permissions_get(control.raw)
     else { return nil }
@@ -933,8 +934,9 @@ private struct ChatRunIssue {
       _ = input
     }
     activeAgentID = agent?.id
-    let livePermissions = foreground && goal == nil && retry == nil && input != nil && runRow?.active == false
-      ? NativeLivePermissions() : nil
+    let visibleGoal = goal != nil && input == nil && route == "chat" && conversationPage == "chat"
+    let livePermissions = foreground && retry == nil && runRow?.active == false &&
+      (visibleGoal || (goal == nil && input != nil)) ? NativeLivePermissions() : nil
     let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground,
                       epoch: identityEpoch, livePermissions: livePermissions,
                       after: selected == id ? messages.compactMap(\.sequence).max() ?? -1 : -1)
@@ -1175,7 +1177,8 @@ private struct ChatRunIssue {
         }
         if let goal {
           return withLocalEmbeddingVault(directory: credentialDirectory) { vault in
-            return dc_goal_continue_with_knowledge(h.raw, id, json, goal.id, goal.revision, &observer, secret, &vault)
+            dc_goal_continue_with_live_permissions(h.raw, id, json, goal.id, goal.revision,
+            &observer, secret, &vault, livePermissions?.raw)
           }
         }
         if let scheduled {
