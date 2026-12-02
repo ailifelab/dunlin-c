@@ -248,6 +248,10 @@ extension WorkspaceStore {
 }
 private struct CompatibilityDetection: Decodable { let action: String; let node: String; let baseline: String }
 struct CompatibilityView:View {
+  private struct EngineHistory: Identifiable {
+    let id = UUID()
+    let receipts: [CompatibilityEngineReceipt]
+  }
   @EnvironmentObject var store:WorkspaceStore
   var catalogAssetDigest:String? = nil
   @State private var status:CompatibilityStatus?
@@ -270,8 +274,7 @@ struct CompatibilityView:View {
   @State private var detected: CompatibilityDetection?
   @State private var showUpgrade = false
   @State private var engineReview: CompatibilityEnginePlan?
-  @State private var engineHistory: [CompatibilityEngineReceipt] = []
-  @State private var showingEngineHistory = false
+  @State private var engineHistory: EngineHistory?
   var body:some View {
     VStack(alignment: .leading, spacing: 18) {
       if let plan = engineReview {
@@ -425,8 +428,8 @@ struct CompatibilityView:View {
       if let catalogAssetDigest { reviewEngine(assetDigest:catalogAssetDigest) }
     }.onDisappear{cancel?.cancel()}
       .onChange(of:store.pluginFaultNotice){_,_ in reload()}
-      .onChange(of:store.identityEpoch){_,_ in cancel?.cancel();cancel=nil;status=nil;plugins=[];node="";busy=false;phase="";error="";upgradeFailure=nil;detected=nil;showUpgrade=false;preparingUpgrade=false;shop=false;engineReview=nil;engineHistory=[];showingEngineHistory=false;reload()}
-      .sheet(isPresented: $showingEngineHistory) { engineHistoryView }
+      .onChange(of:store.identityEpoch){_,_ in cancel?.cancel();cancel=nil;status=nil;plugins=[];node="";busy=false;phase="";error="";upgradeFailure=nil;detected=nil;showUpgrade=false;preparingUpgrade=false;shop=false;engineReview=nil;engineHistory=nil;reload()}
+      .sheet(item: $engineHistory) { history in engineHistoryView(history.receipts) }
       .sheet(isPresented:$shop,onDismiss:reload) {
         VStack {HStack {Text("插件商城").font(.title2);Spacer();Button("完成"){shop=false}};ScrollView {CatalogView(initialKind:"plugin",closeMarketplace:{shop=false})}}.padding(26).frame(width:950,height:680)
       }
@@ -470,13 +473,13 @@ struct CompatibilityView:View {
     }
   }
 
-  private var engineHistoryView: some View {
+  private func engineHistoryView(_ receipts: [CompatibilityEngineReceipt]) -> some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("兼容引擎切换记录").font(.title2)
-      if engineHistory.isEmpty { Text("暂无切换记录").foregroundStyle(.secondary) }
+      if receipts.isEmpty { Text("暂无切换记录").foregroundStyle(.secondary) }
       ScrollView {
         VStack(alignment: .leading) {
-          ForEach(engineHistory) { receipt in
+          ForEach(receipts) { receipt in
             VStack(alignment: .leading, spacing: 6) {
               Text(receipt.label).font(.headline)
               Text(receipt.plan.current.path + " → " + receipt.plan.target.path)
@@ -491,7 +494,7 @@ struct CompatibilityView:View {
               if !receipt.error.isEmpty { Text(extensionReason(receipt.error)).foregroundStyle(.secondary) }
               if receipt.rollbackAvailable {
                 Button("恢复此前引擎…") {
-                  showingEngineHistory = false
+                  engineHistory = nil
                   reviewEngine(rollback: receipt.id)
                 }
               } else if receipt.state == "published" {
@@ -502,15 +505,14 @@ struct CompatibilityView:View {
           }
         }
       }
-      HStack { Spacer(); Button("完成") { showingEngineHistory = false } }
+      HStack { Spacer(); Button("完成") { engineHistory = nil } }
     }.padding(24).frame(width: 680, height: 460)
   }
 
   private func loadEngineHistory() {
     store.extensionRequest(["op": "compat.transitions"], as: [CompatibilityEngineReceipt].self) { result in
       if let receipts = result.data, result.ok {
-        engineHistory = receipts
-        showingEngineHistory = true
+        engineHistory = EngineHistory(receipts: receipts)
       } else { error = result.error ?? "compatibility_transition_history_unavailable" }
     }
   }
