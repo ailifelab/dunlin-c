@@ -2,7 +2,10 @@
 #include "workspace_guest_log.h"
 #include "workspace_guest_host_launch.h"
 #include "workspace_guest_operation.h"
+#include "workspace_guest_publication.h"
 #include "workspace_guest_xcode.h"
+#include "workspace_local_bundle.h"
+#include "workspace_local_command.h"
 #include "../workspace_registry.h"
 
 #include <errno.h>
@@ -39,7 +42,8 @@ static int separate_from_workspace(int state, int template_dir, const char *work
     int workspace = open(workspace_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (workspace < 0) return 0;
     int separate = has_ancestor(state, workspace) == 0 && has_ancestor(workspace, state) == 0 &&
-        has_ancestor(template_dir, workspace) == 0 && has_ancestor(workspace, template_dir) == 0;
+        (template_dir < 0 || (has_ancestor(template_dir, workspace) == 0 &&
+                              has_ancestor(workspace, template_dir) == 0));
     close(workspace);
     return separate;
 }
@@ -51,22 +55,25 @@ void workspace_guest_host_store_close(workspace_guest_host_store *store) {
     *store = (workspace_guest_host_store){.tasks = -1, .template_dir = -1, .journal = -1, .registry = -1};
 }
 
-int workspace_guest_host_store_open(workspace_guest_host_store *store, const char *state,
+static int open_store(workspace_guest_host_store *store, const char *state,
     const char *template_path, const char *workspace_path) {
     *store = (workspace_guest_host_store){.tasks = -1, .template_dir = -1, .journal = -1,
         .registry = -1, .cpus = 2, .memory = UINT64_C(4) << 30};
-    if (!state || state[0] != '/' || !template_path || template_path[0] != '/') return 0;
-    store->template_dir = open(template_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat marker, template, data;
-    if (store->template_dir < 0 || !private_directory(store->template_dir) ||
-        fstat(store->template_dir, &template) ||
-        fstatat(store->template_dir, "installed", &marker, AT_SYMLINK_NOFOLLOW) ||
-        !S_ISREG(marker.st_mode) || marker.st_uid != geteuid() || marker.st_nlink != 1 ||
-        !(marker.st_mode & 0400) || (marker.st_mode & 07133) ||
-        marker.st_size <= 0 || marker.st_size > 256) goto fail;
+    if (!state || state[0] != '/' || (template_path && template_path[0] != '/')) return 0;
+    struct stat template, data;
+    if (template_path) {
+        struct stat marker;
+        store->template_dir = open(template_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (store->template_dir < 0 || !private_directory(store->template_dir) ||
+            fstat(store->template_dir, &template) ||
+            fstatat(store->template_dir, "installed", &marker, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISREG(marker.st_mode) || marker.st_uid != geteuid() || marker.st_nlink != 1 ||
+            !(marker.st_mode & 0400) || (marker.st_mode & 07133) ||
+            marker.st_size <= 0 || marker.st_size > 256) goto fail;
+    }
     int base = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int root = base >= 0 && private_directory(base) && !fstat(base, &data) &&
-        data.st_dev == template.st_dev &&
+        (!template_path || data.st_dev == template.st_dev) &&
         (!workspace_path || separate_from_workspace(base, store->template_dir, workspace_path))
         ? store_directory(base, "workspace-guest") : -1;
     if (base >= 0) close(base);
@@ -79,6 +86,15 @@ int workspace_guest_host_store_open(workspace_guest_host_store *store, const cha
 fail:
     workspace_guest_host_store_close(store);
     return 0;
+}
+
+int workspace_guest_host_store_open(workspace_guest_host_store *store, const char *state,
+    const char *template_path, const char *workspace_path) {
+    return open_store(store, template_path ? state : NULL, template_path, workspace_path);
+}
+
+int workspace_local_host_store_open(workspace_guest_host_store *store, const char *state) {
+    return open_store(store, state, NULL, NULL);
 }
 
 static int has_ancestor(int fd, int ancestor) {
@@ -135,7 +151,7 @@ static int prepare_attempt(const workspace_guest_host_store *store, int workspac
     if (!private_directory(store->tasks)) return -1;
     *reason = "guest task storage overlaps a protected directory";
     for (size_t i = 0; i < sizeof external / sizeof external[0]; ++i)
-        if (has_ancestor(store->tasks, external[i]) || has_ancestor(external[i], store->tasks))
+        if (external[i] >= 0 && (has_ancestor(store->tasks, external[i]) || has_ancestor(external[i], store->tasks)))
             return -1;
     if (mkdirat(store->tasks, operation, 0700)) {
         *status = errno == EEXIST ? AH_UNKNOWN : AH_FAILED;
@@ -251,6 +267,98 @@ static ah_status project(const workspace_guest_host_output *result, int include_
     if (!prefix) memmove(text, text + header, body + 1);
     *out = text;
     return failed ? AH_EXEC_FAILED : AH_DONE;
+}
+
+typedef struct {
+    workspace_local_command command;
+    const ah_hooks *hooks;
+    uint64_t deadline;
+    char *output;
+    size_t output_size;
+} local_job;
+
+static unsigned local_remaining(const local_job *job) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / UINT64_C(1000000);
+    return now < job->deadline ? (unsigned)(job->deadline - now) : 0;
+}
+
+static int local_cancelled(void *context) {
+    const local_job *job = context;
+    return (job->hooks->cancelled && job->hooks->cancelled(job->hooks->user)) || !local_remaining(job);
+}
+
+static int local_output(void *context, const void *bytes, size_t size) {
+    local_job *job = context;
+    memcpy(job->output + job->output_size, bytes, size);
+    job->output_size += size;
+    return 1;
+}
+
+static int run_local(void *context, int stage, int *code) {
+    local_job *job = context;
+    job->command.timeout_ms = local_remaining(job);
+    if (!job->command.timeout_ms) { errno = ETIMEDOUT; return -1; }
+    return workspace_local_command_run(&job->command, stage, code);
+}
+
+ah_status workspace_local_host_execute(void *context, int workspace, const char *operation,
+    const char *const argv[], int include_status, const ah_hooks *hooks, size_t cap,
+    unsigned timeout, char **out) {
+    const workspace_guest_host_store *store = context;
+    *out = NULL;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / UINT64_C(1000000);
+    char path[PATH_MAX];
+    workspace_local_bundle bundle;
+    if (!valid_operation(operation) || workspace_fd_path(workspace, path))
+        return message(out, cap, AH_DENIED, "Local command workspace identity changed");
+    if (!workspace_local_bundle_resolve(&bundle))
+        return message(out, cap, AH_DENIED, "Local project command helper failed code signature validation");
+    ah_status status = AH_FAILED;
+    const char *reason = NULL;
+    int attempt = prepare_attempt(store, workspace, operation, hooks, &status, &reason);
+    if (attempt < 0) return message(out, cap, status, reason);
+    int job_fd = child_directory(attempt, "job");
+    int gate = openat(store->registry, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    local_job job = {.hooks = hooks, .deadline = start + timeout, .output = malloc(cap + 1)};
+    status = AH_FAILED;
+    reason = "Could not prepare private local command workspace";
+    if (job_fd >= 0 && gate >= 0 && job.output) {
+        job.command = (workspace_local_command){
+            bundle.supervisor, bundle.runner, argv, timeout, cap + 1, local_cancelled, local_output, &job};
+        workspace_local_worktree pending = {workspace, job_fd, store->journal, gate, path, operation, timeout};
+        workspace_snapshot_limits limits = {
+            .bytes = UINT64_C(1073741824), .entries = 100000, .depth = 64,
+            .cancelled = local_cancelled, .context = &job};
+        workspace_local_worktree_result result;
+        int rc = workspace_run_local_worktree(&pending, &limits, run_local, &job, &result);
+        int error = errno;
+        gate = -1;
+        if (!rc) {
+            workspace_guest_host_output output = {.command = {.code = (unsigned)result.exit_code},
+                .out = job.output, .out_size = job.output_size > cap ? cap : job.output_size,
+                .truncated = job.output_size > cap};
+            status = project(&output, include_status, hooks, cap, out);
+            reason = "Local command output could not be collected";
+        } else if (result.publication.applied || result.publication.uncertain) {
+            status = AH_UNKNOWN;
+            reason = "Local project changes may have been partly applied; check the existing operation before retrying";
+        } else if (error == ECANCELED || error == ETIMEDOUT) {
+            status = error == ETIMEDOUT || !local_remaining(&job) ? AH_TIMEOUT : AH_CANCELLED;
+            reason = status == AH_TIMEOUT ? "Local project command timed out" : "Local project command cancelled";
+        } else if (error == ESTALE) {
+            reason = "Project changed while the local command was running; staged edits could not be applied";
+        } else {
+            status = AH_UNKNOWN;
+            reason = error == EALREADY ? "Local command operation already reserved"
+                                       : "Local project command outcome could not be collected";
+        }
+    }
+    if (gate >= 0) close(gate);
+    if (job_fd >= 0) close(job_fd);
+    free(job.output);
+    if (status != AH_UNKNOWN) (void)cleanup_attempt(attempt);
+    close(attempt);
+    return *out ? status : message(out, cap, status, reason);
 }
 
 ah_status workspace_guest_host_execute_job_output(const workspace_guest_host_store *store, int workspace,

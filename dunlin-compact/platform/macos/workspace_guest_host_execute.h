@@ -18,6 +18,11 @@ typedef struct {
 int workspace_guest_host_store_open(workspace_guest_host_store *,const char *state,
                                     const char *template_path,const char *workspace_path);
 void workspace_guest_host_store_close(workspace_guest_host_store *);
+/* Opens the same operation journal without requiring a guest template. */
+int workspace_local_host_store_open(workspace_guest_host_store *, const char *state);
+ah_status workspace_local_host_execute(void *, int workspace_fd, const char *operation,
+    const char *const argv[], int include_status, const ah_hooks *, size_t cap,
+    unsigned timeout_ms, char **result);
 
 typedef ah_status (*workspace_guest_admit_process)(const ah_tool_service *,const char *,
     const char *,struct json_object *,const ah_hooks *,size_t,unsigned,
