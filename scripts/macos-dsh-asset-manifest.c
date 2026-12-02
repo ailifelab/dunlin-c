@@ -181,9 +181,41 @@ static bool temporary_path(const char *root, const char *output, char path[PATH_
     return length >= 0 && length < PATH_MAX;
 }
 
+static int publish(const char *stage, const char *target) {
+    if (stage[0] != '/' || target[0] != '/') return 2;
+    const char *name = strrchr(target, '/') + 1;
+    if (strcmp(name, "extension-assets") && strcmp(name, "ExtensionAssets")) return 2;
+    struct stat staged, existing, manifest;
+    int directory = open(stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    bool ready = directory >= 0 && fstat(directory, &staged) == 0 &&
+        fstatat(directory, "assets.json", &manifest, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(manifest.st_mode) && manifest.st_size > 0;
+    if (directory >= 0) close(directory);
+    if (!ready) {
+        fprintf(stderr, "Incomplete staged DSH assets: %s\n", stage);
+        return 1;
+    }
+    unsigned flags = RENAME_EXCL;
+    if (lstat(target, &existing) == 0) {
+        if (!S_ISDIR(existing.st_mode) || same_file(&staged, &existing)) {
+            fprintf(stderr, "Invalid DSH asset destination: %s\n", target);
+            return 1;
+        }
+        flags = RENAME_SWAP;
+    } else if (errno != ENOENT) {
+        perror(target);
+        return 1;
+    }
+    if (renameatx_np(AT_FDCWD, stage, AT_FDCWD, target, flags) == 0) return 0;
+    perror(target);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "publish")) return publish(argv[2], argv[3]);
     if (argc != 6 || argv[1][0] != '/' || argv[2][0] != '/') {
-        fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n", stderr);
+        fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n"
+              "       macos-dsh-asset-manifest publish /stage /destination\n", stderr);
         return 2;
     }
     const char *output = argv[2];

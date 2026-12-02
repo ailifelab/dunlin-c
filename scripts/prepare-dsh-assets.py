@@ -99,6 +99,8 @@ if not (web/'package-lock.json').exists() or (web/'package-lock.json').read_byte
 browser_out=Path(stage.name)/'web' if alternate else (
  (isolated_work or root/'build/linux-assets')/('web-'+args.linux_arch)
  if args.linux_arch else root/'build/v51/dsh-web-runtime')
+if args.macos_manifest_tool:
+ browser_out=dest.parent/'dsh-web-runtime'
 web_command=['node',str(root/'scripts/build-dsh-web.mjs'),str(web),str(browser_out)]
 if args.linux_arch:web_command.append('linux')
 subprocess.run(web_command,cwd=root,check=True)
