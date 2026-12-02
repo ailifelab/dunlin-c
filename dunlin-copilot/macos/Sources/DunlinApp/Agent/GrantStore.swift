@@ -91,7 +91,7 @@ struct GrantSettings: View {
         Text("生效中").tag(false)
         Text("历史记录").tag(true)
       }.labelsHidden().pickerStyle(.segmented).fixedSize().accessibilityIdentifier("grant.state")
-      PlatformGrantList(history: history).id(store.identityEpoch)
+      PlatformGrantList(history: history)
       ForEach(rows, id: \.id) { row in
         let grant = row.record
         HStack(spacing: 16) {
@@ -219,6 +219,12 @@ struct PlatformGrant:Decodable,Identifiable {
   let started:Int64,expires:Int64,revoked:Int64
   let generation:Int64?
   enum CodingKeys:String,CodingKey {case id,chat,scope,state,started,expires,revoked,generation;case protocolName="protocol"}
+
+  static func listRequest(chat: String?) -> [String: String] {
+    var request = ["op": "grants.platform.list"]
+    if let chat { request["chat"] = chat }
+    return request
+  }
 }
 private struct RevocationAttempt: Decodable, Identifiable {
   let generation: Int64
@@ -304,7 +310,17 @@ extension WorkspaceStore {
       let saved = (try? readCredential(key, allowInteraction: true).get()).flatMap { $0.data(using:.utf8) }
         .flatMap { try? JSONDecoder().decode(RemoteAccountSecret.self,from:$0) }
       let result = self.decode(dc_remote_account_revoke(handle.raw,row.id,saved?.endpoint,saved?.token),as:[PlatformGrant].self)
-      if saved != nil && result?.first(where:{$0.id==row.id})?.state=="revoked" { _ = saveCredential(key,"") }
+      if saved != nil, let result {
+        var confirmed = result.first { $0.id == row.id }
+        // The global reply may omit an older grant exposed by the chat list.
+        if confirmed == nil, !row.chat.isEmpty,
+          let request = try? JSONEncoder().encode(PlatformGrant.listRequest(chat: row.chat)) {
+          let raw = dc_workspace_request(handle.raw, String(decoding: request, as: UTF8.self))
+          let scoped = self.decode(raw, as: WorkspaceReply<[PlatformGrant]>.self)
+          if scoped?.ok == true { confirmed = scoped?.data?.first { $0.id == row.id } }
+        }
+        if confirmed?.state == "revoked" { _ = saveCredential(key, "") }
+      }
       DispatchQueue.main.async {
         if self.identityEpoch==epoch { completion(WorkspaceReply(ok:result != nil,error:result == nil ? "remote_revoke_failed" : nil,data:result)) }
       }
@@ -312,9 +328,25 @@ extension WorkspaceStore {
   }
 }
 
-struct PlatformGrantList:View {
-  var chat:String?=nil
-  var history:Bool?=nil
+struct PlatformGrantList: View {
+  var chat: String? = nil
+  var history: Bool? = nil
+  @EnvironmentObject private var store: WorkspaceStore
+
+  private struct Scope: Hashable {
+    let epoch: Int64
+    let chat: String?
+  }
+
+  var body: some View {
+    PlatformGrantContent(chat: chat, history: history)
+      .id(Scope(epoch: store.identityEpoch, chat: chat))
+  }
+}
+
+private struct PlatformGrantContent: View {
+  let chat: String?
+  let history: Bool?
   @State private var clockNow=Int64(Date().timeIntervalSince1970)
   private var visibleRows:[PlatformGrant] {rows.filter {row in
     guard let history else{return true}
@@ -337,6 +369,7 @@ struct PlatformGrantList:View {
   @State private var batchResults:[PermissionRevokeItem]=[]
   @State private var batchStopped=false
   @State private var alive=false
+  @State private var readID = UUID()
   var body:some View {
     VStack(alignment:.leading,spacing:12) {
       if let chat, !chat.isEmpty {
@@ -382,7 +415,9 @@ struct PlatformGrantList:View {
       }
       if !error.isEmpty {Text(error).foregroundStyle(.orange).font(.callout)}
     }.onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()) {date in clockNow=Int64(date.timeIntervalSince1970)}
-      .onAppear{alive=true;reload()}.onDisappear{alive=false;batchStopped=true}.onChange(of:store.busy) {_,busy in if !busy {reload()}}
+      .onAppear { alive = true; reload() }
+      .onDisappear { alive = false; batchStopped = true; readID = UUID() }
+      .onChange(of: store.busy) { _, busy in if !busy && !revoking { reload() } }
       .sheet(isPresented:$addingAccount,onDismiss:{accountToken="";accountName="";accountEndpoint=""}) {
         VStack(alignment:.leading,spacing:16) {
           Text("关联远端账号").font(.title2.bold())
@@ -393,8 +428,11 @@ struct PlatformGrantList:View {
           Text("本地授权期限为 24 小时。").font(.caption)
           if !error.isEmpty {Text(error).foregroundStyle(.red)}
           HStack {Button("取消"){addingAccount=false};Spacer();Button("保存授权"){
-            guard let chat else{return};revoking=true
+            let epoch = store.identityEpoch
+            guard let chat, isCurrentScope(epoch) else { return }
+            revoking=true
             store.recordAccount(chat:chat,name:accountName,endpoint:accountEndpoint,token:accountToken){ok in
+              guard isCurrentScope(epoch) else { return }
               revoking=false;if ok {addingAccount=false;error="";reload()}else{error="请检查账号、HTTPS 地址及钥匙串访问权限。"}
             }
           }.disabled(accountToken.isEmpty || accountName.isEmpty || !accountEndpoint.hasPrefix("https://") || revoking)}
@@ -475,7 +513,7 @@ struct PlatformGrantList:View {
       revoking=false;reload();return
     }
     let row=batchSelection[index]
-    store.revokePlatformGrant(row) {r in
+    revokeInScope(row) {r in
       let updated=r.data?.first{$0.id==row.id}
       let message:String
       if !r.ok {message=r.error == "stop_media_before_revoking" ? "未执行 · 请先结束通话":"未确认撤销 · 请检查后重试"}
@@ -488,7 +526,7 @@ struct PlatformGrantList:View {
   private func retryBatchItem(_ row:PlatformGrant) {
     guard !revoking else{return}
     revoking=true
-    store.revokePlatformGrant(row){reply in
+    revokeInScope(row){reply in
       if let index=batchResults.firstIndex(where:{$0.id==row.id}) {
         let updated=reply.data?.first(where:{$0.id==row.id})
         batchResults[index]=PermissionRevokeItem(id:row.id,title:permissionTitle(row),
@@ -524,13 +562,53 @@ struct PlatformGrantList:View {
       return status == .authorized ? "系统权限仍已授权":"系统权限当前未授权"
     }
   }
-  private func reload() {store.readLocalView(["op":"grants.platform.list"],as:[PlatformGrant].self) {r in if r.ok {rows=(r.data ?? []).filter{chat == nil || $0.chat == chat}}else {error="系统权限记录暂不可读取。"}}}
+  private func isCurrentScope(_ epoch: Int64) -> Bool {
+    alive && store.identityEpoch == epoch && (chat == nil || chat == (store.selected ?? ""))
+  }
+
+  private func readRows(completion: @escaping (WorkspaceReply<[PlatformGrant]>) -> Void) {
+    let epoch = store.identityEpoch
+    guard isCurrentScope(epoch) else { return }
+    if chat == "" { completion(WorkspaceReply(ok: true, error: nil, data: [])); return }
+    store.readLocalView(PlatformGrant.listRequest(chat: chat), as: [PlatformGrant].self) { reply in
+      if isCurrentScope(epoch) { completion(reply) }
+    }
+  }
+
+  private func reload() {
+    let id = UUID()
+    readID = id
+    readRows { reply in
+      guard readID == id else { return }
+      if reply.ok, let current = reply.data {
+        rows = current
+        error = ""
+      } else {
+        error = "系统权限记录暂不可读取。"
+      }
+    }
+  }
+
+  private func revokeInScope(
+    _ row: PlatformGrant, completion: @escaping (WorkspaceReply<[PlatformGrant]>) -> Void
+  ) {
+    let epoch = store.identityEpoch
+    guard isCurrentScope(epoch), chat == nil || row.chat == chat else { return }
+    readID = UUID()
+    store.revokePlatformGrant(row) { reply in
+      guard isCurrentScope(epoch) else { return }
+      if reply.ok, chat != nil { readRows(completion: completion) }
+      else { completion(reply) }
+    }
+  }
+
   private func revoke(_ row:PlatformGrant) {
     revoking=true;error="";receiptError=""
-    store.revokePlatformGrant(row) { reply in
+    revokeInScope(row) { reply in
       revoking=false
-      if reply.ok, let updated=reply.data?.first(where:{$0.id==row.id}) {
-        rows=(reply.data ?? []).filter{chat==nil || $0.chat==chat};receipt=updated
+      if reply.ok, let current = reply.data, let updated = current.first(where: { $0.id == row.id }) {
+        rows = current
+        receipt = updated
       } else {
         receiptError=reply.error=="stop_media_before_revoking" ? "请先结束正在进行的通话，再重试撤销。" : "撤销结果未确认，请检查系统或钥匙串后重试。"
         receipt=row
