@@ -14,7 +14,7 @@
 | 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。滚动并行与取消的调度轨迹一致。混合有效和无效参数的双边实测存在差异，见下文。 |
 | 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
 | 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。模型派发后杀死进程的双边结果见下文。分支、旧档和其他未知效果继续按同一提交边界对照。 |
-| 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。工具结果和纯文本两条路径的模型消息顺序一致。固定 DSH 自动开启队列中的下一轮，当前对照的 C 宿主需显式提交下一轮。这项差异需结合 macOS 已确认的队列交互、原生 owner 与重新审批一起验收。 |
+| 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。工具结果和纯文本路径已对照。启用项目收件箱自动轮次时，C 宿主也在旧回合结束后启动新回合。默认模式、冷开与用户聊天后续消息的所有权见下文。 |
 | Goal、协作与进度 | `packages/goal/goal-round-driver/src/index.ts` 的同会话轮次，`packages/subagent/subagent/src/continuation-messages.ts` 的来源标记，`packages/todo/tool-todo/src/index.ts` | `modules/agent_goal`、`modules/agent_scheduler`、`modules/agent_progress` 和桌面 owner。分别核对预算、停止／续跑、子任务消息、租约、稳定进度及冷恢复。进度事件不具备执行授权。 |
 | 原生控制与发布 | `packages/api/session-controller/src/agent.ts`、`client/sessions/assistant-stream.ts` 和 `projection-store.ts` | 共享 C 配置、事件、收据与 macOS 原生 Store。验证运行中输入与权限、历史滚动、动态步骤、原位续跑和最近消息编辑。保留人工确认的原生界面。 |
 
@@ -43,6 +43,14 @@ DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行�
 macOS 共享 C 桌面宿主在普通前台 `model.request` 边界记录会话、原运行、实际轮次、规范消息位置和剩余轮次。记录覆盖从请求开始到宿主完成处理的窗口。重新取得桌面写租约时，宿主把上次留下的请求标记为中断。只有位置与活动检查点一致时，原消息下才显示相应结果。冷开和只读查询不会派发。点击「继续本轮」前沿用原生路由检查，C 入口再次核对该轮工具回执，原运行继续使用冻结的模型路由和预算。
 
 轮次用尽时只显示中断说明。回执不一致时要求先核对。工具效果未知、工具纠错、模型重试、Goal 和后台运行分别沿用既有恢复路径。旧版已经中断且没有这条宿主记录的会话沿用原恢复入口。Compact 检查点和旧 `run_records` 的终结规则保持原样。
+
+## 项目收件箱与下一轮归属
+
+固定 DSH 的活动 driver 在回合结束后认领队列中的下一条输入。Dunlin 的 macOS 项目收件箱需要用户开启自动轮次。开启后，现有 C 宿主的两条回环轨迹都在前一轮结束后开启新轮，先提交认领与规范输入，再发模型请求。默认配置仍由显式提交接手。每条工具提议沿用新审批，未发送的草稿附件留在原草稿。
+
+冷开不会唤醒模型。进程在认领后、提交规范输入前终止，新的桌面写租约会释放该认领。提交后，原消息和认领结果一起保留，显式继续可使用原模型路由，队列后面的输入仍待处理。DSH 对照运行验证了活跃 driver 的认领顺序，三处进程终止由 macOS C 宿主夹具单独验证。
+
+用户在聊天中追加的消息走 `chat.followups`，由原生聊天 owner 交接，并受当时的会话、模型与附件检查约束。项目协作消息走 `agent_mailbox`。回归须保留各自的持久化与授权入口。
 
 ## C 重写边界与验收顺序
 
