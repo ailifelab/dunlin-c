@@ -43,6 +43,8 @@ case "${1:-}" in
     if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
       command_identity=$EXPANDED_CODE_SIGN_IDENTITY
     fi
+    sh scripts/stage-macos-project-command.sh "$TARGET_BUILD_DIR" \
+      "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers" "$command_identity"
     /usr/bin/codesign --force --options runtime --timestamp=none --sign "$command_identity" --identifier org.dunlin.desktop.command \
       "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/dunlin"
     resources="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
