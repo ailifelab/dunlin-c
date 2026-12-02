@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Verify validation-batch budgets and durable recovery on the macOS candidate."""
+import argparse
+from contextlib import closing
+import ctypes as C
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+
+from desktop_interrupted_correction import Approval, Cancel, Event, Hooks, call, model_reply
+from desktop_skill_draft_management import SDK, wire
+
+CHAT = b"batch-boundaries"
+PROMPT = "Read the owned fixture without changing it."
+BODY = "owned fixture\n"
+
+
+def proposals(round_number, all_invalid):
+    return [
+        call(f"{round_number}-bad-type", "read_file", {"path": 7}),
+        call(f"{round_number}-missing", "read_file", {}),
+        call(f"{round_number}-last", "read_file", {} if all_invalid else {"path": "owned.txt"}),
+    ]
+
+
+class Peer(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        fixture = self.server
+        try:
+            assert self.path == "/v1/chat/completions" and not self.headers.get("Authorization")
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = payload["messages"]
+            assert [row["content"] for row in messages if row["role"] == "user"] == [PROMPT]
+            fixture.requests.append(messages)
+            step = len(fixture.requests)
+            repeated = fixture.scenario == "budget"
+            if step == 1 or (step == 2 and repeated):
+                reply = model_reply(proposals(step, repeated))
+            else:
+                assert step == 2, step
+                reply = model_reply(text="The owned file was read.")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+        except Exception:
+            fixture.errors.append(traceback.format_exc())
+            self.send_error(400)
+
+
+def worker(library, root, scenario, phase, port):
+    sdk = SDK(library)
+    lib = sdk.lib
+    P, S = C.c_void_p, C.c_char_p
+    lib.dc_run_with_secret.argtypes, lib.dc_run_with_secret.restype = [P, S, S, S, P, S], P
+    store = lib.dc_open(os.fsencode(root / "state"))
+    assert store
+    starts, validated, approvals = [], [], []
+
+    @Event
+    def event(_, name, payload):
+        if name == b"tool.start":
+            starts.append(payload.decode())
+        if name == b"tool.invalid_arguments":
+            validated.append(payload.decode())
+            if phase == "start" and scenario == "crash":
+                # The loop emits this event after the validation receipt commit.
+                os.kill(os.getpid(), signal.SIGKILL)
+
+    @Approval
+    def approve(_, name, _args):
+        approvals.append(name.decode())
+        return 0
+
+    hooks = Hooks(None, event, approve, Cancel())
+    try:
+        if phase == "start":
+            assert lib.dc_add_chat(store, CHAT, b"Owned batch", os.fsencode(root / "work"))
+            if scenario == "save-failure":
+                with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db, db:
+                    db.execute("""CREATE TRIGGER reject_first_receipt BEFORE UPDATE OF state ON chats
+                        WHEN json_array_length(NEW.state, '$.messages') = 3
+                        BEGIN SELECT RAISE(ABORT, 'owned receipt fault'); END""")
+        profile = wire(dict(base_url=f"http://127.0.0.1:{port}/v1", model="fixture", protocol="chat",
+                            desktop_auth="none", desktop_tools="ask", timeout_ms=4000,
+                            max_rounds=2, stream=False))
+        result = sdk.take(lib.dc_run_with_secret(store, CHAT, profile,
+            PROMPT.encode() if phase == "start" else None, C.byref(hooks), b""))
+        print(json.dumps(dict(result=result, starts=starts, validated=validated, approvals=approvals)))
+    finally:
+        lib.dc_close(store)
+
+
+def saved(root):
+    uri = (root / "state/conversations.sqlite").as_uri()
+    with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as db:
+        [(raw,)] = db.execute("SELECT state FROM chats WHERE id=?", (CHAT.decode(),)).fetchall()
+        records = db.execute("SELECT call_id,stage,result FROM tool_records WHERE chat=? ORDER BY id",
+                             (CHAT.decode(),)).fetchall()
+    return json.loads(raw), records
+
+
+def tool_pairs(messages):
+    return [(row["tool_call_id"], row["content"]) for row in messages if row["role"] == "tool"]
+
+
+def run_case(library, root, name):
+    (root / "work").mkdir(parents=True)
+    (root / "state").mkdir(mode=0o700)
+    target = root / "work/owned.txt"
+    target.write_text(BODY)
+    initial_stat = target.stat()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
+        peer.scenario, peer.requests, peer.errors = name, [], []
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+
+        def invoke(phase):
+            return subprocess.run([sys.executable, "-Bu", __file__, library, "--worker", str(root),
+                                   name, phase, str(peer.server_port)],
+                                  text=True, capture_output=True, timeout=20)
+
+        def outcome(process):
+            assert process.returncode == 0, process
+            result = json.loads(process.stdout)
+            assert not result["approvals"], result
+            return result
+
+        try:
+            first = invoke("start")
+            checkpoint, receipts = saved(root)
+            assert not peer.errors, peer.errors
+            if name == "budget":
+                report = outcome(first)
+                assert report["result"]["status"] == "budget", report
+                assert report["result"]["text"] == "model round limit reached", report
+                assert not report["starts"] and len(report["validated"]) == 6, report
+                assert len(peer.requests) == checkpoint["rounds"] == 2
+                assert checkpoint["active"] is False
+                assert len(receipts) == 6 and all(stage == "not_executed" for _, stage, _ in receipts)
+                assert tool_pairs(peer.requests[1]) == tool_pairs(checkpoint["messages"])[:3]
+                assert tool_pairs(checkpoint["messages"]) == [(key, value) for key, _, value in receipts]
+                print("PASS repeated invalid batch reached the two-request budget with six paired receipts and zero dispatches.")
+            else:
+                assert len(peer.requests) == checkpoint["rounds"] == 1 and checkpoint["active"] is True
+                assert len(receipts) == 3 and not checkpoint.get("pending")
+                before = tool_pairs(checkpoint["messages"])
+                if name == "crash":
+                    assert first.returncode == -signal.SIGKILL, first
+                    assert before == [(receipts[0][0], receipts[0][2])]
+                    assert receipts[0][1] == "not_executed" and before[0][1].startswith("INVALID_ARGS:")
+                else:
+                    report = outcome(first)
+                    assert report["result"]["status"] == "failed", report
+                    assert "cannot checkpoint validation feedback" == report["result"]["text"], report
+                    assert not report["starts"] and not report["validated"] and not before, report
+                    with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db, db:
+                        db.execute("DROP TRIGGER reject_first_receipt")
+                report = outcome(invoke("resume"))
+                assert report["result"]["status"] == "completed" and report["starts"] == ["1-last"], report
+                assert report["validated"] == (["1-missing"] if before else ["1-bad-type", "1-missing"]), report
+                result, after = saved(root)
+                assert result["active"] is False and result["rounds"] == len(peer.requests) == 2
+                assert not peer.errors, peer.errors
+                assert [(key, stage) for key, stage, _ in after] == [
+                    ("1-bad-type", "not_executed"), ("1-missing", "not_executed"), ("1-last", "committed")]
+                pairs = tool_pairs(result["messages"])
+                assert pairs[:len(before)] == before and pairs == tool_pairs(peer.requests[1])
+                assert pairs == [(key, value) for key, _, value in after]
+                assert json.loads(pairs[-1][1])["text"] == BODY
+                print(f"PASS {name} resumed the original batch in another process with one read and no replay.")
+            final_stat = target.stat()
+            assert (final_stat.st_ino, final_stat.st_mtime_ns) == (initial_stat.st_ino, initial_stat.st_mtime_ns)
+            assert target.read_text() == BODY
+        finally:
+            peer.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    scenarios = ("budget", "crash", "save-failure")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=lambda text: str(Path(text).resolve(strict=True)))
+    parser.add_argument("--case", choices=scenarios)
+    parser.add_argument("--worker", nargs=4, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    assert sys.platform == "darwin"
+    if args.worker:
+        root, scenario, phase, port = args.worker
+        worker(args.library, Path(root), scenario, phase, port)
+    else:
+        with tempfile.TemporaryDirectory(prefix="dunlin-batch-boundaries-") as stage:
+            for name in (args.case,) if args.case else scenarios:
+                run_case(args.library, Path(stage) / name, name)
