@@ -674,34 +674,29 @@ private struct ChatRunIssue {
     }
   }
   func loadMessages() {
-    guard canNavigateChats, let h = handle, let id = selected else { return }
-    let epoch = identityEpoch
+    guard canNavigateChats, handle != nil, let id = selected else { return }
     let runID = chatRuns[id]?.id
     let request = UUID()
     messageRequestID = request
     messagesLoading = true
     messageReadError = nil
-    queue.async {
-      let rows = self.decode(dc_messages(h.raw, id), as: [Message].self)
-      DispatchQueue.main.async {
-        if self.selected == id && self.identityEpoch == epoch
-          && self.chatRuns[id]?.id == runID && self.canNavigateChats && self.messageRequestID == request
-        {
-          self.messagesLoading = false
-          if let rows {
-            // A live commit may have published a newer snapshot while this read was in flight.
-            if runID != nil,
-               (rows.compactMap(\.sequence).max() ?? -1) < (self.messages.compactMap(\.sequence).max() ?? -1) {
-              return
-            }
-            self.messages = rows
-            self.loadTaskProgress(chat: id)
-            self.loadTurnOutcomes(chat: id)
-          } else {
-            self.error = "聊天记录暂时不可读，原始数据保留。请先核对恢复状态。"
-            self.messageReadError = self.error
-          }
+    // A chat worker can initialize attachment storage after the owner opened.
+    readLocalView(["op": "chat.messages", "chat": id], as: [Message].self) { reply in
+      guard self.selected == id, self.chatRuns[id]?.id == runID,
+        self.canNavigateChats, self.messageRequestID == request else { return }
+      self.messagesLoading = false
+      if reply.ok, let rows = reply.data {
+        // A live commit may have published a newer snapshot while this read was in flight.
+        if runID != nil,
+           (rows.compactMap(\.sequence).max() ?? -1) < (self.messages.compactMap(\.sequence).max() ?? -1) {
+          return
         }
+        self.messages = rows
+        self.loadTaskProgress(chat: id)
+        self.loadTurnOutcomes(chat: id)
+      } else {
+        self.error = "聊天记录暂时不可读，原始数据保留。请先核对恢复状态。"
+        self.messageReadError = self.error
       }
     }
   }
