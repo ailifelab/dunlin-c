@@ -25,11 +25,13 @@ class Model(http.server.BaseHTTPRequestHandler):
  def do_POST(self):
   global stage
   try:
+   assert not self.headers.get('Authorization')
    body=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append(body);stage+=1
    names=[t['function']['name'] for t in body.get('tools',[])];assert ('todo_write' in names)==(scenario!='no-tools'),names
    tool=None
    if scenario in ('simple','new-turn','no-tools'):message=dict(role='assistant',content='A short answer.')
    elif stage==1:tool=('todo_write',dict(todos=plans))
+   elif scenario=='clear' and stage in (2,3):tool=('todo_write',dict(todos=[]))
    elif stage==2:tool=('write_file',dict(path='must-not-exist.txt',text='denied effect')) if scenario=='denied' else ('read_file',dict(path='observed.txt'))
    elif stage==3:
     assert any(m.get('role')=='tool' and 'Observed fixture result' in (m.get('content') or '') for m in body['messages'])
@@ -46,6 +48,8 @@ def event(_,name,text):
   if name==b'chat.commit':
    notice=json.loads(text);p=read(through=notice['through']);assert p['ok'];commits.append(p['data'])
    if scenario=='cancel' and p['data']['counts']['inProgress']==1:cancel=True
+   if scenario=='clear' and len({x['sourceSequence'] for x in commits if not x['todos'] and x['sourceSequence'] >= 0}) == 2:
+    cancel=True
  except BaseException as e:errors.append(repr(e))
 @AP
 def approval(_,name,args):approvals.append(name.decode());return 0
@@ -60,7 +64,7 @@ try:
   (work/'observed.txt').write_text('Observed fixture result');db=lib.dc_open(str(root).encode());assert db
   config=dict(base_url='http://127.0.0.1:%d/v1'%server.server_port,model='fixture',stream=False,max_tokens=1024,desktop_tools='readOnly')
   def run(prompt):return value(lib.dc_run_with_secret(db,current.encode(),enc(config),prompt.encode(),C.byref(hooks),b''))
-  for scenario in ['normal','denied','cancel','simple','no-tools']:
+  for scenario in ['normal','denied','cancel','simple','no-tools','clear']:
    current=scenario;stage=0;cancel=False;commits.clear();approvals.clear();assert lib.dc_add_chat(db,current.encode(),current.encode(),str(work).encode())
    config['desktop_tools']='ask' if scenario=='denied' else 'noTools' if scenario=='no-tools' else 'readOnly'
    result=run('Inspect the owned fixture then report the observed result.');assert not errors,errors
@@ -75,9 +79,18 @@ try:
     assert not read(through=0)['data']['todos']
    elif scenario=='denied':assert result['status']=='denied' and approvals==['write_file'] and p['counts']['inProgress']==1 and not p['counts']['completed'],(result,approvals,p)
    elif scenario=='cancel':assert result['status']=='cancelled' and not approvals and p['counts']['inProgress']==1 and not p['counts']['completed'],(result,p)
+   elif scenario=='clear':
+    assert result['status']=='cancelled' and stage==3 and not approvals,(result,stage,approvals)
+    assert not p['todos'] and p['hasHistory'] and not p['active'] and p['runStatus']=='cancelled',p
+    lib.dc_close(db);db=lib.dc_open(str(root).encode());assert db and read()['data']==p
+    versions=history()['data']['items']
+    assert [v['changed'] for v in versions]==[False,True,True],versions
+    assert [v['snapshot']['todos'] for v in versions]==[[],[],plans],versions
+    assert all(v['kind']=='update' and v['proposalSequence']<v['sourceSequence'] for v in versions),versions
+    assert versions[0]['sourceSequence']==p['sourceSequence'] and stage==3
    else:assert result['status']=='completed' and not p['todos'],(result,p)
    print('PASS shared desktop Loop',scenario,result['status'],p['counts'],flush=True)
-  current='normal';scenario='new-turn';stage=0;config['desktop_tools']='readOnly'
+  current='normal';scenario='new-turn';stage=0;cancel=False;config['desktop_tools']='readOnly'
   recent=history(limit=1)['data'];assert len(recent['items'])==1
   newest,=recent['items'];assert newest['snapshot']['todos']==completed and newest['changed']
   assert newest['proposalSequence'] < newest['sourceSequence'] and newest['turnSequence']==0

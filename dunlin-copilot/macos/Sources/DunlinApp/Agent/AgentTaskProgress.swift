@@ -73,6 +73,11 @@ struct TodoHistorySheet: View {
     let changed: Bool
     let snapshot: Snapshot
     var id: Int64 { sourceSequence }
+    var title: String {
+      if kind == "turnStart" { return "新回合清除进度" }
+      if !changed { return "重新提交同一进度" }
+      return snapshot.todos.isEmpty ? "已清空任务清单" : "进度更新"
+    }
   }
   struct Page: Decodable { let items: [Entry]; let nextBefore: Int64? }
   @EnvironmentObject private var store: WorkspaceStore
@@ -94,7 +99,7 @@ struct TodoHistorySheet: View {
       else if rows.isEmpty && !loading { Text("暂无进度更新。").foregroundStyle(.secondary) }
       List(rows) { row in
         VStack(alignment: .leading, spacing: 4) {
-          Text(row.kind == "turnStart" ? "新回合清除进度" : row.changed ? "进度更新" : "重新提交同一进度")
+          Text(row.title)
             .font(.headline)
           if let proposal = row.proposalSequence {
             Text("提议 #\(proposal) · 结果 #\(row.sourceSequence)").foregroundStyle(.secondary)
