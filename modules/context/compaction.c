@@ -38,6 +38,10 @@ struct dc_compactor {
  char source_basis[65];
  int source_changed;
  dc_knowledge_authority *knowledge_authority;
+ /* Request-only view and the matching prefix of the unprojected journal. */
+ J *admitted_view;
+ size_t admitted_rows;
+ char admitted_source[65];
 };
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
@@ -665,14 +669,19 @@ static int recent_turn_cancelled(void *user){
  return source->hooks->cancelled(source->hooks->user);
 }
 
-static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
- dc_compactor *c=ctx;*out=NULL;size_t n=json_object_array_length(history);
- for(size_t i=0;i<n;i++){
+static int text_cost_supported(J *history){
+ for(size_t i=0;i<json_object_array_length(history);i++){
   J *v=json_object_array_get_idx(history,i),*content=get(v,"content");
   if(!content||json_object_is_type(content,json_type_string)||json_object_is_type(content,json_type_null))continue;
   if(role(v,"user")&&get(v,AH_TOOL_CONTEXT_MESSAGE_KEY)&&dc_context_text_parts(content))continue;
-  return error(err,size,"当前计量策略尚未配置媒体定价，不能保证媒体上下文预算。");
+  return 0;
  }
+ return 1;
+}
+static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
+ dc_compactor *c=ctx;*out=NULL;size_t n=json_object_array_length(history);
+ if(!text_cost_supported(history))
+  return error(err,size,"当前计量策略尚未配置媒体定价，不能保证媒体上下文预算。");
  size_t before_tokens=dc_context_text_tokens(history),schemas=dc_context_tool_tokens(tools),input=before_tokens+schemas;
  c->can_expand=input>=c->budget&&input<c->maximum_input;
  if(c->external&&!external_pin_matches(c)){
@@ -896,11 +905,13 @@ static int source_user(J *m){
  return role(m,"user")&&!get(m,DC_QUEUED_ATTACHMENT_PARENT)&&
      !get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(m,AH_STEP_INPUT_MESSAGE_KEY);
 }
-/* These adapters retain native response blocks that may contain encrypted or
- * signed continuation state. They do not advertise replacement compatibility. */
-static int active_native_continuation(dunlin_protocol protocol,J *history,size_t first){
- if(protocol!=DUNLIN_PROTOCOL_RESPONSES&&protocol!=DUNLIN_PROTOCOL_ANTHROPIC&&
-    protocol!=DUNLIN_PROTOCOL_GEMINI)return 0;
+/* These adapters do not advertise replacement compatibility for the native
+ * response blocks that may contain signed or encrypted continuation state. */
+static int native_continuation_protocol(dunlin_protocol protocol){
+ return protocol==DUNLIN_PROTOCOL_RESPONSES||protocol==DUNLIN_PROTOCOL_ANTHROPIC||
+    protocol==DUNLIN_PROTOCOL_GEMINI;
+}
+static int active_native_continuation(J *history,size_t first){
  for(size_t i=first;i<json_object_array_length(history);i++){
   J *row=json_object_array_get_idx(history,i);
   if(role(row,"assistant")&&get(row,"_dunlin_provider"))return 1;
@@ -1226,7 +1237,7 @@ static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_co
  for(size_t i=n;i>0;i--)if(source_user(json_object_array_get_idx(attempted,i-1))){user=i-1;break;}
  J *task=json_object_array_get_idx(attempted,user);
  if(!str(task,"content"))return DUNLIN_MODEL_LIMIT;
- if(active_native_continuation(options->protocol,attempted,user+1)){
+ if(native_continuation_protocol(options->protocol)&&active_native_continuation(attempted,user+1)){
   const char *detail="当前回合仍需模型的续接状态，不能改写请求历史。";
   event(c,"context.compaction_skipped",detail);
   return error(err,size,detail);
@@ -1346,13 +1357,17 @@ done:
 dunlin_model_status dc_compactor_recover(void *ctx,const dunlin_model_config *cfg,
  const dunlin_protocol_options *options,J *attempted,J *tools,const dunlin_model_events *events,
  J **out,char *err,size_t size){
- return recover_context(ctx,cfg,options,attempted,tools,events,out,err,size,0,NULL);
+ dc_compactor *c=ctx;
+ dunlin_model_status status=recover_context(c,cfg,options,attempted,tools,events,out,err,size,0,NULL);
+ if(status==DUNLIN_MODEL_OK&&c->admitted_view){
+  json_object_put(c->admitted_view);
+  c->admitted_view=json_object_get(*out);
+ }
+ return status;
 }
 /* Shorten completed tool results in the request copy only. Current tool chains
  * remain exact, including retries after interruption. Preserve UTF-8 boundaries. */
-static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
- dc_compactor *c=ctx;
- c->can_expand=0;
+static dunlin_model_status project_unbound(dc_compactor *c,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
  if(!c->budget){*out=json_object_get(history);apply_recovered(c,out);return DUNLIN_MODEL_OK;}
  if(!c->shorten_tools){
   J *cached_view=json_object_get(history);apply_recovered(c,&cached_view);
@@ -1401,6 +1416,51 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,cons
  if(status!=DUNLIN_MODEL_LIMIT)c->can_expand=0;
  if(status==DUNLIN_MODEL_OK)apply_recovered(c,out);
  json_object_put(view);return status;
+}
+static dunlin_model_status retain_admitted_view(dc_compactor *c,J *history,J *tools,
+    const dunlin_model_events *events,J **out,char *err,size_t size){
+ if(checkpoint_cancelled(c,events))return DUNLIN_MODEL_CANCELLED;
+ if(c->external&&!external_pin_matches(c))
+  return error(err,size,"模型续接历史使用的外部策略已失效，已保留原始记录。");
+ char current[65];
+ if(c->admitted_rows>json_object_array_length(history)||
+    !recovery_digest(history,c->admitted_rows,current)||strcmp(current,c->admitted_source))
+  return error(err,size,"无法确认当前回合所需的模型续接历史，已保留原始记录。");
+ J *view=recovery_view(history,0,c->admitted_rows,c->admitted_view);
+ if(!view)return error(err,size,"无法准备模型续接历史。");
+ int supported=text_cost_supported(view);
+ size_t input=supported?dc_context_text_tokens(view)+dc_context_tool_tokens(tools):0;
+ if(!supported||input>=c->budget){
+  json_object_put(view);
+  c->can_expand=supported&&input<c->maximum_input;
+  return error(err,size,"保留的模型续接历史超过当前可用预算，已保留原始记录。");
+ }
+ *out=view;
+ return DUNLIN_MODEL_OK;
+}
+static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,
+    J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
+ dc_compactor *c=ctx;
+ *out=NULL;
+ c->can_expand=0;
+ if(!c->budget||!native_continuation_protocol(options->protocol))
+  return project_unbound(c,cfg,options,history,tools,events,out,err,size);
+ size_t rows=json_object_array_length(history),first=rows;
+ while(first&&!source_user(json_object_array_get_idx(history,first-1)))first--;
+ dunlin_model_status status=c->admitted_view&&active_native_continuation(history,first)?
+  retain_admitted_view(c,history,tools,events,out,err,size):
+  project_unbound(c,cfg,options,history,tools,events,out,err,size);
+ if(status!=DUNLIN_MODEL_OK)return status;
+ J *snapshot=json_object_new_array();
+ if(!snapshot||!append_range(snapshot,*out,0,json_object_array_length(*out))||
+    !recovery_digest(history,rows,c->admitted_source)){
+  json_object_put(snapshot);json_object_put(*out);*out=NULL;
+  return error(err,size,"无法记录当前模型请求的续接历史。");
+ }
+ json_object_put(c->admitted_view);
+ c->admitted_view=snapshot;
+ c->admitted_rows=rows;
+ return DUNLIN_MODEL_OK;
 }
 dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int recover,
  const dc_hooks *hooks,char *err,size_t size){
@@ -1477,6 +1537,7 @@ void dc_compactor_journal(dc_compactor *c,J *messages){
 void dc_compactor_close(dc_compactor *c){
  if(!c)return;
  json_object_put(c->journal);
+ json_object_put(c->admitted_view);
  json_object_put(c->external);json_object_put(c->pins);
  while(c->recovered){
   dc_recovered_context *item=c->recovered;

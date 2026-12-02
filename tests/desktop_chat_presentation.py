@@ -36,13 +36,17 @@ spec=importlib.util.spec_from_file_location('protocol_fixtures',pathlib.Path(__f
 requests=[];errors=[];events=[];commits=[];protocol='chat';stream=False;stage=0;current_root=None;current_chat=None
 block_final=False;blocked=threading.Event();release=threading.Event()
 overflow_at=0
+cancel_on_receipt=False
 class Model(http.server.BaseHTTPRequestHandler):
  def log_message(self,*_):pass
  def do_POST(self):
   global stage
   try:
-   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append((protocol,request));selected_stage=1 if stage==0 else 2;stage+=1
-   if stage==overflow_at:
+   request=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append((protocol,request))
+   auxiliary=b'DUNLIN_CONTEXT_CHECKPOINT_V1:' in enc(request)
+   selected_stage=1 if stage==0 and not auxiliary else 2
+   if not auxiliary:stage+=1
+   if not auxiliary and stage==overflow_at:
     body=enc(dict(error=dict(code='context_length_exceeded',message='Owned fixture input too large')))
     self.send_response(400);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
    if block_final and selected_stage==2:blocked.set();assert release.wait(10)
@@ -73,7 +77,8 @@ def event(_,name,text):
 @AP
 def approval(*_):errors.append('unexpected approval in fixed read-only fixture');return 0
 @CA
-def cancelled(_):return 0
+def cancelled(_):
+ return int(cancel_on_receipt and bool(commits) and commits[-1][1][-1]['role']=='tool')
 hooks=Hooks(None,event,approval,cancelled)
 class ThreadServer(socketserver.ThreadingMixIn,http.server.HTTPServer):daemon_threads=True
 server=ThreadServer(('127.0.0.1',0),Model);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
@@ -111,6 +116,45 @@ try:
     assert after[:len(canonical_before)]==canonical_before;assert not errors,errors
     print('PASS actual '+protocol+(' stream' if stream else ' JSON')+': public reasoning, live durable tool/answer commits, hidden reasoning toggle, private continuation and portable model switch')
   (work/'observed.txt').write_text('Owned receipt start. '+('Complete synthetic observation. '*340)+' Owned receipt end.')
+  protocol='responses';stream=False
+  for case,early_repeat,limit,threshold in [('crossing',55,14000,.42),
+                                           ('previous-compact',530,16384,.25),
+                                           ('hard-limit',55,6200,.95),
+                                           ('cancelled',55,14000,.42)]:
+   current_chat='active-projection-'+case
+   assert lib.dc_add_chat(db,current_chat.encode(),b'Active projection',str(work).encode())
+   config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',protocol=protocol,
+               stream=False,max_tokens=256,desktop_tools='readOnly')
+   stage=1
+   for i in range(3):
+    result=run(config,f'Prior owned input {i}. '+('Earlier sample words. '*early_repeat))
+    assert result['status']=='completed',result
+   stage=0;events.clear();commits.clear();requests.clear()
+   policy=dict(modelLimit=limit,deploymentLimit=0,selectedLimit=limit,outputLimit=512,
+               requestedOutput=256,reserve=128,strategy='semantic',automatic=True,
+               threshold=threshold,retainTurns=1,summaryOutput=128)
+   cancel_on_receipt=case=='cancelled'
+   try:
+    result=run(dict(config,desktop_context=policy),'Read the owned fixture while preserving earlier context.')
+   finally:
+    cancel_on_receipt=False
+   assert not errors,errors
+   phases=['auxiliary' if b'DUNLIN_CONTEXT_CHECKPOINT_V1:' in enc(req) else 'primary'
+           for _,req in requests]
+   primary=[req for (_,req),phase in zip(requests,phases) if phase=='primary']
+   consistent=len(primary)<2 or primary[1]['input'][:len(primary[0]['input'])]==primary[0]['input']
+   print(f'Active projection {case}: {phases}, same prefix={consistent}, terminal status {result["status"]}',flush=True)
+   if case=='hard-limit':
+    assert result['status']=='budget' and phases==['primary'],(result,phases)
+   elif case=='cancelled':
+    assert result['status']=='cancelled' and phases==['primary'],(result,phases)
+   else:
+    expected=['auxiliary','primary','primary'] if case=='previous-compact' else ['primary','primary']
+    assert result['status']=='completed' and phases==expected and consistent,(result,phases,consistent)
+    assert fixtures.OPAQUE in json.dumps(primary[1]['input'])
+   with fixture_sqlite.connect(root/'conversations.sqlite') as sql:
+    [(stage_name,receipt)]=sql.execute('SELECT stage,result FROM tool_records WHERE chat=?',(current_chat,))
+   assert stage_name=='committed' and json.loads(receipt)['text']==(work/'observed.txt').read_text()
   for protocol in ('responses','anthropic','gemini'):
    stream=False;stage=0;overflow_at=2;events.clear();commits.clear();requests.clear()
    current_chat=protocol+'-private-overflow'
