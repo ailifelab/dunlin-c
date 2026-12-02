@@ -896,6 +896,17 @@ static int source_user(J *m){
  return role(m,"user")&&!get(m,DC_QUEUED_ATTACHMENT_PARENT)&&
      !get(m,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(m,AH_STEP_INPUT_MESSAGE_KEY);
 }
+/* These adapters retain native response blocks that may contain encrypted or
+ * signed continuation state. They do not advertise replacement compatibility. */
+static int active_native_continuation(dunlin_protocol protocol,J *history,size_t first){
+ if(protocol!=DUNLIN_PROTOCOL_RESPONSES&&protocol!=DUNLIN_PROTOCOL_ANTHROPIC&&
+    protocol!=DUNLIN_PROTOCOL_GEMINI)return 0;
+ for(size_t i=first;i<json_object_array_length(history);i++){
+  J *row=json_object_array_get_idx(history,i);
+  if(role(row,"assistant")&&get(row,"_dunlin_provider"))return 1;
+ }
+ return 0;
+}
 static void apply_recovered(dc_compactor *c,J **view){
  if(!view||!*view)return;
  for(dc_recovered_context *item=c->recovered;item;item=item->next){
@@ -1215,6 +1226,11 @@ static dunlin_model_status recover_context(dc_compactor *c,const dunlin_model_co
  for(size_t i=n;i>0;i--)if(source_user(json_object_array_get_idx(attempted,i-1))){user=i-1;break;}
  J *task=json_object_array_get_idx(attempted,user);
  if(!str(task,"content"))return DUNLIN_MODEL_LIMIT;
+ if(active_native_continuation(options->protocol,attempted,user+1)){
+  const char *detail="当前回合仍需模型的续接状态，不能改写请求历史。";
+  event(c,"context.compaction_skipped",detail);
+  return error(err,size,detail);
+ }
  size_t first=user+1;
  while(first<n){
   J *row=json_object_array_get_idx(attempted,first);
