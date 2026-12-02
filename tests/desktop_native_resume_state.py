@@ -16,6 +16,8 @@ from desktop_fixture_sqlite import connect
 
 
 PROOF = "_dunlin_native_resume_digest"
+VIEW = "_dunlin_native_projection"
+VIEW_DIGEST = "_dunlin_native_projection_digest"
 DETAIL = "当前回合的模型续接状态缺失或无效"
 P = C.c_void_p
 S = C.c_char_p
@@ -55,16 +57,28 @@ class Model(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(raw)
         peer = self.server
-        peer.requests.append(request)
+        auxiliary = "DUNLIN_CONTEXT_CHECKPOINT_V1:" in json.dumps(request)
+        if auxiliary:
+            peer.auxiliary.append(request)
+        else:
+            peer.requests.append(request)
+            peer.primary_wire.append(raw)
         step = len(peer.requests)
-        if step == 2 and not peer.retry:
+        proposal_step = 2 if peer.overflow else 1
+        if step == proposal_step + 1 and not (peer.retry or peer.seeding or auxiliary):
             peer.at_receipt.set()
             peer.release.wait(20)
-        status = 503 if step == 2 and peer.retry else 200
-        body = b'{"error":{"message":"Owned fixture interruption"}}' if status != 200 else response_payload(
-            peer.protocol, 1 if step == 1 else 2, False)
+        if peer.overflow and step == 1 and not (peer.seeding or auxiliary):
+            status, body = 400, b'{"error":{"code":"context_length_exceeded"}}'
+        elif step == 2 and peer.retry:
+            status, body = 503, b'{"error":{"message":"Owned fixture interruption"}}'
+        else:
+            status = 200
+            body = response_payload(peer.protocol, 1 if step == proposal_step and not (peer.seeding or auxiliary)
+                                    else 2, False)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -86,9 +100,14 @@ def scenario(library, root, mode, baseline=False):
     state, work = root / "state", root / "work"
     state.mkdir(parents=True, mode=0o700)
     work.mkdir(mode=0o700)
-    (work / "observed.txt").write_text(TEXT)
+    projected = mode.startswith("projection-")
+    file_text = 'Owned receipt start. ' + 'Complete synthetic observation. ' * 340 + ' Owned receipt end.' if projected else TEXT
+    (work / "observed.txt").write_text(file_text)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
         peer.requests, peer.retry = [], mode in ("retry", "legacy-retry-route")
+        peer.primary_wire = []
+        peer.auxiliary, peer.seeding = [], projected
+        peer.overflow = mode == "projection-overflow"
         protocol = mode.removeprefix("intact-") if mode.startswith("intact-") else "responses"
         peer.protocol = protocol
         peer.at_receipt, peer.release = threading.Event(), threading.Event()
@@ -100,6 +119,21 @@ def scenario(library, root, mode, baseline=False):
         try:
             with closing(Desktop(library, state)) as desktop:
                 assert desktop.lib.dc_add_chat(desktop.store, b"chat", b"Owned native turn", str(work).encode())
+                if projected:
+                    repeat = 55 if mode == "projection-crossing" else 530
+                    for i in range(3):
+                        question = (f"Prior owned input {i}. " + "Earlier sample words. " * repeat).encode()
+                        assert desktop.run(cfg, question)["status"] == "completed"
+                    peer.requests.clear()
+                    peer.primary_wire.clear()
+                    peer.seeding = False
+                    limit = 14000 if mode == "projection-crossing" else 16384
+                    policy = dict(modelLimit=limit, deploymentLimit=0, selectedLimit=limit, outputLimit=512,
+                                  requestedOutput=256, reserve=128, strategy="semantic", automatic=True,
+                                  threshold=.42 if mode == "projection-crossing" else .25,
+                                  retainTurns=1, summaryOutput=128)
+                    if not peer.overflow:
+                        cfg = json.dumps(dict(json.loads(cfg), desktop_context=policy)).encode()
                 if peer.retry:
                     stopped = desktop.run(cfg, b"Read the owned file.")
                     assert stopped["status"] == "failed" and stopped["retryRun"], stopped
@@ -117,13 +151,25 @@ def scenario(library, root, mode, baseline=False):
 
             saved, receipts = inspect(state)
             assert bool(saved["active"]) == (not peer.retry)
-            assert len(peer.requests) == 2 and OPAQUE in json.dumps(peer.requests[1])
+            initial_requests = 3 if peer.overflow else 2
+            assert len(peer.requests) == initial_requests and OPAQUE in json.dumps(peer.requests[-1])
             [(call, stage, raw)] = receipts
-            assert call and stage == "committed" and json.loads(raw)["text"] == TEXT
+            assert call and stage == "committed" and json.loads(raw)["text"] == file_text
             [proposal] = [row for row in saved["messages"] if row.get("tool_calls")]
             assert OPAQUE in json.dumps(proposal)
             if not baseline:
                 assert len(proposal[PROOF]) == 64, proposal.keys()
+            initial_auxiliary = len(peer.auxiliary)
+            if projected:
+                if peer.overflow:
+                    assert initial_auxiliary >= 1
+                else:
+                    assert initial_auxiliary == (0 if mode == "projection-crossing" else 1)
+                if not baseline:
+                    proof = saved[VIEW]
+                    assert len(proposal[VIEW_DIGEST]) == 64 and OPAQUE not in json.dumps(proof)
+                    assert file_text not in json.dumps(proof)
+                    assert ("recipe" in proof) == (mode != "projection-crossing")
             if mode in ("missing", "retry", "legacy-retry-route"):
                 proposal.pop("_dunlin_provider")
                 if mode == "legacy-retry-route":
@@ -138,6 +184,12 @@ def scenario(library, root, mode, baseline=False):
                 proposal["_dunlin_provider"]["protocol"] = "anthropic"
             elif mode == "legacy":
                 proposal.pop(PROOF)
+            elif mode == "projection-missing":
+                saved.pop(VIEW)
+            elif mode == "projection-corrupt":
+                saved[VIEW]["recipe"].reverse()
+            elif mode == "projection-source":
+                saved["messages"][0]["content"] = "Owned revised earlier input."
             if not mode.startswith("intact"):
                 with closing(connect(state / "conversations.sqlite")) as sql, sql:
                     sql.execute("UPDATE chats SET state=? WHERE id='chat'", (json.dumps(saved),))
@@ -149,19 +201,30 @@ def scenario(library, root, mode, baseline=False):
                 shown = desktop.take(desktop.lib.dc_messages(desktop.store, b"chat"))
             current, final_receipts = inspect(state)
             assert final_receipts == receipts
-            assert OPAQUE not in json.dumps(shown) and PROOF not in json.dumps(shown)
+            assert all(text not in json.dumps(shown) for text in (OPAQUE, PROOF, VIEW_DIGEST))
             print(f"{mode}: status={result['status']}, total_requests={len(peer.requests)}, "
-                  f"same_checkpoint={current == saved}, exact_receipts=True", flush=True)
-            if baseline:
+                  f"same_checkpoint={current == saved}, exact_receipts=True, "
+                  f"auxiliary={initial_auxiliary}->{len(peer.auxiliary)}", flush=True)
+            if baseline and projected:
+                assert result["status"] == "completed" and len(peer.requests) == 3
+                assert peer.requests[1] != peer.requests[2] and len(peer.auxiliary) > initial_auxiliary
+            elif baseline:
                 assert result["status"] == "completed" and len(peer.requests) == 3
                 assert OPAQUE not in json.dumps(peer.requests[-1])
-            elif mode in ("missing", "changed", "incompatible", "retry", "legacy-retry-route"):
+            elif mode in ("missing", "changed", "incompatible", "retry", "legacy-retry-route",
+                          "projection-missing", "projection-corrupt"):
                 assert result["status"] == "failed" and DETAIL in result["text"], result
-                assert len(peer.requests) == 2 and current == saved
+                assert len(peer.requests) == 2 and current == saved and len(peer.auxiliary) == initial_auxiliary
+            elif mode == "projection-source":
+                assert result["status"] == "budget" and "视图与当前续接历史不匹配" in result["text"], result
+                assert len(peer.requests) == 2 and current["messages"] == saved["messages"]
+                assert len(peer.auxiliary) == initial_auxiliary
             else:
-                assert result["status"] == "completed" and len(peer.requests) == 3, result
-                assert peer.requests[1] == peer.requests[2]
+                assert result["status"] == "completed" and len(peer.requests) == initial_requests + 1, result
+                assert peer.requests[-2] == peer.requests[-1]
+                assert peer.primary_wire[-2] == peer.primary_wire[-1]
                 assert current["messages"][:len(saved["messages"])] == saved["messages"]
+                assert len(peer.auxiliary) == initial_auxiliary and VIEW not in current
         finally:
             peer.release.set()
             peer.shutdown()
@@ -172,6 +235,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--projection-only", action="store_true")
     parser.add_argument("--child", nargs=2)
     args = parser.parse_args()
     if args.child:
@@ -179,8 +243,15 @@ def main():
         with closing(Desktop(args.library, Path(state))) as desktop:
             desktop.run(cfg.encode(), b"Read the owned file.")
         return
-    cases = (("missing",) if args.baseline else ("missing", "changed", "incompatible", "legacy", "intact",
-                                               "intact-anthropic", "intact-gemini", "retry", "legacy-retry-route"))
+    projection_cases = ("projection-crossing", "projection-compact", "projection-missing", "projection-corrupt",
+                        "projection-source", "projection-overflow")
+    if args.baseline:
+        cases = ("projection-crossing",) if args.projection_only else ("missing",)
+    elif args.projection_only:
+        cases = projection_cases
+    else:
+        cases = ("missing", "changed", "incompatible", "legacy", "intact", "intact-anthropic", "intact-gemini",
+                 "retry", "legacy-retry-route", *projection_cases)
     with tempfile.TemporaryDirectory(prefix="dunlin-native-resume-") as root:
         for mode in cases:
             folder = Path(root) / mode

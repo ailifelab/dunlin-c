@@ -12,6 +12,10 @@ const dunlin_context_projector_v1 *dc_compactor_service(dc_compactor *);
 struct dc_knowledge_authority;
 /* Authority is borrowed from the current runtime invocation. */
 void dc_compactor_knowledge_authority(dc_compactor *,struct dc_knowledge_authority *);
+/* The checkpoint is private to the current native continuation. Get borrows;
+ * restore retains this immutable object for the compactor's lifetime. */
+struct json_object *dc_compactor_projection_checkpoint(const dc_compactor *);
+int dc_compactor_restore_projection(dc_compactor *,struct json_object *checkpoint);
 /* Retain the live session journal and capture its committed length. Request
  * rows can prove their position by sharing an object from that prefix. */
 void dc_compactor_journal(dc_compactor *,struct json_object *messages);

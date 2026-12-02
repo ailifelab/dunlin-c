@@ -56,6 +56,7 @@ J *dc_chat_fork(dc_store *s,const char *parent,const char *requested,const char 
    /* A new scheduled branch starts its own provider request series. */
    json_object_object_del(copy,"_dunlin_provider");
    json_object_object_del(copy,DC_NATIVE_RESUME_DIGEST);
+   json_object_object_del(copy,DC_NATIVE_PROJECTION_DIGEST);
    json_object_object_del(copy,"reasoning_content");
   }else copy=json_object_get(message);
   if(json_object_array_add(prefix,copy)){json_object_put(copy);json_object_put(next);json_object_put(original);free(title);free(path);return fail("native_fork_history_invalid");}

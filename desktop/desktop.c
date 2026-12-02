@@ -957,13 +957,16 @@ static int native_tool_proposal(J *row){
     return role&&!strcmp(role,"assistant")&&json_object_is_type(calls,json_type_array)&&
         json_object_array_length(calls)>0;
 }
+static void native_projection_digest(J *value,char digest[65]){
+    const char *raw=json_object_to_json_string_ext(value,JSON_C_TO_STRING_PLAIN);
+    dc_sha256(raw,strlen(raw),digest);
+}
 static int native_capsule_digest(J *row,const char *protocol,char digest[65]){
     J *capsule=get(row,"_dunlin_provider"),*output=get(capsule,"output"),*name=get(capsule,"protocol");
     if(!json_object_is_type(name,json_type_string)||strcmp(json_object_get_string(name),protocol))return 0;
     J *blocks=!strcmp(protocol,"gemini")?get(output,"parts"):output;
     if(!json_object_is_type(blocks,json_type_array)||!json_object_array_length(blocks))return 0;
-    const char *raw=json_object_to_json_string_ext(capsule,JSON_C_TO_STRING_PLAIN);
-    dc_sha256(raw,strlen(raw),digest);
+    native_projection_digest(capsule,digest);
     return 1;
 }
 /* Older checkpoints have no digest but still require their original capsule.
@@ -979,6 +982,8 @@ static int native_resume_valid(const lease *l,J *checkpoint,const char *context_
         sqlite3_finalize(q);
     }
     J *messages=get(checkpoint,"messages");
+    J *projection=get(checkpoint,DC_NATIVE_PROJECTION_CHECKPOINT);
+    char view_digest[65]="";
     for(size_t i=message_count(checkpoint);i>0;i--){
         J *row=json_object_array_get_idx(messages,i-1);
         const char *role=json_object_get_string(get(row,"role"));
@@ -986,16 +991,23 @@ static int native_resume_valid(const lease *l,J *checkpoint,const char *context_
            !get(row,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(row,DC_QUEUED_ATTACHMENT_PARENT))break;
         if(!native_tool_proposal(row))continue;
         J *proof=get(row,DC_NATIVE_RESUME_DIGEST);
+        J *view_proof=get(row,DC_NATIVE_PROJECTION_DIGEST);
         const char *original=json_object_get_string(get(get(row,"_dunlin_provider"),"protocol"));
-        if(!protected&&!prior_native&&!proof&&!native_resume_protocol(original))continue;
+        if(!protected&&!prior_native&&!proof&&!view_proof&&!native_resume_protocol(original))continue;
         const char *profile=json_object_get_string(get(row,"_dunlin_profile"));
         char digest[65];
         if(!protected||!profile||(strcmp(profile,l->profile)&&(!context_origin||strcmp(profile,context_origin)))||
            !native_capsule_digest(row,l->trace_protocol,digest)||
            (proof&&(!json_object_is_type(proof,json_type_string)||
                     json_object_get_string_len(proof)!=64||strcmp(json_object_get_string(proof),digest))))return 0;
+        if(view_proof){
+            if(!json_object_is_type(projection,json_type_object)||
+               !json_object_is_type(view_proof,json_type_string)||json_object_get_string_len(view_proof)!=64)return 0;
+            if(!*view_digest)native_projection_digest(projection,view_digest);
+            if(strcmp(json_object_get_string(view_proof),view_digest))return 0;
+        }
     }
-    return 1;
+    return !*view_digest||dc_compactor_restore_projection(l->compactor,projection);
 }
 static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     lease *l=ctx;
@@ -1058,6 +1070,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         }
         json_object_object_del(*value,"_dunlin_job_turn");
         json_object_object_del(*value,DC_LIVE_PERMISSION_CHECKPOINT);
+        json_object_object_del(*value,DC_NATIVE_PROJECTION_CHECKPOINT);
         /* Reuse the committed question in the private request copy. A new run
          * records its own outcome. A stale selection never reopens history. */
         if(l->retry_run||l->synthesize_output)json_object_object_add(*value,"active",json_object_new_boolean(1));
@@ -1069,6 +1082,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         for(size_t i=0;m&&i<json_object_array_length(m);i++){
             J *v=json_object_array_get_idx(m,i);
             json_object_object_del(v,DC_NATIVE_RESUME_DIGEST);
+            json_object_object_del(v,DC_NATIVE_PROJECTION_DIGEST);
             const char *origin=json_object_get_string(get(v,"_dunlin_profile"));
             if(!origin||(strcmp(origin,l->profile)&&strcmp(origin,l->context_origin))){
                 json_object_object_del(v,"_dunlin_provider");
@@ -1565,6 +1579,8 @@ static int session_save(void *ctx,J *value){
             json_object_object_del(y,"_dunlin_provider");
             json_object_object_del(x,DC_NATIVE_RESUME_DIGEST);
             json_object_object_del(y,DC_NATIVE_RESUME_DIGEST);
+            json_object_object_del(x,DC_NATIVE_PROJECTION_DIGEST);
+            json_object_object_del(y,DC_NATIVE_PROJECTION_DIGEST);
             json_object_object_del(x,"reasoning_content");
             json_object_object_del(y,"reasoning_content");
             json_object_object_del(x,"_dunlin_profile");
@@ -1639,6 +1655,14 @@ static int session_save(void *ctx,J *value){
                 J *proof=json_object_new_string(digest);
                 if(!proof||json_object_object_add(m,DC_NATIVE_RESUME_DIGEST,proof)){
                     json_object_put(proof);json_object_put(saved);return -1;
+                }
+                J *projection=dc_compactor_projection_checkpoint(l->compactor);
+                if(projection){
+                    native_projection_digest(projection,digest);
+                    J *bound=json_object_new_string(digest);
+                    if(!bound||json_object_object_add(m,DC_NATIVE_PROJECTION_DIGEST,bound)){
+                        json_object_put(bound);json_object_put(saved);return -1;
+                    }
                 }
             }
             const char *role=json_object_get_string(get(m,"role")),*content=json_object_get_string(get(m,"content"));
@@ -1738,6 +1762,13 @@ static int session_save(void *ctx,J *value){
         }
     }
     json_object_object_add(saved,"_dunlin_run",json_object_new_string(l->run));
+    J *projection=dc_compactor_projection_checkpoint(l->compactor);
+    if(projection&&(json_object_get_boolean(get(saved,"active"))||
+                    json_object_get_int(get(saved,"status"))!=AH_DONE)){
+        if(json_object_object_add(saved,DC_NATIVE_PROJECTION_CHECKPOINT,json_object_get(projection))){
+            json_object_put(projection);json_object_put(saved);return -1;
+        }
+    }
     json_object_object_del(saved,"_dunlin_context_retry");
     json_object_object_del(saved,"_dunlin_context_origin");
     if(json_object_get_boolean(get(saved,"active"))&&l->context_origin[0])
