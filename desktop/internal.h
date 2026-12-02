@@ -8,6 +8,7 @@
 #include <sqlite3.h>
 #include <json-c/json.h>
 #include <stdint.h>
+#define DC_NATIVE_RESUME_DIGEST "_dunlin_native_resume_digest"
 struct dc_store {
     sqlite3 *db;
     dc_store *goal_owner; /* Borrowed solely to validate a foreground handoff. */

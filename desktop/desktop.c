@@ -149,6 +149,7 @@ typedef struct {
     const dc_schedule_batch *schedule;
     void *step_delivery;
     int synthesize_output;
+    int native_resume_invalid;
     int media,input_committed,preserve_draft,live_permission_recovery;
 }
 lease;
@@ -946,6 +947,56 @@ static int set_host_deferred_tool_context(J *runtime,J *messages){
     }
     return 1;
 }
+static int native_resume_protocol(const char *protocol){
+    return protocol&&(!strcmp(protocol,"responses")||!strcmp(protocol,"anthropic")||
+                      !strcmp(protocol,"gemini"));
+}
+static int native_tool_proposal(J *row){
+    const char *role=json_object_get_string(get(row,"role"));
+    J *calls=get(row,"tool_calls");
+    return role&&!strcmp(role,"assistant")&&json_object_is_type(calls,json_type_array)&&
+        json_object_array_length(calls)>0;
+}
+static int native_capsule_digest(J *row,const char *protocol,char digest[65]){
+    J *capsule=get(row,"_dunlin_provider"),*output=get(capsule,"output"),*name=get(capsule,"protocol");
+    if(!json_object_is_type(name,json_type_string)||strcmp(json_object_get_string(name),protocol))return 0;
+    J *blocks=!strcmp(protocol,"gemini")?get(output,"parts"):output;
+    if(!json_object_is_type(blocks,json_type_array)||!json_object_array_length(blocks))return 0;
+    const char *raw=json_object_to_json_string_ext(capsule,JSON_C_TO_STRING_PLAIN);
+    dc_sha256(raw,strlen(raw),digest);
+    return 1;
+}
+/* Older checkpoints have no digest but still require their original capsule.
+ * Inspect only the resumed turn. Closed history remains portable. */
+static int native_resume_valid(const lease *l,J *checkpoint,const char *context_origin){
+    int protected=native_resume_protocol(l->trace_protocol);
+    int prior_native=0;
+    if(!protected&&l->retry_run){
+        sqlite3_stmt *q=prepare(l->store,"SELECT json_extract(snapshot,'$.protocol') FROM run_records WHERE chat=? AND id=?");
+        if(q){bind(q,1,l->id);bind(q,2,l->retry_run);}
+        prior_native=q&&sqlite3_step(q)==SQLITE_ROW&&
+            native_resume_protocol((const char*)sqlite3_column_text(q,0));
+        sqlite3_finalize(q);
+    }
+    J *messages=get(checkpoint,"messages");
+    for(size_t i=message_count(checkpoint);i>0;i--){
+        J *row=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(row,"role"));
+        if(role&&!strcmp(role,"user")&&!get(row,AH_STEP_INPUT_MESSAGE_KEY)&&
+           !get(row,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(row,DC_QUEUED_ATTACHMENT_PARENT))break;
+        if(!native_tool_proposal(row))continue;
+        J *proof=get(row,DC_NATIVE_RESUME_DIGEST);
+        const char *original=json_object_get_string(get(get(row,"_dunlin_provider"),"protocol"));
+        if(!protected&&!prior_native&&!proof&&!native_resume_protocol(original))continue;
+        const char *profile=json_object_get_string(get(row,"_dunlin_profile"));
+        char digest[65];
+        if(!protected||!profile||(strcmp(profile,l->profile)&&(!context_origin||strcmp(profile,context_origin)))||
+           !native_capsule_digest(row,l->trace_protocol,digest)||
+           (proof&&(!json_object_is_type(proof,json_type_string)||
+                    json_object_get_string_len(proof)!=64||strcmp(json_object_get_string(proof),digest))))return 0;
+    }
+    return 1;
+}
 static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     lease *l=ctx;
     (void)id;
@@ -980,12 +1031,17 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     }
     if(j){
         const char *p=json_object_get_string(get(j,"_dunlin_profile"));
-        if(json_object_get_boolean(get(j,"active"))&&(!p||strcmp(p,l->profile)))return AH_BUSY;
-        const char *run=json_object_get_string(get(j,"_dunlin_run"));
-        if(json_object_get_boolean(get(j,"active"))&&valid(run))snprintf(l->run,sizeof l->run,"%s",run);
+        int active=json_object_get_boolean(get(j,"active"));
+        if(active&&(!p||strcmp(p,l->profile)))return AH_BUSY;
         const char *origin=json_object_get_string(get(j,"_dunlin_context_origin"));
         if(l->retry_run&&context_retry(j))origin=p;
-        if(!l->input&&origin&&(l->retry_run||json_object_get_boolean(get(j,"active"))))
+        if((active||l->retry_run)&&!native_resume_valid(l,j,origin)){
+            l->native_resume_invalid=1;
+            return AH_FAILED;
+        }
+        const char *run=json_object_get_string(get(j,"_dunlin_run"));
+        if(active&&valid(run))snprintf(l->run,sizeof l->run,"%s",run);
+        if(!l->input&&origin&&(l->retry_run||active))
             snprintf(l->context_origin,sizeof l->context_origin,"%s",origin);
         *value=clone_json(j);
         if(!*value)return AH_FAILED;
@@ -1012,6 +1068,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         }
         for(size_t i=0;m&&i<json_object_array_length(m);i++){
             J *v=json_object_array_get_idx(m,i);
+            json_object_object_del(v,DC_NATIVE_RESUME_DIGEST);
             const char *origin=json_object_get_string(get(v,"_dunlin_profile"));
             if(!origin||(strcmp(origin,l->profile)&&strcmp(origin,l->context_origin))){
                 json_object_object_del(v,"_dunlin_provider");
@@ -1506,6 +1563,8 @@ static int session_save(void *ctx,J *value){
             if(!x||!y){json_object_put(x);json_object_put(y);json_object_put(saved);return -1;}
             json_object_object_del(x,"_dunlin_provider");
             json_object_object_del(y,"_dunlin_provider");
+            json_object_object_del(x,DC_NATIVE_RESUME_DIGEST);
+            json_object_object_del(y,DC_NATIVE_RESUME_DIGEST);
             json_object_object_del(x,"reasoning_content");
             json_object_object_del(y,"reasoning_content");
             json_object_object_del(x,"_dunlin_profile");
@@ -1572,6 +1631,16 @@ static int session_save(void *ctx,J *value){
             json_object_object_del(m,DC_TOOL_ATTACHMENT_CHILDREN);
             json_object_object_add(m,"_dunlin_profile",json_object_new_string(l->profile));
             json_object_object_add(m,"_dunlin_time",json_object_new_int64(source_time_ms()));
+            if(native_resume_protocol(l->trace_protocol)&&native_tool_proposal(m)){
+                char digest[65];
+                if(!native_capsule_digest(m,l->trace_protocol,digest)){
+                    json_object_put(saved);return -1;
+                }
+                J *proof=json_object_new_string(digest);
+                if(!proof||json_object_object_add(m,DC_NATIVE_RESUME_DIGEST,proof)){
+                    json_object_put(proof);json_object_put(saved);return -1;
+                }
+            }
             const char *role=json_object_get_string(get(m,"role")),*content=json_object_get_string(get(m,"content"));
             if(get(m,AH_STEP_INPUT_MESSAGE_KEY)){
                 if(step_sequence>=0||!l->step_delivery||!role||strcmp(role,"user")||!content){
@@ -2837,6 +2906,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
 #endif
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
+        if(l.native_resume_invalid){
+            free(result.text);
+            result.text=strdup("当前回合的模型续接状态缺失或无效，已保留聊天和已完成的工具操作。");
+        }
         if(host.live_permissions){
             dc_live_permissions_retire(control);
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
