@@ -24,6 +24,7 @@
 | `modules/account_credentials` / `account_credentials.h` | 可选厂商账户插件；依赖现有 DeepSeek/套餐账户模块及其存储、网络依赖 | 私有数据目录与 vault；其他宿主可替换此插件，通用凭据组件无需修改 |
 | `modules/native_vault_macos` / `native_vault_macos.h` | macOS Security/CoreFoundation 适配 | service 命名空间；交互策略；无交互访问时由宿主提供适当的认证上下文 |
 | `dunlin-copilot/linux/native_vault.c` / `native_vault_linux.h` | Linux Secret Service、libsecret/GLib 适配 | service 命名空间与数据域；不能当作无 libsecret 的通用库 |
+| `modules/context/recent_turns.c` / `context_recent_turns.h` | C11 标准库；按最近普通提问及其相邻排队附件选定保留起点，无堆分配 | 宿主注入稳定的行元数据读取、读取次数预算及可选取消回调。Desktop 用该起点生成模型投影，负责附件校验、来源哈希与原文保管。 |
 | `modules/content/window.c` / `content_window.h` | json-c、通用 SHA256 和 Compact 独立 UTF8 校验；纯文本分页，不访问文件、环境或应用状态 | 显式文本、显示路径、字节范围和编码结果预算；返回完整内容 SHA256，文件安全与输入大小由宿主负责 |
 | `modules/terminal_display` / `terminal_display.h` | POSIX 终端展示适配；转义终端控制数据 | 输出流；不是权限层，也不是 GUI 渲染器 |
 
