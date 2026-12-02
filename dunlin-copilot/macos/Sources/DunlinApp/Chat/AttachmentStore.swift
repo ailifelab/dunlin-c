@@ -55,6 +55,7 @@ struct AttachmentPayload: Decodable {
 struct PendingAttachmentList: Decodable {
   let items: [ChatAttachment]
   let revision: String
+  let singleID: String?
 }
 struct AttachmentSelection: Identifiable {
   let id = UUID()
@@ -92,25 +93,15 @@ extension WorkspaceStore {
     attachmentRequestID = request
     guard let chat = selected else { attachmentsLoaded = false; return }
     attachmentsLoaded = false
-    readLocalView(["op": "attachments.pending", "chat": chat], as: ChatAttachment.self) { reply in
-      guard self.selected == chat, self.attachmentRequestID == request else { return }
-      if reply.ok {
-        self.pendingAttachment = reply.data
-        self.attachmentError = preservingError
-        self.reloadAttachmentQueue(chat: chat, request: request)
-      } else {
-        self.attachmentError = self.attachmentMessage(reply.error)
-      }
-    }
-  }
-  func reloadAttachmentQueue(chat: String, request: UUID? = nil) {
     let epoch = identityEpoch
     readLocalView(["op":"attachments.pendingList", "chat":chat], as: PendingAttachmentList.self) { reply in
       guard self.identityEpoch == epoch, self.selected == chat,
-        request == nil || self.attachmentRequestID == request else { return }
+        self.attachmentRequestID == request else { return }
       if let list = reply.data, reply.ok {
-        self.queuedAttachments = list.items.filter { $0.id != self.pendingAttachment?.id }
+        self.pendingAttachment = list.items.first { $0.id == list.singleID }
+        self.queuedAttachments = list.items.filter { $0.id != list.singleID }
         self.attachmentQueueRevision = list.revision
+        self.attachmentError = preservingError
         self.attachmentsLoaded = true
       } else {
         self.attachmentsLoaded = false
@@ -167,13 +158,13 @@ extension WorkspaceStore {
   func removeAttachment(_ attachment: ChatAttachment) {
     guard canEditAttachment, let chat = selected else { return }
     if pendingAttachment?.id == attachment.id { removePendingAttachment(); return }
+    let epoch = identityEpoch
     attachmentBusy = true
     workspaceRequest(["op":"attachments.removeQueued", "chat":chat, "id":attachment.id,
       "revision":attachmentQueueRevision ?? ""], as: JSONValue.self) { reply in
-        guard self.selected == chat else { return }
+        guard self.identityEpoch == epoch, self.selected == chat else { return }
         self.attachmentBusy = false
-        if reply.ok { self.reloadPendingAttachment() }
-        else { self.attachmentError = self.attachmentMessage(reply.error) }
+        self.reloadPendingAttachment(preservingError: reply.ok ? "" : self.attachmentMessage(reply.error))
       }
   }
   func chooseAttachment() {
@@ -272,22 +263,21 @@ extension WorkspaceStore {
         guard self.identityEpoch == selection.epoch, self.selected == selection.chat,
           self.attachmentSelection?.id == selection.id else { return }
         self.attachmentBusy = false
-        if let result, result.ok, let attachment = result.data {
-          self.pendingAttachment = attachment
-          self.attachmentsLoaded = true
+        if let result, result.ok, result.data != nil {
           self.attachmentSelection = nil
+          self.reloadPendingAttachment()
         } else { self.attachmentError = self.attachmentMessage(result?.error) }
       }
     }
   }
   func removePendingAttachment() {
     guard canEditAttachment, let chat = selected, let attachment = pendingAttachment else { return }
+    let epoch = identityEpoch
     attachmentBusy = true
     workspaceRequest(["op": "attachments.remove", "chat": chat, "expectedID": attachment.id], as: NoData.self) { result in
-      guard self.selected == chat else { return }
+      guard self.identityEpoch == epoch, self.selected == chat else { return }
       self.attachmentBusy = false
-      if result.ok { self.pendingAttachment = nil; self.attachmentError = "" }
-      else { self.attachmentError = self.attachmentMessage(result.error); self.reloadPendingAttachment() }
+      self.reloadPendingAttachment(preservingError: result.ok ? "" : self.attachmentMessage(result.error))
     }
   }
   func viewAttachment(_ attachment: ChatAttachment, chat: String) {

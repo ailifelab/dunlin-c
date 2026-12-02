@@ -27,11 +27,38 @@ static J *items(dc_store *s,const char *chat,int internal){
  while(q&&(rc=sqlite3_step(q))==SQLITE_ROW){if(json_object_array_length(rows)>=64){rc=SQLITE_ERROR;break;}const char *owner=(const char*)sqlite3_column_text(q,0),*id=(const char*)sqlite3_column_text(q,1);dl_attachment_draft a;if(!owner||!id||dl_attachments_draft(s->attachments,DL_ATTACHMENT_CHAT,owner,&a)!=DL_ATTACHMENT_OK||!eq(id,a.id)){rc=SQLITE_ERROR;break;}J *row=dc_attachment_view(&a);if(internal)field(row,"_owner",owner);json_object_array_add(rows,row);}
  sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(rows);return NULL;}return rows;
 }
-static J *pending(dc_store *s,const char *chat){
- J *rows=json_object_new_array();if(s->attachments){dl_attachment_draft a;dl_attachment_status status=dl_attachments_draft(s->attachments,DL_ATTACHMENT_CHAT,chat,&a);if(status==DL_ATTACHMENT_OK)json_object_array_add(rows,dc_attachment_view(&a));else if(status!=DL_ATTACHMENT_NOT_FOUND){json_object_put(rows);return NULL;}}
+static J *pending(dc_store *s,const char *chat,int *has_single){
+ if(has_single)*has_single=0;
+ J *rows=json_object_new_array();
+ if(s->attachments){
+  dl_attachment_draft a;
+  dl_attachment_status status=dl_attachments_draft(s->attachments,DL_ATTACHMENT_CHAT,chat,&a);
+  if(status==DL_ATTACHMENT_OK){
+   json_object_array_add(rows,dc_attachment_view(&a));
+   if(has_single)*has_single=1;
+  }else if(status!=DL_ATTACHMENT_NOT_FOUND){json_object_put(rows);return NULL;}
+ }
  J *more=items(s,chat,0);if(!more){json_object_put(rows);return NULL;}for(size_t i=0;i<json_object_array_length(more);i++)json_object_array_add(rows,json_object_get(json_object_array_get_idx(more,i)));json_object_put(more);return rows;
 }
-static int revision(dc_store *s,const char *chat,const char *expected){J *all=pending(s,chat);if(!all)return 0;const char *raw=json_object_to_json_string_ext(all,JSON_C_TO_STRING_PLAIN);char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(all);return eq(hash,expected);}
+static int revision(dc_store *s,const char *chat,const char *expected){J *all=pending(s,chat,NULL);if(!all)return 0;const char *raw=json_object_to_json_string_ext(all,JSON_C_TO_STRING_PLAIN);char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(all);return eq(hash,expected);}
+static J *pending_list(dc_store *s,const char *chat){
+ int own=sqlite3_get_autocommit(s->db),has_single=0;
+ if(own&&!sql(s,"BEGIN"))return reply(NULL,"attachment_storage_error");
+ J *all=pending(s,chat,&has_single);
+ if(own&&!sql(s,all?"COMMIT":"ROLLBACK")){
+  sql(s,"ROLLBACK");
+  json_object_put(all);
+  return reply(NULL,"attachment_storage_error");
+ }
+ if(!all)return reply(NULL,"attachment_storage_error");
+ const char *raw=json_object_to_json_string_ext(all,JSON_C_TO_STRING_PLAIN);
+ char hash[65];dc_sha256(raw,strlen(raw),hash);
+ J *out=json_object_new_object();
+ json_object_object_add(out,"items",all);
+ if(has_single)field(out,"singleID",str(json_object_array_get_idx(all,0),"id"));
+ field(out,"revision",hash);
+ return reply(out,NULL);
+}
 J *dc_attachment_queue_stage(dc_store *s,const char *chat,const char *name,dl_attachment_format format,const void *bytes,size_t size){
  dl_attachment_info info;dl_attachment_status check=dl_attachment_inspect(format,bytes,size,&info);
  if(check!=DL_ATTACHMENT_OK)return reply(NULL,check==DL_ATTACHMENT_LIMIT?"attachment_size_or_quota_limit":"attachment_invalid_format_or_name");
@@ -43,7 +70,7 @@ J *dc_attachment_queue_stage(dc_store *s,const char *chat,const char *name,dl_at
 }
 J *dc_attachment_queue_request(dc_store *s,J *r){
  const char *op=str(r,"op"),*chat=str(r,"chat"),*id=str(r,"id");
- if(eq(op,"attachments.pendingList")){J *all=pending(s,chat);if(!all)return reply(NULL,"attachment_storage_error");const char *raw=json_object_to_json_string_ext(all,JSON_C_TO_STRING_PLAIN);char hash[65];dc_sha256(raw,strlen(raw),hash);J *out=json_object_new_object();json_object_object_add(out,"items",all);field(out,"revision",hash);return reply(out,NULL);}
+ if(eq(op,"attachments.pendingList"))return pending_list(s,chat);
  if(!exists(s)||!id)return reply(NULL,"attachment_not_found");sqlite3_stmt *q=prep(s,"SELECT owner FROM chat_attachment_queue WHERE chat=? AND id=?");bind(q,1,chat);bind(q,2,id);char *owner=q&&sqlite3_step(q)==SQLITE_ROW?strdup((const char*)sqlite3_column_text(q,0)):NULL;sqlite3_finalize(q);if(!owner)return reply(NULL,"attachment_not_found");
  if(eq(op,"attachments.removeQueued")){
   if(!sql(s,"BEGIN IMMEDIATE")){free(owner);return reply(NULL,"attachment_storage_error");}int ok=revision(s,chat,str(r,"revision"));if(ok){q=prep(s,"DELETE FROM attachment_drafts WHERE scope=1 AND owner=? AND id=?");bind(q,1,owner);bind(q,2,id);ok=done(q)&&sqlite3_changes(s->db)==1;}

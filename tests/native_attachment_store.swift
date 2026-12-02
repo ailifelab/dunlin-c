@@ -1,3 +1,4 @@
+import AppKit
 import CDesktop
 import Foundation
 import Darwin
@@ -19,6 +20,7 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     catch { print("FAIL \(error)"); exit(1) }
   }
   @MainActor static func run() async throws {
+    _ = NSApplication.shared
     let args = ProcessInfo.processInfo.arguments
     guard let index = args.firstIndex(of: "--data-dir"), index + 1 < args.count,
       let endpointIndex = args.firstIndex(of: "--fixture-endpoint"), endpointIndex + 1 < args.count,
@@ -76,7 +78,7 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     let pendingBefore = await request(["op": "attachments.pending", "chat": "a"], as: ChatAttachment.self)
     try check(pendingBefore?.ok == true && pendingBefore?.data == nil, "preview persisted before confirmation")
     store.addSelectedAttachment(store.attachmentSelection!)
-    try await waitFor("confirmed pending") { store.attachmentSelection == nil && store.pendingAttachment != nil && !store.attachmentBusy }
+    try await waitFor("confirmed pending") { store.attachmentsLoaded && store.attachmentSelection == nil && store.pendingAttachment != nil && !store.attachmentBusy }
     try check(store.canSendMessage, "attachment-only input unavailable")
     store.draft = "发送后网络失败"
     store.send()
@@ -89,7 +91,7 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     store.previewAttachmentBytes(image, name: "pending.png", origin: "clipboard")
     try await waitFor("image preview") { store.attachmentSelection != nil && !store.attachmentBusy }
     store.addSelectedAttachment(store.attachmentSelection!)
-    try await waitFor("image confirmed") { store.pendingAttachment?.format == "png" && !store.attachmentBusy }
+    try await waitFor("image confirmed") { store.attachmentsLoaded && store.pendingAttachment?.format == "png" && !store.attachmentBusy }
     let id = store.pendingAttachment!.id
     store.draft = "拒绝图片也保留我"
     store.send()
@@ -99,11 +101,71 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     let rejected = await request(["op": "chats.metadata", "id": "a"], as: ChatMetadata.self)
     try check(rejected?.data?.draft == "拒绝图片也保留我", "rejected durable draft lost")
     store.removePendingAttachment()
-    try await waitFor("pending removal") { !store.attachmentBusy && store.pendingAttachment == nil }
+    try await waitFor("pending removal") { store.attachmentsLoaded && !store.attachmentBusy && store.pendingAttachment == nil }
     try check(store.canSendMessage, "restored draft cannot be sent after removing incompatible image")
     store.send()
     try await waitFor("successful follow-up") { !store.busy && !store.messagesLoading && store.attachmentsLoaded }
     try check(store.draft.isEmpty && store.messages.filter { $0.role == "user" }.map(\.content) == ["发送后网络失败", "拒绝图片也保留我"], "follow-up duplicated old source or retained sent draft")
+
+    let keep = work.appendingPathComponent("mixed-keep.txt")
+    let revoke = work.appendingPathComponent("mixed-revoke.txt")
+    let later = work.appendingPathComponent("mixed-later.txt")
+    let single = work.appendingPathComponent("mixed-single.txt")
+    let replacement = work.appendingPathComponent("mixed-replacement.txt")
+    for (url, text) in [(keep, "OWNED_KEEP_BYTES"), (revoke, "OWNED_REVOKE_BYTES"),
+                        (later, "OWNED_LATER_BYTES"), (single, "OWNED_SINGLE_REMOVED_BYTES"),
+                        (replacement, "OWNED_REPLACEMENT_REMOVED_BYTES")] {
+      try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+    store.addAttachmentFiles([keep, revoke])
+    try await waitFor("mixed queue") { store.attachmentsLoaded && store.queuedAttachments.count == 2 }
+    let originalRevision = store.attachmentQueueRevision
+    store.previewAttachmentFile(single)
+    try await waitFor("single attachment preview with a queue") { store.attachmentSelection != nil && !store.attachmentBusy }
+    store.addSelectedAttachment(store.attachmentSelection!)
+    try await waitFor("single attachment staged with a queue") {
+      store.attachmentsLoaded && store.attachmentSelection == nil && store.pendingAttachment != nil
+    }
+    let staged = await request(["op": "attachments.pendingList", "chat": "a"], as: PendingAttachmentList.self)
+    try check(staged?.ok == true && staged?.data?.revision != originalRevision &&
+      staged?.data?.revision == store.attachmentQueueRevision, "staging a single attachment left a stale combined revision")
+    store.previewAttachmentFile(replacement)
+    try await waitFor("replacement preview") { store.attachmentSelection != nil && !store.attachmentBusy }
+    store.addSelectedAttachment(store.attachmentSelection!)
+    try await waitFor("replacement combined snapshot") {
+      store.attachmentsLoaded && store.pendingAttachment?.name == replacement.lastPathComponent
+    }
+    let replaced = await request(["op": "attachments.pendingList", "chat": "a"], as: PendingAttachmentList.self)
+    try check(replaced?.ok == true && replaced?.data?.revision != staged?.data?.revision &&
+      replaced?.data?.revision == store.attachmentQueueRevision, "replacing a single attachment left a stale combined revision")
+
+    store.editDraft("Owned mixed queue send")
+    let external = await request(["op": "attachments.queueFile", "chat": "a",
+      "path": later.path, "format": "file"], as: ChatAttachment.self)
+    try check(external?.ok == true, "concurrent owned attachment setup")
+    store.removeAttachment(store.queuedAttachments.first { $0.name == revoke.lastPathComponent }!)
+    try await waitFor("stale removal reloads the complete snapshot") {
+      store.attachmentsLoaded && store.queuedAttachments.count == 3 && !store.attachmentError.isEmpty
+    }
+    try check(store.draft == "Owned mixed queue send", "stale removal changed the draft")
+    store.removeAttachment(store.queuedAttachments.first { $0.name == revoke.lastPathComponent }!)
+    try await waitFor("revoke the correct queued attachment") {
+      store.attachmentsLoaded && store.queuedAttachments.map(\.name) == [keep.lastPathComponent, later.lastPathComponent]
+    }
+    store.removePendingAttachment()
+    try await waitFor("single attachment removal reconciles the remaining queue") {
+      store.attachmentsLoaded && store.pendingAttachment == nil && !store.attachmentBusy
+    }
+    let remaining = await request(["op": "attachments.pendingList", "chat": "a"], as: PendingAttachmentList.self)
+    try check(remaining?.ok == true && remaining?.data?.revision == store.attachmentQueueRevision,
+              "removing a single attachment left a stale combined revision")
+    try check(store.canSendMessage, "remaining attachments cannot send after removal")
+    store.send()
+    try await waitFor("mixed queue delivered") {
+      !store.busy && !store.messagesLoading && store.attachmentsLoaded && store.queuedAttachments.isEmpty
+    }
+    try check(store.messages.last?.role == "assistant", "mixed queue did not finish")
+
     // Delayed C file read from A must not install a candidate into B. This
     // exercises an actual outstanding queue operation and shared store epoch,
     // rather than reimplementing a generation predicate in the test.
