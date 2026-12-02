@@ -138,6 +138,8 @@ private struct ChatGoalPanel: View {
   @State private var loading = true
   @State private var message: String?
   @State private var objective: String
+  @State private var editing: ChatGoal?
+  @State private var roundLimit = ""
 
   init(chat: String, initialObjective: String, didCreate: @escaping (ChatGoal) -> Void) {
     self.chat = chat
@@ -147,12 +149,24 @@ private struct ChatGoalPanel: View {
 
   private var canCreate: Bool { !loading && (goal == nil || goal?.phase == "complete") }
   private var proposedObjective: String { objective.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var validObjective: Bool { !proposedObjective.isEmpty && proposedObjective.utf8.count <= 16384 }
+  private var proposedLimit: Int64? {
+    let value = roundLimit.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Match the C Goal contract's JSON-safe integer range.
+    guard let rounds = Int64(value), rounds >= max(1, editing?.roundsStarted ?? 0),
+          rounds <= 9_007_199_254_740_991 else { return nil }
+    return rounds
+  }
+  private var canSubmit: Bool {
+    !loading && !store.busy && store.selected == chat && validObjective &&
+      (proposedLimit != nil || (editing == nil && roundLimit.isEmpty))
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("聊天目标").font(.headline)
       if loading { ProgressView() }
-      if let goal {
+      if let goal, editing == nil {
         ScrollView {
           Text(verbatim: goal.objective).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(maxHeight: 210)
@@ -162,36 +176,44 @@ private struct ChatGoalPanel: View {
         }
         if let latest { Text("第 \(latest.round) 轮 · \(latest.summary)") }
       }
-      if canCreate {
+      if editing != nil || canCreate {
         Text("目标内容").font(.subheadline)
         TextEditor(text: $objective).frame(minHeight: 72, maxHeight: 125)
-          .accessibilityLabel("目标内容").accessibilityIdentifier("goal.objective")
+          .accessibilityLabel("目标内容")
+          .accessibilityIdentifier(editing == nil ? "goal.objective" : "goal.edit.objective")
+        HStack {
+          Text("总轮数")
+          TextField("总轮数", text: $roundLimit, prompt: Text("默认"))
+            .labelsHidden()
+            .frame(width: 155)
+            .accessibilityIdentifier(editing == nil ? "goal.roundLimit" : "goal.edit.rounds")
+        }
+        if let editing {
+          Text("已用 \(editing.roundsStarted) 轮，修改后保留轮次记录。")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        if proposedLimit == nil && (editing != nil || !roundLimit.isEmpty) {
+          Text("总轮数至少为 \(max(1, editing?.roundsStarted ?? 0))，请输入有效整数。")
+            .font(.caption).foregroundStyle(.secondary)
+        }
       }
       if let message { Text(verbatim: message).foregroundStyle(.secondary) }
       HStack {
-        if let goal, goal.canPause || goal.canResume {
-          Button(goal.canPause ? "暂停续跑" : "恢复续跑") {
-            loading = true
-            store.changeGoal(goal, chat: chat, resume: goal.canResume) { reply in
-              if reply.ok && goal.canResume { dismiss() }
-              else {
-                message = reply.ok ? nil : "目标已变化，请核对当前版本。"
-                refresh()
-              }
-            }
+        if editing != nil {
+          Button("取消", role: .cancel) {
+            editing = nil
+            message = nil
           }
-          .disabled(loading || store.busy)
-          .accessibilityIdentifier(goal.canPause ? "goal.pause" : "goal.resume")
-        }
-        Spacer()
-        if canCreate {
-          Button("开始目标", action: create)
+          .disabled(loading)
+          .accessibilityIdentifier("goal.edit.cancel")
+          Spacer()
+          Button("保存修改", action: saveEdit)
             .buttonStyle(.borderedProminent)
-            .disabled(store.busy || proposedObjective.isEmpty || proposedObjective.utf8.count > 16384)
-            .accessibilityIdentifier("goal.create")
+            .disabled(!canSubmit)
+            .accessibilityIdentifier("goal.edit.save")
+        } else {
+          goalActions
         }
-        Button("关闭") { dismiss() }
-          .accessibilityIdentifier("goal.close")
       }
     }
     .padding(20)
@@ -199,13 +221,49 @@ private struct ChatGoalPanel: View {
     .onAppear { refresh() }
   }
 
+  @ViewBuilder private var goalActions: some View {
+    if let goal, goal.canPause || goal.canResume {
+      Button(goal.canPause ? "暂停续跑" : "恢复续跑") {
+        loading = true
+        store.changeGoal(goal, chat: chat, resume: goal.canResume) { reply in
+          if reply.ok && goal.canResume { dismiss() }
+          else {
+            message = reply.ok ? nil : "目标已变化，请核对当前版本。"
+            refresh()
+          }
+        }
+      }
+      .disabled(loading || store.busy)
+      .accessibilityIdentifier(goal.canPause ? "goal.pause" : "goal.resume")
+    }
+    if let goal, goal.phase != "complete" {
+      Button("编辑目标…") {
+        message = nil
+        objective = goal.objective
+        roundLimit = String(goal.maxGoalRounds)
+        editing = goal
+      }
+      .disabled(loading || store.busy)
+      .accessibilityIdentifier("goal.edit")
+    }
+    Spacer()
+    if canCreate {
+      Button("开始目标", action: create)
+        .buttonStyle(.borderedProminent)
+        .disabled(!canSubmit)
+        .accessibilityIdentifier("goal.create")
+    }
+    Button("关闭") { dismiss() }
+      .accessibilityIdentifier("goal.close")
+  }
+
   private func create() {
-    let value = proposedObjective
-    guard canCreate, !store.busy, store.selected == chat,
-          !value.isEmpty, value.utf8.count <= 16384 else { return }
+    guard canCreate, canSubmit else { return }
+    var request: [String: Any] = ["op": "goal.create", "chat": chat, "objective": proposedObjective]
+    if let proposedLimit { request["maxGoalRounds"] = proposedLimit }
     loading = true
     message = nil
-    store.workspaceRequest(["op": "goal.create", "chat": chat, "objective": value], as: ChatGoal.self) { reply in
+    store.workspaceRequest(request, as: ChatGoal.self) { reply in
       if reply.ok, let goal = reply.data {
         didCreate(goal)
         dismiss()
@@ -213,6 +271,27 @@ private struct ChatGoalPanel: View {
       else {
         message = "目标未创建，请检查本轮状态后重试。"
         refresh()
+      }
+    }
+  }
+
+  private func saveEdit() {
+    guard let original = editing, let proposedLimit, canSubmit else { return }
+    loading = true
+    message = nil
+    store.workspaceRequest(["op": "goal.edit", "chat": chat, "id": original.id,
+                            "revision": original.revision, "objective": proposedObjective,
+                            "maxGoalRounds": proposedLimit], as: ChatGoal.self) { reply in
+      if reply.ok {
+        editing = nil
+        refresh()
+      } else if reply.error == "goal_stale_revision" || reply.error == "goal_not_found" {
+        editing = nil
+        message = "目标已变化，请核对当前版本后重试。"
+        refresh()
+      } else {
+        loading = false
+        message = "目标修改未保存，请核对当前状态后重试。"
       }
     }
   }
