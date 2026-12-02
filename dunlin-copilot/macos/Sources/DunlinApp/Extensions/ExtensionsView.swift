@@ -66,10 +66,17 @@ struct CompatibilityEngineReceipt: Decodable, Identifiable {
     case "published": return "已切换"
     case "cancelled": return "已取消"
     case "failed": return "候选准备失败"
-    case "unknown": return "结果待核对"
     case "stopped": return "原引擎已停止"
-    default: return "正在准备"
+    case "preparing": return "正在准备"
+    case "switching": return "正在切换"
+    default: return "结果待核对"
     }
+  }
+
+  var previousEngineStatus: String? {
+    if oldStopped { return "原引擎已确认停止" }
+    if state == "failed" || state == "cancelled" { return "此次切换未进入停止原引擎的阶段" }
+    return nil
   }
 }
 struct ExtensionEngines:Decodable {let host:String?;let dunlin:String?;let dsh:String?}
@@ -388,7 +395,7 @@ struct CompatibilityView:View {
           Text("3  准备完成后允许安装兼容插件，插件仍可单独开关。")
         }.font(.body).padding(.horizontal,20)
       }
-      if fault == nil && !error.isEmpty {Label(extensionReason(error),systemImage:"exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)}
+      if !error.isEmpty && error != fault {Label(extensionReason(error),systemImage:"exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)}
       DisclosureGroup("选择引擎与诊断信息") {
         VStack(alignment:.leading,spacing:12) {
           HStack {TextField("Node 路径（留空自动检测，缺失时下载）",text:$node).textFieldStyle(.roundedBorder).accessibilityIdentifier("compat.node");Button("选择…"){chooseNode()}}.disabled(busy)
@@ -437,7 +444,8 @@ struct CompatibilityView:View {
         fact("当前资产", plan.current.assets)
         fact("目标资产", plan.target.assets)
       }
-      Text("资产清单 " + plan.target.assetSha256).font(.caption.monospaced()).textSelection(.enabled)
+      Text("当前资产清单 " + plan.current.assetSha256).font(.caption.monospaced()).textSelection(.enabled)
+      Text("目标资产清单 " + plan.target.assetSha256).font(.caption.monospaced()).textSelection(.enabled)
       if let workerProfile = plan.workerProfile {
         fact("复制到独立环境的资料文件", "\(workerProfile.files.count) 项")
       }
@@ -473,13 +481,21 @@ struct CompatibilityView:View {
               Text(receipt.label).font(.headline)
               Text(receipt.plan.current.path + " → " + receipt.plan.target.path)
                 .font(.caption).textSelection(.enabled)
-              if receipt.oldStopped { Text("原引擎已确认停止").foregroundStyle(.secondary) }
+              Text("原资产清单 " + receipt.plan.current.assetSha256)
+                .font(.caption.monospaced()).textSelection(.enabled)
+              Text("目标资产清单 " + receipt.plan.target.assetSha256)
+                .font(.caption.monospaced()).textSelection(.enabled)
+              if let previousEngineStatus = receipt.previousEngineStatus {
+                Text(previousEngineStatus).foregroundStyle(.secondary)
+              }
               if !receipt.error.isEmpty { Text(extensionReason(receipt.error)).foregroundStyle(.secondary) }
               if receipt.rollbackAvailable {
                 Button("恢复此前引擎…") {
                   showingEngineHistory = false
                   reviewEngine(rollback: receipt.id)
                 }
+              } else if receipt.state == "published" {
+                Text("当前无法通过此记录恢复").foregroundStyle(.secondary)
               }
               Divider()
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1027,6 +1043,9 @@ func extensionReason(_ code:String)->String {
   case "compatibility_engine_not_running":return "请先开启 DSH 兼容环境"
   case "compatibility_rollback_unavailable":return "此前引擎已不可用，或已有更新的切换记录"
   case "compatibility_transition_unknown":return "切换还需核对。请查看切换记录。"
+  case "compatibility_transition_interrupted":return "切换在结算前中断，请核对当前环境和插件状态。"
+  case "compatibility_preparation_interrupted":return "候选环境准备中断，已取消此次切换。"
+  case "compatibility_switch_receipt_unavailable":return "未能写入切换记录，请核对当前环境状态。"
   case "compatibility_transition_history_unavailable":return "暂时无法读取切换记录"
 
   case "engine_archive_invalid":return "下载的组件无法解包，请重新下载"
