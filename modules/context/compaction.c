@@ -42,6 +42,7 @@ struct dc_compactor {
  J *admitted_view;
  size_t admitted_rows;
  char admitted_source[65];
+ J *admitted_input,*projection_checkpoint;
 };
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
@@ -911,6 +912,86 @@ static int native_continuation_protocol(dunlin_protocol protocol){
  return protocol==DUNLIN_PROTOCOL_RESPONSES||protocol==DUNLIN_PROTOCOL_ANTHROPIC||
     protocol==DUNLIN_PROTOCOL_GEMINI;
 }
+enum { projection_max_rows=4096, projection_max_bytes=4194304 };
+/* Reference unchanged rows of the admitted journal. Save only new projected
+ * text rows, so private provider capsules and original attachments stay in
+ * their existing checkpoint locations. */
+static J *projection_checkpoint(J *input,J *view){
+ size_t rows=json_object_array_length(input),count=json_object_array_length(view);
+ if(rows>projection_max_rows||count>projection_max_rows)return NULL;
+ char source[65],result[65];
+ if(!recovery_digest(input,rows,source)||!recovery_digest(view,count,result))return NULL;
+ J *proof=json_object_new_object();
+ if(!proof)return NULL;
+ if(!source_field(proof,"version",json_object_new_int(1))||
+    !source_field(proof,"rows",json_object_new_int64((int64_t)rows))||
+    !source_field(proof,"source",json_object_new_string(source))||
+    !source_field(proof,"view",json_object_new_string(result)))goto fail;
+ if(!strcmp(source,result))return proof;
+ J *recipe=json_object_new_array();
+ if(!source_field(proof,"recipe",recipe))goto fail;
+ size_t cursor=0;
+ for(size_t i=0;i<count;i++){
+  J *row=json_object_array_get_idx(view,i);
+  size_t index=cursor;
+  while(index<rows&&json_object_array_get_idx(input,index)!=row)index++;
+  if(index<rows){
+   J *ref=json_object_new_int64((int64_t)index);
+   if(!ref||json_object_array_add(recipe,ref)){json_object_put(ref);goto fail;}
+   cursor=index+1;
+  }else{
+   if(get(row,"_dunlin_provider")||!str(row,"content")||!append_ref(recipe,row))goto fail;
+  }
+ }
+ if(bytes(proof)<=projection_max_bytes)return proof;
+fail:
+ json_object_put(proof);
+ return NULL;
+}
+J *dc_compactor_projection_checkpoint(const dc_compactor *c){
+ return c?c->projection_checkpoint:NULL;
+}
+int dc_compactor_restore_projection(dc_compactor *c,J *proof){
+ if(!c||!json_object_is_type(proof,json_type_object)||bytes(proof)>projection_max_bytes)return 0;
+ J *rows=get(proof,"rows"),*version=get(proof,"version"),*recipe=get(proof,"recipe");
+ const char *source=str(proof,"source"),*view=str(proof,"view");
+ if(!json_object_is_type(version,json_type_int)||json_object_get_int(version)!=1||
+    !json_object_is_type(rows,json_type_int)||json_object_get_int64(rows)<=0||
+    json_object_get_uint64(rows)>projection_max_rows||!source||strlen(source)!=64||!view||strlen(view)!=64||
+    (recipe?(!json_object_is_type(recipe,json_type_array)||json_object_array_length(recipe)>projection_max_rows):
+        strcmp(source,view)))return 0;
+ json_object_put(c->projection_checkpoint);
+ c->projection_checkpoint=json_object_get(proof);
+ return 1;
+}
+static int load_admitted_view(dc_compactor *c,J *history){
+ J *proof=c->projection_checkpoint,*recipe=get(proof,"recipe");
+ size_t rows=(size_t)json_object_get_uint64(get(proof,"rows"));
+ char source[65],digest[65];
+ if(rows>json_object_array_length(history)||!recovery_digest(history,rows,source)||
+    strcmp(source,str(proof,"source")))return 0;
+ J *view=json_object_new_array();
+ if(!view)return 0;
+ if(recipe){
+  for(size_t i=0;i<json_object_array_length(recipe);i++){
+   J *entry=json_object_array_get_idx(recipe,i);
+   if(json_object_is_type(entry,json_type_int)){
+    uint64_t index=json_object_get_uint64(entry);
+    if(json_object_get_int64(entry)<0||index>=rows)goto fail;
+    entry=json_object_array_get_idx(history,(size_t)index);
+   }else if(!json_object_is_type(entry,json_type_object)||get(entry,"_dunlin_provider")||!str(entry,"content"))goto fail;
+   if(!append_ref(view,entry))goto fail;
+  }
+ }else if(!append_range(view,history,0,rows))goto fail;
+ if(!recovery_digest(view,json_object_array_length(view),digest)||strcmp(digest,str(proof,"view")))goto fail;
+ c->admitted_view=view;
+ c->admitted_rows=rows;
+ memcpy(c->admitted_source,source,sizeof source);
+ return 1;
+fail:
+ json_object_put(view);
+ return 0;
+}
 static int active_native_continuation(J *history,size_t first){
  for(size_t i=first;i<json_object_array_length(history);i++){
   J *row=json_object_array_get_idx(history,i);
@@ -1360,6 +1441,10 @@ dunlin_model_status dc_compactor_recover(void *ctx,const dunlin_model_config *cf
  dc_compactor *c=ctx;
  dunlin_model_status status=recover_context(c,cfg,options,attempted,tools,events,out,err,size,0,NULL);
  if(status==DUNLIN_MODEL_OK&&c->admitted_view){
+  J *proof=c->admitted_input?projection_checkpoint(c->admitted_input,*out):NULL;
+  if(!proof){json_object_put(*out);*out=NULL;return error(err,size,"无法记录缩减后的模型续接历史。");}
+  json_object_put(c->projection_checkpoint);
+  c->projection_checkpoint=proof;
   json_object_put(c->admitted_view);
   c->admitted_view=json_object_get(*out);
  }
@@ -1428,12 +1513,14 @@ static dunlin_model_status retain_admitted_view(dc_compactor *c,J *history,J *to
   return error(err,size,"无法确认当前回合所需的模型续接历史，已保留原始记录。");
  J *view=recovery_view(history,0,c->admitted_rows,c->admitted_view);
  if(!view)return error(err,size,"无法准备模型续接历史。");
- int supported=text_cost_supported(view);
- size_t input=supported?dc_context_text_tokens(view)+dc_context_tool_tokens(tools):0;
- if(!supported||input>=c->budget){
-  json_object_put(view);
-  c->can_expand=supported&&input<c->maximum_input;
-  return error(err,size,"保留的模型续接历史超过当前可用预算，已保留原始记录。");
+ if(c->budget){
+  int supported=text_cost_supported(view);
+  size_t input=supported?dc_context_text_tokens(view)+dc_context_tool_tokens(tools):0;
+  if(!supported||input>=c->budget){
+   json_object_put(view);
+   c->can_expand=supported&&input<c->maximum_input;
+   return error(err,size,"保留的模型续接历史超过当前可用预算，已保留原始记录。");
+  }
  }
  *out=view;
  return DUNLIN_MODEL_OK;
@@ -1443,11 +1530,15 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,cons
  dc_compactor *c=ctx;
  *out=NULL;
  c->can_expand=0;
- if(!c->budget||!native_continuation_protocol(options->protocol))
+ if(!native_continuation_protocol(options->protocol))
   return project_unbound(c,cfg,options,history,tools,events,out,err,size);
  size_t rows=json_object_array_length(history),first=rows;
  while(first&&!source_user(json_object_array_get_idx(history,first-1)))first--;
- dunlin_model_status status=c->admitted_view&&active_native_continuation(history,first)?
+ int active=active_native_continuation(history,first);
+ if(active&&!c->admitted_view&&c->projection_checkpoint&&!load_admitted_view(c,history))
+  return error(err,size,"已保存的模型请求视图与当前续接历史不匹配，已保留原始记录。");
+ int retain=c->admitted_view&&active;
+ dunlin_model_status status=retain?
   retain_admitted_view(c,history,tools,events,out,err,size):
   project_unbound(c,cfg,options,history,tools,events,out,err,size);
  if(status!=DUNLIN_MODEL_OK)return status;
@@ -1456,6 +1547,17 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,cons
     !recovery_digest(history,rows,c->admitted_source)){
   json_object_put(snapshot);json_object_put(*out);*out=NULL;
   return error(err,size,"无法记录当前模型请求的续接历史。");
+ }
+ if(!retain){
+  J *input=json_object_new_array();
+  J *proof=projection_checkpoint(history,snapshot);
+  if(!input||!proof||!append_range(input,history,0,rows)){
+   json_object_put(input);json_object_put(proof);json_object_put(snapshot);
+   json_object_put(*out);*out=NULL;
+   return error(err,size,"无法保存当前模型请求的续接视图。");
+  }
+  json_object_put(c->admitted_input);c->admitted_input=input;
+  json_object_put(c->projection_checkpoint);c->projection_checkpoint=proof;
  }
  json_object_put(c->admitted_view);
  c->admitted_view=snapshot;
@@ -1538,6 +1640,8 @@ void dc_compactor_close(dc_compactor *c){
  if(!c)return;
  json_object_put(c->journal);
  json_object_put(c->admitted_view);
+ json_object_put(c->admitted_input);
+ json_object_put(c->projection_checkpoint);
  json_object_put(c->external);json_object_put(c->pins);
  while(c->recovered){
   dc_recovered_context *item=c->recovered;
