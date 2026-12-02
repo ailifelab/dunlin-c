@@ -1,9 +1,14 @@
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+enum { worker_image_limit = 128 * 1024 * 1024 };
 
 static int real_single_link_file(const char *path) {
     struct stat info;
@@ -42,12 +47,64 @@ static int equal_entitlements(const char *expected_path, const char *signed_path
     return equal;
 }
 
+static ssize_t read_retry(int fd, void *buffer, size_t length) {
+    ssize_t count;
+    do count = read(fd, buffer, length);
+    while (count < 0 && errno == EINTR);
+    return count;
+}
+
+static int copy_image(int input, int output, off_t remaining) {
+    unsigned char buffer[32768];
+    while (remaining > 0) {
+        size_t length = remaining < (off_t)sizeof buffer ? (size_t)remaining : sizeof buffer;
+        ssize_t count = read_retry(input, buffer, length);
+        if (count <= 0) return 0;
+        for (ssize_t offset = 0; offset < count;) {
+            ssize_t written = write(output, buffer + offset, (size_t)(count - offset));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return 0;
+            offset += written;
+        }
+        remaining -= count;
+    }
+    return read_retry(input, buffer, 1) == 0;
+}
+
+static int install_worker_image(const char *source, const char *destination) {
+    /* Build inputs may be symlinks, just like the optional cache inputs. */
+    int input = open(source, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat info;
+    if (input < 0 || fstat(input, &info) || !S_ISREG(info.st_mode) ||
+        info.st_size < 1 || info.st_size > worker_image_limit) {
+        if (input >= 0) close(input);
+        fprintf(stderr, "Missing or oversized worker guest image input: %s\n", source);
+        return 0;
+    }
+    char temporary[PATH_MAX];
+    int length = snprintf(temporary, sizeof temporary, "%s.next.XXXXXXXX", destination);
+    int output = length >= 0 && (size_t)length < sizeof temporary ? mkstemp(temporary) : -1;
+    int complete = 0;
+    if (output >= 0) {
+        complete = copy_image(input, output, info.st_size) && fchmod(output, 0644) == 0;
+        if (close(output)) complete = 0;
+        complete = complete && rename(temporary, destination) == 0;
+        if (!complete) unlink(temporary);
+    }
+    close(input);
+    if (!complete) fprintf(stderr, "Cannot install worker guest image: %s\n", destination);
+    return complete;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "check-helper"))
         return real_single_link_file(argv[2]) ? 0 : 1;
     if (argc == 4 && !strcmp(argv[1], "compare-entitlements"))
         return equal_entitlements(argv[2], argv[3]) ? 0 : 1;
+    if (argc == 4 && !strcmp(argv[1], "install-worker-image"))
+        return install_worker_image(argv[2], argv[3]) ? 0 : 1;
     fputs("usage: macos-workspace-helper-seal check-helper helper\n"
-          "       macos-workspace-helper-seal compare-entitlements expected signed\n", stderr);
+          "       macos-workspace-helper-seal compare-entitlements expected signed\n"
+          "       macos-workspace-helper-seal install-worker-image source destination\n", stderr);
     return 2;
 }
