@@ -35,7 +35,28 @@ private struct ChatSchedule: Identifiable, Decodable {
   let targetMs: Int64
   let timing: ScheduleTiming
 
-  var target: Date { Date(timeIntervalSince1970: Double(targetMs) / 1000) }
+  var nextOccurrence: String {
+    let target = Date(timeIntervalSince1970: Double(targetMs) / 1000)
+    let zone: TimeZone
+    let zoneLabel: String
+    if let ruleZone = timing.timeZone {
+      if let configured = TimeZone(identifier: ruleZone) {
+        zone = configured
+        zoneLabel = ruleZone
+      } else {
+        zone = .gmt
+        zoneLabel = "UTC（规则时区 \(ruleZone)）"
+      }
+    } else if timing.utcMs != nil {
+      zone = .gmt
+      zoneLabel = "UTC"
+    } else {
+      zone = .current
+      zoneLabel = zone.identifier
+    }
+    let style = Date.FormatStyle(date: .abbreviated, time: .standard, timeZone: zone)
+    return "\(target.formatted(style)) \(zoneLabel)"
+  }
 }
 
 private struct ScheduleDraft {
@@ -153,7 +174,7 @@ private struct ChatSchedulePanel: View {
             HStack {
               VStack(alignment: .leading) {
                 Text(row.title)
-                Text(row.timing.kind.label + " · " + row.target.formatted(date: .abbreviated, time: .standard))
+                Text("\(row.timing.kind.label) · 下次 \(row.nextOccurrence)")
                   .font(.caption).foregroundStyle(.secondary)
               }
               Spacer()
