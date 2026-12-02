@@ -2,6 +2,7 @@
 """C model route review/apply; deterministic owned HTTP/file fixtures only."""
 import desktop_fixture_sqlite as fixture_sqlite
 import ctypes as C,hashlib,http.server,json,pathlib,sqlite3,sys,tempfile,threading
+from contextlib import closing
 from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 lib=C.CDLL(str(pathlib.Path(sys.argv[1]).resolve()));P=C.c_void_p;S=C.c_char_p
 for name,args,result in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_add_chat',[P,S,S,S],C.c_int),('dc_workspace_request',[P,S],P),('dc_read_view',[S,S],P),('dc_messages',[P,S],P),('dc_run_with_secret',[P,S,S,S,P,S],P)]:
@@ -204,6 +205,90 @@ def verify_atomic_thinking_control(root, endpoint):
             lib.dc_close(db)
 
 
+def verify_long_checkpoint(root, model, second):
+    lib.dc_bind_identity.argtypes, lib.dc_bind_identity.restype = [P, S], C.c_int
+    lib.dc_transcript_restore.argtypes, lib.dc_transcript_restore.restype = [P, S, S, S], C.c_int
+    state = root / "long-restore"
+    state.mkdir(mode=0o700)
+    store = lib.dc_open(bytes(state))
+    assert store and lib.dc_bind_identity(store, b"fixture")
+    chat = "long-restored"
+    limit = 8 * 1024 * 1024
+    try:
+        def request(op, **fields):
+            return value(lib.dc_workspace_request(store, enc(dict(op=op, **fields))))
+
+        def success(op, **fields):
+            result = request(op, **fields)
+            assert result["ok"], result
+            return result.get("data")
+
+        registry = success("config.save", revision=0, models=[model, second], providers=[])
+        messages = [dict(role=("user", "assistant")[i % 2], content=f"Original {i}\n" + "x" * 900_000)
+                    for i in range(6)]
+        assert lib.dc_transcript_restore(store, chat.encode(), b"fixture", enc(dict(title=chat, messages=messages)))
+        success("chats.update", id=chat, field="model", value=model["id"])
+        success("chats.update", id=chat, field="draft", value="Unsent long-chat draft")
+        file = state / "pending.txt"
+        file.write_text("Exact queued attachment bytes")
+        success("attachments.queueFile", chat=chat, path=str(file), format="text")
+        queued = success("attachments.pendingList", chat=chat)
+        count = len(requests)
+
+        def preview():
+            return request("chats.model.preview", chat=chat, target=second["id"], revision=registry["revision"])
+
+        def confirm(plan):
+            return request("chats.model.apply", chat=chat, target=plan["targetID"], revision=plan["configRevision"],
+                           currentID=plan["currentID"], historyHash=plan["historyHash"],
+                           pendingID=plan["pendingID"], currentImagePolicy=plan["currentImagePolicy"],
+                           imagePolicy=plan["imagePolicy"])
+
+        with closing(fixture_sqlite.connect(state / "conversations.sqlite")) as sql:
+            sql.create_function("dunlin_attachment_writer_v1", 0, lambda: 1)
+
+            def raw():
+                return sql.execute("SELECT state FROM chats WHERE id=?", (chat,)).fetchone()[0]
+
+            def replace(checkpoint):
+                with sql:
+                    sql.execute("UPDATE chats SET state=? WHERE id=?", (checkpoint, chat))
+
+            original = raw()
+            assert 4 * 1024 * 1024 < len(original.encode()) < limit
+            result = preview()
+            assert result["ok"], (len(original.encode()), result)
+            plan = result["data"]
+            assert plan["canSwitch"] and plan["messageCount"] == 6 and plan["contextFit"] == "requires_compaction", plan
+            assert plan["historyHash"] == hashlib.sha256(original.encode()).hexdigest()
+            assert success("chats.metadata", id=chat) == dict(model=model["id"], draft="Unsent long-chat draft")
+            boundary = original.ljust(limit)
+            replace(boundary)
+            assert preview()["ok"]
+            assert confirm(plan)["error"] == "model_switch_history_changed"
+            for altered, error in (
+                (boundary + " ", "model_switch_history_invalid"),
+                (original + "\0", "model_switch_history_invalid"),
+                (original[:-1], "model_switch_history_invalid"),
+                (original.replace('"active":false', '"active":true', 1), "model_switch_active_checkpoint"),
+                (original[:-1] + ',"pending":{}}', "model_switch_active_checkpoint"),
+            ):
+                replace(altered)
+                assert preview() == dict(ok=False, error=error)
+                assert confirm(plan) == dict(ok=False, error=error)
+                assert raw() == altered
+                assert success("chats.metadata", id=chat)["model"] == model["id"]
+            replace(original)
+            assert confirm(plan)["ok"]
+            assert raw() == original
+        assert success("chats.metadata", id=chat) == dict(model=second["id"], draft="Unsent long-chat draft")
+        assert success("attachments.pendingList", chat=chat) == queued
+        assert len(requests) == count
+        print("PASS restored >4 MiB and exact 8 MiB model review, bounded negatives, original history/draft/queue, no model dispatch")
+    finally:
+        lib.dc_close(store)
+
+
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Model);worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
 try:
  with tempfile.TemporaryDirectory(prefix='dunlin-model-switch-') as tmp:
@@ -288,4 +373,5 @@ try:
   assert not errors;lib.dc_close(db)
   print('PASS image history requires explicit supported model/protocol capability; canonical image is never silently dropped (image fixtures do not claim actual decoding/vision)')
   verify_atomic_thinking_control(root,model['endpoint'])
+  verify_long_checkpoint(root,model,second)
 finally:server.shutdown();server.server_close();worker.join(2)

@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 typedef struct json_object J;
+/* Match the saved desktop checkpoint envelope. The model input budget is
+ * evaluated separately against the portable projection. */
+enum { switch_checkpoint_limit = 8 * 1024 * 1024 };
 static J *get(J *o,const char *key){J *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,key,&v);return v;}
 static const char *str(J *o,const char *key){J *v=get(o,key);if(!json_object_is_type(v,json_type_string))return NULL;const char *s=json_object_get_string(v);return strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
@@ -144,7 +147,7 @@ static J *review(dc_store *s,J *r,int apply){
  int row=q?sqlite3_step(q):SQLITE_ERROR;
  if(row!=SQLITE_ROW){sqlite3_finalize(q);json_object_put(registry_reply);return reply(NULL,row==SQLITE_DONE?"model_switch_chat_missing":"model_switch_storage_error");}
  const char *raw=(const char*)sqlite3_column_text(q,0),*old=(const char*)sqlite3_column_text(q,1);size_t bytes=(size_t)sqlite3_column_bytes(q,0);int has_state=raw!=NULL;
- int raw_ok=!raw||(bytes<=4194304&&strlen(raw)==bytes);J *checkpoint=raw&&raw_ok?dunlin_json_parse(raw,bytes):NULL;
+ int raw_ok=!raw||(bytes<=switch_checkpoint_limit&&strlen(raw)==bytes);J *checkpoint=raw&&raw_ok?dunlin_json_parse(raw,bytes):NULL;
  char hash[65];dc_sha256(raw_ok&&raw?raw:"null",raw_ok&&raw?bytes:4,hash);
  char *current=old?strdup(old):NULL;sqlite3_finalize(q);int64_t count=0,tools=0,images=0;
  const char *error=!current?"model_switch_storage_error":!raw_ok||(has_state&&!checkpoint)||!history_counts(checkpoint,&count,&tools,&images)?"model_switch_history_invalid":NULL;
