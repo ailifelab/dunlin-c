@@ -743,6 +743,13 @@ extension WorkspaceStore {
     agentWorkers[job.id]=box;agentWorkerProjects[job.id]=resource;agentRunningIDs.insert(job.id)
     box.event = {name,text in
       if name=="agent.approval" {approvalOrigin.update(text);return}
+      if name == "agent.workflow.progress" {
+        guard let label = agentActivityLabel(for: name, payload: text) else { return }
+        DispatchQueue.main.async {
+          guard self.identityEpoch == epoch, self.agentWorkers[job.id] === box else { return }
+          self.agentWorkflowActivity[job.chat] = label
+        }
+      }
       if ["model.request","delta","chat.commit"].contains(name) {
         DispatchQueue.main.async {
           guard self.identityEpoch==epoch,self.agentWorkers[job.id] != nil else{return}
@@ -821,6 +828,12 @@ extension WorkspaceStore {
   }
   private func finishAgentWorker(_ job:AgentJob,status:String,detail:String) {
     if let (request,alert)=agentActiveApproval,request.job.id==job.id,request.worker.isCancelled() {alert.window.sheetParent?.endSheet(alert.window,returnCode:.alertSecondButtonReturn)}
+    if agentWorkflowActivity.removeValue(forKey: job.chat) != nil,
+       let notice = workflowStopNotice(
+         requested: agentWorkers[job.id]?.isCancelled() == true, status: status, detail: detail
+       ) {
+      publishWorkflowStop(notice, chat: job.chat)
+    }
     if let callbacks=agentWorkers[job.id] {callbacks.approve={_,_ in 0};callbacks.event={_,_ in}}
     agentLiveTruncated.remove(job.id);agentLiveText.removeValue(forKey:job.id);agentSourceRevision[job.id,default:0]+=1
     agentWorkers.removeValue(forKey:job.id);agentWorkerProjects.removeValue(forKey:job.id);agentRunningIDs.remove(job.id)
@@ -882,6 +895,9 @@ struct AgentTaskMonitor:View {
               }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:12)).id(message.sequence)
             }
             if let live=store.agentLiveText[job.id],!live.isEmpty {VStack(alignment:.leading,spacing:8){ChatHTMLContent(source:live,allowsAnimation:false);Text(store.agentLiveTruncated.contains(job.id) ? "预览已达上限 · 完整回复以保存后的记录为准":"正在生成 · 完整回复以保存后的记录为准").font(.caption).foregroundStyle(.secondary)}.padding(16)}
+            if let label = store.agentWorkflowActivity[job.chat] {
+              Text(label).font(.caption).foregroundStyle(.secondary)
+            }
             if !error.isEmpty {Text(error).foregroundStyle(.orange)}
           }
         }.onAppear { if let sourceSequence { proxy.scrollTo(sourceSequence,anchor:.center) } }
