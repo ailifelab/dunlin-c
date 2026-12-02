@@ -1,4 +1,4 @@
-#include "macos-project-command-protocol.h"
+#include "../dunlin-compact/platform/macos/workspace_local_command_protocol.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
