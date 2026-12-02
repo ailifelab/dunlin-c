@@ -185,14 +185,16 @@ static bool temporary_path(const char *root, const char *output, char path[PATH_
     return length >= 0 && length < PATH_MAX;
 }
 
-static int publish(const char *stage, const char *target) {
+static int publish(const char *stage, const char *target, bool web_cache) {
     if (stage[0] != '/' || target[0] != '/') return 2;
     const char *name = strrchr(target, '/') + 1;
-    if (strcmp(name, "extension-assets") && strcmp(name, "ExtensionAssets")) return 2;
+    if (web_cache ? strcmp(name, "dsh-web-toolchain-v2") != 0 :
+        strcmp(name, "extension-assets") && strcmp(name, "ExtensionAssets")) return 2;
     struct stat staged, existing, manifest;
     int directory = open(stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     bool ready = directory >= 0 && fstat(directory, &staged) == 0 &&
-        fstatat(directory, "assets.json", &manifest, AT_SYMLINK_NOFOLLOW) == 0 &&
+        fstatat(directory, web_cache ? "package-lock.json" : "assets.json",
+                &manifest, AT_SYMLINK_NOFOLLOW) == 0 &&
         S_ISREG(manifest.st_mode) && manifest.st_size > 0;
     if (directory >= 0) close(directory);
     if (!ready) {
@@ -235,6 +237,7 @@ static char *read_package_json(int directory, const char *name) {
         }
     }
     close(fd);
+    if (!json) errno = EINVAL;
     return json;
 }
 
@@ -275,9 +278,8 @@ static int open_package(int web, const char *relative, char label[PATH_MAX]) {
     return directory;
 }
 
-static bool installed_version(sqlite3_stmt *query, int package, const char *version) {
-    char *json = read_package_json(package, "package.json");
-    bool ok = json && sqlite3_bind_text(query, 1, json, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+static bool installed_version(sqlite3_stmt *query, const char *json, const char *version) {
+    bool ok = sqlite3_bind_text(query, 1, json, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
         sqlite3_step(query) == SQLITE_ROW;
     if (ok) {
         const unsigned char *text = sqlite3_column_text(query, 0);
@@ -285,7 +287,6 @@ static bool installed_version(sqlite3_stmt *query, int package, const char *vers
              !strcmp((const char *)text, version);
     }
     sqlite3_reset(query);
-    free(json);
     return ok;
 }
 
@@ -342,11 +343,18 @@ static bool write_package_notices(FILE *index, int package, int notices, const c
     return ok && fputs(first ? "]\n  }" : "\n    ]\n  }", index) != EOF;
 }
 
-static bool write_notices(FILE *index, int web, int notices, const char *lock) {
+enum { package_invalid = 1, cache_incomplete = 3 };
+
+// In cache mode, collect all missing inputs without bypassing invalid installed
+// packages. The matching esbuild binary is required even though npm marks it optional.
+static int browser_packages(FILE *index, int web, int notices, const char *lock, const char *arch) {
     sqlite3 *db = NULL;
     sqlite3_stmt *packages = NULL, *version_query = NULL;
     const char *rows = "SELECT key,json_extract(value,'$.version'),json_extract(value,'$.license'),"
-        "json_type(value,'$.optional')='true' FROM json_each(?1,'$.packages') "
+        "json_type(value,'$.optional')='true',"
+        "EXISTS(SELECT 1 FROM json_each(locked.value,'$.os') AS platform WHERE platform.value='darwin') AND "
+        "EXISTS(SELECT 1 FROM json_each(locked.value,'$.cpu') AS cpu WHERE cpu.value=?2) "
+        "FROM json_each(?1,'$.packages') AS locked "
         "WHERE key<>'' AND json_valid(?1) AND json_type(?1,'$.packages')='object'";
     const char *version = "SELECT json_extract(?1,'$.version') "
         "WHERE json_valid(?1) AND json_type(?1,'$.version')='text'";
@@ -354,8 +362,9 @@ static bool write_notices(FILE *index, int web, int notices, const char *lock) {
         sqlite3_prepare_v2(db, rows, -1, &packages, NULL) == SQLITE_OK &&
         sqlite3_prepare_v2(db, version, -1, &version_query, NULL) == SQLITE_OK &&
         sqlite3_bind_text(packages, 1, lock, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
-        fputc('[', index) != EOF;
-    bool first = true;
+        sqlite3_bind_text(packages, 2, arch, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        (!index || fputc('[', index) != EOF);
+    bool first = true, seen = false, missing = false;
     int result = SQLITE_ERROR;
     while (ok && (result = sqlite3_step(packages)) == SQLITE_ROW) {
         const char *relative = (const char *)sqlite3_column_text(packages, 0);
@@ -369,11 +378,20 @@ static bool write_notices(FILE *index, int web, int notices, const char *lock) {
             ok = false;
             break;
         }
+        seen = true;
         char label[PATH_MAX];
+        const bool optional = sqlite3_column_int(packages, 3) &&
+                              (!arch || !sqlite3_column_int(packages, 4));
         int package = open_package(web, relative, label);
-        if (package < 0 && errno == ENOENT && sqlite3_column_int(packages, 3)) continue;
-        ok = package >= 0 && installed_version(version_query, package, expected);
-        if (ok) {
+        if (package < 0 && errno == ENOENT && optional) continue;
+        char *metadata = package >= 0 ? read_package_json(package, "package.json") : NULL;
+        if (arch && !metadata && errno == ENOENT) {
+            fprintf(stderr, "Missing locked DSH browser package metadata: %s\n", relative);
+            missing = true;
+        } else {
+            ok = metadata && installed_version(version_query, metadata, expected);
+        }
+        if (ok && index) {
             fputs(first ? "\n  {\n    \"package\": " : ",\n  {\n    \"package\": ", index);
             ok = json_string(index, relative) && fputs(",\n    \"version\": ", index) != EOF &&
                 json_string(index, expected) && fputs(",\n    \"license\": ", index) != EOF &&
@@ -382,12 +400,36 @@ static bool write_notices(FILE *index, int web, int notices, const char *lock) {
             first = false;
         }
         if (!ok) fprintf(stderr, "DSH browser package or notice differs from the locked input: %s\n", relative);
+        free(metadata);
         if (package >= 0) close(package);
     }
     sqlite3_finalize(version_query);
     sqlite3_finalize(packages);
     sqlite3_close(db);
-    return ok && result == SQLITE_DONE && !first && fputs("\n]\n", index) != EOF;
+    if (!ok || result != SQLITE_DONE || !seen ||
+        (index && (first || fputs("\n]\n", index) == EOF))) return package_invalid;
+    return missing ? cache_incomplete : 0;
+}
+
+static int browser_cache(const char *root, const char *lock_path, const char *arch) {
+    if (root[0] != '/' || lock_path[0] != '/' || (strcmp(arch, "arm64") && strcmp(arch, "x64"))) return 2;
+    char *lock = read_package_json(AT_FDCWD, lock_path);
+    if (!lock) {
+        fprintf(stderr, "Unreadable DSH browser lock: %s\n", lock_path);
+        return package_invalid;
+    }
+    int web = open(root, notice_directory_flags);
+    int status = errno == ENOENT ? cache_incomplete : package_invalid;
+    if (web >= 0) {
+        char *installed = read_package_json(web, "package-lock.json");
+        if (!installed) status = errno == ENOENT ? cache_incomplete : package_invalid;
+        else if (strcmp(lock, installed)) status = cache_incomplete;
+        else status = browser_packages(NULL, web, -1, lock, arch);
+        free(installed);
+        close(web);
+    }
+    free(lock);
+    return status;
 }
 
 static int notices(const char *root, const char *lock_path, const char *output) {
@@ -398,7 +440,7 @@ static int notices(const char *root, const char *lock_path, const char *output) 
     int fd = lock && web >= 0 && directory >= 0 ?
         openat(directory, "index.json", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666) : -1;
     FILE *index = fd >= 0 ? fdopen(fd, "w") : NULL;
-    bool ok = index && write_notices(index, web, directory, lock);
+    bool ok = index && browser_packages(index, web, directory, lock, NULL) == 0;
     if (index ? fclose(index) != 0 : fd >= 0 && close(fd) != 0) ok = false;
     if (directory >= 0) close(directory);
     if (web >= 0) close(web);
@@ -409,11 +451,18 @@ static int notices(const char *root, const char *lock_path, const char *output) 
 
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "notices")) return notices(argv[2], argv[3], argv[4]);
-    if (argc == 4 && !strcmp(argv[1], "publish")) return publish(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "publish")) return publish(argv[2], argv[3], false);
+    if (argc == 5 && !strcmp(argv[1], "check-web-cache")) return browser_cache(argv[2], argv[3], argv[4]);
+    if (argc == 6 && !strcmp(argv[1], "publish-web-cache")) {
+        int status = browser_cache(argv[2], argv[4], argv[5]);
+        return status ? status : publish(argv[2], argv[3], true);
+    }
     if (argc != 6 || argv[1][0] != '/' || argv[2][0] != '/') {
         fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n"
               "       macos-dsh-asset-manifest publish /stage /destination\n"
-              "       macos-dsh-asset-manifest notices /web-toolchain /lock-file /notice-directory\n", stderr);
+              "       macos-dsh-asset-manifest notices /web-toolchain /lock-file /notice-directory\n"
+              "       macos-dsh-asset-manifest check-web-cache /web-toolchain /lock-file arch\n"
+              "       macos-dsh-asset-manifest publish-web-cache /stage /web-toolchain /lock-file arch\n", stderr);
         return 2;
     }
     const char *output = argv[2];

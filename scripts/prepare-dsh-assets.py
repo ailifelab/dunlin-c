@@ -91,11 +91,29 @@ missing=missing_toolchain_package()
 if missing:
  raise SystemExit('Missing or incompatible target toolchain package: '+missing)
 # This is a build-time dependency, independent of the opt-in runtime engine.
-web=root/'build/v51/dsh-web-toolchain-v2';web.mkdir(parents=True,exist_ok=True)
+web=root/'build/v51/dsh-web-toolchain-v2'
 lock=root/'compat/dsh/web/package-lock.json'
-if not (web/'package-lock.json').exists() or (web/'package-lock.json').read_bytes()!=lock.read_bytes() or not (web/'node_modules/react/package.json').exists():
+npm_web=['npm','ci','--ignore-scripts','--no-audit','--no-fund','--userconfig','/dev/null',
+         '--cache',str(root/'build/v51/dsh-dependency-cache')]
+if args.macos_manifest_tool:
+ import tempfile
+ manifest_tool=str(args.macos_manifest_tool.resolve())
+ native_lock=[str(lock),runtime_target['cpu']]
+ check=subprocess.run([manifest_tool,'check-web-cache',str(web),*native_lock])
+ if check.returncode==3:
+  with tempfile.TemporaryDirectory(prefix='.dsh-web-toolchain-',dir=web.parent) as scratch:
+   candidate=Path(scratch)/'web'
+   candidate.mkdir()
+   shutil.copyfile(root/'compat/dsh/web/package.json',candidate/'package.json')
+   shutil.copyfile(lock,candidate/'package-lock.json')
+   subprocess.run([*npm_web,'--prefix',str(candidate)],check=True)
+   subprocess.run([manifest_tool,'publish-web-cache',str(candidate),str(web),*native_lock],check=True)
+ else:
+  check.check_returncode()
+elif not (web/'package-lock.json').exists() or (web/'package-lock.json').read_bytes()!=lock.read_bytes() or not (web/'node_modules/react/package.json').exists():
+ web.mkdir(parents=True,exist_ok=True)
  shutil.copyfile(root/'compat/dsh/web/package.json',web/'package.json');shutil.copyfile(lock,web/'package-lock.json')
- subprocess.run(['npm','ci','--prefix',str(web),'--ignore-scripts','--no-audit','--no-fund','--userconfig','/dev/null','--cache',str(root/'build/v51/dsh-dependency-cache')],check=True)
+ subprocess.run([*npm_web,'--prefix',str(web)],check=True)
 browser_out=Path(stage.name)/'web' if alternate else (
  (isolated_work or root/'build/linux-assets')/('web-'+args.linux_arch)
  if args.linux_arch else root/'build/v51/dsh-web-runtime')

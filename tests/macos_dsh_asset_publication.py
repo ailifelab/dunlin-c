@@ -145,9 +145,72 @@ def verify_notices(root):
     print("PASS generated notice bytes and index; optional absence accepted, wrong version, links and missing required rejected")
 
 
+def verify_web_cache(root):
+    helper = root / "notices-tool"
+    cache = root / "dsh-web-toolchain-v2"
+    candidate = root / "pending-web"
+    lock = root / "web-lock.json"
+    lock.write_text(json.dumps({"packages": {
+        "": {},
+        "node_modules/react": {"version": "1.2.3"},
+        "node_modules/esbuild": {"version": "1.2.3"},
+        "node_modules/@esbuild/darwin-arm64": {
+            "version": "1.2.3", "optional": True, "os": ["darwin"], "cpu": ["arm64"],
+        },
+        "node_modules/@esbuild/darwin-x64": {
+            "version": "1.2.3", "optional": True, "os": ["darwin"], "cpu": ["x64"],
+        },
+    }}))
+
+    def run(status, *arguments):
+        result = subprocess.run([helper, *arguments, lock, "arm64"], capture_output=True, timeout=10)
+        assert result.returncode == status, result
+
+    def install(tree, relative, version="1.2.3"):
+        metadata = tree / "node_modules" / relative / "package.json"
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.write_text(json.dumps({"version": version}))
+        return metadata
+
+    run(3, "check-web-cache", cache)
+    candidate.mkdir()
+    shutil.copyfile(lock, candidate / "package-lock.json")
+    install(candidate, "react")
+    esbuild = install(candidate, "esbuild")
+    run(3, "publish-web-cache", candidate, cache)
+    assert candidate.is_dir() and not cache.exists()
+    install(candidate, "@esbuild/darwin-arm64")
+    run(0, "publish-web-cache", candidate, cache)
+    run(0, "check-web-cache", cache)
+    assert not candidate.exists()
+
+    # Return the hard failure even if another dependency is missing.
+    (cache / "node_modules/react/package.json").unlink()
+    install(cache, "esbuild", "0.0.0")
+    run(1, "check-web-cache", cache)
+    install(cache, "esbuild")
+    run(3, "check-web-cache", cache)
+    protected = install(cache, "react")
+    shutil.copytree(cache, candidate)
+    (candidate / esbuild.relative_to(candidate)).unlink()
+    run(3, "publish-web-cache", candidate, cache)
+    assert protected.exists() and not (candidate / esbuild.relative_to(candidate)).exists()
+
+    link = candidate / esbuild.relative_to(candidate)
+    link.symlink_to(cache / esbuild.relative_to(candidate))
+    run(1, "publish-web-cache", candidate, cache)
+    link.unlink()
+    install(candidate, "esbuild")
+    (candidate / "replacement").touch()
+    run(0, "publish-web-cache", candidate, cache)
+    assert (cache / "replacement").exists() and not (candidate / "replacement").exists()
+    print("PASS locked web cache admission, Darwin architecture, missing versus invalid inputs and atomic replacement")
+
+
 if __name__ == "__main__":
     assert sys.platform == "darwin"
     with tempfile.TemporaryDirectory(prefix="dunlin-dsh-publication-") as work:
         root = Path(work).resolve()
         verify(root)
         verify_notices(root)
+        verify_web_cache(root)
