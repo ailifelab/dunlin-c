@@ -7,6 +7,16 @@
 int main(void){
  char *s=dc_agent_action_summary("exec","{\"executable\":\"/usr/bin/python3\",\"argv\":[\"--version\"]}","Python 3.12.3","completed");assert(s&&strstr(s,"python3 --version")&&!strstr(s,"{\""));free(s);
  s=dc_agent_action_summary("exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"do-not-print-this-script\"]}","","failed");assert(s&&!strstr(s,"do-not-print-this-script"));free(s);
+ s=dc_agent_action_summary("shell","{\"command\":\"node --check public/photo-viewer.js; npm test\"}","","running");
+ assert(s&&strstr(s,"node --check public/photo-viewer.js; npm test")&&strstr(s,"执行中"));free(s);
+ s=dc_agent_action_summary("exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-lc\",\"node --check public/photo-viewer.js\",\"\"]}","","running");
+ assert(s&&strstr(s,"/bin/sh -lc \"node --check public/photo-viewer.js\" \"\"")&&strstr(s,"执行中"));free(s);
+ s=dc_agent_action_summary("shell","{\"command\":\"curl -H 'Authorization: Bearer owned-fixture-value' example.invalid\"}","","running");
+ assert(s&&!strstr(s,"owned-fixture-value")&&strstr(s,"执行中"));free(s);
+ s=dc_agent_action_summary("exec","{\"executable\":\"/usr/bin/env\",\"argv\":[\"API_KEY=owned-fixture-value\",\"tool\"]}","","running");
+ assert(s&&!strstr(s,"owned-fixture-value")&&strstr(s,"执行中"));free(s);
+ s=dc_agent_action_summary("shell","{\"command\":\"node --check public/tokenizer.js\"}","","running");
+ assert(s&&strstr(s,"node --check public/tokenizer.js"));free(s);
  dc_agent_run_observations receipts={.executed=8,.records_complete=1,.administrator_blocked=1,.last_action="apt-cache policy"};s=dc_agent_run_summary(AH_FAILED,"model connection or TLS transfer failed",&receipts);assert(s&&!strstr(s,"TLS transfer failed")&&strstr(s,"8")&&strstr(s,"apt-cache"));assert(!strstr(s,"already installed"));free(s);
  receipts.unknown=1;s=dc_agent_run_summary(AH_UNKNOWN,"unconfirmed",&receipts);assert(s);free(s);
  s=dc_agent_host_contract("zh-CN",1,0,0);assert(s&&strstr(s,"Simplified Chinese")&&strstr(s,"do not provide administrator")&&strstr(s,"does not establish"));free(s);assert(!dc_agent_host_contract("zh-CN",2,0,0));

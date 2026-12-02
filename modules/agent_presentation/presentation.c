@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 static const char *text(struct json_object *o,const char *k){struct json_object *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,k,&v);return json_object_is_type(v,json_type_string)?json_object_get_string(v):"";}
 static void short_text(char *out,size_t cap,const char *s){size_t n=strlen(s);if(n>=cap)n=cap-1;while(n&&((unsigned char)s[n]&0xc0)==0x80)n--;memcpy(out,s,n);out[n]=0;for(size_t i=0;i<n;i++)if((unsigned char)out[i]<32)out[i]=' ';}
 
@@ -71,6 +72,82 @@ static void command_target(char *out,size_t size,struct json_object *args){
   out[n]=' ';memcpy(out+n+1,a,strlen(a)+1);
  }
 }
+/* Only the live caption expands command text. Keep completed receipts and
+ * recovery summaries on the existing compact, purpose-oriented projection. */
+static int live_command_sensitive(const char *value) {
+ static const char *markers[]={
+  "authorization:", "authorization=", "bearer ", "cookie:", "password=", "--password",
+  "secret=", "--secret", "api_key=", "apikey=", "--api-key", "token=", "--token",
+  "--header", "-H ", "-H\t"
+ };
+ if(!strcmp(value,"-H"))return 1;
+ for(const char *p=value;*p;p++)
+  for(size_t i=0;i<sizeof markers/sizeof *markers;i++)
+   if(!strncasecmp(p,markers[i],strlen(markers[i])))return 1;
+ return 0;
+}
+
+static void append_live_command(char *out,size_t size,const char *value) {
+ size_t used=strlen(out),length=strlen(value);
+ if(length<size-used){
+  memcpy(out+used,value,length+1);
+  return;
+ }
+ size_t room=size-used;
+ if(room<4)return;
+ size_t end=room-4;
+ while(end&&((unsigned char)value[end]&0xc0)==0x80)end--;
+ memcpy(out+used,value,end);
+ memcpy(out+used+end,"…",4);
+}
+
+static void running_command_target(char *out,size_t size,const char *tool,struct json_object *args) {
+ if(!strcmp(tool,"shell")){
+  const char *command=text(args,"command");
+  if(live_command_sensitive(command))short_text(out,size,"命令（含敏感参数，请查看详情）");
+  else {
+   *out=0;
+   append_live_command(out,size,command);
+   for(char *p=out;*p;p++)if((unsigned char)*p<32&&*p!='\n'&&*p!='\t')*p=' ';
+  }
+  return;
+ }
+ const char *exe=text(args,"executable");
+ struct json_object *argv=NULL;
+ json_object_object_get_ex(args,"argv",&argv);
+ size_t count=json_object_is_type(argv,json_type_array)?json_object_array_length(argv):0;
+ for(size_t i=0;i<count;i++){
+  struct json_object *arg=json_object_array_get_idx(argv,i);
+  if(!json_object_is_type(arg,json_type_string)){
+   short_text(out,size,"命令（参数见详情）");return;
+  }
+  const char *value=json_object_get_string(arg);
+  if(strlen(value)!=(size_t)json_object_get_string_len(arg)||live_command_sensitive(value)){
+   short_text(out,size,"命令（含敏感参数，请查看详情）");return;
+  }
+ }
+ if(live_command_sensitive(exe)){
+  short_text(out,size,"命令（含敏感参数，请查看详情）");return;
+ }
+ *out=0;
+ for(size_t i=0;i<=count;i++){
+  struct json_object *arg=i?json_object_array_get_idx(argv,i-1):json_object_new_string(exe);
+  if(!arg)break;
+  const char *value=json_object_get_string(arg);
+  /* JSON-style quoting preserves argument boundaries, including empty args,
+   * whitespace and control characters. This string is only for display. */
+  if(!*value||value[strspn(value,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-")])
+   value=json_object_to_json_string_ext(arg,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE);
+  if(i){
+   if(size-strlen(out)<5)break;
+   append_live_command(out,size," ");
+  }
+  append_live_command(out,size,value);
+  if(!i)json_object_put(arg);
+  size_t used=strlen(out);
+  if(used>=3&&!strcmp(out+used-3,"…"))break;
+ }
+}
 static int macos_guest_missing(const char *detail){
  return !strcmp(detail,"macOS workspace execution requires a configured Dunlin guest")||
         !strcmp(detail,"macOS background commands require a configured Dunlin workspace guest");
@@ -85,7 +162,12 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
  if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
  if(!strcmp(outcome,"blocked"))state=macos_guest_missing(result)?"命令未运行，尚未配置独立的 macOS 虚拟机":"工具调用受阻";
- char bounded[257];if(!strcmp(tool,"exec"))command_target(bounded,sizeof bounded,args);else short_text(bounded,sizeof bounded,*target?target:!strcmp(tool,"list_files")?"项目根目录":tool);char extra[96]="";
+ char bounded[257];
+ if(!strcmp(outcome,"running")&&(!strcmp(tool,"exec")||!strcmp(tool,"shell")))
+  running_command_target(bounded,sizeof bounded,tool,args);
+ else if(!strcmp(tool,"exec"))command_target(bounded,sizeof bounded,args);
+ else short_text(bounded,sizeof bounded,*target?target:!strcmp(tool,"list_files")?"项目根目录":tool);
+ char extra[96]="";
  if(!strcmp(outcome,"completed")&&!strcmp(tool,"list_files")){
   struct json_object *entries=value,*truncated=NULL;
   if(json_object_is_type(value,json_type_object)){

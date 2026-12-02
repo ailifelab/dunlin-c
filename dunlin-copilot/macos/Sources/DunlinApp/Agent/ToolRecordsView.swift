@@ -237,7 +237,8 @@ struct ChatToolHistorySection: View {
               }
             }
           }.frame(width: 6, height: 6).accessibilityHidden(true)
-          Text(verbatim: active.summary).lineLimit(1)
+          Text(verbatim: active.summary).lineLimit(2)
+            .help(active.summary)
             .accessibilityIdentifier("chat.tools.running")
         }.font(.caption).foregroundStyle(.secondary)
       }
