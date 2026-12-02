@@ -22,7 +22,7 @@ DEPLOYMENT = '26.0'
 
 
 def build(output, identity, profile=None, desktop_sdk=None):
-    subprocess.run([sys.executable, '-B', ROOT / 'scripts/check-macos-deprecated-apis.py'],
+    subprocess.run(['/bin/sh', ROOT / 'scripts/check-macos-deprecated-apis.sh'],
                    cwd=ROOT, check=True)
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=DEPLOYMENT)
     deps = Path(subprocess.check_output(

@@ -3,7 +3,7 @@
 # launching engines, distribution signing, uploading, or accessing user/model state.
 set -eu
 cd "$(dirname "$0")/.."
-python3 -B scripts/check-macos-deprecated-apis.py
+sh scripts/check-macos-deprecated-apis.sh
 # Finder-launched Xcode does not inherit a login shell's Homebrew PATH.
 # Resolve build tools without sourcing shell profiles or changing the system.
 PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/opt/homebrew/bin:/usr/local/bin"
