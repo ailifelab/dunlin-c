@@ -10,6 +10,13 @@ typedef struct json_object J;
 static J *get(J *o,const char *key){J *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,key,&v);return v;}
 static const char *str(J *o,const char *key){J *v=get(o,key);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static int same(const char *a,const char *b){return a&&!strcmp(a,b);}
+static int file_version_conflict(const char *result){
+ J *receipt=result?dunlin_json_parse(result,strlen(result)):NULL;
+ J *applied=get(receipt,"effectApplied");
+ int conflict=same(str(receipt,"error"),"file_version_conflict")&&
+     json_object_is_type(applied,json_type_boolean)&&!json_object_get_boolean(applied);
+ json_object_put(receipt);return conflict;
+}
 static J *project(dc_store *s,const char *chat,J *state,J *row){
  int64_t first=json_object_get_int64(get(row,"message")),through=json_object_get_int64(get(row,"through"));
  const char *run=str(row,"run");sqlite3_stmt *q=NULL;
@@ -17,10 +24,15 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
  if(run)sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT);else{sqlite3_bind_int64(q,2,first);sqlite3_bind_int64(q,3,through);}
- dc_agent_run_observations observed={0};char *last=NULL;int rc;
+ dc_agent_run_observations observed={0};char *last=NULL;int rc,last_file_conflict=0;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
-  if(same(stage,"committed")){observed.executed++;if(!same(outcome,"completed"))observed.failed++;}
+  if(same(stage,"committed")){
+   observed.executed++;if(!same(outcome,"completed"))observed.failed++;
+   last_file_conflict=(same(outcome,"failed")||same(outcome,"execution_failed"))&&
+       (same(name,"write_file")||same(name,"patch_file")||same(name,"write")||same(name,"edit"))&&
+       file_version_conflict(result);
+  }
   else if(same(stage,"denied"))observed.denied++;
   else if(same(stage,"not_executed"))observed.not_executed++;
   else if(same(stage,"unknown")||same(stage,"pending")||same(stage,"interrupted")||same(stage,"running")||same(stage,"returned"))observed.unknown++;
@@ -41,11 +53,9 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
  const char *detail=str(row,"detail");
- J *failure=detail?dunlin_json_parse(detail,strlen(detail)):NULL;
- if(status==AH_FAILED&&(same(str(failure,"error"),"file_version_conflict")||
+ if(status==AH_FAILED&&(last_file_conflict||file_version_conflict(detail)||
     same(detail,"conflict: read current file, then provide its expected_sha256; use new for absent files")))
   json_object_object_add(out,"continuationKind",json_object_new_string("file_version_conflict"));
- json_object_put(failure);
  if(dc_agent_output_token_limit(status,str(row,"detail"))){
   json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));

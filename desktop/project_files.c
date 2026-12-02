@@ -44,7 +44,9 @@
 typedef struct json_object J;
 typedef struct temporary_path_run temporary_path_run;
 typedef int (*page_cursor_lookup)(void *,const char *,const char *);
-typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;} files;
+typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;
+ J *written_versions; /* Confirmed writes made by this pinned tool service. */
+} files;
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
 static int path_ok(const char *p,int empty){
@@ -490,6 +492,15 @@ static ah_status replace_text(const char *before,const char *old,const char *rep
  *out=text;
  return AH_DONE;
 }
+static void remember_written_version(files *s,const char *path,const char *digest){
+ if(!s->written_versions)s->written_versions=json_object_new_object();
+ if(!s->written_versions)return;
+ J *value=json_object_new_string(digest);
+ if(!value||json_object_object_add(s->written_versions,path,value)){
+  json_object_put(value);
+  json_object_object_del(s->written_versions,path);
+ }
+}
 static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *hooks,unsigned timeout,char **out){
  workspace_operation op={0};workspace_peers peers={.gate=-1};
  int edit=!strcmp(name,"edit"),dsh_write=!strcmp(name,"write"),restore=!strcmp(name,"restore_file");
@@ -498,6 +509,7 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  int dir=-1,fd=-1,staged=0,applied=0,prepared=0;
  char *before=NULL,*patched=NULL;const char *after=NULL,*failure="unsafe or inaccessible parent directory";
  const char *version_conflict=NULL;
+ int own_version_conflict=0;
  ah_status status=AH_FAILED;int remove=restore&&json_object_get_boolean(get(args,"remove"));
  status=workspace_operation_begin(s->root,hooks,timeout,&op);
  if(status!=AH_DONE){failure="workspace operation could not acquire its turn";goto cleanup;}
@@ -514,6 +526,29 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   failure="conflict: read current file, then provide its expected_sha256; use new for absent files";
   if(!restore)version_conflict=!present?"target_missing":!expected?"digest_missing":
      !strcmp(expected,"new")?"target_exists":"digest_mismatch";
+  const char *own_version=str(s->written_versions,path);
+  own_version_conflict=own_version&&!strcmp(own_version,digest)&&
+     version_conflict&&!strcmp(version_conflict,"digest_mismatch")&&!credential_path(path);
+  /* A repeated whole-file proposal that already matches the checked bytes
+   * needs no effect, even if it references the previous version. */
+  const char *desired=edit||restore||!strcmp(name,"patch_file")?NULL:str(args,dsh_write?"content":"text");
+  if(own_version_conflict&&desired&&!strcmp(before,desired)){
+   struct stat current_identity;
+   char *current=read_at(dir,base,1048576,&current_identity);
+   int still_matches=current&&same(&original,&current_identity)&&!strcmp(current,desired);
+   free(current);
+   if(!still_matches)own_version_conflict=0;
+   J *receipt=still_matches?json_object_new_object():NULL;
+   if(receipt){
+    json_object_object_add(receipt,"path",json_object_new_string(path));
+    json_object_object_add(receipt,"sha256",json_object_new_string(digest));
+    json_object_object_add(receipt,"status",json_object_new_string("unchanged"));
+    json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
+    status=result(out,AH_DONE,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+    json_object_put(receipt);
+    version_conflict=NULL;
+   }
+  }
   goto cleanup;
  }
  if(remove&&!present){failure="conflict: target is already absent";goto cleanup;}
@@ -563,6 +598,7 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  J *receipt=json_object_new_object();json_object_object_add(receipt,"path",json_object_new_string(path));if(after)dc_sha256(after,strlen(after),digest);else snprintf(digest,sizeof digest,"absent");
  json_object_object_add(receipt,"sha256",json_object_new_string(digest));json_object_object_add(receipt,"status",json_object_new_string(!settled?"history_commit_unknown":!durable?"durability_unknown":remove?"removed":"written"));if(prepared)json_object_object_add(receipt,"operation_id",json_object_new_string(operation_id));
  *out=strdup(json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));json_object_put(receipt);status=*out&&durable&&settled?AH_DONE:AH_UNKNOWN;
+ if(status==AH_DONE&&prepared&&!restore)remember_written_version(s,path,digest);
 cleanup:
  if(fd>=0)close(fd);if(staged&&!applied)unlinkat(dir,temporary,0);
  if(!applied&&prepared&&!s->journal.settle(s->journal.user,operation_id,"failed",failure))status=AH_UNKNOWN;
@@ -578,12 +614,16 @@ cleanup:
      "This write did not change the file. Keep earlier successful tool results and do not repeat their operations. "
      "Call read_file on this exact path. Use its current content to recompute only the remaining edit "
      "and pass its sha256 as expected_sha256 in a new tool call. Use new only for an intended creation confirmed absent."));
-   status=result(out,AH_FAILED,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+   /* The stale proposal did not write or prepare an effect. Use the existing
+    * bounded report-and-correct path while leaving fresh authorization and
+    * the compare-and-swap check on the replacement proposal. */
+   ah_status outcome=own_version_conflict?AH_TOOL_REPORTED_FAILURE:AH_FAILED;
+   status=result(out,outcome,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
    json_object_put(receipt);
    return status;
   }
  }
- if(!applied)return result(out,status,failure);return status;
+ if(!applied&&status!=AH_DONE)return result(out,status,failure);return status;
 }
 static DIR *open_listing(files *s,const char *path){
  if(!path_ok(path,1))return NULL;int fd;
@@ -3318,7 +3358,7 @@ int dc_project_tools_open(ah_tool_service *out,const char *root,const char *poli
  }
  *out=(ah_tool_service){s,schema,check,call};return 1;
 }
-void dc_project_tools_close(ah_tool_service *tools){if(tools&&tools->ctx){files *s=tools->ctx;if(s->root>=0){ah_linux_tools_close(&s->commands);close(s->root);}temporary_run_close(s->temporary);free(s->data_directory);free(s->bound_read_path);json_object_put(s->skills);free(s);*tools=(ah_tool_service){0};}}
+void dc_project_tools_close(ah_tool_service *tools){if(tools&&tools->ctx){files *s=tools->ctx;if(s->root>=0){ah_linux_tools_close(&s->commands);close(s->root);}temporary_run_close(s->temporary);free(s->data_directory);free(s->bound_read_path);json_object_put(s->skills);json_object_put(s->written_versions);free(s);*tools=(ah_tool_service){0};}}
 int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
  if(!tools||tools->schema!=schema||!tools->ctx||!root||root[0]!='/'||!root[1])return 0;
  files *s=tools->ctx;
