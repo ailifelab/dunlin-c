@@ -492,12 +492,13 @@ static ah_status replace_text(const char *before,const char *old,const char *rep
 }
 static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *hooks,unsigned timeout,char **out){
  workspace_operation op={0};workspace_peers peers={.gate=-1};
- int edit=!strcmp(name,"edit"),dsh_write=!strcmp(name,"write");
+ int edit=!strcmp(name,"edit"),dsh_write=!strcmp(name,"write"),restore=!strcmp(name,"restore_file");
  const char *path=str(args,edit||dsh_write?"file_path":"path"),*expected=str(args,"expected_sha256");
  char base[NAME_MAX+1],temporary[96]={0},operation_id[65]={0},digest[65]={0};
  int dir=-1,fd=-1,staged=0,applied=0,prepared=0;
  char *before=NULL,*patched=NULL;const char *after=NULL,*failure="unsafe or inaccessible parent directory";
- ah_status status=AH_FAILED;int remove=!strcmp(name,"restore_file")&&json_object_get_boolean(get(args,"remove"));
+ const char *version_conflict=NULL;
+ ah_status status=AH_FAILED;int remove=restore&&json_object_get_boolean(get(args,"remove"));
  status=workspace_operation_begin(s->root,hooks,timeout,&op);
  if(status!=AH_DONE){failure="workspace operation could not acquire its turn";goto cleanup;}
  status=AH_FAILED;
@@ -508,7 +509,13 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  if(!present&&errno!=ENOENT){failure="cannot inspect target";goto cleanup;}
  before=present?read_at(dir,base,1048576,NULL):strdup("");
  if(before)dc_sha256(before,strlen(before),digest);
- if(!before||(present&&(!expected||strcmp(expected,digest)))||(!present&&expected&&strcmp(expected,"new"))){failure="conflict: read current file, then provide its expected_sha256; use new for absent files";goto cleanup;}
+ if(!before){failure="cannot read the current file as safe UTF-8 text; no overwrite performed";goto cleanup;}
+ if(present?(!expected||strcmp(expected,digest)):(expected&&strcmp(expected,"new"))){
+  failure="conflict: read current file, then provide its expected_sha256; use new for absent files";
+  if(!restore)version_conflict=!present?"target_missing":!expected?"digest_missing":
+     !strcmp(expected,"new")?"target_exists":"digest_mismatch";
+  goto cleanup;
+ }
  if(remove&&!present){failure="conflict: target is already absent";goto cleanup;}
  after=remove?NULL:str(args,dsh_write?"content":"text");
  if(edit||!strcmp(name,"patch_file")){
@@ -560,6 +567,22 @@ cleanup:
  if(fd>=0)close(fd);if(staged&&!applied)unlinkat(dir,temporary,0);
  if(!applied&&prepared&&!s->journal.settle(s->journal.user,operation_id,"failed",failure))status=AH_UNKNOWN;
  workspace_peers_free(&peers);workspace_operation_end(&op);if(dir>=0)close(dir);free(before);free(patched);
+ if(version_conflict){
+  J *receipt=json_object_new_object();
+  if(receipt){
+   json_object_object_add(receipt,"error",json_object_new_string("file_version_conflict"));
+   json_object_object_add(receipt,"reason",json_object_new_string(version_conflict));
+   json_object_object_add(receipt,"path",json_object_new_string(path));
+   json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
+   json_object_object_add(receipt,"message",json_object_new_string(
+     "This write did not change the file. Keep earlier successful tool results and do not repeat their operations. "
+     "Call read_file on this exact path. Use its current content to recompute only the remaining edit "
+     "and pass its sha256 as expected_sha256 in a new tool call. Use new only for an intended creation confirmed absent."));
+   status=result(out,AH_FAILED,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+   json_object_put(receipt);
+   return status;
+  }
+ }
  if(!applied)return result(out,status,failure);return status;
 }
 static DIR *open_listing(files *s,const char *path){
@@ -2643,11 +2666,11 @@ static void add_search_schema(J *tools,int grep,int sample_glob){
 }
 static int add_dsh_mutation_schemas(J *tools){
  J *write=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"write\","
-   "\"description\":\"Write UTF-8 text inside the project. Read existing files with read_file for expected_sha256. Use new only for file creation. Requires project approval.\","
+   "\"description\":\"Write UTF-8 text inside the project. Use the newest sha256 for this file from read_file or a successful write receipt. Wait for each write receipt before proposing another edit to that file. Use new only for file creation. Requires project approval.\","
    "\"parameters\":{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},"
    "\"expected_sha256\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\",\"expected_sha256\"],\"additionalProperties\":false}}}");
  J *edit=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"edit\","
-   "\"description\":\"Replace literal text inside an existing project file. Read it with read_file for expected_sha256. Replace one unique match unless replace_all is true. Requires project approval.\","
+   "\"description\":\"Replace literal text in an existing project file. Use the newest sha256 from read_file or a successful write receipt. Wait for each write receipt before proposing another edit to that file. Replace one unique match unless replace_all is true. Requires project approval.\","
    "\"parameters\":{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},"
    "\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\",\"default\":false},\"expected_sha256\":{\"type\":\"string\"}},"
    "\"required\":[\"file_path\",\"old_string\",\"new_string\",\"expected_sha256\"],\"additionalProperties\":false}}}");
@@ -2891,7 +2914,7 @@ static J *schema(void *ctx){
  add_search_schema(a,0,s->sample_glob);add_search_schema(a,1,0);
  J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability in the actual command PATH, without shell scripts, program execution or approval. Use this first for installed developer-tool/input-framework inventory. Missing from PATH is not proof a package is uninstalled; versions are not queried. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
  const char *names[]={"read_file","list_files","write_file","patch_file"};
- const char *desc[]={"Read project-relative UTF8 regular file up to 1 MiB as bounded pages. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use an empty path for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write project-relative file. Existing file requires SHA256 from read_file. New file uses expected_sha256=new. Always requires approval.","Replace exactly one old_text span using read_file SHA256. Always requires approval."};
+ const char *desc[]={"Read project-relative UTF8 regular file up to 1 MiB as bounded pages. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use an empty path for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write project-relative file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. Always requires approval.","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. Always requires approval."};
  const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
  for(int i=0;i<(s->mode==1?2:4);i++){J *fn=json_object_new_object(),*o=json_object_new_object(),*par=json_object_new_object(),*required=json_object_new_array(),*p=json_tokener_parse(props[i]);json_object_object_foreach(p,k,v){(void)v;if(!strcmp(k,"path")||(i>=2&&strcmp(k,"expected_sha256")))json_object_array_add(required,json_object_new_string(k));}json_object_object_add(par,"type",json_object_new_string("object"));json_object_object_add(par,"properties",p);json_object_object_add(par,"required",required);json_object_object_add(par,"additionalProperties",json_object_new_boolean(0));json_object_object_add(fn,"name",json_object_new_string(names[i]));json_object_object_add(fn,"description",json_object_new_string(desc[i]));json_object_object_add(fn,"parameters",par);json_object_object_add(o,"type",json_object_new_string("function"));json_object_object_add(o,"function",fn);json_object_array_add(a,o);}
  if(!s->mode){

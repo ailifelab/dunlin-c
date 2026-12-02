@@ -100,7 +100,10 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  if(!strcmp(tool,"inspect_environment")){short_text(bounded,sizeof bounded,"只读检查，不运行程序");struct json_object *programs=NULL;json_object_object_get_ex(value,"programs",&programs);if(!strcmp(outcome,"completed")&&json_object_is_type(programs,json_type_array)){size_t found=0;for(size_t i=0;i<json_object_array_length(programs);i++){struct json_object *available=NULL;json_object_object_get_ex(json_object_array_get_idx(programs,i),"available",&available);if(json_object_get_boolean(available))found++;}snprintf(extra,sizeof extra,"，在命令搜索路径中找到 %zu/%zu 个程序",found,json_object_array_length(programs));}}
  if(!strcmp(tool,"todo_write")){struct json_object *todos=NULL;json_object_object_get_ex(args,"todos",&todos);if(json_object_is_type(todos,json_type_array)){size_t done=0;for(size_t i=0;i<json_object_array_length(todos);i++)if(!strcmp(text(json_object_array_get_idx(todos,i),"status"),"completed"))done++;snprintf(bounded,sizeof bounded,"清单标记完成 %zu/%zu",done,json_object_array_length(todos));}}
  if(strstr(result,"no new privileges")||strstr(result,"NoNewPrivs:\t1"))snprintf(extra,sizeof extra,"；输出报告管理员提权被沙箱阻止");
- char reason[257]="";if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){const char *why=text(value,"error");if(!*why)why=text(value,"message");if(!*why&&!value)why=result;if(*why)short_text(reason,sizeof reason,why);}
+ char reason[257]="";if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){const char *why=text(value,"error");if(mutation&&!strcmp(why,"file_version_conflict")){
+  const char *cause=text(value,"reason");
+  why=!strcmp(cause,"digest_missing")?"写入缺少文件版本，本次未修改文件":!strcmp(cause,"target_exists")?"文件已存在，本次未覆盖":!strcmp(cause,"target_missing")?"文件已不存在，本次未写入":"写入引用了旧的文件版本，本次未覆盖";
+ }if(!*why)why=text(value,"message");if(!*why&&!value)why=result;if(*why)short_text(reason,sizeof reason,why);}
  size_t n=strlen(action)+strlen(bounded)+strlen(state)+strlen(extra)+strlen(reason)+48;char *summary=malloc(n);if(summary)snprintf(summary,n,"%s：%s · %s%s%s%s",action,*bounded?bounded:"项目根目录",state,extra,*reason?"。原因：":"",reason);
  json_object_put(args);json_object_put(value);return summary;
 }
