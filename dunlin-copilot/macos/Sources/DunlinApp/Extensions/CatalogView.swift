@@ -300,7 +300,8 @@ func catalogReason(_ code:String)->String {
   case "theme_host_not_ready":return "此主题需要的宿主尚未就绪"
   case "source_disabled":return "来源已停用"
   case "version_withdrawn":return "发布者已撤回此版本，禁止启用"
-  case "catalog_expired","cached_catalog_expired","catalog_missing_or_expired","invalid_or_expired_catalog":return "目录无效或已过期，请刷新签名目录"
+  case "cached_catalog_expired":return "已验签的缓存目录已过期，来源尚未提供新版本。请在来源更新后刷新"
+  case "catalog_expired","catalog_missing_or_expired","invalid_or_expired_catalog":return "目录无效或已过期，请刷新签名目录"
   case "invalid_signature_or_envelope":return "目录签名未通过，请核对来源公钥"
   case "catalog_revision_rollback_or_conflict","immutable_catalog_version_changed":return "来源版本发生回退或相同版本内容被修改，已拒绝更新"
   case "catalog_page_mismatch","catalog_cursor_cycle","invalid_catalog_cursor_url":

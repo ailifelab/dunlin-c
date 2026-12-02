@@ -121,9 +121,10 @@ class Peer(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
                 if len(body) < 4 * 1024 * 1024:
                     raise
-        if cursor == 'page_B' and getattr(self.server, 'next_fixture', None):
-            self.server.pages = self.server.next_fixture
-            self.server.next_fixture = None
+        if cursor == 'page_B':
+            next_pages = next(self.server.page_sequence, None)
+            if next_pages is not None:
+                self.server.pages, self.server.etag = next_pages
 
 
 def native_gtk_controls(controls):
@@ -143,6 +144,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-catalog-pages-') as directory, h
     tls.load_cert_chain(certificate, private_key)
     peer.socket = tls.wrap_socket(peer.socket, server_side=True)
     peer.requests, peer.conditional, peer.etag = [], False, '"r1"'
+    peer.page_sequence = iter(())
     worker = threading.Thread(target=peer.serve_forever, daemon=True)
     worker.start()
     db = sdk.dc_open(os.fsencode(directory))
@@ -260,13 +262,52 @@ with tempfile.TemporaryDirectory(prefix='dunlin-catalog-pages-') as directory, h
             clock_fixture.commit()
         reply = request('catalog.refresh', id='owned')
         assert not reply['ok'] and reply['error'] == 'cached_catalog_expired', reply
+        sdk.dc_close(db)
+        db = sdk.dc_open(os.fsencode(directory))
+        assert db
+        expired_source, = good('catalog.list')
+        assert expired_source['error'] == 'cached_catalog_expired', expired_source['error']
+        assert expired_source['revision'] == 2
+        assert [entry['packageId'] for entry in expired_source['entries']] == ['alpha', 'beta']
+        assert expired_source['entries'][1]['versions'][0]['reason'] == 'catalog_expired'
+        recovery = {'': next_root, 'page_B': envelope(3, [beta, gamma], cursor='page_B', withdrawals=[withdrawal])}
+        peer.pages, peer.etag = recovery, '"r3"'
+        recovered, = good('catalog.refresh', id='owned')
+        assert recovered['revision'] == 3 and recovered['error'] == ''
+        assert [entry['packageId'] for entry in recovered['entries']] == ['alpha', 'beta', 'gamma']
+        assert recovered['entries'][0]['versions'][0]['reason'] == 'version_withdrawn'
+        assert recovered['entries'][1]['versions'][0]['installable']
+        print('PASS expired 304 diagnosis survives reopen; a fresh signed revision clears it', flush=True)
         if len(sys.argv) == 6:
-            peer.pages, peer.conditional, peer.etag = pages, False, '"native"'
-            peer.next_fixture = {'': next_root, 'page_B': envelope(4, [], cursor='page_B')}
+            backend, executable = sys.argv[4:]
+            bad_pages = {'': next_root, 'page_B': envelope(4, [], cursor='page_B')}
+            peer.pages, peer.conditional, peer.etag = pages, False, '"native-r2"'
+            peer.page_sequence = iter([(bad_pages, '"native-fault"')])
+            arguments = ()
+            prepare = None
+            if backend == 'macos':
+                peer.pages = {'': root, 'page_B': envelope(2, [beta], cursor='page_B')}
+                peer.page_sequence = iter([(bad_pages, '"native-fault"'), (recovery, '"native-r3"')])
+                arguments = ('--catalog-pagination-recovery',)
+
+                def prepare(store):
+                    index = take(sdk.dc_catalog_call(store, encode(dict(op='catalog.config')), None))
+                    assert index['ok'], index
+                    config_path = Path(index['data']['path'])
+                    config = json.loads(config_path.read_text())
+                    config['sources'].append(dict(id='secondary', title='Second configured source',
+                                                  url=url.replace('/v1/index', '/v1/secondary'),
+                                                  publicKey=signer.public, enabled=True))
+                    config_path.write_bytes(encode(config))
+
             before = len(peer.requests)
-            native_catalog(sdk, take, Path(directory), *sys.argv[4:], url, signer.public, native_gtk_controls)
-            assert [row[1] for row in peer.requests[before:]] == [
-                {}, {'cursor': ['page_B']}, {}, {'cursor': ['page_B']}]
+            native_catalog(sdk, take, Path(directory), backend, executable, url, signer.public,
+                           native_gtk_controls, arguments=arguments, prepare=prepare)
+            expected = [({}, None), ({'cursor': ['page_B']}, None),
+                        ({}, '"native-r2"'), ({'cursor': ['page_B']}, None)]
+            if backend == 'macos':
+                expected += [({}, '"native-r2"'), ({'cursor': ['page_B']}, None)]
+            assert [(query, conditional) for _, query, conditional in peer.requests[before:]] == expected
     finally:
         sdk.dc_close(db)
         peer.shutdown()
