@@ -1,20 +1,21 @@
 import CDesktop
 import SwiftUI
 
+let permissionModeChoices = [("request", "请求批准"), ("agent", "帮我批准"), ("full-access", "完全访问")]
+
 private struct PermissionSelection: Decodable { let mode: String }
 struct PermissionModePicker: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var mode = "request"
   @State private var loading = true
   @State private var requestID = UUID()
-  private let choices = [("request", "请求批准"), ("agent", "帮我批准"), ("full-access", "完全访问")]
   var body: some View {
     let live = store.livePermissionSelection
     let chat = store.selected
     let epoch = store.identityEpoch
     let selectedMode = live?.mode ?? mode
     Menu {
-      ForEach(choices, id: \.0) { value, title in
+      ForEach(permissionModeChoices, id: \.0) { value, title in
         Button {
           if let live { store.switchLivePermissions(value, for: live) }
           else { update(value, chat: chat, epoch: epoch) }
@@ -29,7 +30,7 @@ struct PermissionModePicker: View {
       Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
     } label: {
       Label {
-        let title = choices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
+        let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
         Text(live == nil ? title : "\(title) · 本次运行")
       } icon: {
         NavigationSymbol(name: "lock.shield", slot: 16)

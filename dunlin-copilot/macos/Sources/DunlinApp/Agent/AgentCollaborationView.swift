@@ -87,7 +87,7 @@ extension WorkspaceStore {
         }
       }
   }
-  func runAgent(_ job:AgentJob) {
+  func runAgent(_ job:AgentJob, explicit: Bool = false) {
     guard !busy, job.state=="queued", profiles.contains(where:{$0.id==job.model}) else {
       agentQueueRunning=false; agentError="任务模型不可用，或当前仍有执行中的任务。"; return
     }
@@ -95,7 +95,7 @@ extension WorkspaceStore {
       let workspace=agentWorkspace(job) else{return}
     agentQueueRunning=false;agentQueueProject=job.project;busy=true;stopping=false;agentError=""
     nativeAgentFailures.remove(job.id)
-    launchAgentWorker(job,resource:workspace.resource,policy:workspace.policy)
+    launchAgentWorker(job,resource:workspace.resource,policy:workspace.policy,explicit:explicit)
   }
   func continueAgent(_ job:AgentJob, task:String, onQueued:((AgentJob)->Void)?=nil) {
     guard !busy, !agentLoading, configurationReady, job.canContinue else { return }
@@ -314,8 +314,12 @@ struct AgentCollaborationView:View {
               }
               HStack {
                 Button("查看聊天与记录"){if store.busy {inspecting=job}else{_ = store.openChat(job.chat)}}
+                  .accessibilityIdentifier("agents.inspect."+job.id)
                 Spacer(minLength:8)
-                if job.state=="queued" { Button("执行"){store.runAgent(job)}.disabled(store.busy) }
+                if job.state=="queued" {
+                  Button("执行"){store.runAgent(job, explicit: true)}.disabled(store.busy)
+                    .accessibilityIdentifier("agents.run."+job.id)
+                }
                 if job.canInterrupt {
                   Button("中断此轮"){store.interruptAgent(job)}.accessibilityIdentifier("agents.interrupt."+job.id)
                 }
@@ -344,7 +348,7 @@ struct AgentCollaborationView:View {
             Text(job.statusLabel).font(.caption).padding(.horizontal,12).padding(.vertical,6).background(Color.accentColor.opacity(0.1),in:Capsule())
             closedForkButton(job)
             Button("查看消息"){if store.busy {inspecting=job}else{_ = store.openChat(job.chat)}}
-            if job.state=="queued" { Button("执行"){store.runAgent(job)}.disabled(store.busy) }
+            if job.state=="queued" { Button("执行"){store.runAgent(job, explicit: true)}.disabled(store.busy) }
             if job.canInterrupt {
               Button("中断此轮"){store.interruptAgent(job)}.accessibilityIdentifier("agents.interrupt."+job.id)
             }
@@ -611,7 +615,7 @@ private struct AgentTreeLevel:View {
           Text(job.statusLabel).foregroundStyle(.secondary)
           Button("查看"){inspect(job)}
           if job.state=="queued" {
-            Button("执行"){store.runAgent(job)}.disabled(store.busy)
+            Button("执行"){store.runAgent(job, explicit: true)}.disabled(store.busy)
               .accessibilityIdentifier("agents.tree.run."+job.id)
           }
           if job.canContinue {
@@ -658,25 +662,83 @@ private struct AgentSharedMessage:Decodable,Identifiable {
 }
 private struct AgentMember:Decodable,Identifiable {let id,title:String}
 
-// Runtime-provided origin is copied before a synchronous approval callback.
-final class AgentApprovalOrigin:@unchecked Sendable {
-  private let lock=NSLock()
-  private var chat:String,task:String
-  init(job:AgentJob){chat=job.chat;task=job.task}
-  func update(_ raw:String){
-    guard let data=raw.data(using:.utf8),let value=try? JSONDecoder().decode([String:String].self,from:data),let chat=value["chat"],let task=value["task"] else{return}
-    lock.lock();self.chat=chat;self.task=task;lock.unlock()
+struct AgentJobOrigin: Decodable, Equatable {
+  let job, chat, project, task: String
+  let generation: Int64
+
+  func matches(_ offer: AgentJob) -> Bool {
+    job == offer.id && chat == offer.chat && project == offer.project
   }
-  func snapshot()->(String,String){lock.lock();defer{lock.unlock()};return(chat,task)}
 }
+
+struct ManualAgentPermissions {
+  let origin: AgentJobOrigin
+  let worker: Callbacks
+  let owner: NativeStoreReference
+  let epoch: Int64
+  let offeredGeneration, sequence: Int64
+  let control: NativeLivePermissions
+}
+
+// The callback consumes only the origin of the current approval.
+final class AgentApprovalOrigin: @unchecked Sendable {
+  private let lock = NSLock()
+  private var current: AgentJobOrigin?
+
+  func update(_ raw: String) {
+    lock.lock(); defer { lock.unlock() }
+    current = try? JSONDecoder().decode(AgentJobOrigin.self, from: Data(raw.utf8))
+  }
+
+  func take() -> AgentJobOrigin? {
+    lock.lock(); defer { lock.unlock() }
+    let origin = current
+    current = nil
+    return origin
+  }
+}
+
+@MainActor private final class AgentPermissionPopup: NSPopUpButton {
+  let changeMode: (String) -> Bool
+  private var mode: String
+
+  init(mode: String, changeMode: @escaping (String) -> Bool) {
+    self.mode = mode
+    self.changeMode = changeMode
+    super.init(frame: .zero, pullsDown: false)
+    for (value, title) in permissionModeChoices {
+      addItem(withTitle: title)
+      lastItem?.representedObject = value
+      lastItem?.keyEquivalent = ""
+    }
+    selectItem(at: permissionModeChoices.firstIndex { $0.0 == mode } ?? 0)
+    target = self
+    action = #selector(change(_:))
+    setAccessibilityIdentifier("agents.approval.permissions.mode")
+    setAccessibilityLabel("本任务后续审批的权限")
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+  @objc private func change(_ sender: NSPopUpButton) {
+    guard let value = sender.selectedItem?.representedObject as? String, changeMode(value) else {
+      selectItem(at: permissionModeChoices.firstIndex { $0.0 == mode } ?? 0)
+      return
+    }
+    mode = value
+  }
+}
+
 // One request per worker; the main thread presents sheets in FIFO order.
 final class AgentApprovalRequest: @unchecked Sendable {
   let worker:Callbacks,job:AgentJob,tool:String,arguments:String
-  let sourceChat:String,sourceTask:String
+  let origin: AgentJobOrigin?
+  var sourceChat: String { origin?.chat ?? job.chat }
+  var sourceTask: String { origin?.task ?? job.task }
   let signal=DispatchSemaphore(value:0)
   private let lock=NSLock()
   private var result:Int32=0
-  init(worker:Callbacks,job:AgentJob,tool:String,arguments:String,origin:(String,String)) {self.worker=worker;self.job=job;self.tool=tool;self.arguments=arguments;sourceChat=origin.0;sourceTask=origin.1}
+  init(worker:Callbacks,job:AgentJob,tool:String,arguments:String,origin:AgentJobOrigin?) {self.worker=worker;self.job=job;self.tool=tool;self.arguments=arguments;self.origin=origin}
   func finish(_ value:Int32) {lock.lock();result=value;lock.unlock();signal.signal()}
   func wait()->Int32 {
     while signal.wait(timeout:.now()+0.1) == .timedOut {if worker.isCancelled(){return 0}}
@@ -684,6 +746,29 @@ final class AgentApprovalRequest: @unchecked Sendable {
   }
 }
 extension WorkspaceStore {
+  private func isCurrent(_ target: ManualAgentPermissions) -> Bool {
+    guard let current = manualAgentPermissions else { return false }
+    return current.origin == target.origin && current.control === target.control &&
+      target.epoch == identityEpoch && target.owner === handle && !terminating &&
+      !stopping && pendingIdentitySwitch == nil && !target.worker.isCancelled() &&
+      agentWorkers[target.origin.job] === target.worker
+  }
+
+  func agentPermissionSelection(for job: AgentJob) -> (ManualAgentPermissions, String)? {
+    guard let target = manualAgentPermissions, target.origin.matches(job), isCurrent(target),
+          job.sequence == target.sequence,
+          job.generation == target.offeredGeneration || job.generation == target.origin.generation,
+          let mode = dc_live_permissions_get(target.control.raw) else { return nil }
+    return (target, String(cString: mode))
+  }
+
+  @discardableResult
+  func switchAgentPermissions(_ mode: String, for target: ManualAgentPermissions) -> Bool {
+    guard isCurrent(target), dc_live_permissions_set(target.control.raw, mode) != 0 else { return false }
+    objectWillChange.send()
+    return true
+  }
+
   private func agentWorkspace(_ job:AgentJob)->(resource:String,policy:String)? {
     if let project=projects.first(where:{$0.id==job.project}) {return (project.path,project.policy)}
     if job.ordinary == true, job.workspace == "" {
@@ -742,17 +827,36 @@ extension WorkspaceStore {
       reload();loadMessages();prepareIndex();reloadGrants();reloadReceipts()
     }
   }
-  private func launchAgentWorker(_ job:AgentJob,resource:String,policy:String) {
+  private func launchAgentWorker(_ job:AgentJob,resource:String,policy:String,explicit:Bool=false) {
     guard let owner=handle,let profile=profiles.first(where:{$0.id==job.model}) else {
       agentQueueRunning=false;agentError="任务模型不可用，请在模型设置中检查。";return
     }
     let box=Callbacks(),epoch=identityEpoch,revision=configRevision
-    let approvalOrigin=AgentApprovalOrigin(job:job)
+    let approvalOrigin = AgentApprovalOrigin()
+    let control = explicit && job.ordinary != true && job.native != true &&
+      !job.project.isEmpty ? NativeLivePermissions() : nil
     let contextPolicy=contextPreferences,knowledgePolicy=knowledgePreferences
     let credentialDirectory=directory
     agentWorkers[job.id]=box;agentWorkerProjects[job.id]=resource;agentRunningIDs.insert(job.id)
     box.event = {name,text in
       if name=="agent.approval" {approvalOrigin.update(text);return}
+      if name == "permissions.live" {
+        guard let control,
+              let origin = try? JSONDecoder().decode(AgentJobOrigin.self, from: Data(text.utf8)),
+              origin.matches(job), origin.generation > job.generation else { return }
+        DispatchQueue.main.async {
+          guard self.identityEpoch == epoch, self.handle === owner,
+                self.agentWorkers[job.id] === box else { return }
+          if dc_live_permissions_get(control.raw) != nil {
+            self.manualAgentPermissions = ManualAgentPermissions(
+              origin: origin, worker: box, owner: owner, epoch: epoch,
+              offeredGeneration: job.generation, sequence: job.sequence, control: control)
+          } else if self.manualAgentPermissions?.control === control {
+            self.manualAgentPermissions = nil
+          }
+        }
+        return
+      }
       if name == "agent.workflow.progress" {
         guard let label = agentActivityLabel(for: name, payload: text) else { return }
         DispatchQueue.main.async {
@@ -788,7 +892,7 @@ extension WorkspaceStore {
       }
     }
     box.approve = {tool,args in
-      let request=AgentApprovalRequest(worker:box,job:job,tool:tool,arguments:args,origin:approvalOrigin.snapshot())
+      let request=AgentApprovalRequest(worker:box,job:job,tool:tool,arguments:args,origin:approvalOrigin.take())
       DispatchQueue.main.async {self.agentApprovalRequests.append(request);self.presentAgentApproval()}
       return request.wait()
     }
@@ -825,7 +929,11 @@ extension WorkspaceStore {
         var status="failed",detail="任务没有返回结果。"
         if let reply=withAgentModelVault({ vault in
           withLocalEmbeddingVault(directory: credentialDirectory) { embeddingVault in
-            dc_agent_execute_with_knowledge(worker.raw,job.id,raw,secret,&hooks,&vault,&embeddingVault)
+            if let control {
+              return dc_agent_execute_manual_with_live_permissions(worker.raw, job.id, job.chat, job.project,
+                job.sequence, job.generation, raw, secret, &hooks, &vault, &embeddingVault, control.raw)
+            }
+            return dc_agent_execute_with_knowledge(worker.raw,job.id,raw,secret,&hooks,&vault,&embeddingVault)
           }
         }) {
           defer{dc_free(reply)}
@@ -837,7 +945,11 @@ extension WorkspaceStore {
     }
   }
   private func finishAgentWorker(_ job:AgentJob,status:String,detail:String) {
-    if let (request,alert)=agentActiveApproval,request.job.id==job.id,request.worker.isCancelled() {alert.window.sheetParent?.endSheet(alert.window,returnCode:.alertSecondButtonReturn)}
+    if let approval = agentActiveApproval, approval.request.worker === agentWorkers[job.id],
+       approval.request.worker.isCancelled() { approval.cancel() }
+    if let target = manualAgentPermissions, target.worker === agentWorkers[job.id] {
+      manualAgentPermissions = nil
+    }
     if agentWorkflowActivity.removeValue(forKey: job.chat) != nil,
        let notice = workflowStopNotice(
          requested: agentWorkers[job.id]?.isCancelled() == true, status: status, detail: detail
@@ -854,6 +966,19 @@ extension WorkspaceStore {
     reloadAgentJobs()
     if status == "completed" {startNativePluginJobs()}
   }
+  private func agentApprovalArguments(_ arguments: String, width: CGFloat) -> NSScrollView {
+    let frame = NSRect(x: 0, y: 0, width: width, height: 220)
+    let scroll = NSScrollView(frame: frame)
+    let text = NSTextView(frame: frame)
+    text.isEditable = false
+    text.isSelectable = true
+    text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+    text.string = arguments
+    scroll.documentView = text
+    scroll.hasVerticalScroller = true
+    return scroll
+  }
+
   private func presentAgentApproval() {
     guard !agentApprovalPresenting else{return}
     while !agentApprovalRequests.isEmpty {
@@ -861,15 +986,53 @@ extension WorkspaceStore {
       if request.worker.isCancelled(){request.finish(0);continue}
       guard let window=NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where:{$0.isVisible && $0.canBecomeMain}) else{request.finish(0);continue}
       agentApprovalPresenting=true
-      let alert=NSAlert();alert.messageText="允许协作任务调用工具？"
-      alert.informativeText="任务：\(request.sourceTask)\n来源聊天：\(request.sourceChat)\n工具：\(request.tool)\n本次授权不会传递给其他任务。"
-      let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:600,height:220)),text=NSTextView(frame:NSRect(x:0,y:0,width:600,height:220))
-      text.isEditable=false;text.isSelectable=true;text.font = .monospacedSystemFont(ofSize:12,weight:.regular);text.string=request.arguments
-      scroll.documentView=text;scroll.hasVerticalScroller=true;alert.accessoryView=scroll
-      alert.addButton(withTitle:"仅允许这一次");alert.addButton(withTitle:"拒绝");alert.buttons[0].keyEquivalent="";alert.window.defaultButtonCell=nil
-      agentActiveApproval=(request,alert)
-      alert.beginSheetModal(for:window) {response in
-        request.finish(response == .alertFirstButtonReturn ? 1:0);self.agentActiveApproval=nil;self.agentApprovalPresenting=false;self.presentAgentApproval()
+      let title = "允许协作任务调用工具？"
+      let description = "任务：\(request.sourceTask)\n来源聊天：\(request.sourceChat)\n工具：\(request.tool)\n本次授权不会传递给其他任务。"
+      let complete: (NSApplication.ModalResponse) -> Void = { response in
+        request.finish(response == .alertFirstButtonReturn ? 1 : 0)
+        self.agentActiveApproval = nil
+        self.agentApprovalPresenting = false
+        self.presentAgentApproval()
+      }
+      if let target = manualAgentPermissions, request.origin == target.origin,
+         request.worker === target.worker, isCurrent(target),
+         let current = dc_live_permissions_get(target.control.raw) {
+        let panel = ToolApprovalPanel()
+        panel.messageText = title
+        panel.informativeText = description
+        let scroll = agentApprovalArguments(request.arguments, width: 520)
+        let accessory = NSStackView(views: [scroll])
+        accessory.orientation = .vertical
+        accessory.alignment = .leading
+        accessory.spacing = 8
+        scroll.widthAnchor.constraint(equalToConstant: 520).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 220).isActive = true
+        accessory.addArrangedSubview(NSTextField(labelWithString: "本任务后续审批的权限 · 当前调用仍需决定"))
+        let popup = AgentPermissionPopup(mode: String(cString: current)) { [weak self, weak request] mode in
+          guard let self, let request, self.agentActiveApproval?.request === request else { return false }
+          return self.switchAgentPermissions(mode, for: target)
+        }
+        accessory.addArrangedSubview(popup)
+        panel.accessoryView = accessory
+        panel.addButton(withTitle: "仅允许这一次")
+        panel.addButton(withTitle: "拒绝")
+        panel.buttons[0].setAccessibilityIdentifier("agents.approval.allow")
+        panel.buttons[1].setAccessibilityIdentifier("agents.approval.deny")
+        agentActiveApproval = (request, panel.window, panel.cancel)
+        panel.present(for: window, completion: complete)
+      } else {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = description
+        alert.accessoryView = agentApprovalArguments(request.arguments, width: 600)
+        alert.addButton(withTitle: "仅允许这一次")
+        alert.addButton(withTitle: "拒绝")
+        alert.buttons[0].keyEquivalent = ""
+        alert.window.defaultButtonCell = nil
+        agentActiveApproval = (request, alert.window, {
+          alert.window.sheetParent?.endSheet(alert.window, returnCode: .alertSecondButtonReturn)
+        })
+        alert.beginSheetModal(for: window, completionHandler: complete)
       }
       return
     }
@@ -889,7 +1052,28 @@ struct AgentTaskMonitor:View {
   private let tick=Timer.publish(every:1,on:.main,in:.common).autoconnect()
   var body:some View {
     VStack(alignment:.leading,spacing:16) {
-      HStack {Text("任务详情").font(.title2.bold());Spacer();Text(store.agentJobs.first{$0.id==job.id}?.statusLabel ?? job.statusLabel).foregroundStyle(.secondary);Button("关闭"){dismiss()}}
+      HStack {
+        Text("任务详情").font(.title2.bold())
+        Spacer()
+        Text(store.agentJobs.first { $0.id == job.id }?.statusLabel ?? job.statusLabel)
+          .foregroundStyle(.secondary)
+        if let (target, mode) = store.agentPermissionSelection(for: job) {
+          Menu {
+            ForEach(permissionModeChoices, id: \.0) { value, title in
+              Button {
+                store.switchAgentPermissions(value, for: target)
+              } label: {
+                if value == mode { Label(title, systemImage: "checkmark") } else { Text(title) }
+              }.accessibilityIdentifier("agents.permissions.mode.\(job.id).\(value)")
+            }
+            Text("仅影响此任务接下来判断的审批。")
+          } label: {
+            Text(permissionModeChoices.first { $0.0 == mode }?.1 ?? mode)
+          }
+          .accessibilityIdentifier("agents.permissions.mode."+job.id)
+        }
+        Button("关闭"){dismiss()}
+      }
       Text(job.task).textSelection(.enabled)
       Picker("任务视图",selection:$tab) {Text("聊天").tag("chat");Text("工具记录").tag("tools");Text("运行轨迹").tag("trace")}.pickerStyle(.segmented)
       if tab=="tools" {ToolRecordsView(initialChat:job.chat,onChat:{sequence in sourceSequence=sequence;tab="chat"},onTrace:{run,call in store.trajectoryRunFocus=run;store.trajectoryCallFocus=call;tab="trace"})}

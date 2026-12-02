@@ -85,16 +85,28 @@ dl_sched_status dl_agent_enqueue_fork(dl_agent_scheduler *s,const dl_agent_job *
     if(sqlite3_txn_state(s->db,"main")!=SQLITE_TXN_WRITE)return DL_SCHED_TRANSACTION;
     return enqueue(s,j,1);
 }
-static dl_sched_status claim_job(dl_agent_scheduler *s,const char *wanted,dl_agent_job *j){
+static dl_sched_status claim_job(dl_agent_scheduler *s,const char *wanted,const char *chat,
+    const char *project,int64_t sequence,int64_t generation,dl_agent_job *j){
     if(j)memset(j,0,sizeof *j);if(!j)return DL_SCHED_INVALID;dl_sched_status status=begin(s);if(status!=DL_SCHED_OK)return status;
-    sqlite3_stmt *p=prepare(s,"SELECT q.id FROM agent_jobs q WHERE q.state='queued' AND (?='' OR q.id=?) AND (SELECT count(*) FROM agent_jobs WHERE state IN('running','cancel_requested'))+?3<(SELECT capacity FROM agent_scheduler_meta WHERE id=1) AND NOT EXISTS(SELECT 1 FROM agent_jobs a WHERE a.state IN('running','cancel_requested') AND (a.chat=q.chat OR (a.resource=q.resource AND (a.write_access=1 OR q.write_access=1)))) ORDER BY q.seq LIMIT 1");
-    if(!p)return end(s,DL_SCHED_STORAGE);bind(p,1,wanted);bind(p,2,wanted);sqlite3_bind_int64(p,3,s->external?s->external(s->external_user):0);int rc=sqlite3_step(p);char id[65]="";if(rc==SQLITE_ROW){const char *v=(const char*)sqlite3_column_text(p,0);if(!ident(v,64,0,0)){sqlite3_finalize(p);return end(s,DL_SCHED_STORAGE);}snprintf(id,sizeof id,"%s",v);}sqlite3_finalize(p);if(rc!=SQLITE_ROW)return end(s,rc==SQLITE_DONE?DL_SCHED_EMPTY:DL_SCHED_STORAGE);
+    sqlite3_stmt *p=prepare(s,"SELECT q.id FROM agent_jobs q WHERE q.state='queued' AND (?='' OR q.id=?) AND (?4=0 OR (q.seq=?4 AND q.generation=?5 AND q.chat=?6 AND q.project=?7)) AND (SELECT count(*) FROM agent_jobs WHERE state IN('running','cancel_requested'))+?3<(SELECT capacity FROM agent_scheduler_meta WHERE id=1) AND NOT EXISTS(SELECT 1 FROM agent_jobs a WHERE a.state IN('running','cancel_requested') AND (a.chat=q.chat OR (a.resource=q.resource AND (a.write_access=1 OR q.write_access=1)))) ORDER BY q.seq LIMIT 1");
+    if(!p)return end(s,DL_SCHED_STORAGE);bind(p,1,wanted);bind(p,2,wanted);sqlite3_bind_int64(p,3,s->external?s->external(s->external_user):0);
+    sqlite3_bind_int64(p,4,sequence);sqlite3_bind_int64(p,5,generation);
+    if(sequence){bind(p,6,chat);bind(p,7,project);}
+    int rc=sqlite3_step(p);char id[65]="";if(rc==SQLITE_ROW){const char *v=(const char*)sqlite3_column_text(p,0);if(!ident(v,64,0,0)){sqlite3_finalize(p);return end(s,DL_SCHED_STORAGE);}snprintf(id,sizeof id,"%s",v);}sqlite3_finalize(p);if(rc!=SQLITE_ROW)return end(s,rc==SQLITE_DONE?DL_SCHED_EMPTY:DL_SCHED_STORAGE);
     if(!sql(s,"UPDATE agent_scheduler_meta SET next_generation=next_generation+1 WHERE id=1 AND next_generation<9223372036854775807")||sqlite3_changes(s->db)!=1)return end(s,DL_SCHED_LIMIT);
     p=prepare(s,"UPDATE agent_jobs SET state='running',generation=(SELECT next_generation FROM agent_scheduler_meta WHERE id=1) WHERE id=? AND state='queued'");if(!p)return end(s,DL_SCHED_STORAGE);bind(p,1,id);int ok=sqlite3_step(p)==SQLITE_DONE&&sqlite3_changes(s->db)==1;sqlite3_finalize(p);if(!ok)return end(s,DL_SCHED_STORAGE);
     status=dl_agent_job_get(s,id,j);status=end(s,status);if(status!=DL_SCHED_OK)dl_agent_job_clear(j);return status;
 }
-dl_sched_status dl_agent_claim(dl_agent_scheduler *s,dl_agent_job *j){return claim_job(s,"",j);}
-dl_sched_status dl_agent_claim_id(dl_agent_scheduler *s,const char *id,dl_agent_job *j){if(!ident(id,64,0,0)){if(j)memset(j,0,sizeof *j);return DL_SCHED_INVALID;}return claim_job(s,id,j);}
+dl_sched_status dl_agent_claim(dl_agent_scheduler *s,dl_agent_job *j){return claim_job(s,"",NULL,NULL,0,0,j);}
+dl_sched_status dl_agent_claim_id(dl_agent_scheduler *s,const char *id,dl_agent_job *j){if(!ident(id,64,0,0)){if(j)memset(j,0,sizeof *j);return DL_SCHED_INVALID;}return claim_job(s,id,NULL,NULL,0,0,j);}
+dl_sched_status dl_agent_claim_offer(dl_agent_scheduler *s,const char *id,const char *chat,
+    const char *project,int64_t sequence,int64_t generation,dl_agent_job *j){
+    if(!ident(id,64,0,0)||!ident(chat,64,0,0)||!ident(project,64,0,0)||sequence<=0||generation<0){
+        if(j)memset(j,0,sizeof *j);
+        return DL_SCHED_INVALID;
+    }
+    return claim_job(s,id,chat,project,sequence,generation,j);
+}
 static dl_sched_status finish(dl_agent_scheduler *s,const char *id,int64_t generation,const char *outcome){
     if(!ident(id,64,0,0)||generation<=0||!outcome||(strcmp(outcome,"succeeded")&&strcmp(outcome,"failed")))return DL_SCHED_INVALID;
     sqlite3_stmt *p=prepare(s,"UPDATE agent_jobs SET state=CASE WHEN state='cancel_requested' OR EXISTS("

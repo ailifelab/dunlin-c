@@ -34,6 +34,8 @@ const char *dc_agents_original_input(dc_store *);
 int dc_agents_source_message(dc_store *,struct json_object *);
 /* True when the current input was admitted by an Agent job, including wakes. */
 int dc_agents_job_input(const dc_store *);
+/* Borrowed from the exact delivery on this worker, scoped to one admitted turn. */
+dc_live_permissions *dc_agents_live_permissions(const dc_store *,const char *chat);
 /* Borrowed, admitted project task instruction for semantic query validation. */
 const char *dc_agents_knowledge_prompt(const dc_store *);
 const char *dc_agents_inbox_prompt(const dc_store *);
