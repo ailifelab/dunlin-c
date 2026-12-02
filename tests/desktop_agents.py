@@ -166,6 +166,68 @@ try:
    cfg=ok('config.model',id=model,revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask'
    return value(lib.dc_agent_execute(db,id.encode(),enc(cfg),b'',C.byref(hooks)))
   def jobs():return {x['id']:x for x in ok('agents.list')}
+  if '--auto-inbox-live-permissions' in sys.argv:
+   create('auto-permissions-sender')
+   create('auto-permissions-receiver',model='b')
+   receiver='agent-auto-permissions-receiver'
+   chat=receiver.encode()
+   profile=ok('config.model',id='b',revision=revision)
+   profile.update(stream=False,desktop_tools='ask',desktop_inbox_profile='dsh-rc3')
+   for name,parameters,result in (
+    ('dc_open_chat_worker',[P,S],P),('dc_live_permissions_open',[],P),
+    ('dc_live_permissions_close',[P],None),('dc_live_permissions_get',[P],S),
+    ('dc_live_permissions_set',[P,S],C.c_int),('dc_chat_draft_request',[P,S],P),
+    ('dc_run_message_with_live_permissions',[P,S,S,S,P,S,S,P,P,S,P,P],P)):
+    function=getattr(lib,name)
+    function.argtypes,function.restype=parameters,result
+   worker=lib.dc_open_chat_worker(db,chat)
+   control=lib.dc_live_permissions_open()
+   assert worker and control
+   modes,changes,explicit_reviews,availability=[],[],[],[]
+   enqueue_results=[]
+   person=dict(id='9866741f-0c6e-40cc-83fe-047016c22db4',text='Owned next human message')
+   def add_project_mail():
+    message=dict(op='agents.send',project='project',sender='agent-auto-permissions-sender',
+                 receiver=receiver,id='permission-handoff',target='next-turn',text='DRAIN_WRITE_FIRST')
+    enqueue_results.append(value(lib.dc_agent_mail_request(db,enc(message))))
+   @EV
+   def capture(_,name,_data):
+    if name==b'permissions.live':
+     availability.append(lib.dc_live_permissions_get(control))
+    if name!=b'model.request':return
+    modes.append(lib.dc_live_permissions_get(control))
+    if len(modes)==1:changes.append(lib.dc_live_permissions_set(control,b'full-access'))
+    if len(modes)==2:
+     changes.append(lib.dc_live_permissions_set(control,b'request'))
+     enqueue_results.append(value(lib.dc_chat_draft_request(db,enc(
+      dict(op='chat.followups.enqueue',chat=receiver,**person)))))
+   @AP
+   def deny(_,name,raw):
+    explicit_reviews.append((name,json.loads(raw)))
+    return 0
+   observer=Hooks(None,capture,deny,CA())
+   active_mail=add_project_mail
+   try:
+    result=value(lib.dc_run_message_with_live_permissions(worker,chat,enc(profile),
+                 b'exercise live text inbox',C.byref(observer),b'',None,None,None,None,None,control))
+    assert lib.dc_live_permissions_get(control) is None
+    assert not lib.dc_live_permissions_set(control,b'full-access')
+   finally:
+    active_mail=None
+    lib.dc_close(worker)
+    lib.dc_live_permissions_close(control)
+   assert result['status']=='denied' and len(requests)==2,result
+   assert len(explicit_reviews)==1 and explicit_reviews[0][0]==b'write_file',explicit_reviews
+   assert not (work/'drain-first.txt').exists()
+   assert len(enqueue_results)==2 and all(reply['ok'] for reply in enqueue_results),enqueue_results
+   user_queue=value(lib.dc_chat_draft_request(db,enc(dict(op='chat.followups.list',chat=receiver))))
+   assert user_queue['ok'] and user_queue['data']['head']==person,user_queue
+   assert person['text'] not in json.dumps(requests)
+   assert modes==[b'request',b'full-access'] and changes==[1,1],(modes,changes)
+   assert availability==[b'request',None],availability
+   lib.dc_close(db)
+   print('PASS automatic inbox turns retain the live mode; a switch back requests separate approval and human input stays queued.')
+   raise SystemExit(0)
   if '--auto-inbox-cold-boundary' in sys.argv:
    create('auto-crash-sender')
    profile=ok('config.model',id='b',revision=revision)
