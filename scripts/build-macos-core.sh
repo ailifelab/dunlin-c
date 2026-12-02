@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 sh scripts/check-macos-deprecated-apis.sh
 export MACOSX_DEPLOYMENT_TARGET=26.0
-native_deps="$(python3 -B scripts/build-macos-deps.py)"
+native_deps="$(sh scripts/build-macos-native-deps.sh)"
 media_deps="$(sh scripts/build-macos-media.sh "$native_deps")"
 pcre2_deps="$(sh scripts/build-macos-pcre2.sh "$native_deps")"
 if [ -e build/native-deps/media-current ] && [ ! -L build/native-deps/media-current ]; then

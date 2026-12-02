@@ -17,7 +17,7 @@ native_deps = repo/'build/native-deps/macos26'
 
 def check(root):
     scripts = ['build-macos-deps.py', 'build-media-curl.py', 'patch-json-c.py',
-               'build-macos-media.sh', 'macos-build-cache.h', 'macos-media-cache.c']
+               'build-macos-media.sh', 'macos-build-cache.h', 'macos-build-files.h', 'macos-media-cache.c']
     pins = ['vendor/native-macos/pins.json', 'vendor/native-macos/json-c-release-free.json',
             'vendor/media-curl/pin.json']
     for path in [*(f'scripts/{name}' for name in scripts), *pins]:
