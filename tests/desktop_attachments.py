@@ -103,6 +103,27 @@ try:
   user=[m for m in requests[-1]['messages'] if m['role']=='user'][0];assert isinstance(user['content'],str) and json.dumps(body.decode(),ensure_ascii=False)[1:-1] in user['content']
   text_rows=rows('text');assert text_rows[0]['content']=='只按原文回答' and text_rows[0]['attachment']['sha256']==hashlib.sha256(body).hexdigest()
   text_image=text_rows[0]['attachment'];assert read('attachments.read',chat='text',sequence=0,canonicalHash=text_image['canonicalHash'])['data']['text'].encode()==body
+  # A committed attachment keeps its exact source proof in a long checkpoint.
+  limit = 8 * 1024 * 1024
+  with inject() as sql:
+   saved, = sql.execute("SELECT state FROM chats WHERE id='text'").fetchone()
+  boundary = saved + " " * (limit - len(saved.encode()))
+  committed_source = dict(chat='text', sequence=0, attachmentID=text_image['id'], canonicalHash=text_image['canonicalHash'])
+  try:
+   with inject() as sql:
+    sql.execute("UPDATE chats SET state=? WHERE id='text'", (boundary,))
+   original = read('attachments.read', **committed_source)
+   assert original['ok'] and original['data']['text'].encode() == body, original
+   assert read('attachments.read', **dict(committed_source, canonicalHash='0'*64))['error'] == 'attachment_source_changed'
+   assert read('attachments.read', **dict(committed_source, chat='other'))['error'] == 'attachment_source_changed'
+   for invalid in (boundary+' ', saved+'\0'):
+    with inject() as sql:
+     sql.execute("UPDATE chats SET state=? WHERE id='text'", (invalid,))
+    assert read('attachments.read', **committed_source)['error'] == 'attachment_history_invalid'
+  finally:
+   with inject() as sql:
+    sql.execute("UPDATE chats SET state=? WHERE id='text'", (saved,))
+  print('PASS exact committed source at 8 MiB; wrong digest, cross-chat, oversized and malformed checkpoints reject')
   empty=stage('empty',b'',2,name='empty.txt')['data'];r,committed=run('empty','',empty['id']);assert r['status']=='completed' and committed and rows('empty')[0]['content']==''
   assert read('attachments.read',chat='empty',sequence=0,canonicalHash=rows('empty')[0]['attachment']['canonicalHash'])['data']['text']==''
   with inject() as sql:
