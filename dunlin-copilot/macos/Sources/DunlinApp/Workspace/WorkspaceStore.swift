@@ -457,7 +457,6 @@ private struct ChatRunIssue {
   var canContinueFollowups: Bool {
     composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
       && selectedFollowupQueue?.head != nil && attachmentsLoaded && !attachmentInteraction
-      && pendingAttachment == nil && queuedAttachments.isEmpty
   }
 
   func continueQueuedFollowups() {

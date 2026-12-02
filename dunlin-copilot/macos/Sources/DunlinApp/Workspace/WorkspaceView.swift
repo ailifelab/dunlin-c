@@ -772,7 +772,7 @@ struct MainView: View {
             .disabled(!store.canSendMessage).accessibilityIdentifier("chat.send")
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
-      if store.selectedChatBusy {
+      if store.selectedChatBusy && (store.pendingAttachment != nil || !store.queuedAttachments.isEmpty) {
         Text("运行期间仅可排队发送文字，附件需在回合结束后发送。")
           .font(.caption).foregroundStyle(.secondary)
           .accessibilityIdentifier("chat.followups.textOnly")
@@ -786,7 +786,7 @@ struct MainView: View {
               .disabled(!store.canContinueFollowups)
               .accessibilityIdentifier("chat.followups.continue")
             if store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
-              Text("请先移除待发附件。").font(.caption).foregroundStyle(.secondary)
+              Text("待发附件会保留在输入框。").font(.caption).foregroundStyle(.secondary)
             }
           }
         }.accessibilityIdentifier("chat.followups.pending")

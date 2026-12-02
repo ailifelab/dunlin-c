@@ -49,6 +49,7 @@ import Foundation
     }
     if scenario == "cold" {
       precondition(store.selectedFollowupQueue?.count == 1)
+      precondition(store.queuedAttachments.map(\.name) == ["unsent.txt"])
       try await Task.sleep(for: .milliseconds(350))
       precondition(!store.selectedChatBusy && store.canContinueFollowups)
       store.continueQueuedFollowups()
@@ -89,6 +90,9 @@ import Foundation
       !store.selectedChatBusy && !store.selectedFollowupsChecking && store.selectedFollowupQueue?.count == 0
     }
     precondition(store.draft == "New unsent draft.")
+    if scenario == "cold" {
+      precondition(store.queuedAttachments.map(\.name) == ["unsent.txt"])
+    }
     print("PASS \(scenario) held until explicit continuation, exact retained text consumed, newer draft preserved")
   }
 }
