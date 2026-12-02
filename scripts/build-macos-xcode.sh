@@ -56,7 +56,12 @@ case "${1:-}" in
     cp "$core_build/PCRE2-LICENSE.txt" "$resources/ThirdParty/PCRE2-LICENSE.txt"
     # Optional compatibility assets are build inputs, not an installed engine.
     extension_assets="$core_build/extension-assets"
-    python3 -B scripts/prepare-dsh-assets.py "$extension_assets"
+    manifest_scratch=$(mktemp -d "${TMPDIR:-/tmp}/dunlin-dsh-manifest.XXXXXXXX")
+    trap 'rm -f "$manifest_scratch/manifest"; rmdir "$manifest_scratch"' EXIT
+    xcrun --sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror \
+      -framework CoreFoundation scripts/macos-dsh-asset-manifest.c -o "$manifest_scratch/manifest"
+    python3 -B scripts/prepare-dsh-assets.py "$extension_assets" \
+      --macos-manifest-tool "$manifest_scratch/manifest"
     rm -rf "$resources/ExtensionAssets.next"
     cp -R "$extension_assets" "$resources/ExtensionAssets.next"
     rm -rf "$resources/ExtensionAssets"

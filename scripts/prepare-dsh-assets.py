@@ -8,6 +8,7 @@ parser.add_argument('destination',nargs='?',default='build/v51/dsh-assets')
 parser.add_argument('--linux-arch',choices=['arm64','x64'],help='resolve npm native modules for a glibc Linux target')
 parser.add_argument('--isolated-work',help='use a dedicated Linux toolchain and browser output directory under build/')
 parser.add_argument('--dsh-version',choices=['0.2.1-rc.3','0.2.1-rc.4'],default='0.2.1-rc.3')
+parser.add_argument('--macos-manifest-tool',type=Path,help='use the native manifest generator for normal macOS Xcode assets')
 args=parser.parse_args()
 if args.isolated_work and not args.linux_arch:
  parser.error('--isolated-work requires --linux-arch')
@@ -18,6 +19,8 @@ dest=(root/args.destination).resolve()
 assert dest.is_relative_to(root/'build') and dest != root/'build'
 pin=json.loads((root/'compat/dsh/pin.json').read_text())
 alternate=args.dsh_version!=pin['dsh']
+if args.macos_manifest_tool and (sys.platform!='darwin' or args.linux_arch or alternate):
+ parser.error('--macos-manifest-tool requires the normal pinned macOS asset build')
 toolchain_lock=root/'hosts/node-dsh/toolchain-lock.json'
 if alternate:
  release=json.loads((root/'compat/dsh/release-rc4.json').read_text())
@@ -150,10 +153,14 @@ shutil.copyfile(compiler/'package-lock.json',dest/'toolchain/package-lock.json')
 # input: omit it from identity and remove copies left by an earlier build.
 for metadata in dest.rglob('.DS_Store'):
  if metadata.is_file():metadata.unlink()
-files=[{'path':str(p.relative_to(dest)),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(dest.rglob('*')) if p.is_file() and p.name not in ('assets.json','.DS_Store')]
-manifest={'protocol':'dunlin.dsh.assets','commit':pin['commit'],'compiler':'esbuild@0.28.2','node':'26.13.0','files':files}
-if alternate:manifest['dsh']=pin['dsh']
-(dest/'assets.json').write_text(json.dumps(manifest,indent=2)+'\n')
+manifest={'protocol':'dunlin.dsh.assets','commit':pin['commit'],'compiler':'esbuild@0.28.2','node':'26.13.0'}
+if args.macos_manifest_tool:
+ subprocess.run([str(args.macos_manifest_tool.resolve()),str(dest),str(dest/'assets.json'),
+                 manifest['commit'],manifest['compiler'],manifest['node']],check=True)
+else:
+ manifest['files']=[{'path':str(p.relative_to(dest)),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(dest.rglob('*')) if p.is_file() and p.name not in ('assets.json','.DS_Store')]
+ if alternate:manifest['dsh']=pin['dsh']
+ (dest/'assets.json').write_text(json.dumps(manifest,indent=2)+'\n')
 if args.linux_arch:
  # Reject previously populated destinations containing foreign package trees,
  # even if an incremental copy left the correct binary alongside them.
