@@ -28,24 +28,59 @@ import Foundation
             await dependencies(store)
             return
         }
-        func catalog(_ op: String) async -> WorkspaceReply<[CatalogSource]> {
+        await pagination(store, checkRecovery: CommandLine.arguments.contains("--catalog-pagination-recovery"))
+    }
+
+    @MainActor private static func pagination(_ store: WorkspaceStore, checkRecovery: Bool) async {
+        func catalog(_ op: String, id: String = "owned") async -> WorkspaceReply<[CatalogSource]> {
             await withCheckedContinuation { continuation in
-                store.catalogRequest(["op": op, "id": "owned"], as: [CatalogSource].self) {
+                store.catalogRequest(["op": op, "id": id], as: [CatalogSource].self) {
                     continuation.resume(returning: $0)
                 }
             }
         }
+        func source(_ reply: WorkspaceReply<[CatalogSource]>, id: String = "owned") -> CatalogSource {
+            guard reply.ok, let row = reply.data?.first(where: { $0.id == id }) else {
+                fatalError("Missing configured source: " + id)
+            }
+            return row
+        }
 
-        let updated = await catalog("catalog.refresh")
-        precondition(updated.ok && updated.data?.count == 1)
-        precondition(updated.data?.first?.revision == 2)
-        precondition(updated.data?.first?.entries.map(\.packageId) == ["alpha", "beta"])
+        let initial = await catalog("catalog.list")
+        precondition(initial.ok && initial.data?.count == (checkRecovery ? 2 : 1))
+        if checkRecovery {
+            let secondary = source(initial, id: "secondary")
+            precondition(secondary.enabled && secondary.revision < 0 && secondary.entries.isEmpty)
+            precondition(secondary.title == "Second configured source")
+            let removed = await catalog("catalog.remove", id: "secondary")
+            precondition(!source(removed, id: "secondary").enabled)
+            let restored = await catalog("catalog.restore", id: "secondary")
+            precondition(source(restored, id: "secondary").enabled)
+        }
+
+        let updated = source(await catalog("catalog.refresh"))
+        precondition(updated.revision == 2 && updated.error.isEmpty)
+        precondition(updated.entries.map(\.packageId) == ["alpha", "beta"])
         let broken = await catalog("catalog.refresh")
         precondition(!broken.ok && broken.error == "catalog_page_mismatch")
-        precondition(catalogReason("catalog_page_mismatch").contains("保留上次验签的目录"))
-        let cached = await catalog("catalog.list")
-        precondition(cached.ok && cached.data?.first?.entries.map(\.packageId) == ["alpha", "beta"])
-        print("PASS macOS WorkspaceStore signed pagination, localized mismatch and cached CatalogSource projection")
+        let cached = source(await catalog("catalog.list"))
+        precondition(cached.revision == 2 && cached.error == "catalog_page_mismatch")
+        precondition(catalogReason(cached.error).contains("保留上次验签的目录"))
+        precondition(cached.entries.map(\.packageId) == ["alpha", "beta"])
+        if checkRecovery {
+            let recovered = source(await catalog("catalog.refresh"))
+            precondition(recovered.revision == 3 && recovered.error.isEmpty)
+            precondition(recovered.entries.map(\.packageId) == ["alpha", "beta", "gamma"])
+            let withdrawn = recovered.entries[0].versions[0]
+            precondition(!withdrawn.installable && withdrawn.reason == "version_withdrawn")
+            precondition(catalogReason(withdrawn.reason).contains("发布者已撤回"))
+            let reloaded = await catalog("catalog.list")
+            precondition(source(reloaded).error.isEmpty && source(reloaded).revision == 3)
+            precondition(source(reloaded, id: "secondary").revision < 0)
+            print("PASS macOS WorkspaceStore configured source list, disable/restore, cached pagination error, retry and withdrawal")
+        } else {
+            print("PASS macOS WorkspaceStore signed pagination, localized mismatch and cached CatalogSource projection")
+        }
     }
 
     @MainActor private static func dependencies(_ store: WorkspaceStore) async {

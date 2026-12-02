@@ -408,12 +408,12 @@ static int add_page_rows(J *root,J *page,const char *key){
 }
 
 static J *catalog_cache_hit(dc_store *s,const char *id,const char *url,const char *key,const char *etag,J *cached){
- if(!valid_payload(cached))return fail("cached_catalog_expired");
- sqlite3_stmt *q=prep(s,"UPDATE catalog_sources SET error='' WHERE id=? AND url=? AND public_key=? AND etag=? AND enabled=1");
- if(q){db_bind(q,1,id);db_bind(q,2,url);db_bind(q,3,key);db_bind(q,4,etag);}
+ const char *error=valid_payload(cached)?NULL:"cached_catalog_expired";
+ sqlite3_stmt *q=prep(s,"UPDATE catalog_sources SET error=? WHERE id=? AND url=? AND public_key=? AND etag=? AND enabled=1");
+ if(q){db_bind(q,1,error?error:"");db_bind(q,2,id);db_bind(q,3,url);db_bind(q,4,key);db_bind(q,5,etag);}
  if(!step(q))return fail("storage_error");
  if(sqlite3_changes(s->db)!=1)return fail("catalog_source_changed");
- return sources(s);
+ return error?fail(error):sources(s);
 }
 
 static J *refresh_pages(dc_store *s,const char *id,const char *url,const char *key,
