@@ -10,6 +10,7 @@ struct json_object *dc_prepare_turn_knowledge(dc_store *,const char *chat,const 
 char *dc_run_agent_with_knowledge(dc_store *,const char *chat,const char *settings,const char *input,
     const dc_hooks *,const char *secret,int *input_committed,struct json_object *prepared);
 int dc_knowledge_snapshot_valid(dc_store *,struct json_object *snapshot);
+/* Uses an existing caller transaction when present, without ending it. */
 int dc_knowledge_snapshot_valid_for_chat(dc_store *,const char *chat,struct json_object *snapshot);
 int dc_knowledge_drop_chat(dc_store *,const char *);
 #endif
