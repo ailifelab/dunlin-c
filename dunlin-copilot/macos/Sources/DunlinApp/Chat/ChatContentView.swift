@@ -142,3 +142,66 @@ struct ChatCopyButton: View {
     }
   }
 }
+
+struct ChatLongSource: View {
+  @Environment(\.chatBodySize) private var bodySize
+  @State private var reading = false
+  let source: String
+
+  static func needsPreview(_ source: String) -> Bool {
+    source.utf8.count > 128 * 1024
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(String(source.unicodeScalars.prefix(1200)))
+        .font(.system(size: bodySize)).lineLimit(12).textSelection(.enabled)
+      HStack {
+        Button("查看完整消息") { reading = true }
+          .accessibilityIdentifier("chat.long-source.open")
+        ChatCopyButton(text: source, label: "复制原文")
+      }
+    }
+    .sheet(isPresented: $reading) {
+      ChatLongSourceReader(source: source)
+    }
+  }
+}
+
+private struct ChatLongSourceReader: View {
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.chatBodySize) private var bodySize
+  @State private var page = 0
+  let source: String
+  private let pageSize = 8192
+
+  var body: some View {
+    let scalars = source.unicodeScalars
+    let last = (scalars.count - 1) / pageSize
+    let text = String(scalars.dropFirst(page * pageSize).prefix(pageSize))
+    VStack(alignment: .leading, spacing: 14) {
+      Text("消息原文").font(.headline)
+      ScrollView {
+        Text(text).font(.system(size: bodySize)).textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .accessibilityIdentifier("chat.long-source.text")
+      }.id(page)
+      HStack {
+        Button("上一页") { page -= 1 }.disabled(page == 0)
+          .accessibilityIdentifier("chat.long-source.previous")
+        Text("\(page + 1) / \(last + 1)").monospacedDigit()
+          .accessibilityIdentifier("chat.long-source.position")
+        Button("下一页") { page += 1 }.disabled(page == last)
+          .accessibilityIdentifier("chat.long-source.next")
+        Button("末页") { page = last }.disabled(page == last)
+          .accessibilityIdentifier("chat.long-source.last")
+        Spacer()
+        ChatCopyButton(text: source, label: "复制原文")
+        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+          .accessibilityIdentifier("chat.long-source.close")
+      }
+    }.padding(20).frame(width: 650, height: 450)
+      .accessibilityElement(children: .contain)
+      .accessibilityIdentifier("chat.long-source.reader")
+  }
+}

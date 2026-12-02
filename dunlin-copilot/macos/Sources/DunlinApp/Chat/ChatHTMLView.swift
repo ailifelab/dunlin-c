@@ -112,6 +112,11 @@ struct ChatHTMLContent: View {
   var taskResult = false
   var allowsAnimation = true
   var body: some View {
+    if ChatLongSource.needsPreview(source) {
+      ChatLongSource(source: source)
+    } else { richBody }
+  }
+  private var richBody: some View {
     VStack(alignment: .leading, spacing: 12) {
       if allowsAnimation, let animation = ChatHTMLAnimation(source) {
         ChatHTMLAnimationCard(animation: animation) {

@@ -417,14 +417,20 @@ struct MainView: View {
               } else if m.role == "reference" {
                 VStack(alignment:.leading,spacing:8) {
                   Label("检查点恢复说明",systemImage:"arrow.uturn.backward").font(.caption).foregroundStyle(.secondary)
-                  Text(m.content).textSelection(.enabled).font(.callout)
+                  if ChatLongSource.needsPreview(m.content) {
+                    ChatLongSource(source: m.content)
+                  } else {
+                    Text(m.content).textSelection(.enabled).font(.callout)
+                  }
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(14).background(store.themeSurface,in:RoundedRectangle(cornerRadius:12))
               } else if m.role == "user" {
                 HStack {
                   Spacer(minLength: 100)
                   VStack(alignment: .leading, spacing: 10) {
                     if let media=m.media {MediaSourceLabel(media:media)}
-                    if !m.content.isEmpty {
+                    if ChatLongSource.needsPreview(m.content) {
+                      ChatLongSource(source: m.content)
+                    } else if !m.content.isEmpty {
                       Text(m.content).textSelection(.enabled).font(.system(size: store.generalPreferences.textSize.points))
                     }
                     if let chat = store.selected {
