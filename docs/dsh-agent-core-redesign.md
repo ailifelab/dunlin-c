@@ -10,11 +10,11 @@
 | --- | --- | --- |
 | 接纳、驱动与终止 | `packages/core/agent-loop/src/agent.ts` 的 `preStep`、`step`、`agent/turn-stopping` 和 wakeup | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`。核对无输入唤醒、同轮多个模型步骤、正常结束、停止和继续的持久边界。待跑。 |
 | 流和模型提议 | 原版 `assistant-stream.ts` 的 `AssistantStreamAttempt`，及 `agent.ts` 的 `step` | `dunlin-compact/plugins/model/protocol*.c`、`desktop/turn_feedback.c`。逐个核对临时增量与已提交 assistant、连接中断、截断和非法工具参数。部分 macOS 单边回环已有证据，双边待跑。 |
-| Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。分别证明传输重试、限流、输出上限、上下文上限、轮次与截止时间。18 项 Kimi 式回执场景已有 macOS 单边回环，双边及真实模型待跑。 |
+| Provider 重试、输出与上下文预算 | `packages/llm/llm-retry/src/index.ts` 的 provider 路由及持久重试等待，Agent 的模型 attempt 终止和恢复请求 | `dunlin-compact/plugins/agent/loop.c`、`desktop/desktop.c`、`modules/context/`。首次 C 候选与固定 DSH 的限流、重试耗尽、过长等待、认证错误、空回复和等待取消六组轨迹一致。输出、上下文、轮次和截止时间仍分别验收。 |
 | 参数校验、调度及结果次序 | 原版 `tool-calls.ts` 的 `executeToolCalls`、`runGroup` 与 `appendSkippedToolCall`，按照执行模式及有序提交确定后续派发 | `ah_tool_admit`、`invoke`、`terminal_result`、`modules/tool_records/records.c`。滚动并行与取消的调度轨迹一致。混合有效和无效参数的双边实测存在差异，见下文。 |
 | 命令、文件和明确审批 | `packages/shell/tool-bash/src/index.ts` 的字符串 `command` 入口、预执行与审批，`packages/interaction/permission-presets/src/index.ts` 的独立 sandbox/approval 组合 | `dunlin-compact/platform/tools.c` 的绝对路径 `exec`、`desktop/project_files.c`、`desktop/workspace_guest.h`。命令字符串和字面 argv 是两种入口。保留 Mac 来宾隔离、版本摘要与逐效应准入。核对程序名、参数、路径、缺少后端和运行中切换策略。固定 DSH 的 Auto 语义待双边验证。 |
 | 会话、恢复与来源 | `packages/core/session/src/repair.ts` 的 `ToolCallRecovery`、`openTurnClosers`；`preparation.ts` 与 `fork.ts` | `desktop/desktop.c` 的 `session_open/save`、`desktop/recovery.c`、`desktop/session_outcomes.h`。区分从未派发和结果未知。现有快照和审计关联可保留，按真实持久边界比较重启、分支、旧档和未知效果。 |
-| 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。核对 next-step / next-turn、重复 ID、满队列、停止竞态及已发送私有上下文。Mac 已有单边运行时和冷开证据。 |
+| 输入队列、运行时上下文 | 原版 `inbox.ts` 的持久 splice 与恢复折叠，`runtime-context.ts` 的配置投影 | `desktop/desktop.c`、`modules/agent_mailbox`、`modules/context`。工具结果和纯文本两条路径的模型消息顺序一致。固定 DSH 自动开启队列中的下一轮，当前对照的 C 宿主需显式提交下一轮。这项差异需结合 macOS 已确认的队列交互、原生 owner 与重新审批一起验收。 |
 | Goal、协作与进度 | `packages/goal/goal-round-driver/src/index.ts` 的同会话轮次，`packages/subagent/subagent/src/continuation-messages.ts` 的来源标记，`packages/todo/tool-todo/src/index.ts` | `modules/agent_goal`、`modules/agent_scheduler`、`modules/agent_progress` 和桌面 owner。分别核对预算、停止／续跑、子任务消息、租约、稳定进度及冷恢复。进度事件不具备执行授权。 |
 | 原生控制与发布 | `packages/api/session-controller/src/agent.ts`、`client/sessions/assistant-stream.ts` 和 `projection-store.ts` | 共享 C 配置、事件、收据与 macOS 原生 Store。验证运行中输入与权限、历史滚动、动态步骤、原位续跑和最近消息编辑。保留人工确认的原生界面。 |
 
@@ -28,7 +28,9 @@ DSH 的 `bash` 接受命令字符串。Dunlin 的 `exec` 接受绝对可执行�
 
 同轮恢复先核对前序回执和原输入，再决定如何继续。可执行路径必须来自真实命令环境。要使用程序名搜索时，走现有批准的命令字符串入口；副作用与审批绑定到最终工具和实际参数。任何新的命令入口都需要拒绝通用宿主路径推断，覆盖命令注入、跨工作区和权限升级负例。
 
-首次隔离 C 候选位于 `codex/macos-agent-batch-validation`。普通多调用批次逐条提交参数错误，再由现有调度和审批继续。原有单项纠正及已经建立的纠正边界仍沿用冻结行为。候选还接续了一类确认为派发前失败的旧 `exec` 检查点，明确点击续跑且精确匹配全部已结算回执后，在新运行的私有副本中清理尚未发出的纠正标记。旧结果、原问题和轮次计数均保留。macOS C 宿主已验证混合批次、新旧 25+3、错配回执、拒绝审批及未知效果。真实模型、原生界面、重复无效提议和实际来宾命令验证仍待完成。证据在开发清单的 `p0-macos-exec-path-continuation`。
+首次隔离 C 候选位于 `codex/macos-agent-batch-validation`。普通多调用批次逐条提交参数错误，再由现有调度和审批继续。原有单项纠正及已经建立的纠正边界仍沿用冻结行为。候选还接续了一类确认为派发前失败的旧 `exec` 检查点，明确点击续跑且精确匹配全部已结算回执后，在新运行的私有副本中清理尚未发出的纠正标记。旧结果、原问题和轮次计数均保留。macOS C 宿主已验证混合批次、新旧 25+3、错配回执、拒绝审批及未知效果。真实模型、原生界面和实际来宾命令验证仍待完成。证据在开发清单的 `p0-macos-exec-path-continuation`。
+
+[批次边界测试](../tests/macos_agent_batch_boundaries.py) 验证连续两批参数错误耗尽显式两轮额度，仍保存成对的六条结果且零派发。对第一条已提交校验回执后杀死进程，以及首条回执事务回滚两种故障，新进程各自从原提交点继续，只派发一次合法读取。未配置轮次上限时的长期无进展、模型请求已派发后的恢复、原生窗口和真实账号仍需各自验收。
 
 ## C 重写边界与验收顺序
 
