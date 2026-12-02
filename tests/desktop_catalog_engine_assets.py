@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import ssl
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -88,8 +87,8 @@ def run(root, sdk, assets, node, certificate, key, gtk=None, second_assets=None)
     f = Fixture(sdk, root, state, assets, node)
     staged = stage_assets(f, root)
     original = root / 'engine.bin'
-    builder = Path(__file__).resolve().parents[1] / 'scripts' / 'package-dsh-engine-assets.py'
-    packed = json.loads(subprocess.check_output([sys.executable, str(builder), str(staged), str(original)]))
+    builder = Path(__file__).resolve().parents[1] / 'scripts' / 'package-dsh-engine-assets.sh'
+    packed = json.loads(subprocess.check_output(["sh", str(builder), str(staged), str(original)]))
     assert original.stat().st_size > 12 * 1024 * 1024
     signer = Signer(hashlib.sha256(b'owned engine asset catalog fixture').digest())
     issued = int(time.time()) - 1
@@ -174,7 +173,7 @@ def run(root, sdk, assets, node, certificate, key, gtk=None, second_assets=None)
             rc3, rc4 = '0.2.1-rc.3', '0.2.1-rc.4'
             alternate = root / 'second.bin'
             second = json.loads(subprocess.check_output(
-                [sys.executable, str(builder), str(second_assets), str(alternate)]))
+                ["sh", str(builder), str(second_assets), str(alternate)]))
             selected = second['manifestDigest']
             forged = root / 'forged.bin'
             old_manifest = staged / 'assets.json'
@@ -182,7 +181,7 @@ def run(root, sdk, assets, node, certificate, key, gtk=None, second_assets=None)
             relabeled.update(dsh=rc4, commit=json.loads((second_assets / 'assets.json').read_text())['commit'])
             old_manifest.write_bytes(wire(relabeled))
             forged_package = json.loads(subprocess.check_output(
-                [sys.executable, str(builder), str(staged), str(forged)]))
+                ["sh", str(builder), str(staged), str(forged)]))
             served.update({'/first': original, '/second': alternate, '/forged': forged})
             publish(1, [
                 entry('second', second['digest'], '/second', rc4, selected),
