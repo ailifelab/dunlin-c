@@ -214,7 +214,7 @@ char *dc_run_message_with_vault(dc_store *,const char *,const char *,const char 
 char *dc_run_message_with_knowledge(dc_store *,const char *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *expected_draft,int *input_committed,
     const dc_model_vault *,const char *prepared);
-/* Single-use permission control for a fresh, locally initiated chat run.
+/* Single-use permission control for one fresh local foreground run.
  * Create and own the control in the host. Keep it alive until the run and all
  * readers/setters have returned, then close it. No store calls are required
  * to read or set the mode. Set returns 1 only during active execution with a
@@ -233,6 +233,16 @@ char *dc_run_message_with_live_permissions(dc_store *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *attachment,int *input_committed,
     const dc_model_vault *,const char *prepared,const dc_model_vault *embedding_vault,
     dc_live_permissions *);
+#ifdef __APPLE__
+/* Drive one fresh Goal round from the visible macOS chat on its serialized
+ * owner connection. The control is borrowed through return and is single-use.
+ * Goal ID/revision, admission and per-effect checks still apply.
+ * A permissions.live event signals availability. NULL uses the normal
+ * Goal continuation path. Free the result with dc_free. */
+char *dc_goal_continue_with_live_permissions(dc_store *,const char *chat,const char *settings_json,
+    const char *goal_id,int64_t revision,const dc_hooks *,const char *secret,
+    const dc_model_vault *embedding_vault,dc_live_permissions *);
+#endif
 /* Same ownership and serialization. The optional, separately borrowed
  * embedding vault is consulted for an authorized automatic inbox turn.
  * Cancellation before its model request releases the uncommitted mail.
