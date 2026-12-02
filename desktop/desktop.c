@@ -2249,7 +2249,7 @@ static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_sec
     }else free(recovery.text);
 }
 #endif
-static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions){
+static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions,dc_live_permissions *inbox_permissions){
     if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
     if(dc_media_chat_busy(s,id))return strdup("{\"status\":\"failed\",\"text\":\"请先结束当前通话\"}");
     dc_observer host={.hooks=hooks,.store=s,.chat=id};
@@ -2970,14 +2970,18 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         }
         const ah_limits *limits=dunlin_limits(r);
         l.model_round_limit=limits->max_rounds;
-        dc_live_permissions *control=goal_permissions;
+        dc_live_permissions *control=inbox_permissions?inbox_permissions:goal_permissions;
         if(!control&&goal_human_input&&!strcmp(s->goal_chat,id))control=s->live_permissions;
-        int armed=PERMISSION_ARMED;
-        if(control&&!prior_active&&!host.require_interaction&&!cancelled(&host)&&
-           atomic_compare_exchange_strong(&control->mode,&armed,(int)host.permission_mode)){
-            host.live_permissions=control;
-            l.live_permission_recovery=1;
-            if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
+        if(control&&!prior_active&&!host.require_interaction&&!cancelled(&host)){
+            /* The foreground wrapper owns an inbox control until the entire
+             * opt-in chain returns. New turns must not reset its live mode. */
+            int armed=PERMISSION_ARMED;
+            int opened=atomic_compare_exchange_strong(&control->mode,&armed,(int)host.permission_mode);
+            if(opened||(inbox_permissions&&armed>=0)){
+                host.live_permissions=control;
+                l.live_permission_recovery=1;
+                if(opened&&hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
+            }
         }
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
@@ -2990,7 +2994,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             free(result.text);
             result.text=strdup("当前回合的模型续接状态缺失或无效，已保留聊天和已完成的工具操作。");
         }
-        if(host.live_permissions){
+        if(host.live_permissions&&!inbox_permissions){
             dc_live_permissions_retire(control);
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
         }
@@ -3081,7 +3085,8 @@ static int inbox_turn_completed(const char *result)
 }
 
 static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,const dc_hooks *hooks,
-    const char *secret,int host_secret,const dc_model_vault *embedding_vault,char *result)
+    const char *secret,int host_secret,const dc_model_vault *embedding_vault,
+    dc_live_permissions *permissions,char *result)
 {
     /* An attachment from the explicit submission belongs to that turn only. */
     json_object_object_del(settings,"desktop_attachment_queue");
@@ -3099,7 +3104,7 @@ static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,c
             else if(dc_agents_queued_turn_eligible(s)){
                 const char *encoded=json_object_to_json_string_ext(settings,JSON_C_TO_STRING_PLAIN);
                 if(encoded)
-                    followup=run_impl(s,chat,encoded,expanded,hooks,secret,host_secret,NULL,1,NULL,NULL,NULL,NULL,NULL,NULL,knowledge,NULL);
+                    followup=run_impl(s,chat,encoded,expanded,hooks,secret,host_secret,NULL,1,NULL,NULL,NULL,NULL,NULL,NULL,knowledge,NULL,permissions);
             }
             json_object_put(knowledge);
         }
@@ -3135,6 +3140,10 @@ static char *run(dc_store *s,const char *id,const char *settings,const char *inp
  int auto_turn=inbox_compat&&input&&!active&&!s->agent_delivery&&!ptc_pipeline&&
     !get(provided,"desktop_followup_basis")&&!get(provided,"desktop_native_round_budget")&&
     !json_object_get_boolean(get(provided,"desktop_ptc_only"));
+ dc_live_permissions *inbox_permissions=NULL;
+#ifdef __APPLE__
+ if(auto_turn&&!strcmp(s->goal_chat,id))inbox_permissions=s->live_permissions;
+#endif
  const char *autonomous=active?autonomous_source(checkpoint):NULL;
  if(autonomous){
     json_object_put(checkpoint);json_object_put(provided);
@@ -3164,14 +3173,14 @@ static char *run(dc_store *s,const char *id,const char *settings,const char *inp
  char *expanded=NULL,*result=NULL;
  void *delivery_context=NULL;
  if(active||dc_agents_chat_prepare(s,id,input,&expanded,&delivery_context))
-    result=run_impl(s,id,effective,expanded?expanded:input,hooks,secret,host_secret,saved?frozen:NULL,!active||saved!=NULL,attachment,input_committed,NULL,NULL,NULL,ptc_pipeline,active?NULL:knowledge_query,active?NULL:dc_agents_live_permissions(s,id));
+    result=run_impl(s,id,effective,expanded?expanded:input,hooks,secret,host_secret,saved?frozen:NULL,!active||saved!=NULL,attachment,input_committed,NULL,NULL,NULL,ptc_pipeline,active?NULL:knowledge_query,active?NULL:dc_agents_live_permissions(s,id),inbox_permissions);
  else result=strdup("{\"status\":\"failed\",\"text\":\"协作收件箱准备失败，未发送模型请求。\"}");
  if(!dc_agents_chat_finish(s,delivery_context)){
     free(result);
     result=strdup("{\"status\":\"unknown\",\"text\":\"协作消息认领待恢复。\"}");
  }
  free(expanded);
- if(auto_turn)result=drain_queued_inbox_turns(s,id,provided,hooks,secret,host_secret,embedding_vault,result);
+ if(auto_turn)result=drain_queued_inbox_turns(s,id,provided,hooks,secret,host_secret,embedding_vault,inbox_permissions,result);
  json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return result;
 }
 char *dc_run(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks){return run(s,id,settings,input,hooks,NULL,0,NULL,NULL,NULL,NULL,NULL);}
@@ -3205,7 +3214,7 @@ static char *goal_continue(dc_store *s,const char *chat,const char *settings,
             json_object_put(result);
         }
     }else out=run_impl(s,chat,json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN),
-        prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,&round,NULL,NULL,prepared,control);
+        prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,&round,NULL,NULL,prepared,control,NULL);
     json_object_put(prepared);
     free(prompt);
     json_object_put(cfg);
@@ -3330,7 +3339,7 @@ char *dc_schedule_tick_with_knowledge(dc_store *s,const char *chat,const char *s
             json_object_put(result);
         }
     }else out=run_impl(s,chat,json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN),
-        batch.prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,NULL,&batch,NULL,prepared,NULL);
+        batch.prompt,hooks,secret,1,NULL,1,NULL,NULL,NULL,NULL,&batch,NULL,prepared,NULL,NULL);
     json_object_put(prepared);
     dc_schedule_batch_clear(&batch);
     json_object_put(cfg);
@@ -3436,7 +3445,9 @@ char *dc_run_message_with_live_permissions(dc_store *s,const char *id,const char
     char *result=dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,
         attachment,input_committed,vault,prepared,embedding_vault);
     s->live_permissions=NULL;
+    int was_live=dc_live_permissions_get(control)!=NULL;
     dc_live_permissions_retire(control);
+    if(was_live&&hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
     return result;
 }
 char *dc_run_message_with_vault(dc_store *s,const char *id,const char *settings,const char *input,
@@ -3480,7 +3491,7 @@ char *dc_retry_chat_turn_with_vault(dc_store *s,const char *id,const char *setti
     }
     json_object_object_del(public,"key_env");char *raw=copyjson(public);json_object_put(public);if(!raw)return NULL;
     s->ordinary_vault=vault;
-    char *out=run_impl(s,id,raw,NULL,hooks,secret,1,NULL,1,NULL,NULL,prior_run,NULL,NULL,NULL,NULL,NULL);
+    char *out=run_impl(s,id,raw,NULL,hooks,secret,1,NULL,1,NULL,NULL,prior_run,NULL,NULL,NULL,NULL,NULL,NULL);
     s->ordinary_vault=NULL;
     free(raw);
     return out;
