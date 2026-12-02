@@ -19,4 +19,4 @@ if [ ! -f "$kernel" ] || [ ! -f "$ramdisk" ]; then
     exit 2
 fi
 sh scripts/build-macos-worker-guest-helper.sh "$app/Contents/Helpers/dunlin-worker-guest-helper"
-python3 -B scripts/seal-macos-worker-guest.py "$app" "$kernel" "$ramdisk"
+sh scripts/macos-workspace-helper-seal.sh --worker "$app" "$kernel" "$ramdisk"
