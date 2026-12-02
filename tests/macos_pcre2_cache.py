@@ -17,9 +17,10 @@ PRODUCER = Path("scripts/build-macos-pcre2.py")
 WRAPPER = Path("scripts/build-macos-pcre2.sh")
 SELECTOR = Path("scripts/macos-pcre2-cache.c")
 CACHE_HEADER = Path("scripts/macos-build-cache.h")
+CACHE_FILES_HEADER = Path("scripts/macos-build-files.h")
 BASE = Path("build/native-deps")
 ARTIFACTS = ("LICENSE", "include/pcre2.h", "lib/libpcre2-8.a")
-INPUTS = (PIN, PRODUCER, WRAPPER, SELECTOR, CACHE_HEADER)
+INPUTS = (PIN, PRODUCER, WRAPPER, SELECTOR, CACHE_HEADER, CACHE_FILES_HEADER)
 
 
 def digest(path):
