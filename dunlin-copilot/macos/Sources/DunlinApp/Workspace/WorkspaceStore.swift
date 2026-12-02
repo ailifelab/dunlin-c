@@ -1,5 +1,6 @@
 import AppKit
 import CDesktop
+import Combine
 import Security
 import SwiftUI
 
@@ -282,6 +283,7 @@ private struct ChatRunIssue {
   var mediaStartToken = UUID()
   var mediaStarting = false
   @Published var knowledgePage: KnowledgePageRoute = .overview
+  let knowledgeProjectRemoved = PassthroughSubject<String, Never>()
   var pendingIdentitySwitch: (target: DesktopIdentity, epoch: Int64)?
   @Published var busy = false {
     didSet {
