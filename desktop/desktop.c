@@ -1452,6 +1452,7 @@ static const char *synthesis_answer(const char *text)
 }
 static int session_save(void *ctx,J *value){
     lease *l=ctx;
+    if(dc_compactor_source_changed(l->compactor))return -1;
     dc_store *s=l->store;
     const char *synthesized=NULL;
     if(l->synthesize_output){
@@ -2856,6 +2857,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(input_committed)*input_committed=l.input_committed;
     if(host.grant_error==2)result.status=AH_UNKNOWN;
     else if(host.grant_error==1&&result.status!=AH_UNKNOWN)result.status=AH_DENIED;
+    if(dc_compactor_source_changed(compactor)&&result.status!=AH_UNKNOWN){
+        result.status=AH_BUSY;
+        free(result.text);
+        result.text=strdup("聊天来源或工作区绑定已变化，已保留最新记录。");
+    }
     if(goal_round&&l.input_committed&&!dc_goal_settle(s,id,l.run,goal_round,result.status))
         result.status=AH_UNKNOWN;
     if(schedule&&l.input_committed&&!dc_schedule_settle(s,id,l.run,result.status))
@@ -2877,7 +2883,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
     json_object_object_add(out,"text",json_object_new_string(host.grant_error==2?"工具操作已结束，但授权收尾记录未保存；请核对工具结果，不要重复执行。":host.grant_error?"无法保存授权记录，本次工具调用已拒绝。":result.text?result.text:(*error?error:"operation failed")));
     const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
-    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(s,id,l.original)&&
+    if(!goal_round&&!schedule&&!dc_compactor_source_changed(compactor)&&saved_run&&
+       !strcmp(saved_run,l.run)&&dc_chat_retryable_input(s,id,l.original)&&
        dc_chat_foreground_turn(s,id,l.original)){
         J *current=l.synthesize_output?state(s,id):NULL;
         if(!l.synthesize_output||(current&&json_object_equal(current,l.original))){
