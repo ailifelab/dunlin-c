@@ -40,6 +40,12 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  json_object_object_add(out,"id",json_object_new_string(id));json_object_object_add(out,"message",json_object_new_int64(first));json_object_object_add(out,"through",json_object_new_int64(through));
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
+ const char *detail=str(row,"detail");
+ J *failure=detail?dunlin_json_parse(detail,strlen(detail)):NULL;
+ if(status==AH_FAILED&&(same(str(failure,"error"),"file_version_conflict")||
+    same(detail,"conflict: read current file, then provide its expected_sha256; use new for absent files")))
+  json_object_object_add(out,"continuationKind",json_object_new_string("file_version_conflict"));
+ json_object_put(failure);
  if(dc_agent_output_token_limit(status,str(row,"detail"))){
   json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));
