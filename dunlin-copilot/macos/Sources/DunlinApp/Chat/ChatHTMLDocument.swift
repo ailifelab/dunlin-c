@@ -141,6 +141,7 @@ struct ChatTaskJSON {
 
 struct ChatHTMLAnimation {
   let source: String
+  private let language: String?
   private let content: String
 
   init?(_ reply: String) {
@@ -155,10 +156,15 @@ struct ChatHTMLAnimation {
     let lower = trimmed.lowercased()
     guard lower.hasSuffix("</html>"), lower.contains("<canvas"), lower.contains("<script"),
       html.contains("requestAnimationFrame"),
-      let head = trimmed.range(of: #"(?is)^(?:<!doctype\s+html\s*>\s*)?<html\s*>\s*<head\s*>"#,
-        options: .regularExpression) else { return nil }
+      let head = trimmed.prefixMatch(
+        of: #/(?i)(?:<!doctype\s+html\s*>\s*)?<html(?:\s+lang\s*=\s*(?<lang>"[A-Za-z0-9-]{0,63}"|'[A-Za-z0-9-]{0,63}'|[A-Za-z0-9-]{1,63}))?\s*>\s*<head\s*>/#
+      ) else { return nil }
+    let language = head.output.lang.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+    if let language, !language.isEmpty,
+       language.wholeMatch(of: #/[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*/#) == nil { return nil }
     source = html
-    content = String(trimmed[head.upperBound...])
+    self.language = language
+    content = String(trimmed[head.range.upperBound...])
   }
 
   // srcdoc receives an opaque origin. Only this isolated document can run
@@ -177,7 +183,8 @@ struct ChatHTMLAnimation {
       }
     })()</script>
     """
-    let inner = "<!doctype html><html><head><meta charset='utf-8'>"
+    let lang = language.map { " lang='\(ChatHTMLDocument.escape($0))'" } ?? ""
+    let inner = "<!doctype html><html\(lang)><head><meta charset='utf-8'>"
       + "<meta http-equiv='Content-Security-Policy' content=\"\(blocked); frame-src 'none'\">"
       + "<meta http-equiv='x-dns-prefetch-control' content='off'>" + safety + content
     return """

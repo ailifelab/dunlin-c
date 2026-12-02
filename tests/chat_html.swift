@@ -62,9 +62,47 @@ import Foundation
     precondition(ChatTaskJSON("{\"a\":[1,2]}")?.summary == [])
     precondition(ChatTaskJSON("```json\n{unfinished") == nil)
     precondition(ChatTaskJSON(svg) == nil)
+    checkAnimationLanguage()
     print("PASS completed task JSON splits from prose without changing original source; SVG rendering remains independent")
     print("PASS raw and fenced SVG previews, exact source, unsafe/incomplete fallback and explicit document format labels")
     print("PASS strict third-party color projection, rejected CSS injection and preserved source/code identity")
     print("PASS HTML layout contract: CJK headings/lists/tables/emphasis, exact CRLF code copy source, escaping, CSP and explicit external link policy")
+  }
+
+  static func checkAnimationLanguage() {
+    let body = "<head></head><body><canvas></canvas><script>requestAnimationFrame(() => {});</script></body></html>"
+    func document(_ attributes: String) -> String {
+      " \r\n<!doctype html><html\(attributes)>\(body)\r\n"
+    }
+    let plain = document("")
+    precondition(ChatHTMLAnimation(plain)?.source.utf8.elementsEqual(plain.utf8) == true)
+    for (attributes, language) in [
+      (" lang=\"en\"", "en"), (" LANG = 'zh-Hant-TW' ", "zh-Hant-TW"),
+      (" lang=es-419", "es-419"), (" lang=\"\"", ""),
+    ] {
+      let html = document(attributes)
+      for reply in [html, "```html\r\n" + html + "```\r\n"] {
+        guard let animation = ChatHTMLAnimation(reply) else {
+          preconditionFailure("complete animation with \(attributes) was rejected")
+        }
+        precondition(animation.source.utf8.elementsEqual(html.utf8))
+        precondition(animation.playerDocument.contains("&lt;html lang=&#39;\(language)&#39;&gt;"))
+        precondition(animation.playerDocument.contains("sandbox=\"allow-scripts\""))
+      }
+    }
+    let invalidLanguage = document(" lang='en--US'")
+    let longLanguage = document(" lang='" + Array(repeating: "abcdefgh", count: 8).joined(separator: "-") + "'")
+    let html = document(" lang='en'")
+    let atLimit = String(repeating: " ", count: 64 * 1024 - html.utf8.count) + html
+    precondition(ChatHTMLAnimation(atLimit)?.source.utf8.elementsEqual(atLimit.utf8) == true)
+    let staticHTML = "<html lang='en'><head></head><body><p>Static</p></body></html>"
+    for reply in [
+      invalidLanguage, longLanguage, staticHTML, "```html\r\n" + html, "Before\n\n```html\n" + html + "```",
+      html.replacingOccurrences(of: "</html>", with: ""), " " + atLimit,
+      document(" dir='ltr'"),
+    ] {
+      precondition(ChatHTMLAnimation(reply) == nil)
+    }
+    print("PASS bounded HTML language metadata, raw and fenced exact source, and playback admission controls")
   }
 }
