@@ -326,6 +326,7 @@ private struct ChatRunIssue {
   @Published var searchedQuery: String?
   @Published var searchFailure: String?
   @Published var hits: [SearchHit] = []
+  @Published private(set) var historySearchGeneration = UUID()
   @Published var profiles: [ModelProfile] = []
   @Published var providers: [ProviderProfile] = []
   @Published var configImportPlan: ConfigImportPlan?
@@ -865,16 +866,25 @@ private struct ChatRunIssue {
       }
     }
   }
+  func invalidateHistorySearch() {
+    historySearchGeneration = UUID()
+    hits = []
+    searchedQuery = nil
+    searchFailure = nil
+  }
+
   func find() {
     guard !busy, let h = handle else { return }
     let query = search
     let project = searchProject, days = searchDays
     let since = days == 0 ? 0 : Int64(Date().addingTimeInterval(-Double(days) * 86400).timeIntervalSince1970 * 1000)
     let epoch = identityEpoch
+    let generation = historySearchGeneration
     queue.async {
       let rows = self.decode(dc_search_filtered(h.raw, query, project.isEmpty ? nil : project, since), as: [SearchHit].self)
       DispatchQueue.main.async {
-        if self.identityEpoch == epoch && self.search == query && self.searchProject == project && self.searchDays == days {
+        if self.identityEpoch == epoch && self.historySearchGeneration == generation
+          && self.search == query && self.searchProject == project && self.searchDays == days {
           self.hits = rows ?? []
           self.searchedQuery = query
           self.searchFailure = rows == nil ? "本地索引暂不可用，请到检索设置检查整理状态。" : nil
