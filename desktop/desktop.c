@@ -146,6 +146,7 @@ typedef struct {
     extension_attachment_batch extension_batch, nested_batch;
     dc_ptc_attachment_batch ptc_batch;
     const char *input;
+    unsigned model_round_limit;
     const dc_goal_round *goal_round;
     const dc_schedule_batch *schedule;
     void *step_delivery;
@@ -467,6 +468,9 @@ dc_store *dc_open(const char *directory){
     if(!chat_metadata_schema(s)){dc_close(s);return NULL;}
     if(!dc_workspace_schema(s)||!dc_chat_workspaces_schema(s)||!dc_skills_schema(s)||!dc_grants_schema(s)||!dc_compaction_schema(s)||!dc_preparation_schema(s)||!exec(s,"CREATE TABLE IF NOT EXISTS run_records(id TEXT PRIMARY KEY,chat TEXT NOT NULL,profile TEXT NOT NULL,snapshot TEXT NOT NULL,started INTEGER NOT NULL DEFAULT(unixepoch()),finished INTEGER,status TEXT NOT NULL DEFAULT 'running');CREATE INDEX IF NOT EXISTS runs_chat ON run_records(chat,started DESC);CREATE INDEX IF NOT EXISTS runs_chat_profile ON run_records(chat,profile,started DESC);")){dc_close(s);return NULL;}
     if(!dc_index_schema(s)||!dc_catalog_schema(s)||!dc_extensions_schema(s)||!dc_mcp_schema(s)||!dc_knowledge_schema(s)||!dc_recovery_schema(s)||!dc_trajectory_schema(s)||!dc_file_history_schema(s)||!dc_config_schema(s)||!dc_tool_records_schema(s)||!dc_ptc_schema(s)||!dc_tool_records_import(s)||!dc_attachments_initialize(s,0)||!dc_schedules_initialize(s)){dc_close(s);return NULL;}
+#ifdef __APPLE__
+    if(!dc_turn_feedback_recover_model_requests(s)){dc_close(s);return NULL;}
+#endif
     char canonical[4096];
     if(!realpath(p,canonical)||!(s->background_jobs=dc_background_jobs_open(canonical))){dc_close(s);return NULL;}
     s->shell_pool=dc_shell_pool_open();
@@ -859,7 +863,7 @@ static int receipt_text_matches(sqlite3_stmt *q,int column,J *value)
 /* The provider's correction request can be repeated only before it yields
  * any new tool proposal. Every original proposal must already have a
  * distinct durable receipt, including effects that were skipped or denied. */
-static int correction_receipts_settled(dc_store *s,const char *chat,J *state)
+int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
 {
     size_t count=message_count(state),first=count;
     J *messages=get(state,"messages");
@@ -914,7 +918,7 @@ static int correction_receipts_settled(dc_store *s,const char *chat,J *state)
 
 int dc_chat_correction_receipts_blocked(dc_store *s,const char *chat,J *state)
 {
-    return sent_correction(state)&&!correction_receipts_settled(s,chat,state);
+    return sent_correction(state)&&!dc_chat_settled_receipts(s,chat,state);
 }
 
 int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
@@ -2026,7 +2030,13 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
        (!strcmp(name,"delta")||!strcmp(name,"reasoning.delta")))return;
     if(o->session){
         const char *run=o->session->run;
-        if(!strcmp(name,"model.request"))dl_live_stream_begin(o->store->live_stream,o->chat,run,(long long)message_count(o->session->original));
+        if(!strcmp(name,"model.request")){
+#ifdef __APPLE__
+            if(!o->session->goal_round&&!o->session->schedule&&!o->session->synthesize_output)
+                dc_turn_feedback_begin_model_request(o->store,o->chat,run,o->session->original,o->session->model_round_limit);
+#endif
+            dl_live_stream_begin(o->store->live_stream,o->chat,run,(long long)message_count(o->session->original));
+        }
         else if(!strcmp(name,"delta"))dl_live_stream_append(o->store->live_stream,o->chat,run,text,n);
         else if(!strcmp(name,"model.request.end"))dl_live_stream_end(o->store->live_stream,o->chat,run);
     }
@@ -2959,6 +2969,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             policy=&retry;
         }
         const ah_limits *limits=dunlin_limits(r);
+        l.model_round_limit=limits->max_rounds;
         dc_live_permissions *control=goal_permissions;
         if(!control&&goal_human_input&&!strcmp(s->goal_chat,id))control=s->live_permissions;
         int armed=PERMISSION_ARMED;
@@ -3022,6 +3033,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(q){bind(q,1,ah_status_name(result.status));bind(q,2,l.run);sqlite3_step(q);sqlite3_finalize(q);}
     if(!dc_compactor_source_changed(compactor))
         dc_turn_feedback_note_interruption(s,id,l.run,l.original,result.status,result.text);
+#ifdef __APPLE__
+    dc_turn_feedback_clear_model_request(s,l.run);
+#endif
     J *out=json_object_new_object();
     json_object_object_add(out,"status",json_object_new_string(ah_status_name(result.status)));
     if(transport.rejected)json_object_object_add(out,"error",json_object_new_string(transport.plan==2?"kimi_account_rejected":"account_token_expired"));
@@ -3105,6 +3119,12 @@ static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,c
 static char *run(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,const char *attachment,int *input_committed,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,const dc_model_vault *embedding_vault){
  if(!s||!valid(id)||!settings||strlen(settings)>262144)return NULL;
  J *checkpoint=state(s,id),*frozen=NULL,*provided=dunlin_json_parse(settings,strlen(settings));int active=json_object_get_boolean(get(checkpoint,"active"));
+#ifdef __APPLE__
+ if(active&&!input&&dc_turn_feedback_cold_model_receipts_missing(s,id,checkpoint)){
+    json_object_put(checkpoint);json_object_put(provided);
+    return strdup("{\"status\":\"busy\",\"text\":\"请先核对原回合的工具回执。\"}");
+ }
+#endif
  J *inbox_profile=NULL;
  int inbox_compat=json_object_object_get_ex(provided,"desktop_inbox_profile",&inbox_profile);
  if(inbox_compat&&(!json_object_is_type(inbox_profile,json_type_string)||

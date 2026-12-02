@@ -101,6 +101,7 @@ def worker(library, root, mode, rounds, port):
     profile = wire(dict(base_url=f"http://127.0.0.1:{port}/v1", protocol="chat",
                         model="fixture", desktop_auth="none", desktop_tools="ask",
                         max_rounds=int(rounds), timeout_ms=10000, stream=True))
+    starting = mode in ("start", "native-start")
     target = root / "work/owned.txt"
     grants, starts = [], []
 
@@ -108,32 +109,37 @@ def worker(library, root, mode, rounds, port):
     def approve(_, name, raw):
         proposal = (name.decode(), json.loads(raw))
         grants.append(proposal)
-        return int(mode == "start" and grants == [("write_file", WRITE)] and not target.exists())
+        return int(starting and grants == [("write_file", WRITE)] and not target.exists())
 
     @Event
     def event(_, kind, raw):
         if kind == b"tool.start":
             starts.append(raw.decode())
-        if mode == "start" and kind == b"delta" and PARTIAL in raw.decode():
+        if starting and kind == b"delta" and PARTIAL in raw.decode():
             (root / "partial-observed").touch()
 
     hooks = Hooks(None, event, approve, Cancel())
     store = lib.dc_open(os.fsencode(root / "state"))
     assert store
     try:
-        if mode == "start":
+        if starting:
             assert lib.dc_add_chat(store, CHAT, b"Owned dispatch", os.fsencode(root / "work"))
+        if mode == "native-start":
+            native = dict(id="owned", name="Owned model", model="fixture", protocolName="chat",
+                          authentication="none", endpoint=f"http://127.0.0.1:{port}/v1", maxOutput=512)
+            sdk.get(store, "config.save", revision=0, models=[native], providers=[])
+            sdk.get(store, "chats.update", id=CHAT.decode(), field="model", value="owned")
         result = None
         if mode != "inspect":
             result = sdk.take(lib.dc_run_with_secret(store, CHAT, profile,
-                PROMPT.encode() if mode == "start" else None, C.byref(hooks), b""))
+                PROMPT.encode() if starting else None, C.byref(hooks), b""))
         outcomes = sdk.get(store, "chat.outcomes", chat=CHAT.decode())
         print(json.dumps(dict(result=result, outcomes=outcomes, grants=grants, starts=starts)))
     finally:
         lib.dc_close(store)
 
 
-def scenario(library, root, rounds):
+def scenario(library, root, rounds, expect_inline):
     (root / "work").mkdir(parents=True)
     (root / "state").mkdir(mode=0o700)
     target = root / "work/owned.txt"
@@ -161,6 +167,13 @@ def scenario(library, root, rounds):
                             break
                         time.sleep(.03)
                     assert (root / "partial-observed").exists(), (first.poll(), peer.errors, len(peer.requests))
+                    sdk = SDK(library)
+                    reader = sdk.lib.dc_read_view
+                    reader.argtypes = [C.c_char_p, C.c_char_p]
+                    reader.restype = C.c_void_p
+                    live = sdk.take(reader(os.fsencode(root / "state"),
+                        wire(dict(op="chat.outcomes", chat=CHAT.decode()))))
+                    assert live == {"ok": True, "data": []}, live
                 finally:
                     if first.poll() is None:
                         first.kill()
@@ -174,9 +187,35 @@ def scenario(library, root, rounds):
             stamp = file_stamp(target)
             assert stamp[0] == WRITE["text"].encode()
             inspected = invoke("inspect")
-            assert inspected["result"] is None and not inspected["outcomes"], inspected
+            assert inspected["result"] is None, inspected
+            if expect_inline:
+                [outcome] = inspected["outcomes"]
+                assert "模型请求" in outcome["text"], outcome
+                if rounds == 3:
+                    assert outcome["resumeRun"] == before["_dunlin_run"], outcome
+                else:
+                    assert "额度已用完" in outcome["text"] and not outcome.get("resumeRun"), outcome
+            else:
+                assert not inspected["outcomes"], inspected
             assert checkpoint(root) == (before, receipts, run_status)
             assert len(peer.requests) == 2 and file_stamp(target) == stamp
+
+            if expect_inline and rounds == 3:
+                sqlite = root / "state/conversations.sqlite"
+                with closing(sqlite3.connect(sqlite)) as db, db:
+                    db.execute("UPDATE desktop_model_requests SET through=through+1")
+                assert not invoke("inspect")["outcomes"]
+                with closing(sqlite3.connect(sqlite)) as db, db:
+                    db.execute("UPDATE desktop_model_requests SET through=through-1")
+                    db.execute("UPDATE tool_records SET result=result||char(32) WHERE call_id='write-once'")
+                [blocked] = invoke("inspect")["outcomes"]
+                assert blocked.get("retryBlocked") == "tool_receipts" and not blocked.get("resumeRun"), blocked
+                refusal = invoke("resume")
+                assert refusal["result"]["status"] == "busy" and len(peer.requests) == 2, refusal
+                with closing(sqlite3.connect(sqlite)) as db, db:
+                    db.execute("UPDATE tool_records SET result=? WHERE call_id='write-once'", (receipts[0][2],))
+                assert checkpoint(root) == (before, receipts, run_status)
+                print("PASS live or stale boundary hides continuation; damaged receipts block the UI and direct resume.")
 
             resumed = invoke("resume")
             after, same_receipts, final_status = checkpoint(root)
@@ -204,6 +243,7 @@ def scenario(library, root, rounds):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda text: str(Path(text).resolve(strict=True)))
+    parser.add_argument("--expect-inline", action="store_true")
     parser.add_argument("--worker", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
     assert sys.platform == "darwin"
@@ -213,4 +253,4 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(prefix="dunlin-dispatched-model-") as scratch:
             for maximum in (3, 2):
-                scenario(args.library, Path(scratch) / str(maximum), maximum)
+                scenario(args.library, Path(scratch) / str(maximum), maximum, args.expect_inline)
