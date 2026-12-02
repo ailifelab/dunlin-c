@@ -38,6 +38,12 @@ def limit_output():
     resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
 
 
+def interrupt_output():
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+
 def run(tool, tree, output, before_exec=None):
     return subprocess.run(
         [tool, tree, output, IDENTITY["commit"], IDENTITY["compiler"], IDENTITY["node"]],
@@ -67,7 +73,7 @@ def rejected(tool, tree, output, path, before_exec=None):
     assert result.returncode == 1, result
     assert str(path) in result.stderr, result.stderr
     assert output.read_bytes() == original, "failure replaced the previous manifest"
-    assert not list(output.parent.glob("assets.json.*")), "failure left temporary output"
+    assert not list(tree.parent.glob(".dunlin-dsh-manifest.*")), "failure left temporary output"
     print(f"Preserved manifest on failure at {path.name!r}: {result.stderr.strip()!r}")
 
 
@@ -94,6 +100,18 @@ def synthetic(tool, tree):
     assert actual.index(b'"a/x"') < actual.index(b'"a!/q"') < actual.index(b'"a-z"')
     assert b"\\ud83d\\ude00" in actual and b"\\u0001" in actual and b"\\u007f" in actual
     assert compare(tool, tree, output, "synthetic repeat") == actual
+
+    killed = run(tool, tree, output, interrupt_output)
+    assert killed.returncode == -signal.SIGXFSZ, killed
+    assert output.read_bytes() == actual
+    assert not list(tree.glob("assets.json.*")) and not list(tree.glob(".dunlin-dsh-manifest.*")), (
+        "an interrupted manifest became an asset"
+    )
+    [interrupted] = tree.parent.glob(".dunlin-dsh-manifest.*")
+    assert interrupted.stat().st_size == 128
+    assert compare(tool, tree, output, "synthetic after interruption") == actual
+    interrupted.unlink()
+    print("Preserved inventory when rerunning with an interrupted manifest")
 
     other = tree.parent / "outside"
     other.mkdir()

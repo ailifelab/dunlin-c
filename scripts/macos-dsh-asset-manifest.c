@@ -161,6 +161,26 @@ static bool write_manifest(FILE *out, char *root, char **identity, const struct 
     return write_inventory(out, root, temporary);
 }
 
+static bool temporary_path(const char *root, const char *output, char path[PATH_MAX]) {
+    size_t root_length = strlen(root);
+    while (root_length && root[root_length - 1] == '/') --root_length;
+    if (!root_length || root_length >= PATH_MAX) return false;
+    const char *location = output;
+    const char *name = strrchr(output, '/') + 1;
+    if (!strncmp(root, output, root_length) && output[root_length] == '/') {
+        // An interrupted write must leave its temporary file outside the
+        // asset tree so a subsequent build will not ship it.
+        location = root;
+        name = root + root_length;
+        while (name > root && name[-1] != '/') --name;
+    }
+    size_t directory_length = (size_t)(name - location);
+    if (!directory_length || directory_length >= PATH_MAX) return false;
+    int length = snprintf(path, PATH_MAX, "%.*s.dunlin-dsh-manifest.XXXXXXXX",
+                          (int)directory_length, location);
+    return length >= 0 && length < PATH_MAX;
+}
+
 int main(int argc, char **argv) {
     if (argc != 6 || argv[1][0] != '/' || argv[2][0] != '/') {
         fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n", stderr);
@@ -173,9 +193,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     char temporary[PATH_MAX];
-    int length = snprintf(temporary, sizeof temporary, "%s.XXXXXXXX", output);
-    if (length < 0 || (size_t)length >= sizeof temporary) {
-        fputs("DSH manifest output path is too long\n", stderr);
+    if (!temporary_path(argv[1], output, temporary)) {
+        fputs("Invalid DSH manifest staging path\n", stderr);
         return 1;
     }
     mode_t mask = umask(0);
