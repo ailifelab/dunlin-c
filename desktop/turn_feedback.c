@@ -14,6 +14,62 @@ static int active_resume_candidate(dc_store *s,const char *chat,J *state){
  return json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
      !get(state,AH_PENDING_OPERATION_KEY)&&!get(state,"parallel_reads")&&dc_chat_foreground_turn(s,chat,state);
 }
+#ifdef __APPLE__
+static int ordinary_model_request(dc_store *s,const char *chat,J *state){
+ return active_resume_candidate(s,chat,state)&&!get(state,"repair")&&!get(state,"required_retry")&&
+     !get(state,"proposal_retry")&&!get(state,"model_retry");
+}
+int dc_turn_feedback_recover_model_requests(dc_store *s){
+ return sqlite3_exec(s->db,
+     "CREATE TABLE IF NOT EXISTS desktop_model_requests("
+     "run TEXT PRIMARY KEY,chat TEXT NOT NULL,rounds INTEGER NOT NULL,"
+     "through INTEGER NOT NULL,can_resume INTEGER NOT NULL,interrupted INTEGER NOT NULL);"
+     "CREATE TRIGGER IF NOT EXISTS desktop_model_request_run_deleted AFTER DELETE ON run_records "
+     "BEGIN DELETE FROM desktop_model_requests WHERE run=OLD.id; END;"
+     "UPDATE desktop_model_requests SET interrupted=1 WHERE interrupted=0;",
+     NULL,NULL,NULL)==SQLITE_OK;
+}
+void dc_turn_feedback_begin_model_request(dc_store *s,const char *chat,const char *run,J *state,
+ unsigned max_rounds){
+ if(!same(str(state,"_dunlin_run"),run)||!ordinary_model_request(s,chat,state))return;
+ J *messages=get(state,"messages");
+ int64_t rounds=json_object_get_int64(get(state,"rounds"));
+ if(!json_object_is_type(messages,json_type_array)||!json_object_array_length(messages)||rounds<1)return;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"INSERT OR REPLACE INTO desktop_model_requests "
+     "(run,chat,rounds,through,can_resume,interrupted) VALUES(?,?,?,?,?,0)",-1,&q,NULL)!=SQLITE_OK)return;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_int64(q,3,rounds);
+ sqlite3_bind_int64(q,4,(int64_t)json_object_array_length(messages)-1);
+ sqlite3_bind_int(q,5,!max_rounds||rounds<(int64_t)max_rounds);
+ sqlite3_step(q);sqlite3_finalize(q);
+}
+void dc_turn_feedback_clear_model_request(dc_store *s,const char *run){
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"DELETE FROM desktop_model_requests WHERE run=?",-1,&q,NULL)!=SQLITE_OK)return;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ sqlite3_step(q);sqlite3_finalize(q);
+}
+static int cold_model_request(dc_store *s,const char *chat,const char *run,J *state,int *budget){
+ if(!run||!ordinary_model_request(s,chat,state))return 0;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"SELECT can_resume FROM desktop_model_requests "
+     "WHERE chat=? AND run=? AND rounds=? AND through=? AND interrupted=1",-1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_int64(q,3,json_object_get_int64(get(state,"rounds")));
+ sqlite3_bind_int64(q,4,(int64_t)json_object_array_length(get(state,"messages"))-1);
+ int found=sqlite3_step(q)==SQLITE_ROW;
+ if(found)*budget=sqlite3_column_int(q,0)!=1;
+ sqlite3_finalize(q);return found;
+}
+int dc_turn_feedback_cold_model_receipts_missing(dc_store *s,const char *chat,J *state){
+ int budget=0;
+ return cold_model_request(s,chat,str(state,"_dunlin_run"),state,&budget)&&
+     !dc_chat_settled_receipts(s,chat,state);
+}
+#endif
 static int stream_interruption(int status,const char *detail){
  return (status==AH_FAILED&&(same(detail,"model connection or TLS transfer failed")||
      same(detail,"incomplete SSE stream: connection closed before the model finished")))||
@@ -78,7 +134,13 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
      status!=AH_UNKNOWN&&dc_chat_foreground_turn(s,chat,state);
  int receipts_blocked=terminal_foreground&&run&&same(run,str(state,"_dunlin_run"))&&
      dc_chat_correction_receipts_blocked(s,chat,state);
- char *body=receipts_blocked?
+ int cold=json_object_get_boolean(get(row,"coldModel"));
+ if(cold&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
+ char *body=cold?
+     strdup(receipts_blocked?"模型请求中断。工具回执需要先核对，已保存的操作保留。":
+       status==AH_BUDGET?"模型请求中断，且本轮额度已用完。已保存的工具结果保留。":
+       "应用关闭时模型请求尚未保存结果。继续本轮会重新请求模型，已保存的工具操作保留。"):
+     receipts_blocked?
      strdup("这轮工具纠错需要先核对回执。已保存的聊天和文件操作仍保留。请打开工具记录，确认哪些操作已完成。"):
      dc_agent_run_summary(status,str(row,"detail"),&observed);
  free(last);if(!body)return NULL;
@@ -92,7 +154,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  if(status==AH_UNKNOWN&&run&&same(str(state,"_dunlin_run"),run)&&
     json_object_get_boolean(get(state,"active"))&&through==(int64_t)json_object_array_length(messages)-1)
   json_object_object_add(out,"requiresRecovery",json_object_new_boolean(1));
- if(json_object_get_boolean(get(row,"interrupted"))&&run&&observed.records_complete&&
+ if(json_object_get_boolean(get(row,"interrupted"))&&status!=AH_BUDGET&&!receipts_blocked&&run&&observed.records_complete&&
     !observed.unknown&&active_resume_candidate(s,chat,state)&&same(str(state,"_dunlin_run"),run))
   json_object_object_add(out,"resumeRun",json_object_new_string(run));
  if(status==AH_FAILED&&(last_file_conflict||file_version_conflict(detail)||
@@ -131,6 +193,16 @@ J *dc_turn_feedback_request(dc_store *s,J *request){
   int unknown=same(run_status,"unknown"),status=same(run_status,"timeout")?AH_TIMEOUT:AH_FAILED;
   int interrupted=(same(run_status,"failed")||same(run_status,"timeout"))&&
       stream_interruption(status,detail)&&active_resume_candidate(s,chat,state);
+  int cold=0,budget=0;
+#ifdef __APPLE__
+  if(!unknown&&!interrupted)
+   cold=cold_model_request(s,chat,run,state,&budget);
+#endif
+  if(cold){
+   status=budget?AH_BUDGET:AH_FAILED;
+   detail="Application stopped before the model result was committed";
+   interrupted=1;
+  }
   if(unknown||interrupted){
    size_t first=json_object_array_length(messages);
    while(first){
@@ -148,6 +220,7 @@ J *dc_turn_feedback_request(dc_store *s,J *request){
         "Tool effect outcome is unknown; checkpoint retained for recovery":detail));
     json_object_object_add(row,"run",json_object_new_string(run));
     if(interrupted)json_object_object_add(row,"interrupted",json_object_new_boolean(1));
+    if(cold)json_object_object_add(row,"coldModel",json_object_new_boolean(1));
     json_object_array_add(rows,row);
    }
   }
