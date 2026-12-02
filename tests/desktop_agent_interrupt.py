@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 
-from desktop_fixture_sqlite import isolated_sqlite
+from desktop_fixture_sqlite import connect as connect_test_writer, isolated_sqlite
 
 lib = C.CDLL(str(Path(sys.argv[1]).resolve()))
 Ptr, Str = C.c_void_p, C.c_char_p
@@ -19,6 +19,9 @@ for symbol, args, result in (
     ('dc_free', [Ptr], None),
     ('dc_workspace_request', [Ptr, Str], Ptr),
     ('dc_agent_mail_request', [Ptr, Str], Ptr),
+    ('dc_run_with_secret', [Ptr, Str, Str, Str, Ptr, Str], Ptr),
+    ('dc_messages', [Ptr, Str], Ptr),
+    ('dc_retry_chat_turn_with_vault', [Ptr, Str, Str, Str, Ptr, Str, Ptr], Ptr),
     ('dc_agent_execute', [Ptr, Str, Str, Str, Ptr], Ptr),
 ):
     function = getattr(lib, symbol)
@@ -49,6 +52,7 @@ calls = []
 errors = []
 wake_history = []
 wake_mail = 'owned directed wake asking for a write'
+human_retry = 'owned human retry after a settled collaboration task'
 wake_send = {'agent_id': 'wake-child', 'id': 'wake-write', 'message': wake_mail}
 
 
@@ -59,7 +63,12 @@ class Peer(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         tail = request['messages'][-1]
+        first_human_attempt = tail['role'] == 'user' and tail['content'] == human_retry and not any(
+            message['role'] == 'user' and message['content'] == human_retry for message in calls)
         calls.append(tail)
+        if first_human_attempt:
+            self.send_error(503)
+            return
         tool = action = None
         if tail['role'] == 'user':
             if tail['content'] == 'interrupt target':
@@ -394,6 +403,66 @@ with ModelServer(('127.0.0.1', 0), Peer) as peer, tempfile.TemporaryDirectory() 
         assert results[wake['id']]['status'] == 'failed' and len(calls) == before
         assert not (workspace / 'must-remain-absent.txt').exists() and not errors
         print('PASS approved stable-ID interrupt stops an actual directed-mail wake with no late write or replay')
+
+        request('agents.create', id='retry-parent', project='p', task='parent seed',
+                model='m', revision=revision)
+        request('agents.create', id='retry-child', project='p', task='interrupt original child',
+                model='m', revision=revision, parent='retry-parent')
+        assert read(lib.dc_agent_execute(workers[0], b'retry-parent', config, b'', None))['status'] == 'completed'
+        execute(workers[0], 'retry-child', allow_parent)
+        assert results['retry-child'] == dict(status='failed', text=rejected), results['retry-child']
+
+        def no_foreground_retry(job_id):
+            job = jobs()[job_id]
+            chat = job['chat']
+            with isolated_sqlite.connect(state / 'conversations.sqlite') as sql:
+                [checkpoint] = sql.execute('SELECT state FROM chats WHERE id=?', (chat,)).fetchone()
+            token = json.loads(checkpoint)['_dunlin_run']
+            outcome = request('chat.outcomes', chat=chat)[-1]
+            assert outcome['detail'] == rejected, outcome
+            assert 'retryRun' not in outcome and not outcome['canContinue'], outcome
+            history = read(lib.dc_messages(owner, chat.encode()))
+            before = len(calls)
+            blocked = read(lib.dc_retry_chat_turn_with_vault(
+                owner, chat.encode(), config, token.encode(), None, b'', None))
+            assert blocked['status'] == 'busy', blocked
+            assert len(calls) == before and read(lib.dc_messages(owner, chat.encode())) == history
+            assert jobs()[job_id] == job and job['state'] == 'failed'
+
+        no_foreground_retry('retry-child')
+
+        # Match pre-fix checkpoints by removing only the new source metadata.
+        # Reopen from disk so the owner cannot rely on a worker delivery context.
+        with connect_test_writer(state / 'conversations.sqlite') as sql:
+            sql.execute("UPDATE chats SET state=json_remove(state,'$._dunlin_job_turn') "
+                        "WHERE id='agent-stable-peer'")
+        for worker in workers:
+            lib.dc_close(worker)
+        workers.clear()
+        lib.dc_close(owner)
+        owner = lib.dc_open(str(state).encode())
+        assert owner
+        no_foreground_retry('retry-child')
+        no_foreground_retry('stable-peer')
+        print('PASS failed collaboration roots and children cannot retry via the foreground owner, including legacy checkpoints after reopen')
+
+        chat = jobs()['retry-child']['chat']
+        before_job = jobs()['retry-child']
+        failed = read(lib.dc_run_with_secret(owner, chat.encode(), config, human_retry.encode(), None, b''))
+        assert failed['status'] == 'failed' and failed['retryRun'], failed
+        feedback = request('chat.outcomes', chat=chat)[-1]
+        assert feedback['canContinue'] and feedback['retryRun'] == failed['retryRun'], feedback
+        history = read(lib.dc_messages(owner, chat.encode()))
+        before = len(calls)
+        resumed = read(lib.dc_retry_chat_turn_with_vault(
+            owner, chat.encode(), config, failed['retryRun'].encode(), None, b'', None))
+        assert resumed['status'] == 'completed' and len(calls) == before + 1, resumed
+        updated = read(lib.dc_messages(owner, chat.encode()))
+        assert updated[:-1] == history and updated[-1]['content'] == 'owned completion'
+        assert jobs()['retry-child'] == before_job
+        print('PASS an explicit human turn can still retry in a chat with a settled collaboration job')
+
+
     finally:
         release_approval.set()
         release_network.set()

@@ -50,7 +50,8 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));
  }
- int continue_ok=through==(int64_t)json_object_array_length(messages)-1&&!json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&status!=AH_UNKNOWN&&observed.unknown==0;
+ int continue_ok=through==(int64_t)json_object_array_length(messages)-1&&!json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&status!=AH_UNKNOWN&&observed.unknown==0&&
+     dc_chat_foreground_turn(s,chat,state);
  if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(state)){
   json_object_object_add(out,"retryRun",json_object_new_string(run));
   json_object_object_add(out,"expandContext",json_object_new_boolean(json_object_get_boolean(get(state,"_dunlin_context_retry"))));

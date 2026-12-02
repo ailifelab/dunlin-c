@@ -782,6 +782,18 @@ static const char *autonomous_source(J *checkpoint){
     }
     return 0;
 }
+/* Older checkpoints have no per-run source. A chat with a claimed job
+ * could contain a worker turn, even if the job has already settled. */
+int dc_chat_foreground_turn(dc_store *s,const char *chat,J *checkpoint){
+    if(dc_agents_job_input(s))return 0;
+    J *source=get(checkpoint,"_dunlin_job_turn");
+    if(source)return json_object_is_type(source,json_type_boolean)&&!json_object_get_boolean(source);
+    sqlite3_stmt *q=prepare(s,"SELECT 1 FROM agent_jobs WHERE chat=? AND generation>0 LIMIT 1");
+    if(q)bind(q,1,chat);
+    int foreground=q&&sqlite3_step(q)==SQLITE_DONE;
+    sqlite3_finalize(q);
+    return foreground;
+}
 int dc_chat_retryable_input(J *state){
     size_t n=message_count(state);
     if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
@@ -838,7 +850,8 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     }
     if(l->retry_run){
         const char *last=json_object_get_string(get(j,"_dunlin_run"));
-        if(!last||strcmp(last,l->retry_run)||!dc_chat_retryable_input(j))return AH_BUSY;
+        if(!last||strcmp(last,l->retry_run)||!dc_chat_retryable_input(j)||
+           !dc_chat_foreground_turn(l->store,l->id,j))return AH_BUSY;
     }
     if(j){
         const char *p=json_object_get_string(get(j,"_dunlin_profile"));
@@ -851,6 +864,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
             snprintf(l->context_origin,sizeof l->context_origin,"%s",origin);
         *value=clone_json(j);
         if(!*value)return AH_FAILED;
+        json_object_object_del(*value,"_dunlin_job_turn");
         /* Reuse the committed question in the private request copy. A new run
          * records its own outcome. A stale selection never reopens history. */
         if(l->retry_run)json_object_object_add(*value,"active",json_object_new_boolean(1));
@@ -1455,6 +1469,17 @@ static int session_save(void *ctx,J *value){
         json_object_object_add(json_object_array_get_idx(messages,(size_t)input_sequence),"_dunlin_schedule",source);
     }
     json_object_object_add(saved,"_dunlin_profile",json_object_new_string(l->profile));
+    const char *previous_run=json_object_get_string(get(l->original,"_dunlin_run"));
+    int job_input=dc_agents_job_input(s);
+    J *prior_source=previous_run&&!strcmp(previous_run,l->run)?get(l->original,"_dunlin_job_turn"):NULL;
+    int mark_source=job_input||prior_source||l->input||l->retry_run;
+    json_object_object_del(saved,"_dunlin_job_turn");
+    if(mark_source){
+        J *source=job_input||!prior_source?json_object_new_boolean(job_input):json_object_get(prior_source);
+        if(!source||json_object_object_add(saved,"_dunlin_job_turn",source)){
+            json_object_put(source);json_object_put(saved);return -1;
+        }
+    }
     json_object_object_add(saved,"_dunlin_run",json_object_new_string(l->run));
     json_object_object_del(saved,"_dunlin_context_retry");
     json_object_object_del(saved,"_dunlin_context_origin");
@@ -2488,7 +2513,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
     json_object_object_add(out,"text",json_object_new_string(host.grant_error==2?"工具操作已结束，但授权收尾记录未保存；请核对工具结果，不要重复执行。":host.grant_error?"无法保存授权记录，本次工具调用已拒绝。":result.text?result.text:(*error?error:"operation failed")));
     const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
-    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(l.original)){
+    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(l.original)&&
+       dc_chat_foreground_turn(s,id,l.original)){
         json_object_object_add(out,"retryRun",json_object_new_string(saved_run));
         if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
     }
@@ -2844,7 +2870,8 @@ char *dc_retry_chat_turn_with_vault(dc_store *s,const char *id,const char *setti
        !settings||strlen(settings)>262144)return NULL;
     J *checkpoint=state(s,id);
     const char *last=json_object_get_string(get(checkpoint,"_dunlin_run"));
-    int eligible=last&&!strcmp(last,prior_run)&&dc_chat_retryable_input(checkpoint);
+    int eligible=last&&!strcmp(last,prior_run)&&dc_chat_retryable_input(checkpoint)&&
+        dc_chat_foreground_turn(s,id,checkpoint);
     int expand=context_retry(checkpoint);
     json_object_put(checkpoint);
     if(!eligible)return strdup("{\"status\":\"busy\",\"text\":\"原回合已变化，请重新查看聊天。\"}");
