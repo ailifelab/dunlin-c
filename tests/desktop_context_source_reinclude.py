@@ -20,8 +20,11 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-lib = C.CDLL(sys.argv[1])
+lib = C.CDLL(sys.argv[1], mode=C.RTLD_GLOBAL)
+projector = C.CDLL(sys.argv[2]).fixture_project_sources
 P, S, I = C.c_void_p, C.c_char_p, C.c_int
+projector.argtypes = [P, S, S]
+projector.restype = I
 for name, args, result in [
     ("dc_open", [S], P), ("dc_bind_identity", [P, S], I),
     ("dc_close", [P], None), ("dc_free", [P], None),
@@ -105,11 +108,13 @@ try:
                 return decode(lib.dc_workspace_request(stores[identity],
                               wire(dict(op="context.sources", chat="chat", id=record))))
 
-            def run(identity, keys, model_limit=8192):
+            def run(identity, keys=None, model_limit=8192, record=1):
                 policy = dict(modelLimit=model_limit, deploymentLimit=0, selectedLimit=model_limit,
                               outputLimit=256, requestedOutput=128, reserve=128,
                               strategy="recent", automatic=True, threshold=.25, retainTurns=2,
-                              summaryOutput=128, reinclude=dict(record=1, digests=keys))
+                              summaryOutput=128)
+                if keys is not None:
+                    policy["reinclude"] = dict(record=record, digests=keys)
                 config = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1", model="fixture",
                               protocol="chat", stream=False, desktop_tools="noTools",
                               max_tokens=128, desktop_context=policy)
@@ -194,6 +199,100 @@ try:
             current = json.loads(sql.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0])
             assert [m["content"] for m in current["messages"][:len(history)]] == [m["content"] for m in history]
             print("PASS exact UTF-8 reference reaches loopback model; canonical 5 MiB history preserved")
+
+            fresh = sql.execute(
+                "SELECT id,source_count,source_hash FROM compaction_records "
+                "WHERE id<>1 AND status='committed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert fresh and fresh[1] > 0, fresh
+            fresh_sources = preview(b"alice", fresh[0])
+            rows = fresh_sources.get("data", [])
+            print(f"fresh committed record={fresh[:2]}, source sequences={[m['seq'] for m in rows]}", flush=True)
+            assert fresh_sources["ok"] and rows, fresh_sources
+            assert all(m["seq"] > 5 for m in rows), "evicted identical padding must not steal a source position"
+            note = next(m for m in rows if m["seq"] == 14)
+            assert note["text"] == history[14]["content"]
+            assert [(m["seq"], m["digest"]) for m in rows] == sql.execute(
+                "SELECT seq,digest FROM compact_sources WHERE chat='chat' AND source_hash=? ORDER BY seq",
+                (fresh[2],),
+            ).fetchall()
+            for row in rows:
+                assert row["text"] == current["messages"][row["seq"]]["content"]
+                assert row["digest"] == digest(row["text"])
+            print("PASS fresh normal-entry compaction registers exact canonical source rows in a 5 MiB history")
+            before = len(server.requests)
+            reinclude = run(b"alice", ["14:" + note["digest"]], record=fresh[0])
+            assert reinclude["status"] == "completed" and len(server.requests) == before + 1, reinclude
+            quotes = [m["content"] for m in server.requests[-1]["messages"]
+                      if m.get("content", "").startswith("Previously quoted chat text")]
+            assert len(quotes) == 1 and json.loads(quotes[0].split(": ", 1)[1]) == [note["text"]], quotes
+            print("PASS newly registered source can be selected again and reaches the next loopback request")
+
+
+            # Avoid the prior compaction cache and exceed the scan ceiling.
+            over_scan = json.loads(state)
+            over_scan["fixture_padding"] = "x" * (4 * 1024**2)
+            over_scan["messages"][14]["content"] += " [uncached new source]"
+            set_state(wire(over_scan).decode())
+            last_record = sql.execute("SELECT MAX(id) FROM compaction_records").fetchone()[0]
+            before = len(server.requests)
+            refused = run(b"alice")
+            assert refused["status"] == "budget" and len(server.requests) == before, refused
+            attempts = sql.execute(
+                "SELECT status,error FROM compaction_records WHERE id>? ORDER BY id", (last_record,)
+            ).fetchall()
+            assert attempts == [("failed", "原文读取超出预算，未应用整理结果。")], attempts
+            print("PASS oversized fresh compaction reports source scan exhaustion and never commits a source-less record")
+
+            def latest_projection(view):
+                last = sql.execute("SELECT MAX(id) FROM compaction_records").fetchone()[0]
+                outcome = projector(stores[b"alice"], b"chat", wire(view))
+                records = sql.execute(
+                    "SELECT id,status,error,source_hash FROM compaction_records WHERE id>? ORDER BY id", (last,)
+                ).fetchall()
+                return outcome, records
+
+            def manifest_rows(record):
+                return sql.execute("SELECT count(*) FROM compact_sources WHERE chat='chat' AND source_hash=?",
+                                   (record[3],)).fetchone()[0]
+
+            def check_unproven_suffix(label, view):
+                outcome, records = latest_projection(view)
+                print(f"{label}: outcome={outcome}, record={[r[1:3] for r in records]}", flush=True)
+                assert outcome == 1 and len(records) == 1 and records[0][1:3] == (
+                    "failed", "无法保存原文来源。"
+                ), (outcome, records)
+                assert manifest_rows(records[0]) == 0
+
+            set_state(state)
+            view = json.loads(state)["messages"][-6:]
+            view[-1]["content"] += " [changed after projection]"
+            check_unproven_suffix("mismatched suffix", view)
+            incomplete = json.loads(state)
+            incomplete["messages"] = incomplete["messages"][-2:]
+            incomplete["fixture_padding"] = "s" * (5 * 1024**2)
+            set_state(wire(incomplete).decode())
+            check_unproven_suffix("missing suffix rows", view)
+            print("PASS unproven suffix rejects the entire manifest and keeps the fitting original request")
+
+            mixed = json.loads(state)
+            mixed["messages"][-5:-5] = [
+                dict(role="assistant", tool_calls=[dict(id="settled", type="function",
+                     function=dict(name="fixture", arguments="{}"))]),
+                dict(role="tool", tool_call_id="settled", content="settled result"),
+            ]
+            # Use a genuinely paired tool result with no absolute source markers.
+            del mixed["messages"][-5]
+            assert 4 * 1024**2 < len(wire(mixed)) < 8 * 1024**2
+            set_state(wire(mixed).decode())
+            outcome, records = latest_projection(mixed["messages"][-7:])
+            print(f"untagged mixed projection: outcome={outcome}, records={records}", flush=True)
+            assert outcome == 2 and len(records) == 1 and records[0][1] == "committed", (outcome, records)
+            assert manifest_rows(records[0]) == 0
+            assert preview(b"alice", records[0][0]) == {"ok": True, "data": []}
+            print("PASS untagged mixed projection may compact, with no inferred source links")
+
+
         finally:
             if "sql" in locals():
                 sql.close()
