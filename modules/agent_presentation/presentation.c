@@ -83,6 +83,7 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  int mutation=!strcmp(tool,"write_file")||!strcmp(tool,"patch_file")||!strcmp(tool,"write")||!strcmp(tool,"edit");
  const char *action=!strcmp(tool,"inspect_environment")?"查看系统与可用程序":!strcmp(tool,"read_file")?"读取文件":!strcmp(tool,"list_files")?"查看目录":mutation?"更新文件":!strcmp(tool,"shell")||!strcmp(tool,"exec")?"执行命令":!strcmp(tool,"delegate_agent")?"委派任务":!strcmp(tool,"todo_write")?"更新任务进度":"调用工具";
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
+ if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
  if(!strcmp(outcome,"blocked"))state=macos_guest_missing(result)?"命令未运行，尚未配置独立的 macOS 虚拟机":"工具调用受阻";
  char bounded[257];if(!strcmp(tool,"exec"))command_target(bounded,sizeof bounded,args);else short_text(bounded,sizeof bounded,*target?target:!strcmp(tool,"list_files")?"项目根目录":tool);char extra[96]="";
  if(!strcmp(outcome,"completed")&&!strcmp(tool,"list_files")){
