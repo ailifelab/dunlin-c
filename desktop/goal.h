@@ -8,6 +8,9 @@
 
 struct json_object;
 int dc_goal_schema(dc_store *store);
+int dc_goal_activation_schema(dc_store *store);
+/* Copy only an armed revision that is still current on both serial handles. */
+int dc_goal_copy_activation(dc_store *destination,dc_store *source,const char *chat);
 struct json_object *dc_goal_request(dc_store *store,struct json_object *request,int snapshot);
 struct json_object *dc_goal_model_request(dc_store *store,struct json_object *request,
     const char *run,int autonomous,int snapshot,size_t limit);

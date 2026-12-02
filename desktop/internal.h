@@ -10,6 +10,8 @@
 #include <stdint.h>
 struct dc_store {
     sqlite3 *db;
+    dc_store *goal_owner; /* Borrowed solely to validate a foreground handoff. */
+    char goal_chat[65];
     struct dc_workspace_roots *roots;
     dl_index *index;
     char *directory;

@@ -44,6 +44,15 @@ static int finish(sqlite3_stmt *q)
     return ok;
 }
 
+int dc_goal_activation_schema(dc_store *store)
+{
+    return execute(store,
+        "CREATE TEMP TABLE IF NOT EXISTS goal_activation("
+        "chat TEXT PRIMARY KEY,goal TEXT NOT NULL,revision INTEGER NOT NULL);"
+        "CREATE TEMP TRIGGER IF NOT EXISTS goal_activation_delete AFTER DELETE ON main.chats BEGIN "
+        "DELETE FROM goal_activation WHERE chat=OLD.id;END;");
+}
+
 int dc_goal_schema(dc_store *store)
 {
     return execute(store,
@@ -63,11 +72,7 @@ int dc_goal_schema(dc_store *store)
         "CREATE TRIGGER IF NOT EXISTS chat_goal_round_delete AFTER DELETE ON chats BEGIN "
         "DELETE FROM chat_goal_rounds WHERE chat=OLD.id;END;"
         "CREATE TRIGGER IF NOT EXISTS chat_goal_delete AFTER DELETE ON chats BEGIN "
-        "DELETE FROM chat_goal_changes WHERE chat=OLD.id;END;"
-        "CREATE TEMP TABLE IF NOT EXISTS goal_activation("
-        "chat TEXT PRIMARY KEY,goal TEXT NOT NULL,revision INTEGER NOT NULL);"
-        "CREATE TEMP TRIGGER IF NOT EXISTS goal_activation_delete AFTER DELETE ON main.chats BEGIN "
-        "DELETE FROM goal_activation WHERE chat=OLD.id;END;");
+        "DELETE FROM chat_goal_changes WHERE chat=OLD.id;END;")&&dc_goal_activation_schema(store);
 }
 
 static J *get(J *o,const char *key)
@@ -256,6 +261,24 @@ static int set_activation(dc_store *store,const char *chat,const goal *g)
         }
     }
     return finish(q);
+}
+
+int dc_goal_copy_activation(dc_store *destination,dc_store *source,const char *chat)
+{
+    goal current={0},latest={0};
+    int64_t count=0;
+    const char *error=read_goal(source,chat,0,&current,&count);
+    int ok=!error||!strcmp(error,"goal_chat_unavailable");
+    if(!error&&current.state.armed){
+        error=read_goal(destination,chat,0,&latest,&count);
+        ok=!error||!strcmp(error,"goal_chat_unavailable");
+        if(!error&&latest.state.phase==DL_GOAL_ACTIVE&&current.state.revision==latest.state.revision&&
+           !strcmp(current.id,latest.id))
+            ok=set_activation(destination,chat,&current);
+    }
+    clear(&current);
+    clear(&latest);
+    return ok;
 }
 
 static int save(dc_store *store,const char *chat,dl_goal_action action,const goal *g,int64_t count)
