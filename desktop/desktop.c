@@ -62,11 +62,40 @@
 #include <strings.h>
 #include <time.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <errno.h>
 #ifdef __APPLE__
 #include "workspace_guest.h"
 #endif
 typedef struct json_object J;
+
+#define DC_LIVE_PERMISSION_CHECKPOINT "_dunlin_live_permission_recovery"
+enum { PERMISSION_NEW=-3, PERMISSION_ARMED=-2, PERMISSION_CLOSED=-1 };
+struct dc_live_permissions { atomic_int mode; };
+
+dc_live_permissions *dc_live_permissions_open(void){
+    dc_live_permissions *control=malloc(sizeof *control);
+    if(control)atomic_init(&control->mode,PERMISSION_NEW);
+    return control;
+}
+
+void dc_live_permissions_close(dc_live_permissions *control){free(control);}
+
+const char *dc_live_permissions_get(const dc_live_permissions *control){
+    int mode=control?atomic_load(&control->mode):PERMISSION_CLOSED;
+    return mode<0?NULL:dunlin_permission_mode_name((dunlin_permission_mode)mode);
+}
+
+int dc_live_permissions_set(dc_live_permissions *control,const char *name){
+    dunlin_permission_mode mode;
+    if(!control||!dunlin_permission_mode_parse(name,&mode))return 0;
+    int current=atomic_load(&control->mode);
+    while(current>=0){
+        if(atomic_compare_exchange_weak(&control->mode,&current,(int)mode))return 1;
+    }
+    return 0;
+}
+
 typedef struct {
     dl_attachment_draft draft;
     unsigned char *bytes;
@@ -110,7 +139,7 @@ typedef struct {
     const dc_goal_round *goal_round;
     const dc_schedule_batch *schedule;
     void *step_delivery;
-    int media,input_committed,preserve_draft;
+    int media,input_committed,preserve_draft,live_permission_recovery;
 }
 lease;
 static J *get(J *o,const char *k){
@@ -865,6 +894,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         *value=clone_json(j);
         if(!*value)return AH_FAILED;
         json_object_object_del(*value,"_dunlin_job_turn");
+        json_object_object_del(*value,DC_LIVE_PERMISSION_CHECKPOINT);
         /* Reuse the committed question in the private request copy. A new run
          * records its own outcome. A stale selection never reopens history. */
         if(l->retry_run)json_object_object_add(*value,"active",json_object_new_boolean(1));
@@ -1303,6 +1333,12 @@ static int session_save(void *ctx,J *value){
     J *saved=clone_json(value);
     if(!saved)return -1;
     json_object_object_del(saved,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
+    if(l->live_permission_recovery){
+        J *marker=json_object_new_boolean(1);
+        if(!marker||json_object_object_add(saved,DC_LIVE_PERMISSION_CHECKPOINT,marker)){
+            json_object_put(marker);json_object_put(saved);return -1;
+        }
+    }
     J *messages=get(saved,"messages"),*old=get(l->original,"messages");
     size_t before=old?json_object_array_length(old):0,n=json_object_array_length(messages);
     int64_t input_sequence=-1,tool_image_sequence=-1,tool_search_sequence=-1,extension_sequence=-1,step_sequence=-1;
@@ -1628,7 +1664,7 @@ static int session_save(void *ctx,J *value){
 static void session_close(void *ctx){
     (void)ctx;
 }
-typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;} dc_observer;
+typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
 static uint64_t desktop_now(void *ctx){dc_observer *o=ctx;uint64_t now=ah_linux_now_ms(NULL);return now>=o->approval_ms?now-o->approval_ms:0;}
 static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
     (void)unused;(void)args;
@@ -1637,6 +1673,10 @@ static dunlin_permission_decision desktop_permission_decide(void *unused,const c
 }
 static int approval(void *ctx,const char *name,const char *args){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
+    /* Decide the mode before publishing the pending grant. A blocked native
+     * review keeps its original decision path while the next call may switch. */
+    dunlin_permission_mode mode=o->permission_mode;
+    if(o->live_permissions)mode=(dunlin_permission_mode)atomic_load(&o->live_permissions->mode);
     long long grant=dc_grant_begin(o->store,o->chat,name,args);
     if(!grant){o->grant_error=1;return 0;}
     if(!dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,DC_TOOL_APPROVAL_PENDING,0)){o->grant_error=1;return 0;}
@@ -1646,7 +1686,7 @@ static int approval(void *ctx,const char *name,const char *args){
     dunlin_permission_adapter_v1 adapter={NULL,desktop_permission_decide};
     dunlin_permission_v2 permission={h?h->user:NULL,h?h->approve:NULL,
         o->require_interaction||!strcmp(name,"delegate_agent")||!strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name)?
-        DUNLIN_PERMISSION_REQUEST:o->permission_mode,&adapter};
+        DUNLIN_PERMISSION_REQUEST:mode,&adapter};
     int path_review=!strcmp(name,"temporary_path_access");
     int result=path_review?(h&&h->approve?h->approve(h->user,name,args):0):
         dunlin_permission_authorize(&permission,name,args);
@@ -1875,6 +1915,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
      * attachment message from which to rediscover it after a process restart. */
     int queued_input=input&&get(cfg,"desktop_attachment_queue")!=NULL;
     J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||get(frozen,"_media_projection")!=NULL,history_images=0;
+    int review_on_recovery=(prior_active||retry_run)&&get(prior_checkpoint,DC_LIVE_PERMISSION_CHECKPOINT);
+    host.require_interaction|=review_on_recovery;
     int binary_attachment=pending.content.format==DL_ATTACHMENT_FILE||(queued_input&&dc_attachment_queue_has_files(s,id));
     const char *prior_profile=json_object_get_string(get(prior_checkpoint,"_dunlin_profile"));
     if(prior_active&&prior_profile&&strlen(prior_profile)==16){
@@ -2331,6 +2373,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     ;
     J *trace_config=dunlin_json_parse(run_snapshot,strlen(run_snapshot));
     l.trace_model=json_object_get_string(get(trace_config,"model"));l.trace_protocol=json_object_get_string(get(trace_config,"protocol"));l.trace_secret=secret;host.session=&l;
+    l.live_permission_recovery=review_on_recovery;
     dc_file_history_run file_history={.store=s,.chat=id,.run=l.run,.proposal=-1};host.history=&file_history;
     dc_tool_record_run tool_records={.store=s,.chat=id,.run=l.run};l.tool_records=&tool_records;
     int temporary_ready=!unbound||!strcmp(effective_policy,"noTools")||
@@ -2477,10 +2520,23 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             policy=&retry;
         }
         const ah_limits *limits=dunlin_limits(r);
+        dc_live_permissions *control=s->live_permissions;
+        int armed=PERMISSION_ARMED;
+        if(control&&goal_human_input&&!prior_active&&!host.require_interaction&&
+           !strcmp(s->goal_chat,id)&&!cancelled(&host)&&
+           atomic_compare_exchange_strong(&control->mode,&armed,(int)host.permission_mode)){
+            host.live_permissions=control;
+            l.live_permission_recovery=1;
+            if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
+        }
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
+        if(host.live_permissions){
+            atomic_store(&control->mode,PERMISSION_CLOSED);
+            if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
+        }
         dunlin_close(r);
         json_object_put(audit);
     }
@@ -2859,6 +2915,23 @@ char *dc_run_message_with_inbox_knowledge(dc_store *s,const char *id,const char 
     char *result=run_with_secret(s,id,settings,input,hooks,secret,attachment,input_committed,NULL,query,embedding_vault);
     s->ordinary_vault=NULL;
     json_object_put(query);
+    return result;
+}
+char *dc_run_message_with_live_permissions(dc_store *s,const char *id,const char *settings,const char *input,
+    const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,
+    const dc_model_vault *vault,const char *prepared,const dc_model_vault *embedding_vault,
+    dc_live_permissions *control){
+    if(!control)return dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,
+        attachment,input_committed,vault,prepared,embedding_vault);
+    if(input_committed)*input_committed=0;
+    int unused=PERMISSION_NEW;
+    if(!s||!s->goal_owner||!id||strcmp(s->goal_chat,id)||!input||s->live_permissions||
+       !atomic_compare_exchange_strong(&control->mode,&unused,PERMISSION_ARMED))return NULL;
+    s->live_permissions=control;
+    char *result=dc_run_message_with_inbox_knowledge(s,id,settings,input,hooks,secret,
+        attachment,input_committed,vault,prepared,embedding_vault);
+    s->live_permissions=NULL;
+    atomic_store(&control->mode,PERMISSION_CLOSED);
     return result;
 }
 char *dc_run_message_with_vault(dc_store *s,const char *id,const char *settings,const char *input,

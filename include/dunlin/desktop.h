@@ -214,6 +214,25 @@ char *dc_run_message_with_vault(dc_store *,const char *,const char *,const char 
 char *dc_run_message_with_knowledge(dc_store *,const char *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *expected_draft,int *input_committed,
     const dc_model_vault *,const char *prepared);
+/* Single-use permission control for a fresh, locally initiated chat run.
+ * Create and own the control in the host. Keep it alive until the run and all
+ * readers/setters have returned, then close it. No store calls are required
+ * to read or set the mode. Set returns 1 only during active execution with a
+ * valid mode. Get returns a static mode name or NULL outside active execution.
+ * Updates affect the next eligible approval decision and never answer a review. */
+typedef struct dc_live_permissions dc_live_permissions;
+dc_live_permissions *dc_live_permissions_open(void);
+void dc_live_permissions_close(dc_live_permissions *);
+const char *dc_live_permissions_get(const dc_live_permissions *);
+int dc_live_permissions_set(dc_live_permissions *,const char *mode);
+/* Same ownership and serialization as dc_run_message_with_knowledge. Use the
+ * foreground worker opened for this chat. Borrow the control through return.
+ * A permissions.live event signals when get becomes available or unavailable.
+ * NULL control uses the normal run path. The embedding vault is optional. */
+char *dc_run_message_with_live_permissions(dc_store *,const char *,const char *,const char *,
+    const dc_hooks *,const char *secret,const char *attachment,int *input_committed,
+    const dc_model_vault *,const char *prepared,const dc_model_vault *embedding_vault,
+    dc_live_permissions *);
 /* Same ownership and serialization. The optional, separately borrowed
  * embedding vault is consulted for an authorized automatic inbox turn.
  * Cancellation before its model request releases the uncommitted mail.
