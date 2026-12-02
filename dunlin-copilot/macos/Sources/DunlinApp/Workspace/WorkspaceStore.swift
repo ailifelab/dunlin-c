@@ -167,13 +167,23 @@ private struct ChatRunIssue {
     if let selected { chatRunIssues.removeValue(forKey: selected) }
     publishRunIssue()
   }
-  func resetRunIssues() { chatRunIssues.removeAll() }
+  func resetRunIssues() {
+    chatRunIssues.removeAll()
+    agentWorkflowActivity.removeAll()
+  }
+  func publishWorkflowStop(_ notice: String, chat: String) {
+    var issue = chatRunIssues[chat] ?? ChatRunIssue()
+    issue.message = notice
+    chatRunIssues[chat] = issue
+    if selected == chat { publishRunIssue() }
+  }
   @Published var agentJobs: [AgentJob] = []
   var agentRequestID = UUID()
   var agentProgressReadAt = Date.distantPast
   @Published var agentHasOlderJobs = false
   @Published var agentQueueRunning = false
   var agentQueueProject = ""
+  @Published var agentWorkflowActivity: [String: String] = [:]
   @Published var agentLiveText:[String:String] = [:]
   @Published var agentLiveTruncated:Set<String> = []
   @Published var agentSourceRevision:[String:Int] = [:]
@@ -949,7 +959,7 @@ private struct ChatRunIssue {
             }
             self.publishRun()
           }
-        } else if let label = agentActivityLabel(for: name) {
+        } else if let label = agentActivityLabel(for: name, payload: text) {
           if name == "context.compacting" { run.compacting = true }
           if name == "context.compacted" || name == "context.compaction_skipped" { run.compacting = false }
           run.activity.append(label)

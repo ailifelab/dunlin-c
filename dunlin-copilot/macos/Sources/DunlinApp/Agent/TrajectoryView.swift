@@ -44,6 +44,7 @@ struct TrajectoryEvent: Decodable, Identifiable {
   let attempt: Int
   let body: JSONValue
   let partial: Bool
+  var workflowActivity: [String] { workflowActivityLabels(in: body) }
   var title: String {
     switch kind {
     case "turn.start": return "回合开始"
@@ -56,6 +57,7 @@ struct TrajectoryEvent: Decodable, Identifiable {
     case "model.request.end": return "本次提议检查结束"
     case "model.proposal_retry", "tool.required_retry": return "提议未通过，准备重试"
     case "model.progress": return "等待模型响应"
+    case "agent.workflow.progress": return workflowActivity.last ?? "工作流进度"
     case "approval.request": return "等待工具授权"
     case "approval.decision": return "授权决定已记录"
     case "tool.pre_execute": return "工具执行前检查通过"
@@ -411,6 +413,7 @@ struct TrajectoryView: View {
                 Text("全部").tag("")
                 Text("模型").tag("model.")
                 Text("工具").tag("tool.")
+                Text("工作流").tag("agent.workflow.progress")
                 Text("授权").tag("approval.")
                 Text("上下文").tag("context.")
                 Text("文件回退").tag("file.")
@@ -518,9 +521,15 @@ struct TrajectoryView: View {
           }.accessibilityIdentifier("trajectory.source")
         }
         ScrollView {
-          Text(detail.body.formatted).font(.system(.caption, design: .monospaced)).textSelection(
-            .enabled
-          ).frame(maxWidth: .infinity, alignment: .leading)
+          if detail.kind == "agent.workflow.progress" {
+            let labels = detail.workflowActivity
+            Text(labels.isEmpty ? "此事件没有可显示的阶段或子任务状态。" : labels.joined(separator: "\n"))
+              .frame(maxWidth: .infinity, alignment: .leading)
+          } else {
+            Text(detail.body.formatted).font(.system(.caption, design: .monospaced)).textSelection(
+              .enabled
+            ).frame(maxWidth: .infinity, alignment: .leading)
+          }
         }
         if detail.partial { Text("详情因记录策略或本地限额有所省略。").font(.caption).foregroundStyle(.orange) }
       } else {

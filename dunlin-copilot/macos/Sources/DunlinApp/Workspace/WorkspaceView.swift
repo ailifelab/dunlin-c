@@ -383,8 +383,8 @@ struct MainView: View {
     .sheet(item: $store.workspaceReview) { review in ChatWorkspaceView(review: review) }
     .sheet(item: $store.attachmentSelection) { selection in AttachmentPreviewView(selection: selection) }
   }
-  private var toolEntries: [String] {
-    store.activity
+  private var activityLabel: String? {
+    store.activity.last ?? store.selected.flatMap { store.agentWorkflowActivity[$0] }
   }
   private var visibleMessages: [Message] {
     store.messages.filter {
@@ -527,14 +527,14 @@ struct MainView: View {
               }
             }
           }
-          if store.selectedChatBusy && (isCompacting || !toolEntries.isEmpty) {
+          if store.selectedChatBusy && (isCompacting || activityLabel != nil) {
             HStack(spacing: 10) {
               ProgressView().controlSize(.small).accessibilityHidden(true)
               if isCompacting {
                 Text("正在压缩上下文…").font(.caption).foregroundStyle(.secondary)
                   .accessibilityIdentifier("chat.context.compacting")
               } else {
-                Text(toolEntries.last ?? "正在处理…").font(.caption).foregroundStyle(.secondary)
+                Text(activityLabel ?? "正在处理…").font(.caption).foregroundStyle(.secondary)
                   .lineLimit(1)
                 Spacer()
                 Button("查看执行记录") { store.openToolRecords() }.font(.caption)
