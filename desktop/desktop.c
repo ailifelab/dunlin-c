@@ -834,13 +834,59 @@ int dc_chat_foreground_turn(dc_store *s,const char *chat,J *checkpoint){
     sqlite3_finalize(q);
     return foreground;
 }
-int dc_chat_retryable_input(J *state){
+static J *sent_correction(J *state)
+{
+    J *correction=get(state,"required_retry");
+    const char *phase=json_object_get_string(get(correction,"phase"));
+    if(!phase||!strcmp(phase,"used")){
+        correction=get(state,"repair");
+        phase=json_object_get_string(get(correction,"phase"));
+    }
+    return phase&&!strcmp(phase,"sent")?correction:NULL;
+}
+
+/* The provider's correction request can be repeated only before it yields
+ * any new tool proposal. Every original proposal must already have a
+ * distinct durable receipt, including effects that were skipped or denied. */
+static int correction_receipts_settled(dc_store *s,const char *chat,J *state)
+{
+    size_t count=message_count(state),receipts=0,first=count;
+    J *messages=get(state,"messages");
+    int has_user=0;
+    while(first){
+        J *message=json_object_array_get_idx(messages,--first);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(!role)return 0;
+        if(!strcmp(role,"user")&&!get(message,AH_STEP_INPUT_MESSAGE_KEY)){
+            has_user=1;
+            break;
+        }
+        if(!strcmp(role,"tool"))receipts++;
+    }
+    if(!has_user)return 0;
+    sqlite3_stmt *q=prepare(s,
+        "SELECT count(*),count(DISTINCT CASE WHEN stage IN('committed','denied','not_executed') "
+        "AND result_sequence>proposal AND result_sequence<?3 THEN result_sequence END) "
+        "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3");
+    if(!q)return 0;
+    bind(q,1,chat);
+    sqlite3_bind_int64(q,2,(sqlite3_int64)first);
+    sqlite3_bind_int64(q,3,(sqlite3_int64)count);
+    int settled=sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int64(q,0)==(sqlite3_int64)receipts&&
+        sqlite3_column_int64(q,1)==(sqlite3_int64)receipts;
+    sqlite3_finalize(q);
+    return settled;
+}
+
+int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
     size_t n=message_count(state);
     if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
+    if(sent_correction(state)&&!correction_receipts_settled(s,chat,state))return 0;
     J *last=json_object_array_get_idx(get(state,"messages"),n-1);
     const char *role=json_object_get_string(get(last,"role"));
     int status=json_object_get_int(get(state,"status"));
     if(role&&!strcmp(role,"tool"))return status==AH_FAILED||status==AH_TIMEOUT||
+        (status==AH_CANCELLED&&sent_correction(state))||
         (status==AH_BUDGET&&(context_retry(state)||
          dc_agent_output_token_limit(status,json_object_get_string(get(state,"detail")))));
     return role&&!strcmp(role,"user")&&!get(last,AH_STEP_INPUT_MESSAGE_KEY)
@@ -854,7 +900,7 @@ static int settled_output_cap(lease *l)
     const char *run=json_object_get_string(get(state,"_dunlin_run"));
     size_t n=message_count(state);
     if(!n||!l->input_committed||!run||strcmp(run,l->run)||
-       !dc_chat_foreground_turn(l->store,l->id,state)||!dc_chat_retryable_input(state)||
+       !dc_chat_foreground_turn(l->store,l->id,state)||!dc_chat_retryable_input(l->store,l->id,state)||
        !dc_agent_output_token_limit(json_object_get_int(get(state,"status")),
                                    json_object_get_string(get(state,"detail"))))return 0;
     size_t receipts=0;
@@ -929,7 +975,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     }
     if(l->retry_run){
         const char *last=json_object_get_string(get(j,"_dunlin_run"));
-        if(!last||strcmp(last,l->retry_run)||!dc_chat_retryable_input(j)||
+        if(!last||strcmp(last,l->retry_run)||!dc_chat_retryable_input(l->store,l->id,j)||
            !dc_chat_foreground_turn(l->store,l->id,j))return AH_BUSY;
     }
     if(j){
@@ -943,6 +989,17 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
             snprintf(l->context_origin,sizeof l->context_origin,"%s",origin);
         *value=clone_json(j);
         if(!*value)return AH_FAILED;
+        /* Re-arm only the model proposal on an explicit retry. Durable tool
+         * calls stay closed, and a proposed correction still needs approval. */
+        J *correction=l->retry_run?sent_correction(*value):NULL;
+        if(correction){
+            J *ready=json_object_new_string("ready");
+            if(!ready||json_object_object_add(correction,"phase",ready)){
+                json_object_put(ready);
+                json_object_put(*value);*value=NULL;
+                return AH_FAILED;
+            }
+        }
         json_object_object_del(*value,"_dunlin_job_turn");
         json_object_object_del(*value,DC_LIVE_PERMISSION_CHECKPOINT);
         /* Reuse the committed question in the private request copy. A new run
@@ -2820,7 +2877,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
     json_object_object_add(out,"text",json_object_new_string(host.grant_error==2?"工具操作已结束，但授权收尾记录未保存；请核对工具结果，不要重复执行。":host.grant_error?"无法保存授权记录，本次工具调用已拒绝。":result.text?result.text:(*error?error:"operation failed")));
     const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
-    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(l.original)&&
+    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(s,id,l.original)&&
        dc_chat_foreground_turn(s,id,l.original)){
         J *current=l.synthesize_output?state(s,id):NULL;
         if(!l.synthesize_output||(current&&json_object_equal(current,l.original))){
@@ -3218,7 +3275,7 @@ char *dc_retry_chat_turn_with_vault(dc_store *s,const char *id,const char *setti
        !settings||strlen(settings)>262144)return NULL;
     J *checkpoint=state(s,id);
     const char *last=json_object_get_string(get(checkpoint,"_dunlin_run"));
-    int eligible=last&&!strcmp(last,prior_run)&&dc_chat_retryable_input(checkpoint)&&
+    int eligible=last&&!strcmp(last,prior_run)&&dc_chat_retryable_input(s,id,checkpoint)&&
         dc_chat_foreground_turn(s,id,checkpoint);
     int expand=context_retry(checkpoint);
     json_object_put(checkpoint);

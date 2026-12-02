@@ -131,6 +131,7 @@ char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_obse
  if(guest_missing)reason="命令未运行，尚未配置独立的 macOS 虚拟机，本轮未完成。";
  else if(permission_denied)reason="需要授权的操作没有获得批准，本轮未完成。";
  else if(dc_agent_output_token_limit(status,detail))reason="模型达到本次输出上限，本轮回复未完成。";
+ else if(!strcmp(detail,"tool correction interrupted; retry already consumed"))reason="模型修正请求中断，本轮尚有剩余事项。";
  else if(strstr(detail,"model connection or TLS"))reason="与模型的连接中断，未能完成本轮任务和最终回复。";
  else if(strstr(detail,"HTTP 429"))reason="服务商暂时限制了请求，本轮未完成。";
  else if(strstr(detail,"HTTP 401")||strstr(detail,"HTTP 403"))reason="服务商未接受此请求，需要核对账号权限或模型可用性。";
