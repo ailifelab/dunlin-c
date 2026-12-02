@@ -123,6 +123,98 @@ def checkpoint_admission(root, baseline):
   sql.close()
   lib.dc_close(db)
 
+def source_revision(root, baseline):
+ callback=C.CFUNCTYPE(None,P,S,S)
+ class Hooks(C.Structure):
+  _fields_=[('user',P),('event',callback),('approve',P),('cancelled',P)]
+ state=root/'state';state.mkdir(mode=0o700)
+ work=root/'work';work.mkdir();(work/'clip.txt').write_text('Settled tool observation.')
+ db=lib.dc_open(str(state).encode());assert db
+ draft=lib.dc_chat_draft_request;draft.argtypes=[P,S];draft.restype=P
+ sql=fixture_connection(state/'conversations.sqlite')
+ sql.create_function("dunlin_workspace_writer_v1",0,lambda:1)
+ sql.create_function("dunlin_attachment_writer_v1",0,lambda:1)
+ config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',
+             protocol='chat',stream=False,desktop_tools='readOnly',max_tokens=128)
+ policy=dict(modelLimit=4096,deploymentLimit=0,selectedLimit=4096,outputLimit=512,
+             requestedOutput=128,reserve=128,strategy='semantic',automatic=True,
+             threshold=.25,retainTurns=2,summaryOutput=128)
+ def send(chat,text,settings,hooks=None):
+  return val(lib.dc_run(db,chat.encode(),json.dumps(settings).encode(),text.encode(),hooks))
+
+ try:
+  assert lib.dc_add_chat(db,b'revision-other',b'Other chat',str(work).encode())
+  for case in ('draft','receipt','binding','inside'):
+   chat='revision-'+case
+   assert lib.dc_add_chat(db,chat.encode(),chat.encode(),str(work).encode())
+   assert send(chat,'read fixture',config)['status']=='completed'
+   for i in range(4):
+    seeded=send(chat,f'Old question {i}. '+('older context '*130),config)
+    assert seeded['status']=='completed',seeded
+   revision,=sql.execute('SELECT revision FROM chat_workspace_bindings WHERE chat=?',(chat,)).fetchone()
+   if case=='inside':
+    sql.executescript("""
+      CREATE TRIGGER fixture_rebind_during_checkpoint AFTER INSERT ON compaction_records
+      WHEN NEW.chat='revision-inside' AND NEW.status='committed'
+      BEGIN UPDATE chat_workspace_bindings SET revision=revision+1 WHERE chat=NEW.chat; END;
+    """)
+   observed=[]
+   later='Newer durable tool observation, supplied by the fixture writer.'
+
+   @callback
+   def change(_,name,_body):
+    if name!=b'context.model.metrics':
+     return
+    if case=='draft':
+     for target in (chat,'revision-other'):
+      body=json.dumps(dict(op='chats.update',id=target,field='draft',value='Independent pending draft.'))
+      observed.append(val(draft(db,body.encode()))['ok'])
+     body=json.dumps(dict(op='chat.followups.enqueue',chat=chat,
+                          id='00000000-0000-4000-8000-000000000042',text='Queued while summary waits.'))
+     observed.append(val(draft(db,body.encode()))['ok'])
+    else:
+     raw,=sql.execute('SELECT state FROM chats WHERE id=?',(chat,)).fetchone()
+     if case=='receipt':
+      latest=json.loads(raw)
+      receipt=next(row for row in latest['messages'] if row.get('tool_call_id')=='read-only')
+      receipt['content']=later
+      raw=json.dumps(latest,ensure_ascii=False)
+      sql.execute('UPDATE chats SET state=? WHERE id=?',(raw,chat))
+     elif case=='binding':
+      sql.execute('UPDATE chat_workspace_bindings SET revision=revision+1 WHERE chat=?',(chat,))
+     sql.commit()
+     observed.append(raw)
+
+   hooks=Hooks(None,change,None,None)
+   start=len(requests)
+   result=send(chat,'Confirm the source boundary.',dict(config,desktop_tools='noTools',desktop_context=policy),C.byref(hooks))
+   successor=len(requests)-start-1
+   count,=sql.execute("SELECT count(*) FROM compaction_records WHERE chat=? AND status='committed'",(chat,)).fetchone()
+   sources,=sql.execute('SELECT count(*) FROM compact_sources WHERE chat=?',(chat,)).fetchone()
+   print(f'{case}: {result["status"]}, successor_requests={successor}, committed={count}, sources={sources}',flush=True)
+   if case=='draft':
+    assert observed==[True,True,True] and result['status']=='completed' and successor==count==1 and sources,result
+    assert val(draft(db,json.dumps(dict(op='chat.followups.list',chat=chat)).encode()))['data']['count']==1
+   else:
+    saved,=sql.execute('SELECT state FROM chats WHERE id=?',(chat,)).fetchone()
+    assert len(observed)==1
+    if baseline:
+     assert result['status']=='completed' and successor==count==1 and sources and saved!=observed[0],result
+    else:
+     assert result['status']=='busy' and successor==count==sources==0 and saved==observed[0],result
+     assert not result.get('retryRun'),result
+   after_revision,=sql.execute('SELECT revision FROM chat_workspace_bindings WHERE chat=?',(chat,)).fetchone()
+   assert after_revision==revision+(case=='binding' or (case=='inside' and baseline))
+ finally:
+  sql.close()
+  lib.dc_close(db)
+
+if len(sys.argv)>2 and sys.argv[2].startswith('--source-revision'):
+ assert sys.argv[2] in ('--source-revision','--source-revision-baseline')
+ with tempfile.TemporaryDirectory(prefix='dunlin-context-revision-') as td:
+  source_revision(pathlib.Path(td),sys.argv[2].endswith('-baseline'))
+ raise SystemExit(0)
+
 if len(sys.argv)>2:
  assert sys.argv[2] in ('--checkpoint-admission','--checkpoint-admission-baseline')
  with tempfile.TemporaryDirectory(prefix='dunlin-checkpoint-admission-') as td:

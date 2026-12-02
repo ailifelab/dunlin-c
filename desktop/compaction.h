@@ -19,6 +19,8 @@ dunlin_model_status dc_compactor_recover(void *,const dunlin_model_config *,
     const dunlin_model_events *,struct json_object **out,char *error,size_t);
 /* True after the latest projection exceeded a selected limit with room to grow. */
 int dc_compactor_can_expand(const dc_compactor *);
+/* The source of an in-flight candidate no longer matches the durable chat. */
+int dc_compactor_source_changed(const dc_compactor *);
 void dc_compactor_close(dc_compactor *);
 struct json_object *dc_compaction_request(dc_store *,struct json_object *);
 #endif
