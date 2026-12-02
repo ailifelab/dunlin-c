@@ -64,7 +64,7 @@ function batchResponse(calls) {
     { type: 'finish', reason: { kind: 'tool-calls' } }];
 }
 
-async function run(name, calls, setup) {
+async function run(name, calls, setup, responses) {
   const ctx = new Context();
   try {
     await ctx.plugin(Llm);
@@ -74,7 +74,7 @@ async function run(name, calls, setup) {
     await ctx.plugin(Tools);
     await ctx.plugin(Agents);
     await ctx.plugin(Loop, { agents: [] });
-    const adapter = new MockAdapter([batchResponse(calls), textResponse('observed 7')]);
+    const adapter = new MockAdapter(responses ?? [batchResponse(calls), textResponse('observed 7')]);
     ctx.llm.registerAdapter(['mock'], adapter);
     const state = setup(ctx);
     const agent = await ctx.agentLoop.create(SessionId(name), { provider: 'mock', model: 'mock' });
@@ -177,4 +177,40 @@ if (fixtures.has('validation')) {
     };
   });
   console.log(JSON.stringify(validation));
+}
+
+if (fixtures.has('output-limit')) {
+  const partial = 'Fixture report draft.';
+  const proposal = toolCallResponse('capped-write', 'write_file',
+    { path: 'must-not-exist.txt', text: 'owned fixture', expected_sha256: 'new' }, partial);
+  proposal[proposal.length - 1] = { type: 'finish', reason: { kind: 'max-tokens' } };
+  const cap = await run('Read the fixture and give a complete report.', null, ctx => {
+    const executions = [];
+    for (const [name, parameters] of [
+      ['read_file', { path: { type: 'string' } }],
+      ['write_file', { path: { type: 'string' }, text: { type: 'string' }, expected_sha256: { type: 'string' } }],
+    ]) {
+      ctx.tools.register(defineTool({
+        name, description: 'owned output limit fixture', parameters,
+        output: { schema: { type: 'string' }, render: (_, result) => text(result) },
+        async execute() { executions.push(name); return 'DIRECT_READ_EVIDENCE'; },
+      }));
+    }
+    return (messages, events) => {
+      assert.deepEqual(executions, ['read_file']);
+      const dispositions = events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind);
+      assert.deepEqual(dispositions, ['max-tokens']);
+      assert.equal(events.filter(event => event.type === 'tool/call').length, 1);
+      const settled = messages.filter(message => message.role === 'tool').map(message => message.toolCallId);
+      assert.deepEqual(settled, ['toolu_read_fixture']);
+      assert.deepEqual(events.filter(event => event.type === 'tool/result').map(event => event.data.message.toolCallId),
+        settled);
+      const assistant = events.filter(event => event.type === 'assistant/message').at(-1).data.message.content;
+      assert(!assistant.some(block => block.type === 'tool-call'));
+      assert(assistant.some(block => block.type === 'text' && block.text === partial));
+      return { id: 'settled-read-output-limit', finish: 'model_output', requests: 2, settled,
+        dispatched: executions, cappedToolCommitted: false, partialTextCommitted: true };
+    };
+  }, [toolCallResponse('toolu_read_fixture', 'read_file', { path: 'evidence.txt' }), proposal]);
+  console.log(JSON.stringify(cap));
 }

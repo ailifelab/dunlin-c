@@ -571,6 +571,35 @@ def inspect_settled_recovery(root, mode, stream=True):
             thread.join(3)
 
 
+if "--compare-output-cap" in sys.argv[3:]:
+    assert PROTOCOL == "chat" and sys.platform == "darwin"
+    read = dict(type="tool_use", id=CALL_ID, name="read_file", input=dict(path="evidence.txt"))
+    write = dict(type="tool_use", id="capped-write", name="write_file",
+                 input=dict(path="must-not-exist.txt", text="owned fixture", expected_sha256="new"))
+    partial = "Fixture report draft."
+    with tempfile.TemporaryDirectory(prefix="dunlin-dsh-output-cap-") as directory:
+        root = Path(directory)
+        result, requests, messages, outcomes, segment, events = fixture(
+            root, True, [([read], "tool_use", 5), ([text_block(partial), write], "max_tokens", 128)], tools=True)
+        assert result["status"] == "budget" and result.get("budgetKind") == "model_output", result
+        assert len(requests) == 2 and segment["status"] == "budget", (requests, segment)
+        assert sum(event["kind"] == "tool.result" for event in events) == 1, events
+        assert [row["tool_call_id"] for row in requests[1]["messages"] if row["role"] == "tool"] == [CALL_ID]
+        assert len(outcomes) == 1 and outcomes[0]["budgetKind"] == "model_output", outcomes
+        with closing(connect(root / "state/conversations.sqlite")) as db:
+            records = db.execute("SELECT call_id,name,stage FROM tool_records WHERE chat='owned' ORDER BY id").fetchall()
+            assert records == [(CALL_ID, "read_file", "committed")], records
+            assert db.execute("SELECT count(*) FROM grant_records WHERE chat='owned'").fetchone() == (0,)
+            checkpoint, = db.execute("SELECT state FROM chats WHERE id='owned'").fetchone()
+        assert "capped-write" not in checkpoint and partial not in checkpoint, checkpoint
+        assert [row["content"] for row in messages if row["role"] == "user"] == [PROMPT]
+        print(json.dumps(dict(id="settled-read-output-limit", finish=result["budgetKind"],
+                              requests=len(requests), settled=[row[0] for row in records],
+                              dispatched=[row[1] for row in records],
+                              cappedToolCommitted=False, partialTextCommitted=False)))
+    raise SystemExit(0)
+
+
 with tempfile.TemporaryDirectory(prefix="dunlin-output-continuation-") as temporary:
     root = Path(temporary)
     for stream in (False, True):
