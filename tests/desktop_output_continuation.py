@@ -34,6 +34,7 @@ LAST = "报告的最后一部分。"
 CALL_ID = "toolu_read_fixture"
 PROTOCOL = sys.argv[2] if len(sys.argv) > 2 else "anthropic"
 assert PROTOCOL in ("anthropic", "chat")
+RECEIPT_MISMATCH_MODES = ("receipt-id", "receipt-body", "receipt-after-request")
 
 
 def wire(value):
@@ -336,6 +337,17 @@ def inspect_settled_recovery(root, mode, stream=True):
         with closing(connect(state / "conversations.sqlite")) as db, db:
             db.execute("UPDATE chats SET state=json_set(state,'$._dunlin_run',?) WHERE id='owned'", ("a"*64,))
 
+    def change_receipt():
+        with closing(connect(state / "conversations.sqlite")) as db, db:
+            receipts = db.execute("SELECT count(*) FROM tool_records WHERE chat='owned' AND stage='committed'").fetchone()
+            assert receipts == (18,), receipts
+            if mode == "receipt-id":
+                changed = db.execute("UPDATE tool_records SET call_id='unpaired' WHERE chat='owned' AND call_id='settled_00'")
+            else:
+                changed = db.execute("UPDATE tool_records SET result='unpaired body' WHERE chat='owned' AND call_id='settled_00'")
+            assert changed.rowcount == 1
+            evidence["receipt_changed"] = True
+
     @Event
     def event(_, kind, body):
         if kind == b"tool.pre_execute":
@@ -346,6 +358,11 @@ def inspect_settled_recovery(root, mode, stream=True):
             terminal_events.append(body)
             if mode == "cancel-before-synthesis" and body == b"budget":
                 cancelled.set()
+            if mode in ("receipt-id", "receipt-body") and body == b"budget":
+                try:
+                    change_receipt()
+                except Exception as error:
+                    evidence["receipt_fault"] = repr(error)
         if mode == "stale-checkpoint" and kind == b"turn.start" and terminal_events == [b"budget"]:
             try:
                 change_checkpoint()
@@ -427,6 +444,8 @@ def inspect_settled_recovery(root, mode, stream=True):
                         cancelled.set()
                     if mode == "stale-commit":
                         change_checkpoint()
+                    if mode == "receipt-after-request":
+                        change_receipt()
                     if mode == "synthesis-http":
                         self.send_error(503)
                         return
@@ -486,7 +505,7 @@ def inspect_settled_recovery(root, mode, stream=True):
             result = take(lib.dc_run_message_with_live_permissions(
                 worker, b"owned", config, PROMPT.encode(), C.byref(hooks), b"", None, C.byref(committed),
                 None, None, None, None))
-            assert committed.value and "checkpoint_fault" not in evidence, evidence
+            assert committed.value and "checkpoint_fault" not in evidence and "receipt_fault" not in evidence, evidence
             lib.dc_close(worker)
             worker = None
             lib.dc_close(owner)
@@ -501,6 +520,24 @@ def inspect_settled_recovery(root, mode, stream=True):
                         "interrupted": ("failed", "incomplete SSE stream"),
                         "http": ("failed", "model HTTP 503"),
                         "transport": ("failed", "model connection or TLS transfer failed")}
+            if mode in RECEIPT_MISMATCH_MODES:
+                expected_requests = 4 if mode == "receipt-after-request" else 3
+                assert evidence.get("receipt_changed") and not peer.errors, (evidence, peer.errors)
+                assert result["status"] == "budget" and len(peer.requests) == expected_requests, (mode, result, len(peer.requests))
+                [outcome] = outcomes
+                assert outcome["budgetKind"] == "model_output" and outcome["retryBlocked"] == "tool_receipts", outcome
+                assert not outcome["canContinue"] and not outcome.get("retryRun") and not result.get("retryRun"), (outcome, result)
+                with closing(connect(state / "conversations.sqlite")) as db:
+                    run, status = db.execute("SELECT json_extract(state,'$._dunlin_run'),"
+                                             "json_extract(state,'$.messages[#-1].role') FROM chats WHERE id='owned'").fetchone()
+                    assert status == "tool"
+                    assert db.execute("SELECT count(*) FROM tool_records WHERE chat='owned' AND stage='committed'").fetchone() == (18,)
+                refused_retry = take(lib.dc_retry_chat_turn(owner, b"owned", config, run.encode(), C.byref(hooks), b""))
+                assert refused_retry["status"] == "busy" and len(peer.requests) == expected_requests, refused_retry
+                assert len(approvals) == 1 and len(dispatch_events) == 18
+                assert effect.read_text() == READ_MARKER and effect.stat().st_mtime_ns == evidence["mtime"]
+                print(f"PASS native owner: {mode} blocked stale receipt continuation, preserved 18 records and one write")
+                return
             if mode == "unknown":
                 assert result["status"] == "unknown" and "retryRun" not in result, result
                 assert len(peer.requests) == 2 and effect.read_text() == READ_MARKER
@@ -569,6 +606,15 @@ def inspect_settled_recovery(root, mode, stream=True):
                 lib.dc_close(owner)
             peer.shutdown()
             thread.join(3)
+
+
+if "--settled-receipt-mismatch" in sys.argv[3:]:
+    assert PROTOCOL == "chat" and sys.platform == "darwin"
+    selected = tuple(mode for mode in RECEIPT_MISMATCH_MODES if mode in sys.argv[3:]) or RECEIPT_MISMATCH_MODES
+    with tempfile.TemporaryDirectory(prefix="dunlin-output-receipt-mismatch-") as directory:
+        for mode in selected:
+            inspect_settled_recovery(Path(directory) / mode, mode)
+    raise SystemExit(0)
 
 
 if "--compare-output-cap" in sys.argv[3:]:
@@ -640,6 +686,6 @@ with tempfile.TemporaryDirectory(prefix="dunlin-output-continuation-") as tempor
         for mode in ("reasoning", "empty", "partial", "synthesis-cap", "synthesis-tool", "synthesis-http", "cancel",
                      "input", "bytes", "http", "transport", "interrupted", "cancel-before-synthesis",
                      "stale-checkpoint", "stale-commit", "unknown", "unfinished",
-                     "malformed-status", "missing-status", "empty-answer"):
+                     "malformed-status", "missing-status", "empty-answer", *RECEIPT_MISMATCH_MODES):
             inspect_settled_recovery(root / mode, mode)
         inspect_settled_recovery(root / "plain-reasoning", "reasoning", stream=False)

@@ -986,19 +986,26 @@ static int legacy_exec_batch_validation(J *state)
 }
 #endif
 
-int dc_chat_correction_receipts_blocked(dc_store *s,const char *chat,J *state)
+int dc_chat_recovery_receipts_blocked(dc_store *s,const char *chat,J *state)
 {
     int verify=sent_correction(state)!=NULL;
 #ifdef __APPLE__
     verify=verify||legacy_exec_batch_validation(state);
 #endif
+    size_t n=message_count(state);
+    if(!verify&&n&&dc_agent_output_token_limit(json_object_get_int(get(state,"status")),
+                                              json_object_get_string(get(state,"detail")))){
+        J *last=json_object_array_get_idx(get(state,"messages"),n-1);
+        const char *role=json_object_get_string(get(last,"role"));
+        verify=role&&!strcmp(role,"tool");
+    }
     return verify&&!dc_chat_settled_receipts(s,chat,state);
 }
 
 int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
     size_t n=message_count(state);
     if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
-    if(dc_chat_correction_receipts_blocked(s,chat,state))return 0;
+    if(dc_chat_recovery_receipts_blocked(s,chat,state))return 0;
     J *last=json_object_array_get_idx(get(state,"messages"),n-1);
     const char *role=json_object_get_string(get(last,"role"));
     int status=json_object_get_int(get(state,"status"));
@@ -1915,7 +1922,7 @@ static int session_save(void *ctx,J *value){
     int began=ok;
     if(ok&&l->synthesize_output){
         J *current=state(s,l->id);
-        ok=current&&json_object_equal(current,l->original);
+        ok=current&&json_object_equal(current,l->original)&&settled_output_cap(l);
         json_object_put(current);
     }
     int title_changed=0;

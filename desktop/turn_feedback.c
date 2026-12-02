@@ -129,11 +129,12 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  for(int64_t i=first;i<=through;i++)if(same(str(json_object_array_get_idx(messages,(size_t)i),"role"),"tool"))paired++;
  observed.records_complete=paired==observed.executed+observed.denied+observed.not_executed+observed.unknown;observed.last_action=last;
  int status=json_object_get_int(get(row,"status"));
+ int output_cap=dc_agent_output_token_limit(status,str(row,"detail"));
  int terminal_foreground=through==(int64_t)json_object_array_length(messages)-1&&
      !json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
      status!=AH_UNKNOWN&&dc_chat_foreground_turn(s,chat,state);
  int receipts_blocked=terminal_foreground&&run&&same(run,str(state,"_dunlin_run"))&&
-     dc_chat_correction_receipts_blocked(s,chat,state);
+     dc_chat_recovery_receipts_blocked(s,chat,state);
  int cold=json_object_get_boolean(get(row,"coldModel"));
  if(cold&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
  char *body=cold?
@@ -141,7 +142,8 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
        status==AH_BUDGET?"模型请求中断，且本轮额度已用完。已保存的工具结果保留。":
        "应用关闭时模型请求尚未保存结果。继续本轮会重新请求模型，已保存的工具操作保留。"):
      receipts_blocked?
-     strdup("这轮工具纠错需要先核对回执。已保存的聊天和文件操作仍保留。请打开工具记录，确认哪些操作已完成。"):
+     strdup(output_cap?"模型达到本次输出上限。工具回执需要先核对，已保存的聊天和文件操作仍保留。请打开工具记录。":
+        "这轮工具纠错需要先核对回执。已保存的聊天和文件操作仍保留。请打开工具记录，确认哪些操作已完成。"):
      dc_agent_run_summary(status,str(row,"detail"),&observed);
  free(last);if(!body)return NULL;
  J *out=json_object_new_object();if(!out){free(body);return NULL;}
@@ -160,7 +162,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  if(status==AH_FAILED&&(last_file_conflict||file_version_conflict(detail)||
     same(detail,"conflict: read current file, then provide its expected_sha256; use new for absent files")))
   json_object_object_add(out,"continuationKind",json_object_new_string("file_version_conflict"));
- if(dc_agent_output_token_limit(status,str(row,"detail"))){
+ if(output_cap){
   json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));
  }
