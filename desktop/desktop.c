@@ -470,6 +470,23 @@ dc_store *dc_open_agent_worker(dc_store *owner){
     if(!dc_extensions_share(owner,s)){dc_close(s);return NULL;}
     return s;
 }
+dc_store *dc_open_chat_worker(dc_store *owner,const char *chat){
+    if(!valid(chat))return NULL;
+    dc_store *worker=dc_open_agent_worker(owner);
+    if(!worker)return NULL;
+    if(!dc_goal_activation_schema(worker)||!dc_goal_copy_activation(worker,owner,chat)){
+        dc_close(worker);
+        return NULL;
+    }
+    worker->goal_owner=owner;
+    snprintf(worker->goal_chat,sizeof worker->goal_chat,"%s",chat);
+    return worker;
+}
+int dc_chat_worker_handoff_goal(dc_store *owner,dc_store *worker){
+    if(!owner||!worker||worker->goal_owner!=owner||
+       !sqlite3_get_autocommit(owner->db)||!sqlite3_get_autocommit(worker->db))return 0;
+    return dc_goal_copy_activation(owner,worker,worker->goal_chat);
+}
 void dc_close(dc_store *s){
     if(s){
 #ifdef __APPLE__

@@ -1228,8 +1228,8 @@ private struct ChatRunIssue {
         self.reload(refreshMessages: false)
         self.reloadProjects()
         self.prepareIndex()
-        if checkGoal && self.selected == id {
-          self.continueGoalAfterRun(owner: owner, chat: id, epoch: runEpoch, finishedRun: uiRun)
+        if checkGoal {
+          self.continueGoalAfterRun(owner: owner, worker: h, chat: id, epoch: runEpoch, finishedRun: uiRun)
         } else if !((goal != nil || scheduled != nil) && result["status"] == "busy") {
           self.notifyCompletion(run: uiRun, succeeded: result["status"] == "completed")
         }
@@ -1254,7 +1254,7 @@ private struct ChatRunIssue {
     // Goal activation belongs to the serialized owner's SQLite connection.
     if foreground && goal == nil {
       queue.async {
-        guard let raw = dc_open_agent_worker(owner.raw) else {
+        guard let raw = dc_open_chat_worker(owner.raw, id) else {
           DispatchQueue.main.async {
             self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: true,
               issue: ChatRunIssue(message: box.isCancelled() ? "本次请求已停止。"
@@ -1269,12 +1269,14 @@ private struct ChatRunIssue {
     }
   }
 
-  private func continueGoalAfterRun(owner: NativeStoreReference, chat: String, epoch: Int64, finishedRun: UUID) {
-    // Goal activation is connection-local. A foreground chat worker commits the
-    // transcript, but only the owner can decide whether the next round is armed.
+  private func continueGoalAfterRun(owner: NativeStoreReference, worker: NativeStoreReference,
+                                    chat: String, epoch: Int64, finishedRun: UUID) {
+    let selectedAtFinish = selected == chat
     queue.async {
       var revision: Int64 = 0
-      let next: GoalContinuation? = dc_goal_next(owner.raw, chat, &revision).map { raw in
+      let handedOff = worker === owner || dc_chat_worker_handoff_goal(owner.raw, worker.raw) != 0
+      let raw = handedOff && selectedAtFinish ? dc_goal_next(owner.raw, chat, &revision) : nil
+      let next: GoalContinuation? = raw.map { raw in
         defer { dc_free(raw) }
         return GoalContinuation(id: String(cString: raw), revision: revision)
       }

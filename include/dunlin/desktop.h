@@ -91,6 +91,15 @@ int dc_mcp_save_bearer(dc_store *,const char *server,const char *endpoint,const 
  * Workers share the owner's identity. Each concurrent run needs a separate
  * connection. */
 dc_store *dc_open_agent_worker(dc_store *owner);
+/* Open a foreground chat worker and copy this chat's live goal activation.
+ * The owner outlives the worker. Open on the owner's serial queue. After the
+ * worker has finished a successful turn and is idle, call handoff on the
+ * owner's queue, before closing the worker. Handoff copies only a current
+ * armed goal. A stale or disarmed revision is a successful no-op. Both
+ * functions leave durable goal history and the runtime's recovery policy
+ * unchanged. Close with dc_close as for other workers. */
+dc_store *dc_open_chat_worker(dc_store *owner,const char *chat);
+int dc_chat_worker_handoff_goal(dc_store *owner,dc_store *worker);
 /* Execute one text-only optional-plugin helper on its own worker connection.
  * revision must be the C pending DTO revision used to resolve the borrowed key.
  * No tools, chat mutation, environment keys or optional-host reentry. */
