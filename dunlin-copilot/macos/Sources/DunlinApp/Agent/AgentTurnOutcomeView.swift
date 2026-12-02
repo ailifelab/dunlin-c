@@ -31,13 +31,16 @@ extension WorkspaceStore {
 struct AgentTurnOutcomeView: View {
   @ObservedObject var store: WorkspaceStore
   let outcome: AgentTurnOutcome
+  let openRecovery: () -> Void
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Label(outcome.isOutputLimit ? "模型达到本次输出上限" :
+      Label(outcome.requiresRecovery == true ? "工具结果尚未确认" :
+              outcome.isOutputLimit ? "模型达到本次输出上限" :
               outcome.isFileConflict ? "文件版本冲突" :
               outcome.resumeRun != nil ? "模型请求中断" :
               outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
-            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil ? "exclamationmark.circle" : "info.circle")
+            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil || outcome.requiresRecovery == true
+              ? "exclamationmark.circle" : "info.circle")
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -47,7 +50,11 @@ struct AgentTurnOutcomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
         }
       }
-      if outcome.resumeRun != nil {
+      if outcome.requiresRecovery == true {
+        Button("核对未决结果", action: openRecovery)
+          .disabled(store.selectedChatBusy || store.selectedChat?.active != true)
+          .accessibilityIdentifier("chat.outcome.recovery")
+      } else if outcome.resumeRun != nil {
         Button("继续本轮") { store.resumeInterruptedTurn(outcome) }
           .disabled(!store.canResumeInterruptedTurn(outcome))
           .accessibilityIdentifier("chat.outcome.resume")

@@ -167,6 +167,7 @@ struct RecoveryView: View {
       if reply.ok {
         self.state = reply.data
         error = ""
+        if store.selected == chatID { store.dismissRunIssue() }
         store.reload()
         store.prepareIndex()
       } else {

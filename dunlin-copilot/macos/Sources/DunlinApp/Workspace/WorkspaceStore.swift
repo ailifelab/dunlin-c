@@ -83,6 +83,7 @@ struct LivePermissionSelection {
 
 private struct ChatRunIssue {
   var message = ""
+  var unknownEffect = false
   var retry: (chat: String, run: String, expandContext: Bool)?
   var compactionFailed = false
   var compactionCancelled = false
@@ -428,6 +429,11 @@ private struct ChatRunIssue {
   var currentGrants: [GrantRecord] { grants.filter { $0.chat == selected } }
   var workspaceTransitioning: Bool { deletingChats || workspacePlanning || workspaceSaving || workspaceReview != nil }
   var selectedChat: Chat? { chats.first { $0.id == selected } }
+  var needsUnknownEffectReview: Bool {
+    guard let chat = selectedChat else { return false }
+    return chatRunIssues[chat.id]?.unknownEffect == true ||
+      (chat.active && (chat.lastStatus == "unknown" || turnOutcomes.contains { $0.requiresRecovery == true }))
+  }
   var requiresModelSelection: Bool {
     guard let chat = selectedChat else { return false }
     return !profiles.contains(where: { $0.id == chat.model })
@@ -904,7 +910,8 @@ private struct ChatRunIssue {
   }
   func canRetryTurn(_ outcome: AgentTurnOutcome) -> Bool {
     outcome.retryRun != nil && turnOutcomes.contains(outcome) && !selectedChatBusy &&
-      !messagesLoading && !attachmentInteraction && selectedChatReadyToSend && !canRecoverCredential
+      !messagesLoading && !attachmentInteraction && selectedChatReadyToSend && !canRecoverCredential &&
+      !needsUnknownEffectReview
   }
   func canResumeInterruptedTurn(_ outcome: AgentTurnOutcome) -> Bool {
     outcome.resumeRun != nil && turnOutcomes.contains(outcome) && selectedChat?.active == true &&
@@ -1309,7 +1316,7 @@ private struct ChatRunIssue {
         self.endChatRun(id)
         var issue = ChatRunIssue()
         let outputLimit = result["budgetKind"] == "model_output"
-        if let token=result["retryRun"], agent == nil {
+        if let token=result["retryRun"], agent == nil, result["status"] != "unknown" {
           issue.retry=(id,token,result["contextRetry"] == "expand")
         }
         if run.compacting && result["status"] != "completed" && !outputLimit {
@@ -1335,7 +1342,9 @@ private struct ChatRunIssue {
               issue.message = "工具调用被阻止。可在工具记录中核对授权决定和执行结果。"
             }
           case "busy": issue.message = agentBusyMessage(result["text"])
-          case "unknown": issue.message = "执行结果尚未确认，请先核对工具记录，避免重复执行。"
+          case "unknown":
+            issue.unknownEffect = true
+            issue.message = "执行结果尚未确认，请先核对工具记录，避免重复执行。"
           case "timeout": issue.message = "请求超时。已完成的操作保留，请查看工具记录。"
           case "budget" where outputLimit:
             issue.message = "模型达到本次输出上限，可以继续本轮。"

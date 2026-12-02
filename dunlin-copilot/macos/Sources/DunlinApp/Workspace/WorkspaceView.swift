@@ -404,7 +404,7 @@ struct MainView: View {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 26) {
           ForEach(outcomes[-1] ?? []) { outcome in
-            AgentTurnOutcomeView(store: store, outcome: outcome)
+            AgentTurnOutcomeView(store: store, outcome: outcome) { recoveryVisible = true }
           }
           if history.details[""] != nil || (liveToolAnchor.isEmpty && liveTool != nil) {
             ChatToolHistorySection(anchor: "", messages: history.details[""] ?? [],
@@ -484,7 +484,7 @@ struct MainView: View {
               }
             }
             ForEach(m.sequence.flatMap { outcomes[$0] } ?? []) { outcome in
-              AgentTurnOutcomeView(store: store, outcome: outcome)
+              AgentTurnOutcomeView(store: store, outcome: outcome) { recoveryVisible = true }
             }
             let active = m.id == liveToolAnchor ? liveTool : nil
             if history.details[m.id] != nil || active != nil {
@@ -843,14 +843,15 @@ struct MainView: View {
   private var showsFailedReply:Bool {
     store.failedTurn?.chat == store.selected && store.failedTurn != nil &&
       store.route == "chat" && store.conversationPage == "chat" && !store.error.isEmpty &&
-      !showsCompactionIssue && !showsInlineRunIssue
+      !showsCompactionIssue && !showsInlineRunIssue && !store.needsUnknownEffectReview
   }
   private var showsInlineRunIssue: Bool {
     store.route == "chat" && store.conversationPage == "chat" &&
       !store.selectedChatBusy && !store.canRecoverCredential &&
       store.turnOutcomes.contains {
         ($0.retryRun == store.failedTurn?.run && $0.retryRun != nil) ||
-          store.canResumeInterruptedTurn($0)
+          store.canResumeInterruptedTurn($0) ||
+          ($0.requiresRecovery == true && store.selectedChat?.active == true)
       }
   }
   private var failedReplyCard:some View {
@@ -891,11 +892,16 @@ struct MainView: View {
             .accessibilityIdentifier("chat.authorize-send")
           Button("服务商设置") { store.settingsSection="服务商"; openSettings() }
         }
-        if let failedTurn=store.failedTurn,failedTurn.chat==store.selected {
+        if let failedTurn=store.failedTurn,failedTurn.chat==store.selected,!store.needsUnknownEffectReview {
           Button(failedTurn.expandContext ? "使用模型上限继续本轮" : "重试",action:store.retryFailedTurn)
           Button("检查服务商"){store.settingsSection="服务商";openSettings()}
         }
-        if store.selectedChat?.active == true { Button("继续回合", action: store.resume) }
+        if store.needsUnknownEffectReview {
+          Button("核对未决结果") { recoveryVisible = true }
+            .accessibilityIdentifier("chat.failure.recovery")
+        } else if store.selectedChat?.active == true {
+          Button("继续回合", action: store.resume)
+        }
         Button(action: store.dismissRunIssue) {
           Image(systemName: "xmark")
         }.buttonStyle(.plain)

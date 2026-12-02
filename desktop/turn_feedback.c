@@ -79,6 +79,9 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
  const char *detail=str(row,"detail");
+ if(status==AH_UNKNOWN&&run&&same(str(state,"_dunlin_run"),run)&&
+    json_object_get_boolean(get(state,"active"))&&through==(int64_t)json_object_array_length(messages)-1)
+  json_object_object_add(out,"requiresRecovery",json_object_new_boolean(1));
  if(json_object_get_boolean(get(row,"interrupted"))&&run&&observed.records_complete&&
     !observed.unknown&&active_resume_candidate(s,chat,state)&&same(str(state,"_dunlin_run"),run))
   json_object_object_add(out,"resumeRun",json_object_new_string(run));
