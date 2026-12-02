@@ -247,6 +247,8 @@ struct ConfigDiagnostic: Decodable {
   let path: String?
   let line: Int?
   let column: Int?
+  let serverName: String?
+  let phase: String?
 }
 struct ChatMetadata: Decodable {
   let draft: String

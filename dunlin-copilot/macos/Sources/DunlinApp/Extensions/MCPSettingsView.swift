@@ -34,6 +34,7 @@ struct MCPSettingsView: View {
   @State private var settings: NativeMCPSettings?
   @State private var working = false
   @State private var issue = ""
+  @State private var probeIssue = ""
   @State private var tools: [NativeMCPTool] = []
   @State private var name = "tools"
   @State private var transport = "stdio"
@@ -88,6 +89,9 @@ struct MCPSettingsView: View {
       HStack {
         Button("检查已保存的连接与工具列表") { probe() }.accessibilityIdentifier("mcp.probe")
         if working { ProgressView().controlSize(.small) }
+      }
+      if !probeIssue.isEmpty {
+        Text(probeIssue).textSelection(.enabled).accessibilityIdentifier("mcp.probe-status")
       }
       ForEach(tools) { tool in Text(tool.alias).font(.system(.body, design: .monospaced)) }
       Divider()
@@ -168,7 +172,7 @@ struct MCPSettingsView: View {
   private func save(_ rows: [NativeMCPServer]) {
     guard let settings, let data = try? JSONEncoder().encode(rows),
       let values = try? JSONSerialization.jsonObject(with: data) else { return }
-    working = true; issue = ""; tools = []
+    working = true; issue = ""; probeIssue = ""; tools = []
     store.workspaceRequest(["op": "mcp.save", "revision": settings.revision, "servers": values], as: NativeMCPSettings.self) { result in
       working = false
       if let actual = result.data { self.settings = actual }
@@ -231,20 +235,24 @@ struct MCPSettingsView: View {
     }
   }
   private func probe() {
-    working = true; issue = ""; tools = []
+    working = true; probeIssue = ""; tools = []
     store.workspaceRequest(["op": "mcp.probe"], as: [NativeMCPTool].self) { result in
       working = false
-      if result.ok { tools = result.data ?? []; issue = "连接检查完成，发现 \(tools.count) 个工具；尚未执行工具。" }
+      tools = result.data ?? []
+      if result.ok { probeIssue = "连接检查完成，发现 \(tools.count) 个工具；尚未执行工具。" }
       else {
-        tools = result.data ?? []
         switch result.error {
-        case "mcp_catalog_limit": issue = "工具目录超过读取额度。可编辑服务器，明确启用大型目录后重试。"
-        case "mcp_tool_selection_required": issue = "目录较大，请从下列工具原名中选择允许的工具，填入允许列表后保存。"
-        case "mcp_selected_tool_missing": issue = "允许列表包含服务器未提供的工具，请核对下列工具原名。"
-        case "mcp_credential_unavailable": issue = "无法读取 MCP 凭据，请在服务器的“凭据…”中检查钥匙串。"
-        case "mcp_auth_required": issue = "MCP 服务器拒绝了当前认证，请核对连接和凭据。"
-        case "mcp_tls_verification_failed": issue = "MCP 服务器证书验证失败，请检查服务器地址、证书和系统信任设置。"
-        default: issue = "连接失败，请核对服务器路径、运行依赖和网络。"
+        case "mcp_connection_timeout":
+          let server = result.diagnostic?.serverName.map { "「\($0)」" } ?? "MCP 服务器"
+          let phase = result.diagnostic?.phase == "tools/list" ? "读取工具列表" : "建立会话"
+          probeIssue = "\(server)\(phase)超时。服务恢复后可重新检查。"
+        case "mcp_catalog_limit": probeIssue = "工具目录超过读取额度。可编辑服务器，明确启用大型目录后重试。"
+        case "mcp_tool_selection_required": probeIssue = "目录较大，请从下列工具原名中选择允许的工具，填入允许列表后保存。"
+        case "mcp_selected_tool_missing": probeIssue = "允许列表包含服务器未提供的工具，请核对下列工具原名。"
+        case "mcp_credential_unavailable": probeIssue = "无法读取 MCP 凭据，请在服务器的“凭据…”中检查钥匙串。"
+        case "mcp_auth_required": probeIssue = "MCP 服务器拒绝了当前认证，请核对连接和凭据。"
+        case "mcp_tls_verification_failed": probeIssue = "MCP 服务器证书验证失败，请检查服务器地址、证书和系统信任设置。"
+        default: probeIssue = "连接失败，请核对服务器路径、运行依赖和网络。"
         }
       }
     }
