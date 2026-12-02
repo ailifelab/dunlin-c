@@ -916,9 +916,32 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
     return settled;
 }
 
+#ifdef __APPLE__
+/* The frozen loop can end this batch before it sends the first correction
+ * request. Explicit retry may drop only that unused request restriction. */
+static int legacy_exec_batch_validation(J *state)
+{
+    J *repair=get(state,"repair");
+    const char *phase=json_object_get_string(get(repair,"phase"));
+    const char *name=json_object_get_string(get(repair,"name"));
+    const char *detail=json_object_get_string(get(state,"detail"));
+    return !json_object_get_boolean(get(state,"active"))&&
+        !get(state,"pending")&&!get(state,AH_PENDING_OPERATION_KEY)&&
+        !get(state,"sealed")&&!get(state,"parallel_reads")&&
+        !get(state,"required_retry")&&!get(state,"proposal_retry")&&!get(state,"model_retry")&&
+        !get(repair,"kind")&&json_object_get_int(get(state,"status"))==AH_FAILED&&
+        name&&!strcmp(name,"exec")&&phase&&!strcmp(phase,"ready")&&detail&&
+        !strcmp(detail,"Argument correction unavailable for another invalid call: exec.executable must be an absolute path");
+}
+#endif
+
 int dc_chat_correction_receipts_blocked(dc_store *s,const char *chat,J *state)
 {
-    return sent_correction(state)&&!dc_chat_settled_receipts(s,chat,state);
+    int verify=sent_correction(state)!=NULL;
+#ifdef __APPLE__
+    verify=verify||legacy_exec_batch_validation(state);
+#endif
+    return verify&&!dc_chat_settled_receipts(s,chat,state);
 }
 
 int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
@@ -1101,6 +1124,10 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         if(!*value)return AH_FAILED;
         /* Re-arm only the model proposal on an explicit retry. Durable tool
          * calls stay closed, and a proposed correction still needs approval. */
+#ifdef __APPLE__
+        if(l->retry_run&&legacy_exec_batch_validation(j))
+            json_object_object_del(*value,"repair");
+#endif
         J *correction=l->retry_run?sent_correction(*value):NULL;
         if(correction){
             J *ready=json_object_new_string("ready");
