@@ -6,6 +6,7 @@ and local verification do not establish notarization or native acceptance.
 """
 import argparse,datetime,hashlib,json,pathlib,plistlib,re,shutil,subprocess,sys,tempfile
 from macos_vault_profile import COMMAND_APP_ID, read_vault_profile
+from macos_project_command_bundle import EXECUTABLES, project_command_bundle, signing_commands, verify_project_command
 from macos_workspace_runner import HELPERS, helper_file, seal_helper, verify_digest, verify_helper
 root=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('app',type=pathlib.Path);p.add_argument('--report',required=True,type=pathlib.Path);p.add_argument('--expected-executable');p.add_argument('--vault-profile',type=pathlib.Path);p.add_argument('--command-vault-profile',type=pathlib.Path)
@@ -65,6 +66,8 @@ if assets:
 magic={b'\xcf\xfa\xed\xfe',b'\xce\xfa\xed\xfe',b'\xfe\xed\xfa\xcf',b'\xfe\xed\xfa\xce',b'\xca\xfe\xba\xbe',b'\xbe\xba\xfe\xca',b'\xca\xfe\xba\xbf',b'\xbf\xba\xfe\xca'}
 nested=[]
 helpers={path:helper for helper in HELPERS if (path:=helper_file(app,helper))}
+project_command=project_command_bundle(app)
+if project_command:verify_project_command(project_command)
 for path,helper in helpers.items():
  verify_helper(path,helper)
  verify_digest(app,path,helper)
@@ -187,6 +190,7 @@ for path in sorted(app.rglob('*')):
  if not path.resolve().is_relative_to(app):p.error('bundle file escapes app')
  with path.open('rb') as stream:is_code=stream.read(4) in magic
  if not is_code or path==app/'Contents/MacOS'/info['CFBundleExecutable']:continue
+ if project_command and path.parent==project_command/'Contents/MacOS' and path.name in EXECUTABLES:continue
  if path.stat().st_nlink!=1:p.error('nested code has shared hardlinks')
  if path in helpers:
   nested.append((path,hashlib.sha256(path.read_bytes()).hexdigest(),helpers[path].name,None))
@@ -273,6 +277,12 @@ try:
    if item is None:raise RuntimeError('nested helper missing from asset manifest')
    item['sha256']=after
  if any(asset for _,_,_,asset in nested):asset_manifest.write_text(json.dumps(assets,indent=2)+'\n')
+ if project_command:
+  for command in signing_commands(project_command,signing_identity,'--timestamp'):
+   run=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=90)
+   result['commands'].append({'command':command,'exit_code':run.returncode,'output':run.stdout})
+   if run.returncode:raise RuntimeError('project command bundle signing failed')
+  verify_project_command(project_command)
  for helper in helpers.values():seal_helper(app,helper)
  if profile:
   merged=plistlib.loads(default_entitlements.read_bytes())

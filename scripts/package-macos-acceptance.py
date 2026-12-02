@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 from macos_workspace_runner import HELPERS, helper_file, seal_helper, verify_digest, verify_helper
+from macos_project_command_bundle import project_command_bundle, signing_commands, verify_project_command
 
 ROOT=Path(__file__).resolve().parents[1]
 MAGIC={b'\xcf\xfa\xed\xfe',b'\xce\xfa\xed\xfe',b'\xfe\xed\xfa\xcf',b'\xfe\xed\xfa\xce',b'\xca\xfe\xba\xbe',b'\xbe\xba\xfe\xca',b'\xca\xfe\xba\xbf',b'\xbf\xba\xfe\xca'}
@@ -105,6 +106,9 @@ def main():
             if path:
                 verify_helper(path,helper)
                 verify_digest(source,path,helper)
+        source_project_command=project_command_bundle(source)
+        if source_project_command:
+            verify_project_command(source_project_command)
         if result['source_closure']['missing']:raise ValueError('missing non-system dependency')
         if not args.check_only:
             if args.output is None or args.data_dir is None:raise ValueError('output/data-dir required')
@@ -141,7 +145,12 @@ def main():
                 sign_command=['codesign','--force','--options','runtime','--sign','-','--identifier',
                               'org.dunlin.desktop.command',str(command_entry)]
                 result['commands'].append(dict(command=sign_command,output=command(sign_command),exit_code=0))
-            if helpers or embedded:
+            project_command=project_command_bundle(staged)
+            if project_command:
+                for sign in signing_commands(project_command, '-', '--timestamp=none'):
+                    result['commands'].append(dict(command=sign,output=command(sign),exit_code=0))
+                verify_project_command(project_command)
+            if helpers or embedded or project_command:
                 sign_app=['codesign','--force','--sign','-',str(staged)]
                 result['commands'].append(dict(command=sign_app,output=command(sign_app),exit_code=0))
             verify=['codesign','--verify','--deep','--strict',str(staged)]
