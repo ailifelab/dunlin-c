@@ -1,6 +1,11 @@
 import AppKit
 import SwiftUI
 
+private struct ChatScrollGeometry: Equatable {
+  let contentHeight: CGFloat
+  let nearTail: Bool
+}
+
 struct MainView: View {
   @EnvironmentObject var store: WorkspaceStore
   @Environment(\.openSettings) private var openSettings
@@ -9,6 +14,8 @@ struct MainView: View {
   @State private var fileHistoryVisible = false
   @State private var skillDraft: PrivateSkillDraft?
   @State private var suggestedSkill: SkillDraftSuggestion?
+  @State private var followsChatTail = true
+  @State private var chatTailVisible = true
   private var filePageVisible: Bool { fileHistoryVisible || store.selectedReceipt != nil }
   private let sidebarInset: CGFloat = 16
   var body: some View {
@@ -219,7 +226,7 @@ struct MainView: View {
               }
             }
           }
-          if !store.error.isEmpty && !showsCompactionIssue && !showsFailedReply { errorBanner }
+          if !store.error.isEmpty && !showsCompactionIssue && !showsFailedReply && !showsInlineRunIssue { errorBanner }
         }.frame(maxWidth: .infinity,maxHeight:.infinity)
           .onDrop(of: [FileDropReader.type], isTargeted: nil) { store.receiveFileDrop($0, asPaths: false) }
         if store.inspectorVisible && store.isProject && store.route == "chat"
@@ -390,6 +397,7 @@ struct MainView: View {
   private var conversation: some View {
     let history = ChatToolHistory(visibleMessages)
     let outcomes = AgentTurnOutcome.placements(store.turnOutcomes, visibleSequences: history.messages.compactMap(\.sequence))
+    let lastUser = history.messages.last { $0.role == "user" }
     return ScrollViewReader { proxy in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 26) {
@@ -420,6 +428,12 @@ struct MainView: View {
                       ForEach(m.committedAttachments) { attachment in
                         AttachmentCard(attachment: attachment, chat: chat)
                       }
+                    }
+                    if m.id == lastUser?.id && store.canEditLatestMessage(m) {
+                      Button("编辑并重发…") { store.editLatestMessage(m) }
+                        .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                        .help("从这条消息前创建分支，编辑后可发送。")
+                        .accessibilityIdentifier("chat.message.editLatest")
                     }
                   }.padding(
                     .horizontal, 18
@@ -534,34 +548,71 @@ struct MainView: View {
           }
           Color.clear.frame(height: 1).id("end")
         }.chatContentColumn().padding(.vertical, 24)
-      }.onAppear {
-        if let sequence = store.jumpToMessage {
-          proxy.scrollTo(history.scrollTarget(sequence), anchor: .center)
-        } else if isCompacting || showsCompactionIssue {
-          proxy.scrollTo("end", anchor: .bottom)
-        }
-      }.onChange(of: showsFailedReply || showsCompactionIssue) { _, visible in
-        if visible && store.jumpToMessage == nil { proxy.scrollTo("end", anchor: .bottom) }
       }
+        .accessibilityIdentifier("chat.transcript")
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .onScrollGeometryChange(for: ChatScrollGeometry.self) { geometry in
+          ChatScrollGeometry(contentHeight: geometry.contentSize.height,
+            nearTail: geometry.contentSize.height - geometry.visibleRect.maxY <= 24)
+        } action: { old, updated in
+          chatTailVisible = updated.nearTail
+          // Markdown views can finish measuring after the messages were loaded.
+          if followsChatTail && !updated.nearTail && old.contentHeight != updated.contentHeight {
+            proxy.scrollTo("end", anchor: .bottom)
+          }
+        }
+        .onScrollPhaseChange { _, phase in
+          if phase == .interacting || phase == .decelerating { followsChatTail = false }
+          if phase == .idle && chatTailVisible && store.jumpToMessage == nil { followsChatTail = true }
+        }
+        .onChange(of: store.selected, initial: true) { _, _ in
+          if let sequence = store.jumpToMessage {
+            followsChatTail = false
+            proxy.scrollTo(history.scrollTarget(sequence), anchor: .center)
+          } else {
+            followsChatTail = true
+            proxy.scrollTo("end", anchor: .bottom)
+          }
+        }
+        .onChange(of: showsFailedReply || showsCompactionIssue) { _, visible in
+          if visible && followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
+        }
         .onChange(of: isCompacting) { _, visible in
-          if visible && store.jumpToMessage == nil { proxy.scrollTo("end", anchor: .bottom) }
+          if visible && followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
         }
         .onChange(of: store.turnOutcomes) { _, _ in
-          if store.jumpToMessage == nil { proxy.scrollTo("end", anchor: .bottom) }
+          if followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
         }
-        .onChange(of: store.live) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-        .onChange(of: store.liveReasoning) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+        .onChange(of: store.live) { _, _ in
+          if followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
+        }
+        .onChange(of: store.liveReasoning) { _, _ in
+          if followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
+        }
         .onChange(
           of: store.messages.map(\.id)
         ) { _, _ in
           if let sequence = store.jumpToMessage {
             proxy.scrollTo(history.scrollTarget(sequence), anchor: .center)
-          } else {
+          } else if followsChatTail {
             proxy.scrollTo("end", anchor: .bottom)
           }
         }
         .onChange(of: store.jumpToMessage) { _, sequence in
-          if let sequence { proxy.scrollTo(history.scrollTarget(sequence), anchor: .center) }
+          if let sequence {
+            followsChatTail = false
+            proxy.scrollTo(history.scrollTarget(sequence), anchor: .center)
+          }
+        }
+        .overlay(alignment: .bottomTrailing) {
+          if !followsChatTail && !chatTailVisible {
+            Button("回到最新", systemImage: "arrow.down") {
+              store.jumpToMessage = nil
+              followsChatTail = true
+              proxy.scrollTo("end", anchor: .bottom)
+            }.buttonStyle(.bordered).padding(12)
+              .accessibilityIdentifier("chat.scroll.latest")
+          }
         }
     }
   }
@@ -760,7 +811,13 @@ struct MainView: View {
 
   private var showsFailedReply:Bool {
     store.failedTurn?.chat == store.selected && store.failedTurn != nil &&
-      store.route == "chat" && store.conversationPage == "chat" && !store.error.isEmpty && !showsCompactionIssue
+      store.route == "chat" && store.conversationPage == "chat" && !store.error.isEmpty &&
+      !showsCompactionIssue && !showsInlineRunIssue
+  }
+  private var showsInlineRunIssue: Bool {
+    store.route == "chat" && store.conversationPage == "chat" &&
+      !store.selectedChatBusy && !store.canRecoverCredential &&
+      store.turnOutcomes.contains { $0.retryRun == store.failedTurn?.run && $0.retryRun != nil }
   }
   private var failedReplyCard:some View {
     VStack(alignment:.leading,spacing:12) {
@@ -771,8 +828,13 @@ struct MainView: View {
            ? "可以仅为本轮使用模型可用上限，接着处理已保存的工具结果。模型设置保持不变。"
            : "已提交的消息保留在本机，可以检查服务商连接后重试。").foregroundStyle(.secondary)
       HStack {
-        Button(store.failedTurn?.expandContext == true ? "使用模型上限继续本轮" : "重试",
-               action:store.retryFailedTurn).accessibilityIdentifier("chat.failure.retry")
+        if store.canRecoverCredential {
+          Button("授权并重试", action: store.authorizeAndSend)
+            .accessibilityIdentifier("chat.authorize-send")
+        } else {
+          Button(store.failedTurn?.expandContext == true ? "使用模型上限继续本轮" : "重试",
+                 action:store.retryFailedTurn).accessibilityIdentifier("chat.failure.retry")
+        }
         if store.failedTurn?.expandContext != true {
           Button("检查服务商"){store.settingsSection="服务商";openSettings()}
         }

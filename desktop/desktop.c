@@ -765,13 +765,15 @@ static const char *autonomous_source(J *checkpoint){
     }
     return 0;
 }
-static int retryable_input(J *state){
+int dc_chat_retryable_input(J *state){
     size_t n=message_count(state);
     if(!n||get(state,"pending")||get(state,"sealed")||json_object_get_boolean(get(state,"active"))||autonomous_source(state))return 0;
     J *last=json_object_array_get_idx(get(state,"messages"),n-1);
     const char *role=json_object_get_string(get(last,"role"));
     int status=json_object_get_int(get(state,"status"));
-    if(role&&!strcmp(role,"tool"))return status==AH_BUDGET&&context_retry(state);
+    if(role&&!strcmp(role,"tool"))return status==AH_FAILED||status==AH_TIMEOUT||
+        (status==AH_BUDGET&&(context_retry(state)||
+         dc_agent_output_token_limit(status,json_object_get_string(get(state,"detail")))));
     return role&&!strcmp(role,"user")&&!get(last,AH_STEP_INPUT_MESSAGE_KEY)
         &&(status==AH_FAILED||status==AH_BUDGET||status==AH_TIMEOUT||status==AH_CANCELLED);
 }
@@ -819,7 +821,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     }
     if(l->retry_run){
         const char *last=json_object_get_string(get(j,"_dunlin_run"));
-        if(!last||strcmp(last,l->retry_run)||!retryable_input(j))return AH_BUSY;
+        if(!last||strcmp(last,l->retry_run)||!dc_chat_retryable_input(j))return AH_BUSY;
     }
     if(j){
         const char *p=json_object_get_string(get(j,"_dunlin_profile"));
@@ -2469,7 +2471,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_object_add(out,"budgetKind",json_object_new_string("model_output"));
     json_object_object_add(out,"text",json_object_new_string(host.grant_error==2?"工具操作已结束，但授权收尾记录未保存；请核对工具结果，不要重复执行。":host.grant_error?"无法保存授权记录，本次工具调用已拒绝。":result.text?result.text:(*error?error:"operation failed")));
     const char *saved_run=json_object_get_string(get(l.original,"_dunlin_run"));
-    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&retryable_input(l.original)){
+    if(!goal_round&&!schedule&&saved_run&&!strcmp(saved_run,l.run)&&dc_chat_retryable_input(l.original)){
         json_object_object_add(out,"retryRun",json_object_new_string(saved_run));
         if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
     }
@@ -2819,12 +2821,13 @@ char *dc_run_message_with_vault(dc_store *s,const char *id,const char *settings,
     const dc_hooks *hooks,const char *secret,const char *attachment,int *input_committed,const dc_model_vault *vault){
     return dc_run_message_with_knowledge(s,id,settings,input,hooks,secret,attachment,input_committed,vault,NULL);
 }
-char *dc_retry_chat_turn(dc_store *s,const char *id,const char *settings,const char *prior_run,const dc_hooks *hooks,const char *secret){
-    if(!s||!valid(id)||!prior_run||strlen(prior_run)!=64||strspn(prior_run,"0123456789abcdef")!=64||
+char *dc_retry_chat_turn_with_vault(dc_store *s,const char *id,const char *settings,const char *prior_run,
+                                   const dc_hooks *hooks,const char *secret,const dc_model_vault *vault){
+    if(!s||s->ordinary_vault||!valid(id)||!prior_run||strlen(prior_run)!=64||strspn(prior_run,"0123456789abcdef")!=64||
        !settings||strlen(settings)>262144)return NULL;
     J *checkpoint=state(s,id);
     const char *last=json_object_get_string(get(checkpoint,"_dunlin_run"));
-    int eligible=last&&!strcmp(last,prior_run)&&retryable_input(checkpoint);
+    int eligible=last&&!strcmp(last,prior_run)&&dc_chat_retryable_input(checkpoint);
     int expand=context_retry(checkpoint);
     json_object_put(checkpoint);
     if(!eligible)return strdup("{\"status\":\"busy\",\"text\":\"原回合已变化，请重新查看聊天。\"}");
@@ -2853,7 +2856,15 @@ char *dc_retry_chat_turn(dc_store *s,const char *id,const char *settings,const c
         }
     }
     json_object_object_del(public,"key_env");char *raw=copyjson(public);json_object_put(public);if(!raw)return NULL;
-    char *out=run_impl(s,id,raw,NULL,hooks,secret,1,NULL,1,NULL,NULL,prior_run,NULL,NULL,NULL,NULL);free(raw);return out;
+    s->ordinary_vault=vault;
+    char *out=run_impl(s,id,raw,NULL,hooks,secret,1,NULL,1,NULL,NULL,prior_run,NULL,NULL,NULL,NULL);
+    s->ordinary_vault=NULL;
+    free(raw);
+    return out;
+}
+char *dc_retry_chat_turn(dc_store *s,const char *id,const char *settings,const char *prior_run,
+                        const dc_hooks *hooks,const char *secret){
+    return dc_retry_chat_turn_with_vault(s,id,settings,prior_run,hooks,secret,NULL);
 }
 int dc_index_pending(dc_store *s,unsigned limit){
     if(!s)return -1;

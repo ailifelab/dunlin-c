@@ -78,7 +78,6 @@ static int finish(response *r, const char *reason)
 {
     if (!reason) return 1;
     if (is(reason, "length")) {
-        if (!r->cfg->stream) return fail(r, DUNLIN_MODEL_LIMIT, AHP_OUTPUT_TOKEN_LIMIT);
         /* A separate usage-only frame can follow the terminal choice. */
         r->output_limited = 1;
     } else if (!is(reason, "stop") && !is(reason, "tool_calls")) {
@@ -267,7 +266,24 @@ static int body(void *user, const char *s, size_t n)
     return 1;
 }
 
-static json *stream_message(response *r)
+static void save_output_draft(json **partial, const char *text, size_t length)
+{
+    if (!partial || !text || strlen(text) != length || !text[strspn(text, " \t\r\n")]) return;
+    json *draft = json_object_new_object();
+    json *role = json_object_new_string("assistant");
+    json *content = json_object_new_string_len(text, (int)length);
+    if (draft && role && content) {
+        json_object_object_add(draft, "role", role);
+        json_object_object_add(draft, "content", content);
+        *partial = draft;
+        return;
+    }
+    json_object_put(draft);
+    json_object_put(role);
+    json_object_put(content);
+}
+
+static json *stream_message(response *r, json **partial)
 {
     if (!r->done && !r->finished && !r->line.n && !r->data.n && r->content.n) {
         fail(r, DUNLIN_MODEL_STREAM_INTERRUPTED, "incomplete SSE stream: connection closed before the model finished");
@@ -278,6 +294,7 @@ static json *stream_message(response *r)
         return NULL;
     }
     if (r->output_limited) {
+        if (!r->calls) save_output_draft(partial, r->content.s, r->content.n);
         fail(r, DUNLIN_MODEL_LIMIT, AHP_OUTPUT_TOKEN_LIMIT);
         return NULL;
     }
@@ -307,7 +324,7 @@ static json *stream_message(response *r)
     return msg;
 }
 
-static json *plain_message(response *r)
+static json *plain_message(response *r, json **partial)
 {
     json *o = dunlin_json_parse(r->body.s, r->body.n);
     json *choices = field(o, "choices"), *msg = NULL;
@@ -321,7 +338,15 @@ static json *plain_message(response *r)
         if (!reason) fail(r, DUNLIN_MODEL_PROTOCOL, "missing finish_reason");
         else if (finish(r, reason)) {
             msg = json_object_get(field(choice, "message"));
-            if(!reasoning_delta(r,msg)){json_object_put(msg);msg=NULL;}
+            if (r->output_limited) {
+                json *calls = field(msg, "tool_calls"), *content = field(msg, "content");
+                if (is(str(msg, "role"), "assistant") && !field(msg, "function_call") &&
+                    (!calls || (json_object_is_type(calls, json_type_array) && !json_object_array_length(calls))) &&
+                    json_object_is_type(content, json_type_string))
+                    save_output_draft(partial, json_object_get_string(content),
+                                      (size_t)json_object_get_string_len(content));
+                fail(r, DUNLIN_MODEL_LIMIT, AHP_OUTPUT_TOKEN_LIMIT);
+            } else if(!reasoning_delta(r,msg)){json_object_put(msg);msg=NULL;}
         }
     }
     if (o) json_object_put(o);
@@ -463,12 +488,13 @@ static json *chat_tools(const dunlin_model_config *cfg,json *tools) {
 }
 
 static dunlin_model_status complete(const dunlin_model_config *cfg, json *messages, json *tools,
-    const dunlin_model_events *events, json **assistant, char *error, size_t error_size, int strict_arguments,
+    const dunlin_model_events *events, json **assistant, json **partial, char *error, size_t error_size, int strict_arguments,
     const dunlin_protocol_options *options)
 {
     response r = { .cfg = cfg, .events = events, .options=options, .status = DUNLIN_MODEL_OK };
     json *request = NULL, *msg = NULL;
     if (assistant) *assistant = NULL;
+    if (partial) *partial = NULL;
     if (!assistant || !cfg || !dunlin_model_url_valid(cfg->base_url) || !cfg->model || !*cfg->model ||
         cfg->timeout_ms < 1 || !cfg->max_response_bytes || cfg->max_response_bytes >= INT_MAX ||
         !json_object_is_type(messages, json_type_array) || (tools && !json_object_is_type(tools, json_type_array))) {
@@ -567,7 +593,7 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
     else if (rc == DUNLIN_HTTP_EXPIRED) fail(&r, DUNLIN_MODEL_TIMEOUT, "model request timed out");
     else if (rc != DUNLIN_HTTP_OK || !code) fail(&r, DUNLIN_MODEL_TRANSPORT, "model connection or TLS transfer failed");
     else {
-        msg = cfg->stream ? stream_message(&r) : plain_message(&r);
+        msg = cfg->stream ? stream_message(&r, partial) : plain_message(&r, partial);
         if (r.status == DUNLIN_MODEL_OK && valid_message(&r, msg, strict_arguments)) {
             *assistant = msg;
             msg = NULL;
@@ -588,17 +614,17 @@ done:
 dunlin_model_status dunlin_chat_completion(const dunlin_model_config *cfg, json *messages, json *tools,
     const dunlin_model_events *events, json **assistant, char *error, size_t error_size)
 {
-    return complete(cfg,messages,tools,events,assistant,error,error_size,1,NULL);
+    return complete(cfg,messages,tools,events,assistant,NULL,error,error_size,1,NULL);
 }
 
 dunlin_model_status dunlin_chat_proposal(const dunlin_model_config *cfg, json *messages, json *tools,
     const dunlin_model_events *events, json **assistant, char *error, size_t error_size)
 {
-    return complete(cfg,messages,tools,events,assistant,error,error_size,0,NULL);
+    return complete(cfg,messages,tools,events,assistant,NULL,error,error_size,0,NULL);
 }
 
 dunlin_model_status ahp_chat(const dunlin_model_config *cfg,const dunlin_protocol_options *options,
-    json *messages,json *tools,const dunlin_model_events *events,json **assistant,char *error,size_t size)
+    json *messages,json *tools,const dunlin_model_events *events,json **assistant,json **partial,char *error,size_t size)
 {
     ahp_context c={cfg,options,events,DUNLIN_MODEL_OK,{0}};
     json *view=ahp_clone(messages);
@@ -611,6 +637,6 @@ dunlin_model_status ahp_chat(const dunlin_model_config *cfg,const dunlin_protoco
             json_object_object_del(msg,"_dunlin_provider");
         }
     }
-    dunlin_model_status status=complete(cfg,view,tools,events,assistant,error,size,0,options);
+    dunlin_model_status status=complete(cfg,view,tools,events,assistant,partial,error,size,0,options);
     json_object_put(view);return status;
 }

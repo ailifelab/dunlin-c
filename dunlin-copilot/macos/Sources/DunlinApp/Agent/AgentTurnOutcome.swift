@@ -11,6 +11,8 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let canContinue: Bool
   let budgetKind: String?
   let hasToolResults: Bool?
+  let retryRun: String?
+  let expandContext: Bool?
 
   var isOutputLimit: Bool { budgetKind == "model_output" }
 

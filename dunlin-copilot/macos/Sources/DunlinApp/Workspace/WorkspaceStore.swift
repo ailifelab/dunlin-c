@@ -64,6 +64,7 @@ private struct ChatRunIssue {
   var compactionCancelled = false
   var credential: (epoch: Int64, chat: String, model: String)?
   var recoverableCredential = false
+  var credentialGoal: GoalContinuation?
 }
 
 @MainActor final class WorkspaceStore: ObservableObject {
@@ -93,16 +94,25 @@ private struct ChatRunIssue {
   @Published var jumpToMessage: Int?
   @Published var remembering: MemorySelection?
   @Published var draft = ""
+  @Published var goalComposerRequest: GoalComposerRequest?
   @Published var credentialRecovery: (epoch: Int64, chat: String, model: String)?
   private var credentialFailure: (epoch: Int64, chat: String, model: String, message: String)?
   var canRecoverCredential: Bool {
     guard let recovery = credentialRecovery else { return false }
+    let savedAction = failedTurn?.chat == selected || chatRunIssues[recovery.chat]?.credentialGoal != nil
     return recovery.epoch == identityEpoch && recovery.chat == selected
-      && recovery.model == profileID && canSendMessage
+      && recovery.model == profileID &&
+      (canSendMessage || (savedAction && selectedChatReadyToSend && !selectedChatBusy))
   }
   func authorizeAndSend() {
     guard canRecoverCredential else { return }
-    run(input: draft, allowCredentialInteraction: true)
+    if let failedTurn, failedTurn.chat == selected {
+      run(input: nil, retry: failedTurn.run, expandContext: failedTurn.expandContext, allowCredentialInteraction: true)
+    } else if let selected, let goal = chatRunIssues[selected]?.credentialGoal {
+      run(input: nil, allowCredentialInteraction: true, goal: goal)
+    } else {
+      run(input: draft, allowCredentialInteraction: true)
+    }
   }
   func clearCredentialFailure(chat: String, model: String) {
     guard let failure = credentialFailure, failure.epoch == identityEpoch,
@@ -579,8 +589,8 @@ private struct ChatRunIssue {
     defer { dc_free(pointer) }
     return try? JSONDecoder().decode(T.self, from: Data(String(cString: pointer).utf8))
   }
-  func reload(refreshMessages: Bool = true) {
-    guard let h = handle else { return }
+  func reload(refreshMessages: Bool = true, completion: ((Bool) -> Void)? = nil) {
+    guard let h = handle else { completion?(false); return }
     let epoch = identityEpoch
     queue.async {
       let rows = self.decode(dc_chats(h.raw), as: [Chat].self)
@@ -588,6 +598,7 @@ private struct ChatRunIssue {
         guard self.identityEpoch == epoch else { return }
         guard let rows else {
           self.error = "聊天目录暂时不可读，原数据保留。"
+          completion?(false)
           return
         }
         let priorChat = self.selectedChat
@@ -608,6 +619,7 @@ private struct ChatRunIssue {
           }
         }
         if refreshMessages { self.loadMessages() }
+        completion?(true)
       }
     }
   }
@@ -781,12 +793,59 @@ private struct ChatRunIssue {
   }
   func send() {
     guard canSendMessage else { return }
+    if let chat = selected, let objective = GoalComposerRequest.objective(in: draft) {
+      guard pendingAttachment == nil, queuedAttachments.isEmpty else {
+        error = "请先移除待发附件，再使用 /goal。"
+        return
+      }
+      goalComposerRequest = GoalComposerRequest(chat: chat, epoch: identityEpoch, objective: objective)
+      editDraft("")
+      draftSave?.cancel()
+      persistDraft(chat, text: "")
+      return
+    }
     run(input: draft)
   }
   func resume() { run(input: nil) }
   func retryFailedTurn() {
     guard let failedTurn, failedTurn.chat == selected else{return}
     run(input:nil,retry:failedTurn.run,expandContext:failedTurn.expandContext)
+  }
+  func retryTurn(_ outcome: AgentTurnOutcome) {
+    guard canRetryTurn(outcome), let retry = outcome.retryRun else { return }
+    run(input: nil, retry: retry, expandContext: outcome.expandContext == true)
+  }
+  func canRetryTurn(_ outcome: AgentTurnOutcome) -> Bool {
+    outcome.retryRun != nil && turnOutcomes.contains(outcome) && !selectedChatBusy &&
+      !messagesLoading && !attachmentInteraction && selectedChatReadyToSend && !canRecoverCredential
+  }
+
+  func canEditLatestMessage(_ message: Message) -> Bool {
+    !selectedChatBusy && !creatingChat && !workspaceTransitioning && !attachmentInteraction &&
+      !switchingModel && pendingIdentitySwitch == nil && !terminating && !messagesLoading &&
+      messageReadError == nil && selectedChat?.active == false &&
+      messages.last(where: { $0.role == "user" })?.id == message.id &&
+      message.sequence != nil && message.sourceHash != nil &&
+      !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+  func editLatestMessage(_ message: Message) {
+    guard canEditLatestMessage(message), let parent = selected,
+          let sequence = message.sequence, let hash = message.sourceHash else { return }
+    let child = UUID().uuidString
+    creatingChat = true
+    workspaceRequest(["op": "chat.editLatest", "chat": parent, "child": child,
+                      "sequence": sequence, "sourceHash": hash], as: NoData.self) { result in
+      guard result.ok else {
+        self.creatingChat = false
+        self.error = "无法编辑这条消息，请刷新聊天或先结束未决回合。"
+        return
+      }
+      self.drafts[child] = message.content
+      self.reload(refreshMessages: false) { loaded in
+        self.creatingChat = false
+        if loaded && self.selected == parent { _ = self.openChat(child) }
+      }
+    }
   }
   func run(input: String?, agent: AgentJob? = nil, retry:String? = nil, remote:NativeMCPRun? = nil,
            expandContext:Bool = false, allowCredentialInteraction:Bool = false,
@@ -990,6 +1049,8 @@ private struct ChatRunIssue {
             var failure = ChatRunIssue(message: error.localizedDescription)
             if agent == nil && remote == nil {
               failure.credential = (runEpoch, id, p.id)
+              if let retry { failure.retry = (id, retry, expandContext) }
+              failure.credentialGoal = goal
               switch error {
               case .cancelled, .denied:
                 failure.recoverableCredential = true
@@ -1050,7 +1111,13 @@ private struct ChatRunIssue {
       let raw: UnsafeMutablePointer<CChar>? = {
         if checkpointFailed || box.isCancelled() { return nil }
         if let task = agent { return dc_agent_execute(h.raw, task.id, json, secret, &observer) }
-        if let retry {return dc_retry_chat_turn(h.raw,id,json,retry,&observer,secret)}
+        let renewalReference = allowCredentialInteraction && p.authentication == "kimi-account"
+          ? p.keychainID : nil
+        if let retry {
+          return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
+            dc_retry_chat_turn_with_vault(h.raw, id, json, retry, &observer, secret, &vault)
+          }
+        }
         if let goal {
           return withLocalEmbeddingVault(directory: credentialDirectory) { vault in
             return dc_goal_continue_with_knowledge(h.raw, id, json, goal.id, goal.revision, &observer, secret, &vault)
@@ -1067,8 +1134,6 @@ private struct ChatRunIssue {
               dc_run_native_message_with_knowledge(h.raw,id,json,text,&observer,secret,&inputCommitted,&embedding)
             }
           }
-          let renewalReference = allowCredentialInteraction && p.authentication == "kimi-account"
-            ? p.keychainID : nil
           return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
             if autoInbox {
               return withLocalEmbeddingVault(directory: credentialDirectory) { embedding in
@@ -1116,7 +1181,7 @@ private struct ChatRunIssue {
         self.endChatRun(id)
         var issue = ChatRunIssue()
         let outputLimit = result["budgetKind"] == "model_output"
-        if let token=result["retryRun"], agent == nil, !outputLimit {
+        if let token=result["retryRun"], agent == nil {
           issue.retry=(id,token,result["contextRetry"] == "expand")
         }
         if run.compacting && result["status"] != "completed" && !outputLimit {
@@ -1145,7 +1210,7 @@ private struct ChatRunIssue {
           case "unknown": issue.message = "执行结果尚未确认，请先核对工具记录，避免重复执行。"
           case "timeout": issue.message = "请求超时。已完成的操作保留，请查看工具记录。"
           case "budget" where outputLimit:
-            issue.message = "模型达到本次输出上限。你可以分段继续，已完成的操作保留。"
+            issue.message = "模型达到本次输出上限，可以继续本轮。"
           case "budget" where result["text"] == "model context window exceeded":
             issue.message = "本轮内容超过服务端的模型上下文上限。已完成的操作保留，可在工具记录中查看。"
           case "round_paused": issue.message = "已达到本段模型轮次上限。可继续当前任务，已完成的工具结果会保留。"
@@ -1193,7 +1258,8 @@ private struct ChatRunIssue {
         storeQueue.async { execute(store, nil) }
       }
     }
-    if foreground {
+    // Goal activation belongs to the serialized owner's SQLite connection.
+    if foreground && goal == nil {
       queue.async {
         guard let raw = dc_open_agent_worker(owner.raw) else {
           DispatchQueue.main.async {
