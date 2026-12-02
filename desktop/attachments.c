@@ -185,18 +185,18 @@ J *dc_attachment_message_view_at(dc_store *s,const char *chat,int64_t seq,J *mes
     }return out;
 }
 J *dc_attachment_message_view(dc_store *s,const char *chat,int64_t seq,J *message){return dc_attachment_message_view_at(s,chat,seq,message,0);}
-/* Match the desktop chat workspace checkpoint envelope. Committed source
- * lookup retains its smaller receipt-validation envelope. */
-enum { attachment_checkpoint_limit=8*1024*1024, attachment_source_limit=4*1024*1024 };
+/* Match the desktop chat workspace checkpoint envelope. Model tools retain
+ * their smaller source-lookup envelope. */
+enum { attachment_checkpoint_limit=8*1024*1024, attachment_tool_checkpoint_limit=4*1024*1024 };
 /* A malformed or active checkpoint cannot accept resource edits. */
-static const char *chat_check(dc_store *s,const char *chat,int idle,int limit){
+static const char *chat_check(dc_store *s,const char *chat,int idle){
     if(!ident(chat))return "attachment_chat_invalid";
     sqlite3_stmt *q=prepare(s,"SELECT state FROM chats WHERE id=?");bind(q,1,chat);
     int row=q?sqlite3_step(q):SQLITE_ERROR;const char *error=NULL;J *value=NULL;
     if(row!=SQLITE_ROW)error=row==SQLITE_DONE?"attachment_chat_missing":"attachment_storage_error";
     else if(sqlite3_column_type(q,0)!=SQLITE_NULL){
         const char *raw=(const char*)sqlite3_column_text(q,0);int n=sqlite3_column_bytes(q,0);
-        if(!raw||n<1||n>limit||strlen(raw)!=(size_t)n||!(value=dunlin_json_parse(raw,(size_t)n))
+        if(!raw||n<1||n>attachment_checkpoint_limit||strlen(raw)!=(size_t)n||!(value=dunlin_json_parse(raw,(size_t)n))
            ||!json_object_is_type(value,json_type_object)||!json_object_is_type(get(value,"messages"),json_type_array)||!json_object_is_type(get(value,"active"),json_type_boolean))error="attachment_history_invalid";
         else if(idle&&(json_object_get_boolean(get(value,"active"))||get(value,"pending")))error="attachment_active_checkpoint";
     }
@@ -204,7 +204,7 @@ static const char *chat_check(dc_store *s,const char *chat,int idle,int limit){
 }
 static J *stage(dc_store *s,const char *chat,const char *expected,const char *name,const char *origin,int format,const void *bytes,size_t n){
     if(!s)return reply(NULL,"attachment_invalid_store");
-    const char *error=chat_check(s,chat,1,attachment_checkpoint_limit);if(error)return reply(NULL,error);
+    const char *error=chat_check(s,chat,1);if(error)return reply(NULL,error);
     dl_attachment_info check;dl_attachment_status status=dl_attachment_inspect((dl_attachment_format)format,bytes,n,&check);
     if(status!=DL_ATTACHMENT_OK)return reply(NULL,status_error(status));
     if(!dc_attachment_prepare_write(s,check.format))return reply(NULL,"attachment_upgrade_backup_or_schema_failed");
@@ -229,7 +229,7 @@ char *dc_attachment_stage(dc_store *s,const char *chat,const char *expected,cons
 static J *stage_file(dc_store *s,J *r){
     const char *chat=str(r,"chat"),*path=str(r,"path"),*format=str(r,"format"),*expected=str(r,"expectedID");
     if(get(r,"expectedID")&&!expected)return reply(NULL,"attachment_selection_invalid");
-    const char *error=chat_check(s,chat,1,attachment_checkpoint_limit);if(error)return reply(NULL,error);
+    const char *error=chat_check(s,chat,1);if(error)return reply(NULL,error);
     dl_attachment_format type=equal(format,"png")?DL_ATTACHMENT_PNG:equal(format,"text")?DL_ATTACHMENT_TEXT:
         equal(format,"file")?DL_ATTACHMENT_FILE:0;
     if(!type||!path||path[0]!='/'||strlen(path)>4095)return reply(NULL,"attachment_file_invalid");
@@ -258,9 +258,9 @@ static J *stage_file(dc_store *s,J *r){
     }
     free(p);return out;
 }
-static J *read_message(dc_store *s,const char *chat,int64_t seq){
+static J *read_message(dc_store *s,const char *chat,int64_t seq,int limit){
     sqlite3_stmt *q=prepare(s,"SELECT state FROM chats WHERE id=?");bind(q,1,chat);J *state=NULL,*message=NULL;
-    if(q&&sqlite3_step(q)==SQLITE_ROW){const char *raw=(const char*)sqlite3_column_text(q,0);int n=sqlite3_column_bytes(q,0);if(raw&&n>0&&n<=attachment_source_limit&&strlen(raw)==(size_t)n)state=dunlin_json_parse(raw,(size_t)n);}
+    if(q&&sqlite3_step(q)==SQLITE_ROW){const char *raw=(const char*)sqlite3_column_text(q,0);int n=sqlite3_column_bytes(q,0);if(raw&&n>0&&n<=limit&&strlen(raw)==(size_t)n)state=dunlin_json_parse(raw,(size_t)n);}
     sqlite3_finalize(q);J *messages=get(state,"messages");
     if(json_object_is_type(messages,json_type_array)&&(uint64_t)seq<json_object_array_length(messages))message=json_object_get(json_object_array_get_idx(messages,(size_t)seq));json_object_put(state);return message;
 }
@@ -336,7 +336,7 @@ static int read_committed_handle(dc_attachment_tools *tools,const char *handle,i
     }
     sqlite3_finalize(q);
     if(seq<0)return 0;
-    J *source=read_message(s,tools->chat,seq);
+    J *source=read_message(s,tools->chat,seq,attachment_tool_checkpoint_limit);
     char hash[65];
     int64_t position=dc_attachment_message_position(source,handle);
     int search_source=get(source,DC_SEARCH_RESULT_ATTACHMENT)!=NULL;
@@ -400,8 +400,7 @@ ah_tool_service dc_attachment_read_tools(dc_attachment_tools *tools){
 J *dc_attachments_request(dc_store *s,J *r){
     const char *op=str(r,"op"),*chat=str(r,"chat");if(!s||!op)return reply(NULL,"attachment_invalid_request");
     if(equal(op,"attachments.stageFile")||equal(op,"attachments.previewFile")||equal(op,"attachments.queueFile"))return stage_file(s,r);
-    int limit=equal(op,"attachments.read")&&get(r,"sequence")?attachment_source_limit:attachment_checkpoint_limit;
-    const char *error=chat_check(s,chat,equal(op,"attachments.remove")||equal(op,"attachments.removeQueued"),limit);if(error)return reply(NULL,error);
+    const char *error=chat_check(s,chat,equal(op,"attachments.remove")||equal(op,"attachments.removeQueued"));if(error)return reply(NULL,error);
     if(!dc_attachments_initialize(s,0))return reply(NULL,"attachment_schema_invalid");
     if(equal(op,"attachments.pendingList")||equal(op,"attachments.removeQueued")||equal(op,"attachments.readQueued"))return dc_attachment_queue_request(s,r);
     if(equal(op,"attachments.pending")){
@@ -417,7 +416,7 @@ J *dc_attachments_request(dc_store *s,J *r){
     J *sequence=get(r,"sequence");int64_t seq=-1;
     if(sequence){if(!json_object_is_type(sequence,json_type_int)||json_object_get_int64(sequence)<0||json_object_get_uint64(sequence)>INT64_MAX)return reply(NULL,"attachment_sequence_invalid");seq=json_object_get_int64(sequence);}
     if(!s->attachments)return reply(NULL,"attachment_not_found");
-    J *message=seq>=0?read_message(s,chat,seq):NULL;char hash[65]="";
+    J *message=seq>=0?read_message(s,chat,seq,attachment_checkpoint_limit):NULL;char hash[65]="";
     if(seq>=0&&(!dc_attachment_message_hash(message,hash)||!equal(hash,str(r,"canonicalHash")))){json_object_put(message);return reply(NULL,"attachment_source_changed");}
     dl_attachment_draft a;void *p=NULL;size_t n=0;
     int64_t position=0;

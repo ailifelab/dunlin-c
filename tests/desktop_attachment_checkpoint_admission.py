@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix="dunlin-attachment-checkpoint-") as tmp:
             replace_state(boundary)
             assert pending() == listed
             assert read("attachments.read", sequence=0, canonicalHash="0" * 64) == {
-                "ok": False, "error": "attachment_history_invalid",
+                "ok": False, "error": "attachment_source_changed",
             }
             before = stored_effects()
             assert remove("0" * 64) == {"ok": False, "error": "attachment_selection_changed"}
