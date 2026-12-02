@@ -11,6 +11,56 @@ private struct ContextSource: Decodable, Identifiable {
   var selectionKey: String { "\(seq):\(digest)" }
 }
 
+struct ContextStrategyInventory {
+  private(set) var request: UUID?
+  private var epoch: Int64?
+  private var rows: [ExtensionRow]?
+
+  mutating func begin(epoch: Int64) -> UUID {
+    let request = UUID()
+    self = Self(request: request, epoch: epoch)
+    return request
+  }
+
+  mutating func receive(_ rows: [ExtensionRow]?, request: UUID, epoch: Int64) -> Bool {
+    guard self.request == request, self.epoch == epoch else { return false }
+    self.rows = rows
+    return true
+  }
+
+  func rows(for epoch: Int64) -> [ExtensionRow]? {
+    self.epoch == epoch ? rows : nil
+  }
+
+  static func reference(for row: ExtensionRow) -> [String: String] {
+    ["source": row.source, "package": row.package, "version": row.version]
+  }
+
+  static func isAvailable(_ reference: [String: String], in rows: [ExtensionRow]) -> Bool {
+    rows.contains { reference == Self.reference(for: $0) && isAvailable($0) }
+  }
+
+  static func isAvailable(_ row: ExtensionRow) -> Bool {
+    guard row.enabled, row.active, let version = row.selected else { return false }
+    return version.manifest.contextStrategy == "extractive-v1" && !version.quarantined && version.reason.isEmpty
+  }
+}
+
+@MainActor
+private func readContextStrategies(
+  _ store: WorkspaceStore, inventory: Binding<ContextStrategyInventory>,
+  completion: @escaping ([ExtensionRow]?) -> Void = { _ in }
+) {
+  let epoch = store.identityEpoch
+  let request = inventory.wrappedValue.begin(epoch: epoch)
+  store.extensionRequest(["op": "extensions.list"], as: [ExtensionRow].self) { result in
+    guard store.identityEpoch == epoch,
+      inventory.wrappedValue.receive(result.ok ? result.data : nil, request: request, epoch: epoch)
+    else { return }
+    completion(inventory.wrappedValue.rows(for: epoch))
+  }
+}
+
 struct ContextSettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var records: [CompactionRecord] = []
@@ -23,6 +73,36 @@ struct ContextSettingsView: View {
   @State private var choosingSources = false
   @State private var confirmOmitImages = false
   @State private var showBudgetDetails = false
+  @State private var strategyInventory = ContextStrategyInventory()
+
+  private var savedStrategyAvailable: Bool {
+    guard let reference = store.contextPreferences.external else { return false }
+    return ContextStrategyInventory.isAvailable(reference, in: strategyInventory.rows(for: store.identityEpoch) ?? [])
+  }
+
+  private var defaultStrategy: Binding<String> {
+    Binding(get: { self.store.contextPreferences.strategy }, set: { [self] strategy in
+      if strategy != "external" {
+        store.contextPreferences.strategy = strategy
+        reloadStrategyInventory()
+      } else if let reference = store.contextPreferences.external, savedStrategyAvailable {
+        let previousStrategy = store.contextPreferences.strategy
+        readContextStrategies(store, inventory: $strategyInventory) { [self] rows in
+          guard store.contextPreferences.strategy == previousStrategy, store.contextPreferences.external == reference,
+            ContextStrategyInventory.isAvailable(reference, in: rows ?? []) else { return }
+          store.contextPreferences.strategy = "external"
+        }
+      }
+    })
+  }
+
+  private func reloadStrategyInventory() {
+    guard store.contextPreferences.external != nil else {
+      strategyInventory = ContextStrategyInventory()
+      return
+    }
+    readContextStrategies(store, inventory: $strategyInventory)
+  }
   let openStrategies: () -> Void
   @Environment(\.dismiss) private var dismiss
   var body: some View {
@@ -34,13 +114,23 @@ struct ContextSettingsView: View {
         }
         Divider()
         option("默认策略", "作为未单独配置整理策略的模型的默认选项。") {
-          Picker("默认策略", selection: $store.contextPreferences.strategy) {
-            if let ref = store.contextPreferences.external { Text(ref["package"] ?? "外部策略").tag("external") }
+          Picker("默认策略", selection: defaultStrategy) {
+            if store.contextPreferences.strategy == "external" || savedStrategyAvailable {
+              Text(store.contextPreferences.external?["package"] ?? "外部策略")
+                .tag("external").disabled(!savedStrategyAvailable)
+            }
             Text("语义摘要 + 近期原文").tag("semantic")
             Text("完整轮次保留 · 本地 C").tag("recent")
           }.labelsHidden().accessibilityIdentifier("context.strategy")
         }
         Divider()
+        if (store.contextPreferences.external != nil || store.contextPreferences.strategy == "external") && !savedStrategyAvailable {
+          option("外部策略不可选", "请核对固定版本是否已启用、依赖及运行环境是否就绪。") {
+            Button("重新核对", action: reloadStrategyInventory)
+              .accessibilityIdentifier("context.strategy.recheck")
+          }
+          Divider()
+        }
         if store.contextPreferences.strategy == "semantic" {
           option("摘要使用的模型", "需要一次额外模型请求，可能产生费用。") {
             Text("跟随当前模型").foregroundStyle(.secondary)
@@ -174,7 +264,17 @@ struct ContextSettingsView: View {
         }
       }.padding(26).frame(width: 720, height: 520).background(store.themeBackground)
     }
-    .onAppear(perform:reload).onChange(of:store.selected){_,_ in reload()}
+    .onAppear {
+      reload()
+      reloadStrategyInventory()
+    }
+    .onChange(of: store.selected) { _, _ in reload() }
+    .onChange(of: store.identityEpoch) { _, _ in
+      reload()
+      reloadStrategyInventory()
+    }
+    .onChange(of: store.contextPreferences.external) { _, _ in reloadStrategyInventory() }
+    .onDisappear { strategyInventory = ContextStrategyInventory() }
   }
   private func option<Control: View>(_ title: String, _ subtitle: String, @ViewBuilder control: () -> Control) -> some View {
     HStack(spacing: 20) {
@@ -218,16 +318,35 @@ struct ContextStrategiesView: View {
   @State private var candidate: Candidate?
   @State private var compatibility: CompatibilityStatus?
   @State private var showModelRequirements = false
-  @State private var extensions:[ExtensionRow]=[]
+  @State private var strategyInventory = ContextStrategyInventory()
   @State private var issue=""
-  private func reloadExtensions(){
+  private var extensions: [ExtensionRow] { strategyInventory.rows(for: store.identityEpoch) ?? [] }
+  private func reloadExtensions() {
     store.extensionRequest(["op":"compat.status"], as: CompatibilityStatus.self) { compatibility = $0.data }
-    store.extensionRequest(["op":"extensions.list"],as:[ExtensionRow].self) { result in
-      guard result.ok, let rows = result.data else {
-        issue = extensionReason(result.error ?? "无法读取策略列表")
+    reloadStrategyInventory()
+  }
+
+  private func reloadStrategyInventory() {
+    readContextStrategies(store, inventory: $strategyInventory) { rows in
+      if rows == nil { issue = "无法读取策略列表。" }
+    }
+  }
+
+  private func chooseExternal(_ row: ExtensionRow) {
+    let reference = ContextStrategyInventory.reference(for: row)
+    guard ContextStrategyInventory.isAvailable(reference, in: extensions) else { return }
+    let previousStrategy = store.contextPreferences.strategy
+    let previousReference = store.contextPreferences.external
+    readContextStrategies(store, inventory: $strategyInventory) { rows in
+      guard store.contextPreferences.strategy == previousStrategy,
+        store.contextPreferences.external == previousReference else { return }
+      guard ContextStrategyInventory.isAvailable(reference, in: rows ?? []) else {
+        issue = "外部策略的固定版本当前不可用。"
         return
       }
-      extensions = rows
+      issue = ""
+      store.contextPreferences.external = reference
+      store.contextPreferences.strategy = "external"
     }
   }
   private func install(host: String? = nil){
@@ -255,8 +374,15 @@ struct ContextStrategiesView: View {
     candidate=Candidate(url:url,manifest:manifest)
   }
   private func confirmInstall(_ url:URL){
+    let epoch = store.identityEpoch
+    let request = strategyInventory.request
     store.extensionRequest(["op":"extensions.import","path":url.path],as:[ExtensionRow].self){r in
-      if r.ok {extensions=r.data ?? [];issue="已安装。请在插件设置中确认权限并启用。"}else{issue=extensionReason(r.error ?? "安装失败")}
+      if r.ok {
+        if let request, store.identityEpoch == epoch {
+          _ = strategyInventory.receive(r.data, request: request, epoch: epoch)
+        }
+        issue = "已安装。请在插件设置中确认权限并启用。"
+      } else { issue = extensionReason(r.error ?? "安装失败") }
     }
   }
 
@@ -272,6 +398,7 @@ struct ContextStrategiesView: View {
           Spacer()
           Button(store.contextPreferences.strategy == id ? "已选用" : "选用") {
             store.contextPreferences.strategy = id
+            reloadStrategyInventory()
           }.disabled(store.contextPreferences.strategy == id).accessibilityIdentifier("strategy.select." + id)
         }.padding(20).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
       }
@@ -315,20 +442,20 @@ struct ContextStrategiesView: View {
       ForEach(extensions.filter{$0.selected?.manifest.contextStrategy == "extractive-v1"}) { row in
         HStack {
           Text(row.package + " · " + row.version);Spacer()
-          if row.active {
-            let selected = store.contextPreferences.strategy == "external"
-              && store.contextPreferences.external == ["source":row.source,"package":row.package,"version":row.version]
-            Button(selected ? "已选用" : "选用外部策略"){
-              store.contextPreferences.external=["source":row.source,"package":row.package,"version":row.version]
-              store.contextPreferences.strategy="external"
-            }.disabled(selected).accessibilityIdentifier("strategy.select." + row.package)
+          let reference = ContextStrategyInventory.reference(for: row)
+          if ContextStrategyInventory.isAvailable(row) {
+            let selected = store.contextPreferences.strategy == "external" && store.contextPreferences.external == reference
+            Button(selected ? "已选用" : "选用外部策略") { chooseExternal(row) }
+              .disabled(selected).accessibilityIdentifier("strategy.select." + row.package)
           } else {Button("前往启用"){store.settingsSection="插件"}}
         }
       }
       if !issue.isEmpty {Text(issue).foregroundStyle(.secondary)}
       Text("策略变更在后续请求中生效。已保存的摘要保留来源。").font(.callout).foregroundStyle(.secondary)
       HStack { Spacer(); Button("返回上下文压缩", action: goBack) }
-    }.onAppear(perform:reloadExtensions)
+    }.onAppear(perform: reloadExtensions)
+      .onChange(of: store.identityEpoch) { _, _ in reloadExtensions() }
+      .onDisappear { strategyInventory = ContextStrategyInventory() }
       .sheet(item:$candidate){ item in
         VStack(alignment:.leading,spacing:18) {
           Text(item.manifest.displayName ?? item.manifest.packageId).font(.title2.bold())
