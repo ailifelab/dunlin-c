@@ -143,11 +143,15 @@ static dunlin_model_status summarize(dc_compactor *c,const dunlin_model_config *
 }
 /* Index only canonical, visible text. Hidden tool/reasoning fields and expanded
  * attachment/reference payloads are never candidates for a user quotation. */
-static const char *visible(J *m){
+static J *visible_text(J *m){
  if(!role(m,"user")&&!role(m,"assistant"))return NULL;
  J *v=get(m,"_dunlin_display");if(!v)v=get(m,"content");
  if(!json_object_is_type(v,json_type_string))return NULL;
- const char *t=json_object_get_string(v);return *t&&strlen(t)==(size_t)json_object_get_string_len(v)?t:NULL;
+ const char *t=json_object_get_string(v);
+ return *t&&strlen(t)==(size_t)json_object_get_string_len(v)?v:NULL;
+}
+static const char *visible(J *m){
+ return json_object_get_string(visible_text(m));
 }
 static int remember_sources(dc_compactor *c,const char *hash,J *source){
  J *canonical=dc_preparation_messages(c->store,c->chat);
@@ -167,32 +171,110 @@ static int remember_sources(dc_compactor *c,const char *hash,J *source){
  }
  sqlite3_finalize(q);json_object_put(canonical);return ok;
 }
-static J *source_options(dc_store *s,const char *chat,int64_t record_id){
- sqlite3_stmt *q=prep(s,"SELECT s.seq,s.digest FROM compaction_records r JOIN compact_sources s ON s.chat=r.chat AND s.source_hash=r.source_hash WHERE r.chat=? AND r.id=? AND r.status='committed' ORDER BY s.seq");
- if(!q)return NULL;
- bind(q,1,chat);sqlite3_bind_int64(q,2,record_id);
- J *messages=dc_preparation_messages(s,chat),*rows=json_object_new_array();int rc;
- while((rc=sqlite3_step(q))==SQLITE_ROW&&messages){
-  int64_t seq=sqlite3_column_int64(q,0);if(seq<0||(uint64_t)seq>=json_object_array_length(messages))continue;
-  J *m=json_object_array_get_idx(messages,(size_t)seq);const char *t=visible(m);if(!t)continue;
-  char hash[65];dc_sha256(t,strlen(t),hash);if(strcmp(hash,(const char*)sqlite3_column_text(q,1)))continue;
-  J *row=json_object_new_object();json_object_object_add(row,"seq",json_object_new_int64(seq));json_object_object_add(row,"text",json_object_new_string(t));json_object_object_add(row,"digest",json_object_new_string(hash));json_object_array_add(rows,row);
- }
- sqlite3_finalize(q);json_object_put(messages);if(rc!=SQLITE_DONE){json_object_put(rows);return NULL;}return rows;
+/* The scan ceiling matches desktop checkpoint recovery. The response keeps
+ * the old 4 MiB envelope independently of the size of the stored checkpoint. */
+enum { source_scan_limit = 8 * 1024 * 1024, source_reply_limit = 4 * 1024 * 1024 };
+static const char source_budget_error[] = "context_source_budget";
+static const char source_stale_error[] = "context_source_stale";
+static const char source_read_error[] = "context_source_unavailable";
+
+static int source_order(const void *a,const void *b){
+ int64_t x=json_object_get_int64(get(*(J *const *)a,"seq"));
+ int64_t y=json_object_get_int64(get(*(J *const *)b,"seq"));
+ return (x>y)-(x<y);
 }
-static J *selected_quotes(dc_store *s,const char *chat,J *selection){
- J *rows=source_options(s,chat,json_object_get_int64(get(selection,"record"))),*ids=get(selection,"digests"),*quotes=json_object_new_array();
- int ok=rows&&json_object_is_type(ids,json_type_array)&&json_object_array_length(ids)>0&&json_object_array_length(ids)<=32;
+
+static int source_field(J *row,const char *key,J *value){
+ if(value&&json_object_object_add(row,key,value)==0)return 1;
+ json_object_put(value);
+ return 0;
+}
+
+static J *source_options(dc_store *s,const char *chat,int64_t record_id,J *ids,const char **failure){
+ /* One snapshot and one json_each scan. Join the manifest by its indexed
+  * sequence before reading m.value, and restrict submissions to their keys.
+  * SQLite can materialize the checkpoint and its JSON parse tree. The CASE
+  * bounds parser input, not SQLite's cost of reading the stored SQL value. */
+ sqlite3_stmt *q=prep(s,
+  "SELECT source.state_bytes,m.key,cs.digest,m.value FROM ("
+   "SELECT r.chat,r.source_hash,c.state,length(CAST(c.state AS BLOB)) AS state_bytes "
+   "FROM compaction_records r JOIN chats c ON c.id=r.chat "
+   "WHERE r.chat=?1 AND r.id=?2 AND r.status='committed' AND EXISTS("
+    "SELECT 1 FROM compact_sources WHERE chat=r.chat AND source_hash=r.source_hash) LIMIT 1"
+  ") source LEFT JOIN json_each(CASE WHEN source.state_bytes<=?3 THEN source.state END,'$.messages') m "
+   "ON typeof(m.key)='integer' AND m.type='object' "
+  "LEFT JOIN compact_sources cs ON cs.chat=source.chat AND cs.source_hash=source.source_hash AND cs.seq=m.key "
+  "WHERE source.state_bytes>?3 OR (cs.digest IS NOT NULL AND (?4 IS NULL OR "
+   "printf('%lld:%s',m.key,cs.digest) IN (SELECT value FROM json_each(?4))))");
+ J *rows=json_object_new_array();
+ *failure=source_read_error;
+ if(!q||!rows)goto fail;
+ if(sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)!=SQLITE_OK ||
+    sqlite3_bind_int64(q,2,record_id)!=SQLITE_OK ||
+    sqlite3_bind_int(q,3,source_scan_limit)!=SQLITE_OK ||
+    (ids&&sqlite3_bind_text(q,4,json_object_to_json_string_ext(ids,JSON_C_TO_STRING_PLAIN),-1,SQLITE_TRANSIENT)!=SQLITE_OK))goto fail;
+ size_t result_size=2;
+ int rc;
+ while((rc=sqlite3_step(q))==SQLITE_ROW){
+  if(sqlite3_column_int64(q,0)>source_scan_limit){*failure=source_budget_error;goto fail;}
+  const char *expected=(const char*)sqlite3_column_text(q,2);
+  const char *raw=(const char*)sqlite3_column_text(q,3);
+  size_t raw_size=(size_t)sqlite3_column_bytes(q,3);
+  if(!expected||!raw)goto fail;
+  J *m=dunlin_json_parse(raw,raw_size);
+  if(!m)goto fail;
+  J *text=visible_text(m);
+  char hash[65];
+  if(text)dc_sha256(json_object_get_string(text),(size_t)json_object_get_string_len(text),hash);
+  if(text&&!strcmp(hash,expected)){
+   J *row=json_object_new_object();
+   int ok=row&&source_field(row,"seq",json_object_new_int64(sqlite3_column_int64(q,1)))&&
+    source_field(row,"text",json_object_get(text))&&source_field(row,"digest",json_object_new_string(hash));
+   size_t length=ok?bytes(row)+(json_object_array_length(rows)!=0):0;
+   if(length>source_reply_limit-result_size){*failure=source_budget_error;ok=0;}
+   if(!ok||json_object_array_add(rows,row)!=0){json_object_put(row);json_object_put(m);goto fail;}
+   result_size+=length;
+  }
+  json_object_put(m);
+ }
+ if(rc!=SQLITE_DONE)goto fail;
+ sqlite3_finalize(q);
+ json_object_array_sort(rows,source_order);
+ *failure=NULL;
+ return rows;
+fail:
+ sqlite3_finalize(q);
+ json_object_put(rows);
+ return NULL;
+}
+static J *selected_quotes(dc_store *s,const char *chat,J *selection,const char **failure){
+ J *ids=get(selection,"digests");
+ *failure=source_stale_error;
+ if(!json_object_is_type(ids,json_type_array)||!json_object_array_length(ids)||json_object_array_length(ids)>32)return NULL;
+ J *rows=source_options(s,chat,json_object_get_int64(get(selection,"record")),ids,failure);
+ if(!rows)return NULL;
+ J *quotes=json_object_new_array();
+ int ok=quotes!=NULL;
+ size_t result_size=2;
+ *failure=ok?source_stale_error:source_read_error;
  for(size_t i=0;ok&&i<json_object_array_length(ids);i++){
   J *id=json_object_array_get_idx(ids,i);ok=0;
   for(size_t j=0;json_object_is_type(id,json_type_string)&&j<json_object_array_length(rows);j++){
    J *row=json_object_array_get_idx(rows,j);char key[96];
    snprintf(key,sizeof key,"%lld:%s",(long long)json_object_get_int64(get(row,"seq")),str(row,"digest"));
    if(strcmp(key,json_object_get_string(id)))continue;
-   json_object_array_add(quotes,json_object_get(get(row,"text")));ok=1;break;
+   J *text=get(row,"text");
+   size_t length=bytes(text)+(i!=0);
+   if(length>source_reply_limit-result_size){*failure=source_budget_error;break;}
+   if(json_object_array_add(quotes,json_object_get(text))==0){result_size+=length;ok=1;}
+   else{json_object_put(text);*failure=source_read_error;}
+   break;
   }
  }
- json_object_put(rows);if(!ok){json_object_put(quotes);return NULL;}return quotes;
+ json_object_put(rows);
+ if(!ok){json_object_put(quotes);return NULL;}
+ *failure=NULL;
+ return quotes;
 }
 static J *external_messages(dc_compactor *c,J *source){
  J *canonical=dc_preparation_messages(c->store,c->chat);
@@ -958,7 +1040,16 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
   char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(identity);
   snprintf(c->strategy,sizeof c->strategy,"external:%s",hash);
  }
- if(get(settings,"reinclude")){c->pins=selected_quotes(s,chat,get(settings,"reinclude"));if(!c->pins){dc_compactor_close(c);error(err,size,"所选原文来源不再可用。");return NULL;}}
+ if(get(settings,"reinclude")){
+  const char *failure=NULL;
+  c->pins=selected_quotes(s,chat,get(settings,"reinclude"),&failure);
+  if(!c->pins){
+   dc_compactor_close(c);
+   error(err,size,failure==source_budget_error?"所选原文读取超出预算。":
+    failure==source_stale_error?"所选原文来源不再可用。":"暂时无法读取所选原文。");
+   return NULL;
+  }
+ }
  uint64_t maximum=range.maximum-range.output;
  if(input_limit&&input_limit<maximum)maximum=input_limit;
  c->maximum_input=maximum-caps.overhead_reserve;
@@ -988,7 +1079,15 @@ void dc_compactor_close(dc_compactor *c){
 }
 J *dc_compaction_request(dc_store *s,J *request){
  const char *op=str(request,"op");
- if(op&&!strcmp(op,"context.sources")&&str(request,"chat")){J *rows=source_options(s,str(request,"chat"),json_object_get_int64(get(request,"id")));J *out=json_object_new_object();json_object_object_add(out,"ok",json_object_new_boolean(rows!=NULL));if(rows)json_object_object_add(out,"data",rows);return out;}
+ if(op&&!strcmp(op,"context.sources")&&str(request,"chat")){
+  const char *failure=NULL;
+  J *rows=source_options(s,str(request,"chat"),json_object_get_int64(get(request,"id")),NULL,&failure);
+  J *out=json_object_new_object();
+  json_object_object_add(out,"ok",json_object_new_boolean(rows!=NULL));
+  if(rows)json_object_object_add(out,"data",rows);
+  else json_object_object_add(out,"error",json_object_new_string(failure));
+  return out;
+ }
  if(op&&!strcmp(op,"context.record")){
   J *result=json_object_new_object();
   sqlite3_stmt *q=prep(s,"SELECT summary FROM compaction_records WHERE chat=? AND id=?");

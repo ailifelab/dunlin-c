@@ -110,7 +110,12 @@ struct ContextSettingsView: View {
               selectedSources = store.reincludeSelections[chat].flatMap { $0.record==row.id ? Set($0.digests):nil } ?? []
               store.workspaceRequest(["op":"context.sources","chat":chat,"id":row.id],as:[ContextSource].self){result in
                 guard reading?.id==row.id,store.selected==chat else{return}
-                sources=result.data ?? []; sourceError = result.ok ? "" : "无法读取这次整理的来源，请返回后重试。"
+                sources = result.data ?? []
+                if result.error == "context_source_budget" {
+                  sourceError = "这次整理的原文超出读取预算。"
+                } else if !result.ok {
+                  sourceError = "无法读取这次整理的来源，请返回后重试。"
+                }
               }
               store.workspaceRequest(["op":"context.record","chat":chat,"id":row.id],as:String.self) { result in
                 guard reading?.id == row.id, store.selected == chat else { return }
