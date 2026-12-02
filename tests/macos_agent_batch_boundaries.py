@@ -23,12 +23,17 @@ PROMPT = "Read the owned fixture without changing it."
 BODY = "owned fixture\n"
 
 
-def proposals(round_number, all_invalid):
-    return [
+def proposals(round_number, all_invalid, exec_batch):
+    batch = [
         call(f"{round_number}-bad-type", "read_file", {"path": 7}),
         call(f"{round_number}-missing", "read_file", {}),
         call(f"{round_number}-last", "read_file", {} if all_invalid else {"path": "owned.txt"}),
     ]
+    if exec_batch:
+        for index in range(3 if all_invalid else 2):
+            batch[index] = call(batch[index]["id"], "exec",
+                                {"executable": "node", "argv": ["--check", "owned.txt"]})
+    return batch
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -44,9 +49,16 @@ class Peer(BaseHTTPRequestHandler):
             assert [row["content"] for row in messages if row["role"] == "user"] == [PROMPT]
             fixture.requests.append(messages)
             step = len(fixture.requests)
-            repeated = fixture.scenario == "budget"
+            exec_batch = fixture.scenario.startswith("exec-")
+            scenario = fixture.scenario.removeprefix("exec-")
+            repeated = scenario == "budget"
             if step == 1 or (step == 2 and repeated):
-                reply = model_reply(proposals(step, repeated))
+                calls = proposals(step, repeated, exec_batch)
+                if scenario == "denied":
+                    calls[-1] = call("1-denied", "write_file", {
+                        "path": "must-not-exist.txt", "text": "owned fixture", "expected_sha256": "new",
+                    })
+                reply = model_reply(calls[:1] if scenario == "single" else calls)
             else:
                 assert step == 2, step
                 reply = model_reply(text="The owned file was read.")
@@ -68,12 +80,15 @@ def worker(library, root, scenario, phase, port):
     store = lib.dc_open(os.fsencode(root / "state"))
     assert store
     starts, validated, approvals = [], [], []
+    exec_batch = scenario.startswith("exec-")
+    scenario = scenario.removeprefix("exec-")
+    validation_event = b"tool.unavailable" if exec_batch and scenario != "single" else b"tool.invalid_arguments"
 
     @Event
     def event(_, name, payload):
         if name == b"tool.start":
             starts.append(payload.decode())
-        if name == b"tool.invalid_arguments":
+        if name == validation_event:
             validated.append(payload.decode())
             if phase == "start" and scenario == "crash":
                 # The loop emits this event after the validation receipt commit.
@@ -122,6 +137,10 @@ def run_case(library, root, name):
     target = root / "work/owned.txt"
     target.write_text(BODY)
     initial_stat = target.stat()
+    exec_batch = name.startswith("exec-")
+    scenario = name.removeprefix("exec-")
+    feedback_failure = "cannot checkpoint unavailable tool feedback" if exec_batch else "cannot checkpoint validation feedback"
+    invalid_prefix = "Tool not executed. INVALID_ARGS:" if exec_batch else "INVALID_ARGS:"
     with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
         peer.scenario, peer.requests, peer.errors = name, [], []
         thread = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -135,14 +154,29 @@ def run_case(library, root, name):
         def outcome(process):
             assert process.returncode == 0, process
             result = json.loads(process.stdout)
-            assert not result["approvals"], result
+            assert result["approvals"] == (["write_file"] if scenario == "denied" else []), result
             return result
 
         try:
             first = invoke("start")
             checkpoint, receipts = saved(root)
             assert not peer.errors, peer.errors
-            if name == "budget":
+            if scenario == "single":
+                report = outcome(first)
+                assert report["result"]["status"] == "failed" and len(peer.requests) == 2, report
+                assert report["validated"] == ["1-bad-type"] and not report["starts"], report
+                pairs = tool_pairs(checkpoint["messages"])
+                assert len(pairs) == 1 and pairs[0][1].startswith("Invalid arguments."), pairs
+                assert pairs == tool_pairs(peer.requests[1])
+                print("PASS single bare executable retained the original corrective model request.")
+            elif scenario == "denied":
+                report = outcome(first)
+                assert report["result"]["status"] == "denied" and len(peer.requests) == 1, report
+                assert report["validated"] == ["1-bad-type", "1-missing"] and not report["starts"], report
+                assert [stage for _, stage, _ in receipts] == ["not_executed", "not_executed", "denied"]
+                assert not (target.parent / "must-not-exist.txt").exists()
+                print("PASS a denied write sibling received its own approval and had no effect.")
+            elif scenario == "budget":
                 report = outcome(first)
                 assert report["result"]["status"] == "budget", report
                 assert report["result"]["text"] == "model round limit reached", report
@@ -153,18 +187,28 @@ def run_case(library, root, name):
                 assert tool_pairs(peer.requests[1]) == tool_pairs(checkpoint["messages"])[:3]
                 assert tool_pairs(checkpoint["messages"]) == [(key, value) for key, _, value in receipts]
                 print("PASS repeated invalid batch reached the two-request budget with six paired receipts and zero dispatches.")
+            elif scenario == "mixed":
+                report = outcome(first)
+                assert report["result"]["status"] == "completed" and report["starts"] == ["1-last"], report
+                assert report["validated"] == ["1-bad-type", "1-missing"], report
+                pairs = tool_pairs(checkpoint["messages"])
+                assert len(peer.requests) == 2 and pairs == tool_pairs(peer.requests[1])
+                assert [stage for _, stage, _ in receipts] == ["not_executed", "not_executed", "committed"]
+                assert all(value.startswith(invalid_prefix) for _, value in pairs[:2])
+                assert json.loads(pairs[-1][1])["text"] == BODY
+                print("PASS two missing executable paths settled; the independent read ran once in the original batch.")
             else:
                 assert len(peer.requests) == checkpoint["rounds"] == 1 and checkpoint["active"] is True
                 assert len(receipts) == 3 and not checkpoint.get("pending")
                 before = tool_pairs(checkpoint["messages"])
-                if name == "crash":
+                if scenario == "crash":
                     assert first.returncode == -signal.SIGKILL, first
                     assert before == [(receipts[0][0], receipts[0][2])]
-                    assert receipts[0][1] == "not_executed" and before[0][1].startswith("INVALID_ARGS:")
+                    assert receipts[0][1] == "not_executed" and before[0][1].startswith(invalid_prefix)
                 else:
                     report = outcome(first)
                     assert report["result"]["status"] == "failed", report
-                    assert "cannot checkpoint validation feedback" == report["result"]["text"], report
+                    assert feedback_failure == report["result"]["text"], report
                     assert not report["starts"] and not report["validated"] and not before, report
                     with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db, db:
                         db.execute("DROP TRIGGER reject_first_receipt")
@@ -191,9 +235,11 @@ def run_case(library, root, name):
 
 if __name__ == "__main__":
     scenarios = ("budget", "crash", "save-failure")
+    exec_scenarios = ("exec-budget", "exec-crash", "exec-save-failure", "exec-mixed", "exec-denied", "exec-single")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda text: str(Path(text).resolve(strict=True)))
-    parser.add_argument("--case", choices=scenarios)
+    parser.add_argument("--case", choices=scenarios + exec_scenarios)
+    parser.add_argument("--exec-batches", action="store_true")
     parser.add_argument("--worker", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
     assert sys.platform == "darwin"
@@ -202,5 +248,5 @@ if __name__ == "__main__":
         worker(args.library, Path(root), scenario, phase, port)
     else:
         with tempfile.TemporaryDirectory(prefix="dunlin-batch-boundaries-") as stage:
-            for name in (args.case,) if args.case else scenarios:
+            for name in (args.case,) if args.case else exec_scenarios if args.exec_batches else scenarios:
                 run_case(args.library, Path(stage) / name, name)

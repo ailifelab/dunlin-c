@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -70,21 +71,16 @@ class Peer(BaseHTTPRequestHandler):
             self.send_error(400)
 
 
-def drive(library, root):
+def open_sdk(library):
     sdk = SDK(library)
-    lib = sdk.lib
     P, S = C.c_void_p, C.c_char_p
     for name in ("dc_run_with_secret", "dc_retry_chat_turn"):
-        fn = getattr(lib, name)
+        fn = getattr(sdk.lib, name)
         fn.argtypes, fn.restype = [P, S, S, S, P, S], P
-    state, work = root / "state", root / "work"
-    state.mkdir(mode=0o700)
-    (work / "public").mkdir(parents=True)
-    for path, content in READS.items():
-        (work / path).write_text(content)
-    target = work / WRITE["path"]
-    approvals, starts = [], []
+    return sdk
 
+
+def observe(approvals, starts, seed=False):
     @Event
     def event(_, name, raw):
         if name == b"tool.start":
@@ -92,11 +88,40 @@ def drive(library, root):
 
     @Approval
     def approve(_, name, raw):
-        proposal = (name, json.loads(raw))
+        proposal = (name.decode(), json.loads(raw))
         approvals.append(proposal)
-        return int(len(approvals) == 1 and proposal == (b"write_file", WRITE))
+        return int(seed and approvals == [("write_file", WRITE)])
 
-    hooks = Hooks(None, event, approve, Cancel())
+    return Hooks(None, event, approve, Cancel())
+
+
+def seed_checkpoint(library, root, config):
+    sdk = open_sdk(library)
+    lib = sdk.lib
+    approvals, starts = [], []
+    hooks = observe(approvals, starts, seed=True)
+    store = lib.dc_open(os.fsencode(root / "state"))
+    assert store
+    try:
+        assert lib.dc_add_chat(store, CHAT, b"Owned Node case", os.fsencode(root / "work"))
+        failed = sdk.take(lib.dc_run_with_secret(store, CHAT, config, PROMPT.encode(), C.byref(hooks), b""))
+        assert len(starts) == 25 and approvals == [("write_file", WRITE)], (starts, approvals)
+        return failed
+    finally:
+        lib.dc_close(store)
+
+
+def drive(library, root, seed_library):
+    sdk = open_sdk(library)
+    lib = sdk.lib
+    state, work = root / "state", root / "work"
+    state.mkdir(mode=0o700)
+    (work / "public").mkdir(parents=True)
+    for path, content in READS.items():
+        (work / path).write_text(content)
+    target = work / WRITE["path"]
+    approvals, starts = [], []
+    hooks = observe(approvals, starts)
     with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
         peer.requests, peer.errors = [], []
         thread = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -104,10 +129,16 @@ def drive(library, root):
         config = wire(dict(base_url=f"http://127.0.0.1:{peer.server_port}/v1", protocol="chat", model="fixture",
                            desktop_auth="none", desktop_tools="ask", max_rounds=8, stream=False))
         try:
+            if seed_library:
+                output = subprocess.check_output(
+                    [sys.executable, "-Bu", __file__, seed_library, "--seed-worker", str(root), config.decode()],
+                    text=True, timeout=20)
+                failed = json.loads(output)
+            else:
+                failed = seed_checkpoint(library, root, config)
             store = lib.dc_open(os.fsencode(state))
-            assert store and lib.dc_add_chat(store, CHAT, b"Owned Node case", os.fsencode(work))
+            assert store
             try:
-                failed = sdk.take(lib.dc_run_with_secret(store, CHAT, config, PROMPT.encode(), C.byref(hooks), b""))
                 assert not peer.errors and len(peer.requests) == 4, peer.errors
                 assert failed["status"] == "failed" and failed.get("retryRun"), failed
                 assert "exec.executable must be an absolute path" in failed["text"], failed
@@ -118,7 +149,7 @@ def drive(library, root):
                     [(raw,)] = db.execute("SELECT state FROM chats WHERE id=?", (CHAT.decode(),)).fetchall()
                 canonical = json.loads(raw)["messages"]
                 peer.prefix = [(m["tool_call_id"], m["content"]) for m in canonical if m["role"] == "tool"]
-                assert len(peer.prefix) == 28 and len(starts) == 25 and len(approvals) == 1
+                assert len(peer.prefix) == 28
                 assert [m["content"] for m in before if m["role"] == "user"] == [PROMPT]
                 outcome = sdk.get(store, "chat.outcomes", chat=CHAT.decode())[-1]
                 assert "25 次工具结果，其中 0 次失败" in outcome["text"] and "3 次未执行" in outcome["text"], outcome
@@ -136,7 +167,7 @@ def drive(library, root):
                 assert damaged.get("retryBlocked")=="tool_receipts" and not damaged.get("retryRun"), damaged
                 retry = sdk.take(lib.dc_retry_chat_turn(store, CHAT, config, failed["retryRun"].encode(),
                                                      C.byref(hooks), b""))
-                assert retry["status"]=="busy" and len(peer.requests)==4 and len(approvals)==1, retry
+                assert retry["status"]=="busy" and len(peer.requests)==4 and not approvals and not starts, retry
             finally:
                 lib.dc_close(store)
             with closing(sqlite3.connect(state/"conversations.sqlite")) as db, db:
@@ -154,7 +185,7 @@ def drive(library, root):
                 assert (result["status"], result["text"]) == ("completed", ANSWER), result
                 messages = sdk.take(lib.dc_messages(store, CHAT))
                 assert messages[:len(before)] == before
-                assert starts[-1] == "validation-read" and len(starts) == 26 and len(approvals) == 1
+                assert starts == ["validation-read"] and not approvals
                 assert (target.stat().st_ino, target.stat().st_mtime_ns, sha256(target.read_bytes()).hexdigest()) == before_file
                 stale = sdk.take(lib.dc_retry_chat_turn(store, CHAT, config, token, C.byref(hooks), b""))
                 assert stale["status"] == "busy" and len(peer.requests) == 6, stale
@@ -170,7 +201,14 @@ def drive(library, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda value: str(Path(value).resolve(strict=True)))
+    parser.add_argument("--seed-library", type=lambda value: str(Path(value).resolve(strict=True)),
+                        help="historical dylib used only to create the failed checkpoint in a separate process")
+    parser.add_argument("--seed-worker", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     assert sys.platform == "darwin"
-    with tempfile.TemporaryDirectory(prefix="dunlin-exec-path-") as temporary:
-        drive(args.library, Path(temporary))
+    if args.seed_worker:
+        root, config = args.seed_worker
+        print(json.dumps(seed_checkpoint(args.library, Path(root), config.encode())))
+    else:
+        with tempfile.TemporaryDirectory(prefix="dunlin-exec-path-") as temporary:
+            drive(args.library, Path(temporary), args.seed_library)
