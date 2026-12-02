@@ -119,9 +119,15 @@ static J *set_binding(dc_store *s,const char *scope,const char *id,const char *s
   int found=q&&sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);
   if(!found)return reply(0,"version_missing_or_quarantined",NULL);
  }
- sqlite3_stmt *q=prep(s,"INSERT INTO skill_bindings(scope,scope_id,source,package,mode,version) VALUES(?,?,?,?,?,?) ON CONFLICT(scope,scope_id,source,package) DO UPDATE SET mode=excluded.mode,version=excluded.version");
+ /* Check learned package existence in the write statement too, so a stale
+  * binding action cannot bring back a binding after concurrent uninstall. */
+ sqlite3_stmt *q=prep(s,"INSERT INTO skill_bindings(scope,scope_id,source,package,mode,version)"
+   " SELECT ?1,?2,?3,?4,?5,?6 WHERE substr(?3,1,8)<>'learned:'"
+   " OR EXISTS(SELECT 1 FROM skill_versions WHERE source=?3 AND package=?4)"
+   " ON CONFLICT(scope,scope_id,source,package) DO UPDATE SET mode=excluded.mode,version=excluded.version");
  if(q){const char *v[]={scope,id,source,package,mode,version?version:""};for(int i=0;i<6;i++)bind(q,i+1,v[i]);}
- int ok=step(q);return reply(ok,ok?NULL:"storage_error",NULL);
+ if(!step(q))return reply(0,"storage_error",NULL);
+ return sqlite3_changes(s->db)==1?reply(1,NULL,NULL):reply(0,"version_missing_or_quarantined",NULL);
 }
 
 static J *enable_selection(dc_store *s,const char *scope,const char *id,J *items){
@@ -145,6 +151,7 @@ J *dc_skills_request(dc_store *s,J *r){
  if(!strcmp(op,"skills.shared.preview"))return shared_request(s,r,0);
  if(!strcmp(op,"skills.shared.import"))return shared_request(s,r,1);
  const char *scope=str(r,"scope"),*id=str(r,"scopeID");if(!scope_ok(s,scope,id))return reply(0,"invalid_scope",NULL);
+ if(!strcmp(op,"skills.uninstallLearned"))return uninstall_learned_skill(s,r,scope);
  char *project=NULL;if(!strcmp(scope,"chat")){sqlite3_stmt *q=prep(s,"SELECT project FROM chat_properties WHERE chat=?");if(q){bind(q,1,id);if(sqlite3_step(q)==SQLITE_ROW)project=strdup((const char*)sqlite3_column_text(q,0));sqlite3_finalize(q);}}
  if(!strcmp(op,"skills.list")){
   J *a=dc_skills_resolve(s,!strcmp(scope,"project")?id:project,!strcmp(scope,"chat")?id:NULL);free(project);if(!a)return reply(0,"storage_error",NULL);

@@ -174,7 +174,10 @@ static J *draft_suggest(dc_store *s,const char *chat){
 }
 
 static J *draft_row(dc_store *s,const char *id){
- sqlite3_stmt *q=prep(s,"SELECT source,content,revision,version,digest FROM skill_drafts WHERE id=? AND discarded=0");
+ sqlite3_stmt *q=prep(s,"SELECT d.source,d.content,d.revision,d.version,d.digest,"
+     " EXISTS(SELECT 1 FROM skill_versions v WHERE v.source='learned:'||d.id"
+     " AND v.package=json_extract(d.content,'$.title') AND v.version=d.version AND v.digest=d.digest)"
+     " FROM skill_drafts d WHERE d.id=? AND d.discarded=0");
  if(q)bind(q,1,id);
  J *result=NULL;
  if(q&&sqlite3_step(q)==SQLITE_ROW){
@@ -188,6 +191,7 @@ static J *draft_row(dc_store *s,const char *id){
    json_object_object_add(result,"revision",json_object_new_int64(sqlite3_column_int64(q,2)));
    json_object_object_add(result,"approved",json_object_new_boolean(*version!=0));
    if(*version){
+    json_object_object_add(result,"installed",json_object_new_boolean(sqlite3_column_int(q,5)));
     json_object_object_add(result,"version",json_object_new_string(version));
     json_object_object_add(result,"digest",json_object_new_string((const char*)sqlite3_column_text(q,4)));
    }
@@ -358,6 +362,8 @@ static J *draft_approve(dc_store *s,const char *id,int64_t revision){
  if(!draft||json_object_get_int64(get(draft,"revision"))!=revision)goto done;
  const char *title=str(draft,"title");
  if(json_object_get_boolean(get(draft,"approved"))){
+  error="skill_draft_uninstalled";
+  if(!json_object_get_boolean(get(draft,"installed")))goto done;
   out=draft_installation(source,title,str(draft,"version"),str(draft,"digest"));
   goto done;
  }
@@ -390,6 +396,32 @@ done:
  if(!sql(s,"COMMIT")){sql(s,"ROLLBACK");json_object_put(out);return reply(0,"storage_error",NULL);}
  return reply(1,NULL,out);
 }
+/* Learned Skills have exactly one approved version and no resource blobs.
+ * Keep the private review record and remove only this package and its bindings. */
+static J *uninstall_learned_skill(dc_store *s,J *request,const char *scope){
+ const char *source=str(request,"source"),*package=str(request,"package"),
+            *version=str(request,"version"),*digest=str(request,"digest");
+ if(strcmp(scope,"global")||!source||strncmp(source,"learned:",8)||!digest_text(source+8)||
+    !valid(package,128)||!valid(version,128)||!digest_text(digest))
+  return reply(0,"invalid_skill_uninstall",NULL);
+ if(!sql(s,"BEGIN IMMEDIATE"))return reply(0,"storage_error",NULL);
+ sqlite3_stmt *q=prep(s,"DELETE FROM skill_versions WHERE source=?1 AND package=?2"
+     " AND version=?3 AND digest=?4 AND EXISTS(SELECT 1 FROM skill_drafts d"
+     " WHERE d.id=?5 AND d.discarded=0 AND json_extract(d.content,'$.title')=?2"
+     " AND d.version=?3 AND d.digest=?4)");
+ if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);bind(q,4,digest);bind(q,5,source+8);}
+ const char *error=NULL;
+ if(!step(q))error="storage_error";
+ else if(sqlite3_changes(s->db)!=1)error="skill_uninstall_changed";
+ else{
+  q=prep(s,"DELETE FROM skill_bindings WHERE source=? AND package=?");
+  if(q){bind(q,1,source);bind(q,2,package);}
+  if(!step(q)||!sql(s,"COMMIT"))error="storage_error";
+ }
+ if(error)sql(s,"ROLLBACK");
+ return reply(!error,error,NULL);
+}
+
 static J *draft_listing(dc_store *s,J *request){
  J *before=get(request,"before"),*limit_value=get(request,"limit");
  const char *chat=str(request,"chat");
