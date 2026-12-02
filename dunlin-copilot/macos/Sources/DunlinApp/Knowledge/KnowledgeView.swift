@@ -226,6 +226,12 @@ private struct KnowledgeLibrary:View {
       .onChange(of:scopeChoice){_,_ in load();clearSearch()}
       .onChange(of:query){_,_ in clearSearch()}
       .onChange(of:store.localIndexUpdating){_,updating in if updating {clearSearch()}}
+      .onReceive(store.knowledgeProjectRemoved) { project in
+        rows.removeAll { $0.scope == "project" && $0.scopeID == project }
+        clearSearch()
+        if scopeChoice == "project:" + project { scopeChoice = "global" }
+        else { load() }
+      }
       .onChange(of:store.identityEpoch){_,_ in rows=[];clearSearch();subjects=[];scopeChoice="global";editing=nil;details=nil;newMemory=false;document=false;load();loadSubjects()}
       .onDisappear {clearSearch()}
       .sheet(isPresented:$newMemory,onDismiss:{load();clearSearch()}){MemoryEditor(scope:scope,scopeID:scopeID)}
@@ -396,19 +402,25 @@ struct KnowledgeDetailView: View {
   private func invalidateSource() {
     source = nil
     document = nil
+    related = []
+    openingDocument = false
     sourceError = "knowledge_source_changed"
   }
 
   private func resolveSource(_ completion: @escaping (KnowledgeSourceLocation?) -> Void) {
+    guard sourceError.isEmpty else { return }
     store.knowledgeRequest(["op":"knowledge.source","id":node.id,"revision":node.revision,
       "sourceHash":node.sourceHash,"scope":node.scope,"scopeID":node.scopeID],as:KnowledgeSourceLocation.self) { result in
+      guard sourceError.isEmpty else { return }
       completion(result.ok ? result.data : nil)
     }
   }
 
   private func readDocument(_ location: KnowledgeSourceLocation? = nil) {
+    guard sourceError.isEmpty else { return }
     openingDocument = true
     store.knowledgeRequest(["op":"graph.get","id":location?.document ?? node.id],as:KnowledgeNode.self) { result in
+      guard sourceError.isEmpty else { return }
       guard result.ok, let current = result.data else {
         openingDocument = false
         invalidateSource()
@@ -437,62 +449,69 @@ struct KnowledgeDetailView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text(node.name).font(.title2.weight(.semibold))
+        Text(sourceError.isEmpty ? node.name : "资料来源已变化").font(.title2.weight(.semibold))
         Spacer()
         Button("完成") { dismiss() }
       }
-      Text("修订 \(node.revision) · \(node.scope) · \(node.owner)")
-        .font(.caption).foregroundStyle(.secondary)
-      ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
-          if node.kind=="chunk" {
-            if let source {
-              Text(source.text).textSelection(.enabled)
-              HStack {
-                Text("资料修订 \(source.documentRevision) · UTF-8 字节 \(source.startByte)–\(source.endByte)")
-                  .font(.caption.monospaced()).foregroundStyle(.secondary)
-                Spacer()
-                if document == nil {
-                  Button("查看完整资料") { readDocument(source) }.disabled(openingDocument)
+      if !sourceError.isEmpty {
+        Text(knowledgeReason(sourceError)).foregroundStyle(.red)
+        Spacer()
+      } else {
+        Text("修订 \(node.revision) · \(node.scope) · \(node.owner)")
+          .font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 20) {
+            if node.kind=="chunk" {
+              if let source {
+                Text(source.text).textSelection(.enabled)
+                HStack {
+                  Text("资料修订 \(source.documentRevision) · UTF-8 字节 \(source.startByte)–\(source.endByte)")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                  Spacer()
+                  if document == nil {
+                    Button("查看完整资料") { readDocument(source) }.disabled(openingDocument)
+                  }
+                }
+              } else if sourceError.isEmpty {ProgressView().controlSize(.small)}
+              if let document {
+                GroupBox(document.name) {Text(document.body.text ?? "").textSelection(.enabled)}
+              }
+            } else if node.kind == "document" {
+              if let document, let body = document.body.text {
+                Text(body).textSelection(.enabled)
+              } else if sourceError.isEmpty {
+                ProgressView().controlSize(.small)
+              }
+            } else {
+              Text(node.body.text ?? node.body.quote ?? "").textSelection(.enabled)
+            }
+            if !node.sourceChat.isEmpty {
+              GroupBox("聊天来源") {
+                VStack(alignment: .leading, spacing: 8) {
+                  Text("\(node.sourceChat) · 原消息 \(node.sourceSequence)")
+                    .font(.caption.monospaced())
+                  Text(node.body.sourceQuote ?? "引用保留在来源记录中。")
+                    .font(.callout).textSelection(.enabled)
+                  Button("定位原消息") {
+                    if store.openChat(node.sourceChat, sequence: node.sourceSequence) { dismiss() }
+                  }
                 }
               }
-            } else if sourceError.isEmpty {ProgressView().controlSize(.small)}
-            if let document {
-              GroupBox(document.name) {Text(document.body.text ?? "").textSelection(.enabled)}
             }
-          } else if node.kind == "document" {
-            if let document, let body = document.body.text {
-              Text(body).textSelection(.enabled)
-            } else if sourceError.isEmpty {
-              ProgressView().controlSize(.small)
-            }
-          } else {
-            Text(node.body.text ?? node.body.quote ?? "").textSelection(.enabled)
-          }
-          if !sourceError.isEmpty { Text(knowledgeReason(sourceError)).foregroundStyle(.red) }
-          if !node.sourceChat.isEmpty {
-            GroupBox("聊天来源") {
-              VStack(alignment: .leading, spacing: 8) {
-                Text("\(node.sourceChat) · 原消息 \(node.sourceSequence)")
-                  .font(.caption.monospaced())
-                Text(node.body.sourceQuote ?? "引用保留在来源记录中。")
-                  .font(.callout).textSelection(.enabled)
-                Button("定位原消息") {
-                  if store.openChat(node.sourceChat, sequence: node.sourceSequence) { dismiss() }
-                }
+            ForEach(related) { record in
+              GroupBox("来源关系") {
+                Text(record.body.quote ?? record.body.text ?? record.id)
+                  .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
               }
-            }
-          }
-          ForEach(related) { record in
-            GroupBox("来源关系") {
-              Text(record.body.quote ?? record.body.text ?? record.id)
-                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
           }
         }
+        Text("SHA-256 · \(node.sourceHash)").font(.caption2.monospaced()).textSelection(.enabled)
       }
-      Text("SHA-256 · \(node.sourceHash)").font(.caption2.monospaced()).textSelection(.enabled)
     }.padding(28).frame(width: 800, height: 650)
+      .onReceive(store.knowledgeProjectRemoved) { project in
+        if node.scope == "project" && node.scopeID == project { invalidateSource() }
+      }
       .onAppear {
         if node.kind == "chunk" {
           resolveSource { fresh in
@@ -502,6 +521,7 @@ struct KnowledgeDetailView: View {
           readDocument()
         } else if node.kind == "memory" {
           store.knowledgeRequest(["op":"graph.neighbors","id":node.id,"type":"derivedFrom"],as:[KnowledgeNode].self) {
+            guard sourceError.isEmpty else { return }
             related=$0.data ?? []
           }
         }

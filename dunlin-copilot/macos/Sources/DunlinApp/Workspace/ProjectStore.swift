@@ -173,6 +173,7 @@ extension WorkspaceStore {
       if result.ok {
         self.editingProject = nil
         self.selectedProject = nil
+        self.knowledgeProjectRemoved.send(project.id)
         self.route = "projects"
         self.reloadProjects()
         self.reload()
