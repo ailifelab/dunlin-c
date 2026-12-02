@@ -23,6 +23,8 @@ cancel_settlement=False
 retry_mail=None
 loop_timeline=None
 after_turn=None
+auto_exit=sys.argv[5] if sys.argv[2:3]==['--crash-auto-inbox'] else None
+auto_boundary=False
 direct_entered=threading.Event()
 direct_release=threading.Event()
 inbox_knowledge='--inbox-knowledge-queued' in sys.argv or '--inbox-knowledge-wake' in sys.argv
@@ -38,6 +40,8 @@ def event(_,name,data):
   assert data==b"1"
   os._exit(73)
  if '--crash-settlement' in sys.argv and name==b"model.request":os._exit(76)
+ if auto_boundary and name==b"agent.inbox.claimed" and auto_exit=='claim':os._exit(82)
+ if auto_boundary and name==b"model.request" and auto_exit=='committed':os._exit(83)
  if name==b"agent.approval":latest_origin=json.loads(data)
  if cancel_claim and name==b"agent.inbox.claimed":stop=True
  if cancel_settlement and name==b"model.request":stop=True
@@ -61,6 +65,20 @@ if sys.argv[2:3]==['--crash-settlement']:
  db=lib.dc_open(os.fsencode(sys.argv[3]));assert db
  value(lib.dc_agent_execute(db,sys.argv[4].encode(),sys.argv[5].encode(),b'',C.byref(hooks)))
  raise SystemExit(75)
+if auto_exit:
+ db=lib.dc_open(os.fsencode(sys.argv[3]));assert db
+ receiver='agent-auto-crash-'+auto_exit
+ def seed_auto_inbox():
+  global auto_boundary
+  for index,body in enumerate(('FIRST_AUTO_CRASH','SECOND_AUTO_CRASH')):
+   mail=dict(op='agents.send',project='project',sender='agent-auto-crash-sender',
+             receiver=receiver,id=f'auto-crash-{auto_exit}-{index}',target='next-turn',text=body)
+   if not value(lib.dc_agent_mail_request(db,enc(mail)))['ok']:os._exit(89)
+  if auto_exit=='queued':os._exit(81)
+  auto_boundary=True
+ after_turn=seed_auto_inbox
+ value(lib.dc_run(db,receiver.encode(),sys.argv[4].encode(),b'Root before interrupted handoff',C.byref(hooks)))
+ raise SystemExit(88)
 class Model(http.server.BaseHTTPRequestHandler):
  def log_message(self,*_):pass
  def do_POST(self):
@@ -148,6 +166,57 @@ try:
    cfg=ok('config.model',id=model,revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask'
    return value(lib.dc_agent_execute(db,id.encode(),enc(cfg),b'',C.byref(hooks)))
   def jobs():return {x['id']:x for x in ok('agents.list')}
+  if '--auto-inbox-cold-boundary' in sys.argv:
+   create('auto-crash-sender')
+   profile=ok('config.model',id='b',revision=revision)
+   profile.update(stream=False,desktop_tools='ask')
+   automatic=dict(profile,desktop_inbox_profile='dsh-rc3')
+   root_prompt='Root before interrupted handoff'
+   recovery='Explicit pending inbox request'
+   first,second='FIRST_AUTO_CRASH','SECOND_AUTO_CRASH'
+   for phase,exit_code in (('queued',81),('claim',82),('committed',83)):
+    create('auto-crash-'+phase,model='b')
+    receiver='agent-auto-crash-'+phase
+    chat=receiver.encode()
+    begin=len(requests)
+    lib.dc_close(db)
+    child=subprocess.run([sys.executable,'-Bu',__file__,sys.argv[1],'--crash-auto-inbox',
+                          str(state),enc(automatic).decode(),phase],check=False,timeout=18)
+    assert child.returncode==exit_code,(phase,child.returncode)
+    with fixture_sqlite.connect(state/'conversations.sqlite') as sql:
+     persisted=sql.execute("SELECT m.ack_sequence,c.state FROM agent_mailbox_messages m "
+                           "LEFT JOIN agent_mailbox_claims c ON c.sequence=m.sequence "
+                           "WHERE m.receiver=? ORDER BY m.sequence",(receiver,)).fetchall()
+    assert len(persisted)==2 and persisted[1]==(None,None),persisted
+    ack,claim=persisted[0]
+    assert claim=={'queued':None,'claim':'claimed','committed':'consumed'}[phase],persisted
+    assert (ack is not None)==(phase=='committed'),persisted
+    db=lib.dc_open(os.fsencode(state));assert db
+    def states():
+     return {row['text']:row['state'] for row in ok('agents.messages',project='project')
+             if row['receiver']==receiver}
+    def users():
+     return [row['content'] for row in value(lib.dc_messages(db,chat)) if row['role']=='user']
+    assert len(requests)==begin+1 and not approvals
+    assert [m['content'] for m in requests[begin]['messages'] if m['role']=='user']==[root_prompt]
+    assert states()=={first:'consumed' if phase=='committed' else 'pending',second:'pending'},(phase,states())
+    history=users()
+    assert history[0]==root_prompt and len(history)==(2 if phase=='committed' else 1),(phase,history)
+    assistants=[row['content'] for row in value(lib.dc_messages(db,chat)) if row['role']=='assistant']
+    assert assistants==['Task finished with preserved source.'],(phase,assistants)
+    if phase=='committed':
+     assert history[1].count(first)==1 and second not in history[1],history
+    result=value(lib.dc_run(db,chat,enc(profile),None if phase=='committed' else recovery.encode(),C.byref(hooks)))
+    assert result['status']=='completed',(phase,result)
+    assert len(requests)==begin+2 and not approvals
+    request=requests[-1]
+    assert request['model']=='owned-b' and request['messages'][-1]['content'].count(first)==1,request
+    assert second not in request['messages'][-1]['content'],request
+    assert states()=={first:'consumed',second:'pending'}
+    assert len(users())==2 and users()[0]==root_prompt,users()
+    print(f'PASS {phase}: cold open sends zero; explicit owner uses first mail once and preserves later mail.')
+   lib.dc_close(db)
+   raise SystemExit(0)
   if inbox_knowledge:
    lib.dc_bind_identity.argtypes,lib.dc_bind_identity.restype=[P,S],C.c_int
    assert lib.dc_bind_identity(db,b'local')
