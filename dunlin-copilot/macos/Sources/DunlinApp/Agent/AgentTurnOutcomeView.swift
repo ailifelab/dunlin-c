@@ -35,8 +35,9 @@ struct AgentTurnOutcomeView: View {
     VStack(alignment: .leading, spacing: 10) {
       Label(outcome.isOutputLimit ? "模型达到本次输出上限" :
               outcome.isFileConflict ? "文件版本冲突" :
+              outcome.resumeRun != nil ? "模型请求中断" :
               outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
-            systemImage: outcome.retryRun != nil ? "exclamationmark.circle" : "info.circle")
+            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil ? "exclamationmark.circle" : "info.circle")
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -46,7 +47,11 @@ struct AgentTurnOutcomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
         }
       }
-      if outcome.retryRun != nil {
+      if outcome.resumeRun != nil {
+        Button("继续本轮") { store.resumeInterruptedTurn(outcome) }
+          .disabled(!store.canResumeInterruptedTurn(outcome))
+          .accessibilityIdentifier("chat.outcome.resume")
+      } else if outcome.retryRun != nil {
         Button(outcome.expandContext == true ? "使用模型上限继续本轮" :
                 outcome.isOutputLimit || outcome.isFileConflict ? "继续本轮" : "重试") { store.retryTurn(outcome) }
           .disabled(!store.canRetryTurn(outcome))

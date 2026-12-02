@@ -848,7 +848,10 @@ struct MainView: View {
   private var showsInlineRunIssue: Bool {
     store.route == "chat" && store.conversationPage == "chat" &&
       !store.selectedChatBusy && !store.canRecoverCredential &&
-      store.turnOutcomes.contains { $0.retryRun == store.failedTurn?.run && $0.retryRun != nil }
+      store.turnOutcomes.contains {
+        ($0.retryRun == store.failedTurn?.run && $0.retryRun != nil) ||
+          store.canResumeInterruptedTurn($0)
+      }
   }
   private var failedReplyCard:some View {
     VStack(alignment:.leading,spacing:12) {
