@@ -359,7 +359,9 @@ dunlin_model_status ahp_proposal(const dunlin_model_config *cfg,const dunlin_pro
     }
     dunlin_model_status status;
     switch(options->protocol) {
-    case DUNLIN_PROTOCOL_CHAT: status=ahp_chat(cfg,options,messages,tools,&hidden,assistant,error,size);break;
+    case DUNLIN_PROTOCOL_CHAT:
+        status=ahp_chat(cfg,options,messages,tools,&hidden,assistant,
+            options->required_tool?NULL:partial,error,size);break;
     case DUNLIN_PROTOCOL_RESPONSES: status=ahp_responses(cfg,options,messages,tools,&hidden,assistant,error,size);break;
     case DUNLIN_PROTOCOL_ANTHROPIC:
         status=ahp_anthropic(cfg,options,messages,tools,&hidden,assistant,

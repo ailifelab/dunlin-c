@@ -33,7 +33,9 @@ struct AgentTurnOutcomeView: View {
   let outcome: AgentTurnOutcome
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Label("本轮结果 · 系统记录", systemImage: "info.circle")
+      Label(outcome.isOutputLimit ? "模型达到本次输出上限" :
+              outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
+            systemImage: outcome.retryRun != nil ? "exclamationmark.circle" : "info.circle")
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -43,13 +45,19 @@ struct AgentTurnOutcomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
         }
       }
-      if outcome.canContinue {
+      if outcome.retryRun != nil {
+        Button(outcome.expandContext == true ? "使用模型上限继续本轮" :
+                outcome.isOutputLimit ? "继续本轮" : "重试") { store.retryTurn(outcome) }
+          .disabled(!store.canRetryTurn(outcome))
+          .accessibilityIdentifier("chat.outcome.retry")
+      } else if outcome.canContinue && !outcome.isOutputLimit && outcome.status == 3 {
         Button("继续未完成部分…") { store.prepareOutcomeContinuation(outcome) }
           .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
             || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           .help("填入继续请求，确认后发送；保留已保存的执行结果。")
       }
     }.padding(14).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+      .accessibilityElement(children: .contain)
       .accessibilityIdentifier("chat.outcome." + outcome.id)
   }
 }

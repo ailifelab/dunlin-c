@@ -167,13 +167,18 @@ char *dc_agent_execute_with_knowledge(dc_store *,const char *job,const char *set
  * attachment. NULL input resumes without consuming pending resources.
  * input_committed reports the durable user-append boundary on every return,
  * including transport/permission failures after the input was accepted. */
-/* Retry a settled unanswered user message, identified by its original run.
+/* Retry from a settled unanswered user message or paired tool results,
+ * identified by the original run and current committed checkpoint.
  * If the result included contextRetry="expand", a retry can reuse already
  * paired tool results on the same route with a larger desktop_context
  * selectedLimit within the configured capability ceiling. Revalidates the
  * checkpoint at admission; never reopens pending tool work. */
 char *dc_retry_chat_turn(dc_store *,const char *chat,const char *settings,const char *prior_run,
                          const dc_hooks *,const char *secret);
+/* The same retry contract with a caller-owned model vault borrowed only for
+ * this owner-queue call, for account renewal on the original provider route. */
+char *dc_retry_chat_turn_with_vault(dc_store *,const char *chat,const char *settings,const char *prior_run,
+                                    const dc_hooks *,const char *secret,const dc_model_vault *);
 char *dc_run_message_with_secret(dc_store *,const char *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *expected_draft,int *input_committed);
 /* Run a durably admitted GUI service turn on the serialized owner queue.

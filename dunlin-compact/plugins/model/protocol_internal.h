@@ -62,5 +62,5 @@ dunlin_model_status ahp_ollama(const dunlin_model_config *, const dunlin_protoco
 dunlin_model_status ahp_gemini(const dunlin_model_config *, const dunlin_protocol_options *,
     ahp_json *, ahp_json *, const dunlin_model_events *, ahp_json **, char *, size_t);
 dunlin_model_status ahp_chat(const dunlin_model_config *, const dunlin_protocol_options *,
-    ahp_json *, ahp_json *, const dunlin_model_events *, ahp_json **, char *, size_t);
+    ahp_json *, ahp_json *, const dunlin_model_events *, ahp_json **, ahp_json **partial, char *, size_t);
 #endif

@@ -1,5 +1,18 @@
 import SwiftUI
 
+struct GoalComposerRequest: Equatable, Identifiable {
+  let id = UUID()
+  let chat: String
+  let epoch: Int64
+  let objective: String
+
+  static func objective(in input: String) -> String? {
+    let parts = input.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+    guard parts.first == "/goal" else { return nil }
+    return parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+  }
+}
+
 struct ChatGoal: Decodable {
   struct Blocker: Decodable { let message: String }
   let id: String
@@ -66,23 +79,14 @@ extension WorkspaceStore {
 }
 
 struct ChatGoalButton: View {
-  private struct Target: Identifiable {
-    let chat: String
-    let epoch: Int64
-    var id: String { chat }
-  }
-
   @EnvironmentObject private var store: WorkspaceStore
-  @State private var presented: Target?
-  @State private var lastTarget: Target?
+  @State private var presented: GoalComposerRequest?
+  @State private var lastTarget: GoalComposerRequest?
 
   var body: some View {
     Button("目标…") {
       guard let chat = store.selected else { return }
-      let target = Target(chat: chat, epoch: store.identityEpoch)
-      lastTarget = target
-      store.cancelGoalWake()
-      presented = target
+      present(GoalComposerRequest(chat: chat, epoch: store.identityEpoch, objective: ""))
     }
       .buttonStyle(.plain)
       .font(.caption)
@@ -90,9 +94,24 @@ struct ChatGoalButton: View {
       .accessibilityIdentifier("goal.open")
       .sheet(item: $presented, onDismiss: continueIfReady) { target in
         if store.identityEpoch == target.epoch {
-          ChatGoalPanel(chat: target.chat).environmentObject(store)
+          ChatGoalPanel(chat: target.chat, initialObjective: target.objective) { goal in
+            lastTarget = nil
+            guard store.identityEpoch == target.epoch else { return }
+            store.scheduleGoal(GoalContinuation(id: goal.id, revision: goal.revision),
+                               chat: target.chat, epoch: target.epoch)
+          }.environmentObject(store)
         }
       }
+      .onChange(of: store.goalComposerRequest) { _, request in
+        if let request { present(request); store.goalComposerRequest = nil }
+      }
+  }
+
+  private func present(_ target: GoalComposerRequest) {
+    guard store.selected == target.chat, store.identityEpoch == target.epoch else { return }
+    lastTarget = target
+    store.cancelGoalWake()
+    presented = target
   }
 
   private func continueIfReady() {
@@ -113,10 +132,21 @@ private struct ChatGoalPanel: View {
   @EnvironmentObject private var store: WorkspaceStore
   @Environment(\.dismiss) private var dismiss
   let chat: String
+  let didCreate: (ChatGoal) -> Void
   @State private var goal: ChatGoal?
   @State private var latest: ChatGoalRound?
   @State private var loading = true
   @State private var message: String?
+  @State private var objective: String
+
+  init(chat: String, initialObjective: String, didCreate: @escaping (ChatGoal) -> Void) {
+    self.chat = chat
+    self.didCreate = didCreate
+    _objective = State(initialValue: initialObjective)
+  }
+
+  private var canCreate: Bool { !loading && (goal == nil || goal?.phase == "complete") }
+  private var proposedObjective: String { objective.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -131,8 +161,11 @@ private struct ChatGoalPanel: View {
           Text(verbatim: blocker.message).textSelection(.enabled)
         }
         if let latest { Text("第 \(latest.round) 轮 · \(latest.summary)") }
-      } else if !loading && message == nil {
-        Text("当前聊天还没有目标。")
+      }
+      if canCreate {
+        Text("目标内容").font(.subheadline)
+        TextEditor(text: $objective).frame(minHeight: 72, maxHeight: 125)
+          .accessibilityLabel("目标内容").accessibilityIdentifier("goal.objective")
       }
       if let message { Text(verbatim: message).foregroundStyle(.secondary) }
       HStack {
@@ -151,6 +184,12 @@ private struct ChatGoalPanel: View {
           .accessibilityIdentifier(goal.canPause ? "goal.pause" : "goal.resume")
         }
         Spacer()
+        if canCreate {
+          Button("开始目标", action: create)
+            .buttonStyle(.borderedProminent)
+            .disabled(store.busy || proposedObjective.isEmpty || proposedObjective.utf8.count > 16384)
+            .accessibilityIdentifier("goal.create")
+        }
         Button("关闭") { dismiss() }
           .accessibilityIdentifier("goal.close")
       }
@@ -158,6 +197,24 @@ private struct ChatGoalPanel: View {
     .padding(20)
     .frame(width: 470)
     .onAppear { refresh() }
+  }
+
+  private func create() {
+    let value = proposedObjective
+    guard canCreate, !store.busy, store.selected == chat,
+          !value.isEmpty, value.utf8.count <= 16384 else { return }
+    loading = true
+    message = nil
+    store.workspaceRequest(["op": "goal.create", "chat": chat, "objective": value], as: ChatGoal.self) { reply in
+      if reply.ok, let goal = reply.data {
+        didCreate(goal)
+        dismiss()
+      }
+      else {
+        message = "目标未创建，请检查本轮状态后重试。"
+        refresh()
+      }
+    }
   }
 
   private func refresh() {

@@ -203,6 +203,60 @@ J *dc_chat_draft_update(dc_store *s,J *r){
  if(!op||strcmp(op,"chats.update")||!field||strcmp(field,"draft"))return fail("unsupported_operation");
  return chat_update(s,r);
 }
+
+struct edited_turn { const char *chat; const char *draft; };
+
+static int save_edited_turn_draft(dc_store *s,void *user){
+ const struct edited_turn *edit=user;
+ sqlite3_stmt *statement=prep(s,
+     "INSERT INTO chat_properties(chat,draft) VALUES(?,?) "
+     "ON CONFLICT(chat) DO UPDATE SET draft=excluded.draft");
+ if(statement){bind(statement,1,edit->chat);bind(statement,2,edit->draft);}
+ return step(statement);
+}
+
+static J *edit_latest_message(dc_store *s,J *r){
+ const char *parent=str(r,"chat"),*child=str(r,"child"),*expected=str(r,"sourceHash");
+ J *sequence=get(r,"sequence");
+ int64_t index=json_object_get_int64(sequence);
+ if(!ident(parent)||!ident(child)||!expected||strlen(expected)!=64||
+    !json_object_is_type(sequence,json_type_int)||index<0)return fail("invalid_request");
+ sqlite3_stmt *query=prep(s,"SELECT state FROM chats WHERE id=?");
+ if(query)bind(query,1,parent);
+ const char *raw=query&&sqlite3_step(query)==SQLITE_ROW?(const char *)sqlite3_column_text(query,0):NULL;
+ char snapshot_hash[65];
+ J *snapshot=NULL;
+ if(raw&&strlen(raw)<=8388608){
+  dc_sha256(raw,strlen(raw),snapshot_hash);
+  snapshot=dunlin_json_parse(raw,strlen(raw));
+ }
+ sqlite3_finalize(query);
+ J *messages=get(snapshot,"messages"),*message=NULL;
+ size_t cursor=json_object_is_type(messages,json_type_array)?json_object_array_length(messages):0;
+ while(cursor){
+  J *candidate=json_object_array_get_idx(messages,--cursor);
+  const char *role=str(candidate,"role");
+  if(role&&!strcmp(role,"user")&&!get(candidate,AH_STEP_INPUT_MESSAGE_KEY)){message=candidate;break;}
+ }
+ const char *draft=str(message,"_dunlin_display");
+ if(!draft)draft=str(message,"content");
+ char actual[65];
+ if(!message||cursor!=(uint64_t)index||get(message,"_dunlin_reference")||
+    get(message,"_dunlin_schedule")||get(message,"_dunlin_goal_round")||
+    !text(draft,65536,0)){
+  json_object_put(snapshot);
+  return fail("edit_source_changed");
+ }
+ dc_sha256(draft,strlen(draft),actual);
+ if(strcmp(actual,expected)){
+  json_object_put(snapshot);
+  return fail("edit_source_changed");
+ }
+ struct edited_turn edit={child,draft};
+ J *result=dc_chat_fork(s,parent,child,snapshot_hash,index-1,DC_FORK_CLOSED,save_edited_turn_draft,&edit);
+ json_object_put(snapshot);
+ return result;
+}
 static J *remove_project(dc_store *s,J *r){
  const char *id=str(r,"id"),*mode=str(r,"mode");if(!ident(id)||!mode||(strcmp(mode,"keep")&&strcmp(mode,"archive")))return fail("invalid_remove_mode");J *p=project(s,id);if(!p)return fail("project_not_found");
  if(json_object_get_int64(get(p,"revision"))!=json_object_get_int64(get(r,"revision"))){json_object_put(p);return fail("revision_conflict");}json_object_put(p);
@@ -341,6 +395,7 @@ static J *request(dc_store *s,J *r){
  if(!strncmp(op,"chats.workspace.",16))return dc_chat_workspace_request(s,r);
  if(!strcmp(op,"chats.cleanup.preview"))return chat_cleanup_preview(s,str(r,"id"));
  if(!strcmp(op,"chats.update"))return chat_update(s,r);
+ if(!strcmp(op,"chat.editLatest"))return edit_latest_message(s,r);
  if(!strcmp(op,"chats.metadata"))return dc_chat_metadata(s,r);
  if(!strcmp(op,"native.followup.basis"))return dc_native_followup_basis(s,str(r,"chat"));
  if(!strcmp(op,"chat.outcomes")){J *v=dc_turn_feedback_request(s,r);return v?v:fail("invalid_request");}
