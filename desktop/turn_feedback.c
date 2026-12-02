@@ -20,10 +20,13 @@ static int file_version_conflict(const char *result){
 static J *project(dc_store *s,const char *chat,J *state,J *row){
  int64_t first=json_object_get_int64(get(row,"message")),through=json_object_get_int64(get(row,"through"));
  const char *run=str(row,"run");sqlite3_stmt *q=NULL;
- const char *sql=run?"SELECT name,arguments,result,stage,outcome FROM tool_records WHERE chat=? AND run=? ORDER BY id":"SELECT name,arguments,result,stage,outcome FROM tool_records WHERE chat=? AND proposal>=? AND proposal<=? ORDER BY id";
+ /* A retry gets a new run ID but continues the same canonical question. */
+ const char *sql="SELECT name,arguments,result,stage,outcome FROM tool_records "
+     "WHERE chat=?1 AND proposal>=?2 AND proposal<=?3 AND (result_sequence IS NULL OR result_sequence<=?3) ORDER BY id";
  if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
- if(run)sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT);else{sqlite3_bind_int64(q,2,first);sqlite3_bind_int64(q,3,through);}
+ sqlite3_bind_int64(q,2,first);
+ sqlite3_bind_int64(q,3,through);
  dc_agent_run_observations observed={0};char *last=NULL;int rc,last_file_conflict=0;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
@@ -62,7 +65,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  }
  int continue_ok=through==(int64_t)json_object_array_length(messages)-1&&!json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&status!=AH_UNKNOWN&&observed.unknown==0&&
      dc_chat_foreground_turn(s,chat,state);
- if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(state)){
+ if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(s,chat,state)){
   json_object_object_add(out,"retryRun",json_object_new_string(run));
   json_object_object_add(out,"expandContext",json_object_new_boolean(json_object_get_boolean(get(state,"_dunlin_context_retry"))));
  }

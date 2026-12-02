@@ -51,7 +51,7 @@ void dc_roots_release(struct dc_workspace_roots *);
 int dc_workspace_schema(dc_store *);
 int dc_insert_chat(dc_store *,const char *,const char *,const char *);
 int dc_chat_foreground_turn(dc_store *,const char *,struct json_object *);
-int dc_chat_retryable_input(struct json_object *);
+int dc_chat_retryable_input(dc_store *,const char *,struct json_object *);
 typedef enum {
     DC_FORK_EXTENSION,
     DC_FORK_CLOSED,
