@@ -1,6 +1,5 @@
 """Signing policies and signed resource digests for nested macOS workspace helpers."""
 import plistlib
-import re
 import stat
 import subprocess
 import sys
@@ -8,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 PLATFORM = Path(__file__).resolve().parents[1] / "dunlin-compact/platform/macos"
+RUNTIME_TOOL = Path(__file__).resolve().with_name("macos-helper-runtime.sh")
 DIGEST_TOOL = Path(__file__).resolve().with_name("macos-helper-digest.sh")
 
 
@@ -55,9 +55,11 @@ def verify_helper(path, helper):
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
     signature = subprocess.run(["codesign", "-d", "--xml", "--entitlements", "-", "--verbose=2", str(path)],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    flags = re.search(rb" flags=0x[0-9a-f]+\(([^)]*)\)", signature.stderr)
     expected = plistlib.loads(helper.entitlements.read_bytes())
-    if (not flags or b"runtime" not in flags[1].split(b",") or not signature.stdout
+    runtime = subprocess.run(["/bin/sh", RUNTIME_TOOL], input=signature.stderr)
+    if runtime.returncode != 1:
+        runtime.check_returncode()
+    if (runtime.returncode or not signature.stdout
             or plistlib.loads(signature.stdout) != expected):
         raise ValueError("wrong hardened runtime entitlements: " + helper.name)
 
