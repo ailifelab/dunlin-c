@@ -13,6 +13,7 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let hasToolResults: Bool?
   let retryRun: String?
   let resumeRun: String?
+  let requiresRecovery: Bool?
   let expandContext: Bool?
   let continuationKind: String?
 
