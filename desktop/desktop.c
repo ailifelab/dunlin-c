@@ -879,7 +879,7 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
     }
     if(!has_user)return 0;
     sqlite3_stmt *q=prepare(s,
-        "SELECT proposal,result_sequence,call_id,name,result,stage IN('committed','denied','not_executed') "
+        "SELECT proposal,result_sequence,call_id,name,result,arguments,stage IN('committed','denied','not_executed') "
         "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3 ORDER BY result_sequence");
     if(!q)return 0;
     bind(q,1,chat);
@@ -901,13 +901,15 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
             continue;
         }
         J *call=calls?json_object_array_get_idx(calls,paired):NULL;
-        settled=call&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,5)&&
+        J *function=get(call,"function");
+        settled=call&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,6)&&
             sqlite3_column_int64(q,0)==(sqlite3_int64)proposal&&
             sqlite3_column_type(q,1)==SQLITE_INTEGER&&sqlite3_column_int64(q,1)==(sqlite3_int64)i&&
             receipt_text_matches(q,2,get(call,"id"))&&
             receipt_text_matches(q,2,get(message,"tool_call_id"))&&
-            receipt_text_matches(q,3,get(get(call,"function"),"name"))&&
-            receipt_text_matches(q,4,get(message,"content"));
+            receipt_text_matches(q,3,get(function,"name"))&&
+            receipt_text_matches(q,4,get(message,"content"))&&
+            receipt_text_matches(q,5,get(function,"arguments"));
         if(settled)paired++;
     }
     settled=settled&&(!calls||paired==json_object_array_length(calls))&&sqlite3_step(q)==SQLITE_DONE;

@@ -35,7 +35,10 @@ CALL_ID = "toolu_read_fixture"
 PROTOCOL = sys.argv[2] if len(sys.argv) > 2 else "anthropic"
 assert PROTOCOL in ("anthropic", "chat")
 UNCLOSED_PROPOSAL_MODES = ("unclosed-first-proposal", "unclosed-last-proposal")
-RECEIPT_MISMATCH_MODES = ("receipt-id", "receipt-body", "receipt-after-request", *UNCLOSED_PROPOSAL_MODES)
+COLD_MISMATCH_MODES = (*UNCLOSED_PROPOSAL_MODES, "proposal-arguments")
+RECEIPT_MISMATCH_MODES = ("receipt-id", "receipt-body", "receipt-after-request",
+                          "receipt-arguments-before-request", "receipt-arguments-after-request",
+                          *COLD_MISMATCH_MODES)
 
 
 def wire(value):
@@ -344,6 +347,9 @@ def inspect_settled_recovery(root, mode, stream=True):
             assert receipts == (18,), receipts
             if mode == "receipt-id":
                 changed = db.execute("UPDATE tool_records SET call_id='unpaired' WHERE chat='owned' AND call_id='settled_00'")
+            elif mode.startswith("receipt-arguments"):
+                changed = db.execute("UPDATE tool_records SET arguments=json_set(arguments,'$.path','unpaired.txt') "
+                                     "WHERE chat='owned' AND call_id='settled_17'")
             else:
                 changed = db.execute("UPDATE tool_records SET result='unpaired body' WHERE chat='owned' AND call_id='settled_00'")
             assert changed.rowcount == 1
@@ -359,7 +365,7 @@ def inspect_settled_recovery(root, mode, stream=True):
             terminal_events.append(body)
             if mode == "cancel-before-synthesis" and body == b"budget":
                 cancelled.set()
-            if mode in ("receipt-id", "receipt-body") and body == b"budget":
+            if mode in ("receipt-id", "receipt-body", "receipt-arguments-before-request") and body == b"budget":
                 try:
                     change_receipt()
                 except Exception as error:
@@ -445,7 +451,7 @@ def inspect_settled_recovery(root, mode, stream=True):
                         cancelled.set()
                     if mode == "stale-commit":
                         change_checkpoint()
-                    if mode == "receipt-after-request":
+                    if mode in ("receipt-after-request", "receipt-arguments-after-request"):
                         change_receipt()
                     if mode == "synthesis-http":
                         self.send_error(503)
@@ -460,10 +466,10 @@ def inspect_settled_recovery(root, mode, stream=True):
                             "malformed-status": complete + " (probably)\n" + LAST,
                             "missing-status": LAST,
                             "empty-answer": complete + "\n \t",
-                            **dict.fromkeys(UNCLOSED_PROPOSAL_MODES, "DUNLIN_OUTPUT_STATUS: INCOMPLETE\n" + LAST),
+                            **dict.fromkeys(COLD_MISMATCH_MODES, "DUNLIN_OUTPUT_STATUS: INCOMPLETE\n" + LAST),
                         }.get(mode, complete + "\n" + LAST)
                         response = chat_reply([text_block(answer)], "end_turn", 9, stream)
-                elif index == 4 and (mode in manual_modes or mode in UNCLOSED_PROPOSAL_MODES):
+                elif index == 4 and (mode in manual_modes or mode in COLD_MISMATCH_MODES):
                     assert request["tools"]
                     assert not any(marker in (m.get("content") or "") for m in request["messages"] if m["role"] == "system")
                     assert [m["tool_call_id"] for m in request["messages"] if m["role"] == "tool"] == tool_ids
@@ -516,7 +522,7 @@ def inspect_settled_recovery(root, mode, stream=True):
             def outcome_view():
                 return take(lib.dc_read_view(directory, wire(dict(op="chat.outcomes", chat="owned"))))["data"]
 
-            if mode in UNCLOSED_PROPOSAL_MODES:
+            if mode in COLD_MISMATCH_MODES:
                 [original_outcome] = outcome_view()
                 assert original_outcome["canContinue"] and original_outcome["retryRun"] == result["retryRun"]
                 with closing(connect(state / "conversations.sqlite")) as db, db:
@@ -525,9 +531,14 @@ def inspect_settled_recovery(root, mode, stream=True):
                     batches = [message["tool_calls"] for message in saved["messages"]
                                if message.get("role") == "assistant" and message.get("tool_calls")]
                     assert [len(batch) for batch in batches] == [9, 9]
-                    slot = 0 if mode == "unclosed-first-proposal" else -1
-                    batches[slot].append(dict(id="missing", type="function",
-                                              function=dict(name="read_file", arguments='{"path":"evidence.txt"}')))
+                    if mode == "proposal-arguments":
+                        function = batches[-1][-1]["function"]
+                        args = json.loads(function["arguments"])
+                        function["arguments"] = wire(dict(args, path="unpaired.txt")).decode()
+                    else:
+                        slot = 0 if mode == "unclosed-first-proposal" else -1
+                        batches[slot].append(dict(id="missing", type="function",
+                                                  function=dict(name="read_file", arguments='{"path":"evidence.txt"}')))
                     db.execute("UPDATE chats SET state=? WHERE id='owned'", (wire(saved).decode(),))
                 evidence["receipt_changed"] = True
 
@@ -538,7 +549,7 @@ def inspect_settled_recovery(root, mode, stream=True):
                         "http": ("failed", "model HTTP 503"),
                         "transport": ("failed", "model connection or TLS transfer failed")}
             if mode in RECEIPT_MISMATCH_MODES:
-                expected_requests = 4 if mode == "receipt-after-request" or mode in UNCLOSED_PROPOSAL_MODES else 3
+                expected_requests = 4 if mode.endswith("after-request") or mode in COLD_MISMATCH_MODES else 3
                 assert evidence.get("receipt_changed") and not peer.errors, (evidence, peer.errors)
                 assert result["status"] == "budget" and len(peer.requests) == expected_requests, (mode, result, len(peer.requests))
                 [outcome] = outcomes
@@ -552,7 +563,7 @@ def inspect_settled_recovery(root, mode, stream=True):
                     refused_retry, len(peer.requests), len(dispatch_events))
                 assert outcome["budgetKind"] == "model_output" and outcome["retryBlocked"] == "tool_receipts", outcome
                 assert not outcome["canContinue"] and not outcome.get("retryRun"), outcome
-                if mode in UNCLOSED_PROPOSAL_MODES:
+                if mode in COLD_MISMATCH_MODES:
                     with closing(connect(state / "conversations.sqlite")) as db, db:
                         db.execute("UPDATE chats SET state=? WHERE id='owned'", (original_checkpoint,))
                     continued = take(lib.dc_retry_chat_turn(owner, b"owned", config, run.encode(), C.byref(hooks), b""))
@@ -561,6 +572,7 @@ def inspect_settled_recovery(root, mode, stream=True):
                     assert not result.get("retryRun"), result
                 assert len(approvals) == 1 and len(dispatch_events) == 18
                 assert effect.read_text() == READ_MARKER and effect.stat().st_mtime_ns == evidence["mtime"]
+                assert not (folder / "unpaired.txt").exists()
                 print(f"PASS native owner: {mode} blocked stale receipt continuation, preserved 18 records and one write")
                 return
             if mode == "unknown":
