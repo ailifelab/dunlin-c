@@ -124,20 +124,23 @@ for name in ['react','react-dom','use-sync-external-store']:
 shutil.copyfile(root/'compat/dsh/web/vendor/ui-slots/LICENSE',dest/'web/DSH-LICENSE.txt')
 # Retain notices for every locked browser dependency, including embedded fonts.
 notices=dest/'web/licenses';notices.mkdir(exist_ok=True)
-packages=json.loads(lock.read_text())['packages'];licenses=[]
 shutil.copyfile(canvas_notice,notices/'tldraw-5.3.0-LICENSE.md')
 shutil.copyfile(root/'compat/dsh/web/static-assets.json',notices/'tldraw-assets-provenance.json')
-for relative,metadata in packages.items():
- if not relative:continue
- directory=web/relative
- if not directory.is_dir():continue
- name=relative.replace('node_modules/','').replace('/','__')
- files=[]
- for item in directory.iterdir():
-  if item.is_file() and item.name.lower().startswith(('license','licence','copying','notice')):
-   output=notices/(name+'__'+item.name);shutil.copyfile(item,output);files.append(output.name)
- licenses.append({'package':relative,'version':metadata.get('version'),'license':metadata.get('license'),'files':files})
-(notices/'index.json').write_text(json.dumps(licenses,indent=2)+'\n')
+if args.macos_manifest_tool:
+ subprocess.run([str(args.macos_manifest_tool.resolve()),'notices',str(web),str(lock),str(notices)],check=True)
+else:
+ packages=json.loads(lock.read_text())['packages'];licenses=[]
+ for relative,metadata in packages.items():
+  if not relative:continue
+  directory=web/relative
+  if not directory.is_dir():continue
+  name=relative.replace('node_modules/','').replace('/','__')
+  files=[]
+  for item in directory.iterdir():
+   if item.is_file() and item.name.lower().startswith(('license','licence','copying','notice')):
+    output=notices/(name+'__'+item.name);shutil.copyfile(item,output);files.append(output.name)
+  licenses.append({'package':relative,'version':metadata.get('version'),'license':metadata.get('license'),'files':files})
+ (notices/'index.json').write_text(json.dumps(licenses,indent=2)+'\n')
 
 shutil.copytree(root/'compat/dsh/vendor',dest/'compat/dsh/vendor',dirs_exist_ok=True,ignore=shutil.ignore_patterns('.DS_Store'))
 if alternate:

@@ -105,7 +105,49 @@ def verify(root):
     print("PASS native publisher refused a destination symlink and preserved its original directory")
 
 
+def verify_notices(root):
+    helper = root / "notices-tool"
+    subprocess.run(["xcrun", "clang", "-std=c11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror",
+                    "-framework", "CoreFoundation", str(REPO / "scripts/macos-dsh-asset-manifest.c"),
+                    "-lsqlite3", "-o", str(helper)], check=True)
+    package = root / "node_modules/@owned/browser"
+    package.mkdir(parents=True)
+    metadata = package / "package.json"
+    metadata.write_text('{"version":"1.2.3"}')
+    notice = package / "LICENSE"
+    notice.write_text("Owned browser license ©\n")
+    lock = root / "package-lock.json"
+    lock.write_text(json.dumps({"packages": {
+        "": {}, "node_modules/@owned/browser": {"version": "1.2.3", "license": "MIT"},
+        "node_modules/optional-absent": {"version": "1.0.0", "optional": True},
+    }}))
+
+    def generate(name, status):
+        output = root / name
+        output.mkdir()
+        result = subprocess.run([helper, "notices", root, lock, output], capture_output=True, timeout=10)
+        assert result.returncode == status, result
+        return output
+
+    output = generate("healthy", 0)
+    expected = [{"package": "node_modules/@owned/browser", "version": "1.2.3",
+                 "license": "MIT", "files": ["@owned__browser__LICENSE"]}]
+    assert (output / "index.json").read_text() == json.dumps(expected, indent=2) + "\n"
+    assert (output / expected[0]["files"][0]).read_bytes() == notice.read_bytes()
+    metadata.write_text('{"version":"0.0.0"}')
+    generate("wrong-version", 1)
+    metadata.write_text('{"version":"1.2.3"}')
+    notice.rename(package / "original")
+    notice.symlink_to(package / "original")
+    generate("symlink-notice", 1)
+    package.rename(root / "removed")
+    generate("missing-required", 1)
+    print("PASS generated notice bytes and index; optional absence accepted, wrong version, links and missing required rejected")
+
+
 if __name__ == "__main__":
     assert sys.platform == "darwin"
     with tempfile.TemporaryDirectory(prefix="dunlin-dsh-publication-") as work:
-        verify(Path(work).resolve())
+        root = Path(work).resolve()
+        verify(root)
+        verify_notices(root)
