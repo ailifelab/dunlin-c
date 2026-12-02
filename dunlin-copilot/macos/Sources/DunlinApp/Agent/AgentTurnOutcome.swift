@@ -12,6 +12,7 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let budgetKind: String?
   let hasToolResults: Bool?
   let retryRun: String?
+  let resumeRun: String?
   let expandContext: Bool?
   let continuationKind: String?
 

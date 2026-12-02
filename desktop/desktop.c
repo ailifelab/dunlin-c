@@ -22,6 +22,7 @@
 #include "dunlin/knowledge.h"
 #include "dunlin/local_index_host.h"
 #include "internal.h"
+#include "turn_feedback.h"
 #include "dunlin/agent_progress.h"
 #include "model_helpers.h"
 #include "media_records.h"
@@ -2982,6 +2983,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     dc_tool_records_finish(&tool_records,result.status);
     q=prepare(s,"UPDATE run_records SET status=?,finished=unixepoch() WHERE id=?");
     if(q){bind(q,1,ah_status_name(result.status));bind(q,2,l.run);sqlite3_step(q);sqlite3_finalize(q);}
+    if(!dc_compactor_source_changed(compactor))
+        dc_turn_feedback_note_interruption(s,id,l.run,l.original,result.status,result.text);
     J *out=json_object_new_object();
     json_object_object_add(out,"status",json_object_new_string(ah_status_name(result.status)));
     if(transport.rejected)json_object_object_add(out,"error",json_object_new_string(transport.plan==2?"kimi_account_rejected":"account_token_expired"));

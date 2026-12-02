@@ -4,6 +4,7 @@ import ctypes as C
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -24,6 +25,7 @@ for name, args, result in [
     ('dc_open', [S], P), ('dc_close', [P], None), ('dc_free', [P], None),
     ('dc_add_chat', [P, S, S, S], C.c_int), ('dc_messages', [P, S], P),
     ('dc_workspace_request', [P, S], P), ('dc_retry_chat_turn', [P, S, S, S, P, S], P),
+    ('dc_read_view', [S, S], P),
     ('dc_run_message_with_secret', [P, S, S, S, P, S, S, C.POINTER(C.c_int)], P),
 ]:
     f = getattr(lib, name)
@@ -48,6 +50,22 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.server.mode == 'stream':
+            self.server.stream_requests.append(request)
+            interrupted = len(self.server.stream_requests) == 1
+            frame = encode(dict(choices=[dict(index=0, delta=dict(content='transient' if interrupted else 'resumed'),
+                                              finish_reason=None if interrupted else 'stop')]))
+            body = b'data: ' + frame + b'\n\n' + (b'' if interrupted else b'data: [DONE]\n\n')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(body) + (128 if interrupted else 0)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            if interrupted:
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.close_connection = True
+            return
         summary = 'DUNLIN_CONTEXT_CHECKPOINT_V1:' in request['messages'][-1]['content']
         self.server.requests.append('summary' if summary else 'model')
         if summary and self.server.mode == 'fail':
@@ -129,6 +147,38 @@ def check(server, work, handle, scenario):
     print(f'PASS {scenario}: original messages retained, authorized retry settled once, stale retry inert')
 
 
+def check_interruption(server, work, state, handle):
+    chat = b'interrupted'
+    assert lib.dc_add_chat(handle, chat, chat, str(work).encode())
+    server.mode = 'stream'
+    server.stream_requests = []
+    config = encode(dict(base_url=f'http://127.0.0.1:{server.server_port}/v1', stream=True,
+                         protocol='chat', model='fixture', max_tokens=128, desktop_tools='noTools'))
+
+    def run(prompt):
+        committed = C.c_int()
+        return unpack(lib.dc_run_message_with_secret(handle, chat, config, prompt, None,
+                                                       b'', None, C.byref(committed)))
+
+    def outcome():
+        request = encode(dict(op='chat.outcomes', chat=chat.decode()))
+        reply = unpack(lib.dc_read_view(str(state).encode(), request))
+        assert reply['ok'], reply
+        return reply['data']
+
+    assert run(b'Use the committed question')['status'] == 'failed' and len(server.stream_requests) == 1
+    [interrupted] = outcome()
+    assert interrupted['resumeRun'] and 'retryRun' not in interrupted
+    assert interrupted['message'] == interrupted['through'] == 0
+    assert interrupted['detail'] == 'model connection or TLS transfer failed'
+    assert [row['content'] for row in unpack(lib.dc_messages(handle, chat))] == ['Use the committed question']
+    assert run(None)['status'] == 'completed'
+    assert len(server.stream_requests) == 2 and server.stream_requests[0] == server.stream_requests[1]
+    assert [row['content'] for row in unpack(lib.dc_messages(handle, chat))] == ['Use the committed question', 'resumed']
+    assert not any(row.get('resumeRun') for row in outcome())
+    print('PASS interrupted stream exposes the active same-turn action, drops the transient draft and settles once')
+
+
 with ThreadingHTTPServer(('127.0.0.1', 0), Model) as server, tempfile.TemporaryDirectory() as temp:
     server.requests = []
     server.entered = threading.Event()
@@ -143,6 +193,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as server, tempfile.TemporaryD
     try:
         for scenario in ('fail', 'hold'):
             check(server, work, handle, scenario)
+        check_interruption(server, work, state, handle)
     finally:
         server.release.set()
         lib.dc_close(handle)

@@ -906,6 +906,20 @@ private struct ChatRunIssue {
     outcome.retryRun != nil && turnOutcomes.contains(outcome) && !selectedChatBusy &&
       !messagesLoading && !attachmentInteraction && selectedChatReadyToSend && !canRecoverCredential
   }
+  func canResumeInterruptedTurn(_ outcome: AgentTurnOutcome) -> Bool {
+    outcome.resumeRun != nil && turnOutcomes.contains(outcome) && selectedChat?.active == true &&
+      selectedChat?.model == profileID && composerAvailable && !selectedChatBusy &&
+      !messagesLoading && !attachmentInteraction && !canRecoverCredential
+  }
+  func resumeInterruptedTurn(_ outcome: AgentTurnOutcome) {
+    guard canResumeInterruptedTurn(outcome), let chat = selected else { return }
+    let epoch = identityEpoch
+    readLocalView(["op": "chat.outcomes", "chat": chat], as: [AgentTurnOutcome].self) { reply in
+      guard self.identityEpoch == epoch, self.selected == chat, self.canResumeInterruptedTurn(outcome),
+        reply.ok, reply.data?.contains(outcome) == true else { return }
+      self.resume()
+    }
+  }
 
   func canEditLatestMessage(_ message: Message) -> Bool {
     !selectedChatBusy && !creatingChat && !workspaceTransitioning && !attachmentInteraction &&
