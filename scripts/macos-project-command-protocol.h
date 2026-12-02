@@ -1,0 +1,21 @@
+#ifndef DUNLIN_MACOS_PROJECT_COMMAND_PROTOCOL_H
+#define DUNLIN_MACOS_PROJECT_COMMAND_PROTOCOL_H
+
+/* Private launch protocol. The parent opens and authenticates the helper,
+ * lends the pinned workspace and a single-use bookmark, then owns the
+ * lifetime write end. Closing it requests cancellation. Only the helper
+ * writes fixed-size start/settlement frames; child output uses stdout/stderr. */
+enum {
+    dc_command_bookmark_fd = 3,
+    dc_command_workspace_fd = 4,
+    dc_command_lifetime_fd = 5,
+    dc_command_settlement_fd = 6,
+    dc_command_bookmark_limit = 65536,
+    dc_command_frame_size = 5,
+    dc_command_started = 1,
+    dc_command_exited = 2,
+    dc_command_interrupted = 3,
+    dc_command_refused = 4
+};
+
+#endif
