@@ -5,7 +5,7 @@ sh scripts/check-macos-deprecated-apis.sh
 export MACOSX_DEPLOYMENT_TARGET=26.0
 native_deps="$(python3 -B scripts/build-macos-deps.py)"
 media_deps="$(python3 -B scripts/build-media-curl.py)"
-pcre2_deps="$(python3 -B scripts/build-macos-pcre2.py)"
+pcre2_deps="$(sh scripts/build-macos-pcre2.sh "$native_deps")"
 if [ -e build/native-deps/media-current ] && [ ! -L build/native-deps/media-current ]; then
   printf '%s\n' 'Refusing to replace an unmanaged media dependency directory' >&2; exit 2
 fi
