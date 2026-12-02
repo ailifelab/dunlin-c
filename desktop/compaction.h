@@ -9,6 +9,9 @@ dc_compactor *dc_compactor_open(dc_store *,const char *chat,struct json_object *
 /* Unknown provider window: allow typed-overflow recovery without preflight pricing. */
 dc_compactor *dc_compactor_open_recovery(dc_store *,const char *chat,const dc_hooks *);
 const dunlin_context_projector_v1 *dc_compactor_service(dc_compactor *);
+struct dc_knowledge_authority;
+/* Authority is borrowed from the current runtime invocation. */
+void dc_compactor_knowledge_authority(dc_compactor *,struct dc_knowledge_authority *);
 /* Retain the live session journal and capture its committed length. Request
  * rows can prove their position by sharing an object from that prefix. */
 void dc_compactor_journal(dc_compactor *,struct json_object *messages);

@@ -759,9 +759,10 @@ int dc_knowledge_snapshot_valid(dc_store *s,J *snapshot){
 }
 
 int dc_knowledge_snapshot_valid_for_chat(dc_store *s,const char *chat,J *snapshot){
- if(!sql(s,"BEGIN"))return 0;
+ int own=sqlite3_get_autocommit(s->db);
+ if(own&&!sql(s,"BEGIN"))return 0;
  char *project=chat_project(s,chat);
  int valid=project&&snapshot_valid(s,snapshot,chat,project);
  free(project);
- return finish_write(s,valid);
+ return own?finish_write(s,valid):valid;
 }

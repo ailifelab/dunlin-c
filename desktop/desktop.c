@@ -2790,8 +2790,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         if(group.project&&group.route&&!tool_records.inner&&!ptc_only)
             dunlin_set_parallel_tools(r,&parallel_tools);
         J *audit=dunlin_json_parse(run_snapshot,strlen(run_snapshot));
+        dc_knowledge_authority knowledge_authority={.store=s,.chat=id,.snapshot=get(audit,"_knowledge_snapshot")};
+        dc_compactor_knowledge_authority(compactor,&knowledge_authority);
         dc_knowledge_projection knowledge_projection={0};
-        const dunlin_context_projector_v1 *projection=dc_knowledge_projector(&knowledge_projection,get(audit,"_knowledge_snapshot"),dc_compactor_service(compactor),dunlin_limits(r),&traced_hooks);
+        const dunlin_context_projector_v1 *projection=dc_knowledge_projector(&knowledge_projection,&knowledge_authority,dc_compactor_service(compactor),dunlin_limits(r),&traced_hooks);
         dc_attachment_projection attachments={0};
         if(media){
             projection=dc_attachment_projector(&attachments,s,id,&l.original,images,images&&vision,json_object_get_boolean(get(get(audit,"_context_policy"),"omitHistoryImages")),projection,dunlin_limits(r),&traced_hooks);
@@ -2846,6 +2848,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
                 plan.next,*limits,started,&result);
 #endif
         dunlin_close(r);
+        dc_compactor_knowledge_authority(compactor,NULL);
         json_object_put(audit);
     }
     else if(r)dunlin_close(r);
