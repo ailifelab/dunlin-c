@@ -248,6 +248,18 @@ int main(int argc, char **argv) {
     json_object_put(rows);
     json_object_put(args);
 
+    /* Deliberate user contract extension: literal echo and absolute -d
+     * metadata probes do not launch a command or enumerate directory contents. */
+    const char *extended[] = {"pwd; echo python3 --version", "ls -d /private/tmp",
+        "ls -d /opt/homebrew/bin/node /usr/local/bin/node 2>/dev/null; echo probe-done"};
+    for(size_t i=0;i<sizeof extended/sizeof *extended;i++){
+        args=shell_args(extended[i]);assert(requires_approval(&service,args)==0);
+        assert(service.call(service.ctx,"shell",args,NULL,8192,1000,&raw)==AH_DONE);
+        struct json_object *receipt=json_tokener_parse(raw),*cwd=NULL;
+        assert(receipt&&json_object_object_get_ex(receipt,"cwd",&cwd)&&json_object_get_string(cwd)[0]=='/');
+        json_object_put(receipt);free(raw);json_object_put(args);
+    }
+
     const char *unrecognized[] = {
         "ls;rm -rf x",
         "command -v dunlin-owned-missing-program && node --version",
@@ -265,8 +277,6 @@ int main(int argc, char **argv) {
         "pwd; node --version",
         "pwd; python3 --version extra",
         "pwd; ./python3 --version",
-        "pwd; echo python3 --version",
-        "ls -d /private/tmp",
         "test -d .ssh",
     };
     for(size_t i = 0; i < sizeof unrecognized / sizeof *unrecognized; ++i) {

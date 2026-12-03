@@ -19,6 +19,9 @@ dl_workspace_job_runner dc_workspace_guest_job_runner(struct dc_workspace_guest 
 
 #if defined(__APPLE__)
 int dc_workspace_local_command_available(void);
+/* Matches the injected project probe runner; only private input snapshots. */
+ah_status dc_workspace_local_probe(void *,int,const char *const [],const char *,
+    const ah_hooks *,size_t,unsigned,char **);
 #define DC_MANAGED_PYTHON_EXECUTABLE "/usr/local/libexec/dunlin-python-runtime/bin/python3"
 struct dc_store;
 /* The trusted caller must verify the managed interpreter/dependency closure
