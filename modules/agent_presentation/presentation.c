@@ -177,11 +177,34 @@ int dc_agent_command_permission_reported(const char *tool,const char *result,con
  }
  return 0;
 }
+static const char *failure_reason(struct json_object *value,const char *result,int mutation){
+ const char *why=text(value,"error");
+ if(!strcmp(why,"parent_missing")||!strcmp(why,"workspace_parent_missing"))return "父目录不存在";
+ if(!strcmp(why,"parent_unsafe"))return "父目录越出工作区、包含符号链接或不是目录；具体情况请核对路径";
+ if(!strcmp(why,"permission_denied"))return "没有访问目标位置所需的权限";
+ if(!strcmp(why,"workspace_registry_unavailable"))return "工作区登记信息暂不可用";
+ if(!strcmp(why,"invalid_arguments"))return *text(value,"message")?text(value,"message"):"工具参数不满足要求";
+ if(!strcmp(why,"workspace_parent_inaccessible"))return "父目录不可访问，或路径包含不允许的链接";
+ if(mutation&&!strcmp(why,"file_version_conflict")){
+  const char *cause=text(value,"reason");
+  return !strcmp(cause,"digest_missing")?"写入缺少文件版本，本次未修改文件":
+      !strcmp(cause,"target_exists")?"文件已存在，本次未覆盖":
+      !strcmp(cause,"target_missing")?"文件已不存在，本次未写入":
+      "写入引用了旧的文件版本，本次未覆盖";
+ }
+ if(!*why)why=text(value,"message");
+ if(!*why&&!value)why=result;
+ /* Old combined diagnostics cannot establish which boundary failed. Keep
+  * their original bytes in the receipt, rather than guessing a path/permission
+  * cause or making the user decode a generic "unsafe" on the card. */
+ if(!*why||strstr(why,"unsafe"))return "工具未提供具体失败原因，请查看工具记录中的原始诊断";
+ return why;
+}
 char *dc_agent_action_summary(const char *tool,const char *arguments,const char *result,const char *outcome){
  if(!tool)tool="";if(!arguments)arguments="{}";if(!result)result="";if(!outcome)outcome="";
  if(strlen(tool)>1024||strlen(outcome)>64||strlen(arguments)>262144||strlen(result)>1048576||!ah_utf8_text(tool,strlen(tool))||!ah_utf8_text(arguments,strlen(arguments))||!ah_utf8_text(result,strlen(result))||!ah_utf8_text(outcome,strlen(outcome)))return NULL;
  struct json_object *args=strlen(arguments)<=262144?json_tokener_parse(arguments):NULL,*value=strlen(result)<=1048576?json_tokener_parse(result):NULL;
- const char *target=text(args,"path");if(!*target)target=text(args,"file_path");if(!*target)target=script_purpose(text(args,"command"));if(!*target)target=text(args,"url");
+ const char *target=text(args,"path");if(!*target)target=text(args,"file_path");if(!*target)target=text(value,"path");if(!*target)target=script_purpose(text(args,"command"));if(!*target)target=text(args,"url");
  int mutation=!strcmp(tool,"write_file")||!strcmp(tool,"patch_file")||!strcmp(tool,"write")||!strcmp(tool,"edit");
  const char *action=!strcmp(tool,"inspect_environment")?"查看系统与可用程序":!strcmp(tool,"read_file")?"读取文件":!strcmp(tool,"list_files")?"查看目录":mutation?"更新文件":!strcmp(tool,"shell")||!strcmp(tool,"exec")?"执行命令":!strcmp(tool,"delegate_agent")?"委派任务":!strcmp(tool,"todo_write")?"更新任务进度":"调用工具";
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
@@ -213,10 +236,13 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  if(strstr(result,"no new privileges")||strstr(result,"NoNewPrivs:\t1"))snprintf(extra,sizeof extra,"；输出报告管理员提权被沙箱阻止");
  char reason[257]="";if(dc_agent_command_permission_reported(tool,result,outcome)){
   short_text(reason,sizeof reason,"系统权限阻止了这条命令的部分操作");
- }else if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){const char *why=text(value,"error");if(mutation&&!strcmp(why,"file_version_conflict")){
-  const char *cause=text(value,"reason");
-  why=!strcmp(cause,"digest_missing")?"写入缺少文件版本，本次未修改文件":!strcmp(cause,"target_exists")?"文件已存在，本次未覆盖":!strcmp(cause,"target_missing")?"文件已不存在，本次未写入":"写入引用了旧的文件版本，本次未覆盖";
- }if(!*why)why=text(value,"message");if(!*why&&!value)why=result;if(*why)short_text(reason,sizeof reason,why);}
+ }else if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){
+  const char *why=failure_reason(value,result,mutation);
+  if(!strcmp(text(value,"error"),"invalid_arguments")&&*text(value,"message")){
+   char diagnostic[513];snprintf(diagnostic,sizeof diagnostic,"参数不满足要求：%.400s",why);
+   short_text(reason,sizeof reason,diagnostic);
+  }else short_text(reason,sizeof reason,why);
+ }
  size_t n=strlen(action)+strlen(bounded)+strlen(state)+strlen(extra)+strlen(reason)+48;char *summary=malloc(n);if(summary)snprintf(summary,n,"%s：%s · %s%s%s%s",action,*bounded?bounded:"项目根目录",state,extra,*reason?"。原因：":"",reason);
  json_object_put(args);json_object_put(value);return summary;
 }

@@ -5,6 +5,21 @@
 #include <string.h>
 #include <stdio.h>
 int main(void){
+ const char *codes[]={"parent_missing","workspace_parent_missing","permission_denied","workspace_registry_unavailable","parent_unsafe"};
+ const char *reasons[]={"父目录不存在","父目录不存在","没有访问目标位置所需的权限","工作区登记信息暂不可用","父目录越出工作区、包含符号链接或不是目录"};
+ for(size_t i=0;i<sizeof codes/sizeof *codes;i++){
+  char result[192];snprintf(result,sizeof result,"{\"error\":\"%s\",\"path\":\"out/卡片.html\",\"effectApplied\":false}",codes[i]);
+  char *summary=dc_agent_action_summary("write_file","{}",result,"execution_failed");
+  assert(summary&&strstr(summary,reasons[i])&&strstr(summary,"out/卡片.html")&&!strstr(summary,"执行成功"));free(summary);
+  summary=dc_agent_action_summary("write_file","{}",result,"unknown");
+  assert(summary&&strstr(summary,"结果尚未确认")&&!strstr(summary,reasons[i]));free(summary);
+ }
+ char *legacy=dc_agent_action_summary("write_file","{}","unsafe or inaccessible parent directory","execution_failed");
+ assert(legacy&&strstr(legacy,"未提供具体失败原因")&&!strstr(legacy,"unsafe"));free(legacy);
+ char *conflict=dc_agent_action_summary("write_file","{}","{\"error\":\"file_version_conflict\",\"reason\":\"target_exists\"}","execution_failed");
+ assert(conflict&&strstr(conflict,"文件已存在，本次未覆盖"));free(conflict);
+ char *invalid=dc_agent_action_summary("patch_file","{}","{\"error\":\"invalid_arguments\",\"message\":\"patch source fragment not found\"}","execution_failed");
+ assert(invalid&&strstr(invalid,"参数不满足要求")&&strstr(invalid,"patch source fragment not found")&&!strstr(invalid,"invalid_arguments"));free(invalid);
  char *s=dc_agent_action_summary("exec","{\"executable\":\"/usr/bin/python3\",\"argv\":[\"--version\"]}","Python 3.12.3","completed");assert(s&&strstr(s,"python3 --version")&&!strstr(s,"{\""));free(s);
  s=dc_agent_action_summary("exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"do-not-print-this-script\"]}","","failed");assert(s&&!strstr(s,"do-not-print-this-script"));free(s);
  s=dc_agent_action_summary("shell","{\"command\":\"node --check public/photo-viewer.js; npm test\"}","","running");

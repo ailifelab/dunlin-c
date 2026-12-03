@@ -238,7 +238,7 @@ end:close(fd);return buf;
 }
 static char *read_at(int dir,const char *base,size_t cap,struct stat *identity){return read_at_status(dir,base,cap,identity,NULL);}
 static int same(const struct stat *a,const struct stat *b){return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&a->st_mtime==b->st_mtime&&a->st_ctime==b->st_ctime&&a->st_mode==b->st_mode&&a->st_uid==b->st_uid&&a->st_gid==b->st_gid;}
-static ah_status result(char **out,ah_status status,const char *text){*out=strdup(text);return *out?status:AH_FAILED;}
+static ah_status result(char **out,ah_status status,const char *text){*out=strdup(text);return *out||status==AH_UNKNOWN?status:AH_FAILED;}
 static ah_status file_read(files *s,J *args,size_t cap,char **out){
  char base[NAME_MAX+1];int dir=parent(s->root,str(args,"path"),base);if(dir<0)return result(out,AH_FAILED,"unsafe or inaccessible path");char *data=read_at(dir,base,cap,NULL);close(dir);if(!data)return result(out,AH_FAILED,"file missing, unsafe, non-UTF8 or exceeds limit");char hash[65];dc_sha256(data,strlen(data),hash);J *o=json_object_new_object();json_object_object_add(o,"path",json_object_get(get(args,"path")));json_object_object_add(o,"sha256",json_object_new_string(hash));json_object_object_add(o,"text",json_object_new_string(data));free(data);char *raw=strdup(json_object_to_json_string_ext(o,JSON_C_TO_STRING_PLAIN));json_object_put(o);if(!raw)return AH_FAILED;if(strlen(raw)>cap){free(raw);return result(out,AH_BUDGET,"encoded file result exceeds output limit");}*out=raw;return AH_DONE;
 }
@@ -455,22 +455,35 @@ done:
  * settles. The registry snapshot also excludes peers that are open but idle.
  * Compare directory identities along the pinned path; an ancestor workspace
  * is allowed when acting from its child. */
-static int writable_parent(int root,int dir,const workspace_peers *peers){
+static int writable_parent(int root,int dir,const workspace_peers *peers,int *verification_error){
+ if(verification_error)*verification_error=0;
+ struct stat workspace;
+ if(fstat(root,&workspace)){if(verification_error)*verification_error=1;return 0;}
  int fd=openat(dir,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
  while(fd>=0){
-  if(workspace_same_file(root,fd)){close(fd);return 1;}
   struct stat here;
-  if(fstat(fd,&here)){close(fd);return 0;}
+  if(fstat(fd,&here)){if(verification_error)*verification_error=1;close(fd);return 0;}
+  if(here.st_dev==workspace.st_dev&&here.st_ino==workspace.st_ino){close(fd);return 1;}
   for(size_t i=0;i<peers->count;i++){
    struct stat peer;
-   if(stat(peers->paths[i],&peer) || (here.st_dev==peer.st_dev && here.st_ino==peer.st_ino)){
+   if(stat(peers->paths[i],&peer)){
+    if(verification_error)*verification_error=1;close(fd);return 0;
+   }
+   if(here.st_dev==peer.st_dev && here.st_ino==peer.st_ino){
     close(fd);return 0;
    }
   }
   int up=openat(fd,"..",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-  if(up>=0 && workspace_same_file(fd,up)){close(up);up=-1;}
+  if(up>=0){
+   struct stat ancestor;
+   if(fstat(up,&ancestor)){
+    if(verification_error)*verification_error=1;close(up);close(fd);return 0;
+   }
+   if(here.st_dev==ancestor.st_dev&&here.st_ino==ancestor.st_ino){close(up);close(fd);return 0;}
+  }
   close(fd);fd=up;
  }
+ if(verification_error)*verification_error=1;
  return 0;
 }
 #ifdef __APPLE__
@@ -483,7 +496,16 @@ static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks
  int dir=parent(s->root,path,leaf);
  const char *message="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.";
  status=AH_TOOL_REPORTED_FAILURE;
- if(dir>=0&&!workspace_peers_load(s->root,&peers)&&writable_parent(s->root,dir,&peers)){
+ int scope_error=0;
+ if(dir<0){
+  if(errno!=ENOENT&&errno!=ELOOP&&errno!=ENOTDIR&&errno!=EINVAL&&errno!=EACCES&&errno!=EPERM){
+   status=AH_FAILED;message="Cannot open the parent directory due to a filesystem or resource failure.";
+  }
+ }else if(workspace_peers_load(s->root,&peers)){
+  status=AH_FAILED;message="Cannot load the workspace registry (workspace_peers_load); no directory was created.";
+ }else if(!writable_parent(s->root,dir,&peers,&scope_error)){
+  if(scope_error){status=AH_FAILED;message="Cannot verify parent directory scope due to a filesystem or resource failure.";}
+ }else{
   struct stat state;
   if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
    status=AH_CANCELLED;message="cancelled before creating the directory";
@@ -494,10 +516,16 @@ static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks
    message=status==AH_DONE?"Directory created in the bound workspace.":"Directory creation may have applied. Inspect the path before proceeding.";
   }else if(errno==EEXIST&&!fstatat(dir,leaf,&state,AT_SYMLINK_NOFOLLOW)&&S_ISDIR(state.st_mode)){
    int existing=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-   if(existing>=0&&writable_parent(s->root,existing,&peers)){
+   if(existing>=0&&writable_parent(s->root,existing,&peers,&scope_error)){
     status=AH_DONE;message="Directory already exists in the bound workspace.";
+   }else if(existing<0&&(errno==EACCES||errno==EPERM)){
+    message="Permission denied while opening the existing directory; no directory was created.";
+   }else if(existing<0||scope_error){
+    status=AH_FAILED;message="Cannot verify the existing directory due to a filesystem or resource failure.";
    }
    if(existing>=0)close(existing);
+  }else if(errno!=EEXIST&&errno!=ENOENT&&errno!=EACCES&&errno!=EPERM&&errno!=EROFS&&errno!=ENOTDIR&&errno!=ELOOP){
+   status=AH_FAILED;message="Directory creation failed due to a filesystem or storage failure; no directory was created.";
   }
  }
  if(dir>=0)close(dir);
@@ -511,10 +539,10 @@ static ah_status replace_text(const char *before,const char *old,const char *rep
  size_t old_size=strlen(old),new_size=strlen(replacement),size=strlen(before),count=0;
  const char *cursor=before,*match;
  while((match=strstr(cursor,old))){
-  if(++count>1&&!all)return AH_FAILED;
+  if(++count>1&&!all)return AH_INVALID_ARGUMENTS;
   cursor=match+old_size;
  }
- if(!count)return AH_FAILED;
+ if(!count)return AH_INVALID_ARGUMENTS;
  size-=count*old_size;
  if(new_size>(1048576-size)/count)return AH_BUDGET;
  char *text=malloc(size+count*new_size+1);
@@ -541,13 +569,43 @@ static void remember_written_version(files *s,const char *path,const char *diges
   json_object_object_del(s->written_versions,path);
  }
 }
+/* 1 matches, 0 is an observed version change, -1 cannot verify. A failed
+ * allocation or filesystem read is not evidence of a version conflict. */
+static int file_version_matches(int dir,const char *base,int present,const struct stat *original,
+                                const char *digest,int *denied){
+ struct stat now,read_identity;*denied=0;
+ if(fstatat(dir,base,&now,AT_SYMLINK_NOFOLLOW)){
+  if(errno==ENOENT)return !present;
+  *denied=errno==EACCES||errno==EPERM;return -1;
+ }
+ if(!present)return 0;
+ read_failure why;char *current=read_at_status(dir,base,1048576,&read_identity,&why);
+ if(!current){
+  if(why==READ_MISSING||why==READ_UNSAFE||why==READ_ENCODING||why==READ_TOO_LARGE)return 0;
+  *denied=why==READ_INACCESSIBLE&&(errno==EACCES||errno==EPERM);return -1;
+ }
+ char hash[65];dc_sha256(current,strlen(current),hash);free(current);
+ return same(original,&now)&&same(&now,&read_identity)&&!strcmp(digest,hash);
+}
+static int receipt_text(J *receipt,const char *key,const char *value){
+ J *text=json_object_new_string(value);
+ if(!text)return 0;
+ if(json_object_object_add(receipt,key,text)){json_object_put(text);return 0;}
+ return 1;
+}
+static int receipt_no_effect(J *receipt){
+ J *value=json_object_new_boolean(0);
+ if(!value)return 0;
+ if(json_object_object_add(receipt,"effectApplied",value)){json_object_put(value);return 0;}
+ return 1;
+}
 static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *hooks,unsigned timeout,char **out){
  workspace_operation op={0};workspace_peers peers={.gate=-1};
  int edit=!strcmp(name,"edit"),dsh_write=!strcmp(name,"write"),restore=!strcmp(name,"restore_file");
  const char *path=str(args,edit||dsh_write?"file_path":"path"),*expected=str(args,"expected_sha256");
  char base[NAME_MAX+1],temporary[96]={0},operation_id[65]={0},digest[65]={0};
  int dir=-1,fd=-1,staged=0,applied=0,prepared=0;
- char *before=NULL,*patched=NULL;const char *after=NULL,*failure="unsafe or inaccessible parent directory";
+ char *before=NULL,*patched=NULL;const char *after=NULL,*failure=NULL;
  const char *version_conflict=NULL;
  const char *workspace_error=NULL;
  int own_version_conflict=0;
@@ -557,24 +615,45 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  status=AH_FAILED;
  dir=parent(s->root,path,base);
  if(dir<0){
-#ifdef __APPLE__
-  if(s->protect_credentials&&!restore&&errno==ENOENT){
-   workspace_error="workspace_parent_missing";
-   failure="The parent directory does not exist. Call mkdir_workspace for the project-relative parent, then retry this file only. Keep earlier tool results.";
-  }else if(s->protect_credentials&&!restore&&(errno==ELOOP||errno==ENOTDIR||errno==EACCES||errno==EPERM)){
-   workspace_error="workspace_parent_inaccessible";
-   failure="Use a writable project-relative directory without symbolic links. Use .tmp/ for scratch files. Do not retry an absolute or outside path.";
+  if(errno==ENOENT){
+   workspace_error="parent_missing";
+   failure="The parent directory does not exist; this write made no change.";
+  }else if(errno==EACCES||errno==EPERM){
+   workspace_error="permission_denied";
+   failure="Permission denied while opening the parent directory; this write made no change.";
+  }else if(errno==ELOOP||errno==ENOTDIR||errno==EINVAL){
+   workspace_error="parent_unsafe";
+   failure="The parent path is outside the workspace, contains a symbolic link, or is not a directory; this write made no change.";
+  }else{
+   failure="Cannot open the parent directory due to an operating system or resource failure; this write made no change.";
   }
-#endif
   goto cleanup;
  }
- if(workspace_peers_load(s->root,&peers))goto cleanup;
- if(!writable_parent(s->root,dir,&peers)){status=AH_DENIED;failure="target belongs to another workspace";goto cleanup;}
- struct stat original,now,root;int present=fstatat(dir,base,&original,AT_SYMLINK_NOFOLLOW)==0;
- if(!present&&errno!=ENOENT){failure="cannot inspect target";goto cleanup;}
- before=present?read_at(dir,base,1048576,NULL):strdup("");
+ if(workspace_peers_load(s->root,&peers)){
+  workspace_error="workspace_registry_unavailable";
+  failure="Cannot load the workspace registry (workspace_peers_load); no file change was attempted.";
+  goto cleanup;
+ }
+ int parent_error=0;
+ if(!writable_parent(s->root,dir,&peers,&parent_error)){
+  if(!parent_error)workspace_error="parent_unsafe";
+  failure=parent_error?"Cannot verify the parent directory scope due to a filesystem or resource failure; no file change was attempted.":"The parent directory is outside this workspace or belongs to another registered workspace; no file change was attempted.";
+  goto cleanup;
+ }
+ struct stat original,root;int present=fstatat(dir,base,&original,AT_SYMLINK_NOFOLLOW)==0;
+ if(!present&&errno!=ENOENT){
+  if(errno==EACCES||errno==EPERM)workspace_error="permission_denied";
+  failure=workspace_error?"Permission denied while inspecting the target; no file change was attempted.":"Cannot inspect the target due to an operating system failure; no file change was attempted.";
+  goto cleanup;
+ }
+ read_failure read_error=READ_SUCCESS;
+ before=present?read_at_status(dir,base,1048576,NULL,&read_error):strdup("");
  if(before)dc_sha256(before,strlen(before),digest);
- if(!before){failure="cannot read the current file as safe UTF-8 text; no overwrite performed";goto cleanup;}
+ if(!before){
+  if(read_error==READ_INACCESSIBLE&&(errno==EACCES||errno==EPERM))workspace_error="permission_denied";
+  failure=workspace_error?"Permission denied while reading the current file; no overwrite performed.":"Cannot read the current file as safe UTF-8 text; no overwrite performed.";
+  goto cleanup;
+ }
  if(present?(!expected||strcmp(expected,digest)):(expected&&strcmp(expected,"new"))){
   failure="conflict: read current file, then provide its expected_sha256; use new for absent files";
   if(!restore)version_conflict=!present?"target_missing":!expected?"digest_missing":
@@ -594,19 +673,25 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   const char *desired=edit||restore||!strcmp(name,"patch_file")?NULL:str(args,dsh_write?"content":"text");
   if(own_version_conflict&&desired&&!strcmp(before,desired)){
    struct stat current_identity;
-   char *current=read_at(dir,base,1048576,&current_identity);
+   read_failure why;
+   char *current=read_at_status(dir,base,1048576,&current_identity,&why);
+   if(!current&&(why==READ_MEMORY||why==READ_IO||why==READ_INACCESSIBLE)){
+    version_conflict=NULL;
+    failure="Cannot verify the unchanged file due to a filesystem or resource failure; no overwrite performed.";
+    goto cleanup;
+   }
    int still_matches=current&&same(&original,&current_identity)&&!strcmp(current,desired);
    free(current);
    if(!still_matches)own_version_conflict=0;
    J *receipt=still_matches?json_object_new_object():NULL;
-   if(receipt){
-    json_object_object_add(receipt,"path",json_object_new_string(path));
-    json_object_object_add(receipt,"sha256",json_object_new_string(digest));
-    json_object_object_add(receipt,"status",json_object_new_string("unchanged"));
-    json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
-    status=result(out,AH_DONE,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+   if(still_matches){
+    int valid=receipt&&receipt_text(receipt,"path",path)&&receipt_text(receipt,"sha256",digest)&&
+        receipt_text(receipt,"status","unchanged")&&receipt_no_effect(receipt);
+    const char *encoded=valid?json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN):NULL;
+    status=encoded?result(out,AH_DONE,encoded):AH_FAILED;
     json_object_put(receipt);
     version_conflict=NULL;
+    failure="Cannot encode the unchanged file receipt; no file change was attempted.";
    }
   }
   goto cleanup;
@@ -619,19 +704,21 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   int all=edit&&json_object_get_boolean(get(args,"replace_all"));
   ah_status replaced=replace_text(before,old,replacement,all,&patched);
   if(replaced!=AH_DONE){
-   status=replaced;
-   failure=replaced==AH_BUDGET?"file exceeds write limit":all?"edit needs a matching source span":"patch requires exactly one matching source span";
+   if(replaced==AH_INVALID_ARGUMENTS||replaced==AH_BUDGET)workspace_error="invalid_arguments";
+   failure=replaced==AH_FAILED?"cannot allocate patched file contents":replaced==AH_BUDGET?"file exceeds write limit":all?"edit needs a matching source span":"patch requires exactly one matching source span";
    goto cleanup;
   }
   after=patched;
  }
- if(!remove&&!after){failure="missing file contents";goto cleanup;}
- if(after&&strlen(after)>1048576){failure="file exceeds write limit";status=AH_BUDGET;goto cleanup;}
- int exists=fstatat(dir,base,&now,AT_SYMLINK_NOFOLLOW)==0;int missing_error=errno;
- char *current=exists?read_at(dir,base,1048576,NULL):NULL;char current_hash[65];if(current)dc_sha256(current,strlen(current),current_hash);
- int conflict=present?(!exists||!current||!same(&original,&now)||strcmp(digest,current_hash)):exists||missing_error!=ENOENT;
- free(current);
- if(conflict){
+ if(!remove&&!after){workspace_error="invalid_arguments";failure="missing file contents";goto cleanup;}
+ if(after&&strlen(after)>1048576){workspace_error="invalid_arguments";failure="file exceeds write limit";goto cleanup;}
+ int denied=0,verified=file_version_matches(dir,base,present,&original,digest,&denied);
+ if(verified<0){
+  if(denied)workspace_error="permission_denied";
+  failure=denied?"Permission denied while verifying the current file; no overwrite performed.":"Cannot verify the current file due to a filesystem or resource failure; no overwrite performed.";
+  goto cleanup;
+ }
+ if(!verified){
   failure="conflict: target changed; no overwrite performed";
   if(!restore)version_conflict="target_changed";
   goto cleanup;
@@ -645,60 +732,77 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  }
  if(after){
   static _Atomic unsigned serial;for(int tries=0;tries<20&&fd<0;tries++){unsigned sequence=atomic_fetch_add(&serial,1)+1;if(prepared)snprintf(temporary,sizeof temporary,".dunlin-%s",operation_id);else snprintf(temporary,sizeof temporary,".dunlin-%ld-%u",(long)getpid(),sequence);fd=openat(dir,temporary,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);}
-  if(fd<0){failure="cannot stage file";goto cleanup;}staged=1;
+  if(fd<0){
+   if(errno==EACCES||errno==EPERM||errno==EROFS)workspace_error="permission_denied";
+   failure=workspace_error?"Permission denied while staging a file in the parent directory; this write made no change.":"Cannot create the staging file due to a storage or resource failure; this write made no change.";
+   goto cleanup;
+  }staged=1;
   size_t len=strlen(after),used=0;while(used<len){ssize_t n=write(fd,after+used,len-used);if(n<0&&errno==EINTR)continue;if(n<=0)break;used+=(size_t)n;}
   int ok=used==len;if(present&&fchmod(fd,original.st_mode&0777))ok=0;if(fsync(fd))ok=0;if(close(fd))ok=0;fd=-1;
   if(!ok){failure="cannot durably stage file";goto cleanup;}
  }
  /* SQLite preparation may have waited; recheck source after the durable log. */
- exists=fstatat(dir,base,&now,AT_SYMLINK_NOFOLLOW)==0;missing_error=errno;
- current=exists?read_at(dir,base,1048576,NULL):NULL;if(current)dc_sha256(current,strlen(current),current_hash);
- conflict=present?(!exists||!current||!same(&original,&now)||strcmp(digest,current_hash)):exists||missing_error!=ENOENT;free(current);
- if(conflict){
+ verified=file_version_matches(dir,base,present,&original,digest,&denied);
+ if(verified<0){
+  if(denied)workspace_error="permission_denied";
+  failure=denied?"Permission denied while verifying the file after history preparation; no overwrite performed.":"Cannot verify the file after history preparation due to a filesystem or resource failure; no overwrite performed.";
+  goto cleanup;
+ }
+ if(!verified){
   failure="conflict after history preparation; no overwrite performed";
   if(!restore)version_conflict="target_changed";
   goto cleanup;
  }
  if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){status=AH_CANCELLED;failure="cancelled before publication";goto cleanup;}
- if(remove?unlinkat(dir,base,0):renameat(dir,temporary,dir,base)){failure="atomic file publication failed";goto cleanup;}
+ if(remove?unlinkat(dir,base,0):renameat(dir,temporary,dir,base)){
+  if(errno==EACCES||errno==EPERM||errno==EROFS)workspace_error="permission_denied";
+  failure=workspace_error?"Permission denied during atomic file publication; this write made no change.":"Atomic file publication failed; this write made no change.";
+  goto cleanup;
+ }
  applied=1;
  int durable=fsync(dir)==0;
  int settled=!prepared||s->journal.settle(s->journal.user,operation_id,durable?"applied":"unknown",durable?"File operation and directory sync completed.":"File changed, but directory durability is unknown.");
- J *receipt=json_object_new_object();json_object_object_add(receipt,"path",json_object_new_string(path));if(after)dc_sha256(after,strlen(after),digest);else snprintf(digest,sizeof digest,"absent");
- json_object_object_add(receipt,"sha256",json_object_new_string(digest));json_object_object_add(receipt,"status",json_object_new_string(!settled?"history_commit_unknown":!durable?"durability_unknown":remove?"removed":"written"));if(prepared)json_object_object_add(receipt,"operation_id",json_object_new_string(operation_id));
- *out=strdup(json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));json_object_put(receipt);status=*out&&durable&&settled?AH_DONE:AH_UNKNOWN;
+ J *receipt=json_object_new_object();if(after)dc_sha256(after,strlen(after),digest);else snprintf(digest,sizeof digest,"absent");
+ int valid=receipt&&receipt_text(receipt,"path",path)&&receipt_text(receipt,"sha256",digest)&&
+     receipt_text(receipt,"status",!settled?"history_commit_unknown":!durable?"durability_unknown":remove?"removed":"written")&&
+     (!prepared||receipt_text(receipt,"operation_id",operation_id));
+ const char *encoded=valid?json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN):NULL;
+ *out=encoded?strdup(encoded):NULL;json_object_put(receipt);status=*out&&durable&&settled?AH_DONE:AH_UNKNOWN;
  if(status==AH_DONE&&prepared&&!restore)remember_written_version(s,path,digest);
 cleanup:
  if(fd>=0)close(fd);if(staged&&!applied)unlinkat(dir,temporary,0);
  if(!applied&&prepared&&!s->journal.settle(s->journal.user,operation_id,"failed",failure))status=AH_UNKNOWN;
  workspace_peers_free(&peers);workspace_operation_end(&op);if(dir>=0)close(dir);free(before);free(patched);
- if(workspace_error){
+ if(workspace_error&&status==AH_FAILED){
+  ah_status outcome=!strcmp(workspace_error,"workspace_registry_unavailable")?AH_FAILED:AH_TOOL_REPORTED_FAILURE;
   J *receipt=json_object_new_object();
-  if(!receipt)return result(out,AH_TOOL_REPORTED_FAILURE,failure);
-  json_object_object_add(receipt,"error",json_object_new_string(workspace_error));
-  json_object_object_add(receipt,"path",json_object_new_string(path));
-  json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
-  json_object_object_add(receipt,"message",json_object_new_string(failure));
-  status=result(out,AH_TOOL_REPORTED_FAILURE,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+  if(!receipt)return AH_FAILED;
+  int valid=receipt_text(receipt,"error",workspace_error)&&receipt_text(receipt,"path",path)&&
+      receipt_no_effect(receipt)&&receipt_text(receipt,"message",failure);
+  if(valid&&!strcmp(workspace_error,"parent_missing")){
+   char fix[1200];const char *slash=strrchr(path,'/');
+   snprintf(fix,sizeof fix,"先用 mkdir_workspace 创建 %.*s，再只重试这次写入",slash?(int)(slash-path):1,slash?path:".");
+   valid=receipt_text(receipt,"fix",fix);
+  }
+  const char *encoded=valid?json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN):NULL;
+  status=encoded?result(out,outcome,encoded):AH_FAILED;
   json_object_put(receipt);
   return status;
  }
  if(version_conflict&&status==AH_FAILED){
   J *receipt=json_object_new_object();
   if(receipt){
-   json_object_object_add(receipt,"error",json_object_new_string("file_version_conflict"));
-   json_object_object_add(receipt,"reason",json_object_new_string(version_conflict));
-   json_object_object_add(receipt,"path",json_object_new_string(path));
-   json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
-   json_object_object_add(receipt,"message",json_object_new_string(
+   int valid=receipt_text(receipt,"error","file_version_conflict")&&
+       receipt_text(receipt,"reason",version_conflict)&&receipt_text(receipt,"path",path)&&
+       receipt_no_effect(receipt)&&receipt_text(receipt,"message",
      "This write did not change the file. Keep earlier successful tool results and do not repeat their operations. "
      "Call read_file on this exact path. Use its current content to recompute only the remaining edit "
-     "and pass its sha256 as expected_sha256 in a new tool call. Use new only for an intended creation confirmed absent."));
-   /* The stale proposal did not write or prepare an effect. Use the existing
-    * bounded report-and-correct path while leaving fresh authorization and
-    * the compare-and-swap check on the replacement proposal. */
-   ah_status outcome=own_version_conflict?AH_TOOL_REPORTED_FAILURE:AH_FAILED;
-   status=result(out,outcome,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+     "and pass its sha256 as expected_sha256 in a new tool call. Use new only for an intended creation confirmed absent.");
+   /* A settled conflict has no effect. A new proposal still needs fresh
+    * authorization and the same compare-and-swap check. Unknown journal
+    * settlement above must never enter this recoverable receipt path. */
+   const char *encoded=valid?json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN):NULL;
+   status=encoded?result(out,AH_TOOL_REPORTED_FAILURE,encoded):AH_FAILED;
    json_object_put(receipt);
    return status;
   }
@@ -3040,7 +3144,7 @@ static J *schema(void *ctx){
  if(!s->mode){
 #ifdef __APPLE__
   if(s->protect_credentials){
-   J *mkdir_tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"description\":\"Create one project-relative directory under an existing parent. Use this before writing to a missing output or .tmp directory. Existing directories are kept. No absolute paths, symlinks, or shell commands.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}");
+   J *mkdir_tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"description\":\"Create one project-relative directory under an existing parent. When write_file reports parent_missing, create its parent first: mkdir_workspace({\\\"path\\\":\\\".tmp-share-check\\\"}), then retry only write_file for .tmp-share-check/harness.html. For nested missing parents, create each level in order. Existing directories are kept. No absolute paths, symlinks, or shell commands.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}");
    if(!mkdir_tool||json_object_array_add(a,mkdir_tool)){json_object_put(mkdir_tool);json_object_put(a);return NULL;}
   }
 #endif
@@ -3880,7 +3984,7 @@ int dc_project_file_discard_stage(const char *root,const char *path,const char *
  int dir=-1,fd=-1,clean=0;char base[NAME_MAX+1],stage[80];
  if(workspace_operation_begin(root_fd,NULL,0,&op)!=AH_DONE || workspace_peers_load(root_fd,&peers))goto end;
  dir=parent(root_fd,path,base);
- if(dir<0 || !writable_parent(root_fd,dir,&peers))goto end;
+ if(dir<0 || !writable_parent(root_fd,dir,&peers,NULL))goto end;
  snprintf(stage,sizeof stage,".dunlin-%s",id);
  fd=openat(dir,stage,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
  if(fd<0){clean=errno==ENOENT&&fsync(dir)==0;goto end;}struct stat first,last;size_t total=0,limit=strlen(intended);

@@ -38,7 +38,7 @@ int main(int argc,char **argv){
  dc_project_tools_journal(&tools,&journal);
  struct json_object *args=dunlin_json_parse(raw,strlen(raw));char *out=NULL;
  ah_status status=tools.call(tools.ctx,"write_file",args,NULL,65536,1000,&out);
- if(editor)printf("%s %s\n",status==AH_FAILED?"failed":status==AH_UNKNOWN?"unknown":"unexpected",out?out:"");
+ if(editor)printf("%s %s\n",status==AH_TOOL_REPORTED_FAILURE?"recoverable":status==AH_FAILED?"failed":status==AH_UNKNOWN?"unknown":"unexpected",out?out:"");
  free(out);json_object_put(args);dc_project_tools_close(&tools);dc_close(store);
  return editor?0:6;
 }
