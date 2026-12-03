@@ -182,6 +182,20 @@ int dl_index_delete(dl_index *x,const char *scope,const char *chat){
 char *dl_index_search(dl_index *x,const char *scope,const char *query){
     return dl_index_search_page(x,scope,query,0);
 }
+/* Called after dl_index_terms has validated UTF-8. Keep mixed queries on FTS. */
+static size_t single_han_bytes(const char *query) {
+    size_t bytes=strcspn(query," \t\r\n\f\v");
+    if((bytes!=3&&bytes!=4)||query[bytes+strspn(query+bytes," \t\r\n\f\v")])
+        return 0;
+    const unsigned char *p=(const unsigned char *)query;
+    if((bytes==3&&(p[0]<0xe0||p[0]>0xef))||(bytes==4&&(p[0]<0xf0||p[0]>0xf4)))
+        return 0;
+    uint32_t cp=p[0]&(bytes==3?0x0f:0x07);
+    for(size_t i=1;i<bytes;i++)cp=(cp<<6)|(p[i]&0x3f);
+    return ((cp>=0x3400&&cp<=0x4dbf)||(cp>=0x4e00&&cp<=0x9fff)||
+            (cp>=0xf900&&cp<=0xfaff)||(cp>=0x20000&&cp<=0x2ee5f)||
+            (cp>=0x2f800&&cp<=0x2fa1f)||(cp>=0x30000&&cp<=0x3347f))?bytes:0;
+}
 char *dl_index_search_page(dl_index *x,const char *scope,const char *query,int offset){
     if(!x||!scope||!query||offset<0)return NULL;
     char *t=dl_index_terms(query,1);
@@ -191,11 +205,32 @@ char *dl_index_search_page(dl_index *x,const char *scope,const char *query,int o
         free(t);
         return copy_text("[]");
     }
-    int ok=sqlite3_prepare_v2(x->db,"SELECT chat,sequence,text,snippet(history_fts,4,'[',']','…',12) FROM history_fts WHERE history_fts MATCH ? AND scope=? ORDER BY bm25(history_fts),rowid LIMIT 50 OFFSET ?",-1,&s,0)==SQLITE_OK;
+    const char *trimmed=query+strspn(query," \t\r\n\f\v");
+    size_t han_bytes=single_han_bytes(trimmed);
+    /* Preserve the full FTS ranking, then add recent originals whose shadows
+     * only contain the character inside a bigram. The fallback examines the same
+     * newest 4096 row IDs for every offset, including gaps from deleted rows. */
+    const char *sql=han_bytes
+        ?"SELECT chat,sequence,text,match_snippet FROM ("
+         "SELECT chat,sequence,text,snippet(history_fts,4,'[',']','…',12) AS match_snippet,"
+         "0 AS fallback,bm25(history_fts) AS rank,rowid AS position FROM history_fts "
+         "WHERE history_fts MATCH ?1 AND scope=?2 "
+         "UNION ALL "
+         "SELECT recent.chat,recent.sequence,recent.text,'['||?4||']',1,0,-recent.rowid "
+         "FROM history_fts AS recent "
+         "WHERE recent.scope=?2 AND recent.rowid>("
+         "SELECT rowid-4096 FROM history_fts ORDER BY rowid DESC LIMIT 1) "
+         "AND instr(CAST(recent.text AS BLOB),CAST(?4 AS BLOB))>0 "
+         "AND NOT EXISTS(SELECT 1 FROM history_fts WHERE history_fts MATCH ?1 AND rowid=recent.rowid)"
+         ") ORDER BY fallback,rank,position LIMIT 50 OFFSET ?3"
+        :"SELECT chat,sequence,text,snippet(history_fts,4,'[',']','…',12) FROM history_fts "
+         "WHERE history_fts MATCH ?1 AND scope=?2 ORDER BY bm25(history_fts),rowid LIMIT 50 OFFSET ?3";
+    int ok=sqlite3_prepare_v2(x->db,sql,-1,&s,0)==SQLITE_OK;
     if(ok){
-        sqlite3_bind_text(s,1,t,-1,SQLITE_TRANSIENT);
-        sqlite3_bind_text(s,2,scope,-1,SQLITE_TRANSIENT);
-        sqlite3_bind_int(s,3,offset);
+        ok=sqlite3_bind_text(s,1,t,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+            sqlite3_bind_text(s,2,scope,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+            sqlite3_bind_int(s,3,offset)==SQLITE_OK&&
+            (!han_bytes||sqlite3_bind_text(s,4,trimmed,(int)han_bytes,SQLITE_TRANSIENT)==SQLITE_OK);
     }
     free(t);
     sqlite3_str *out=sqlite3_str_new(NULL);
