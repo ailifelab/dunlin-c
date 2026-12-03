@@ -2080,6 +2080,11 @@ static void session_close(void *ctx){
     (void)ctx;
 }
 typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
+static int saved_write_matches(void *context,const char *path,const char *digest,const char *device,const char *inode)
+{
+    dc_observer *observer=context;
+    return dc_file_history_saved_write(observer->history,observer->session->original,path,digest,device,inode);
+}
 static uint64_t desktop_now(void *ctx){dc_observer *o=ctx;uint64_t now=ah_linux_now_ms(NULL);return now>=o->approval_ms?now-o->approval_ms:0;}
 static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
     (void)unused;(void)args;
@@ -2935,7 +2940,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     dc_tool_record_run tool_records={.store=s,.chat=id,.run=l.run};l.tool_records=&tool_records;
     int temporary_ready=!unbound||!strcmp(effective_policy,"noTools")||
         dc_project_tools_temporary(&file_tools,s->temporary_paths,id,s->directory,approval,&host);
-    dc_file_journal_v1 journal=dc_file_history_journal(&file_history);if(use_adapter)dc_project_tools_journal(&file_tools,&journal);
+    dc_file_journal_v1 journal=dc_file_history_journal(&file_history);
+    if(use_adapter){
+        dc_project_tools_journal(&file_tools,&journal);
+        if(prior_active&&!retry_run)
+            dc_project_tools_saved_writes(&file_tools,&host,saved_write_matches);
+    }
     if(use_adapter&&media&&vision&&images)dc_project_tools_images(&file_tools,&l,stage_tool_image);
     dunlin_clock_v1 clock={desktop_now,&host};
     ah_hooks observer={

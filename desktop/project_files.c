@@ -46,6 +46,8 @@ typedef struct temporary_path_run temporary_path_run;
 typedef int (*page_cursor_lookup)(void *,const char *,const char *);
 typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;
  J *written_versions; /* Confirmed writes made by this pinned tool service. */
+ void *saved_write_context;
+ int (*saved_write_matches)(void *,const char *,const char *,const char *,const char *);
 } files;
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
@@ -526,9 +528,16 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   failure="conflict: read current file, then provide its expected_sha256; use new for absent files";
   if(!restore)version_conflict=!present?"target_missing":!expected?"digest_missing":
      !strcmp(expected,"new")?"target_exists":"digest_mismatch";
-  const char *own_version=str(s->written_versions,path);
-  own_version_conflict=own_version&&!strcmp(own_version,digest)&&
-     version_conflict&&!strcmp(version_conflict,"digest_mismatch")&&!credential_path(path);
+  if(version_conflict&&!strcmp(version_conflict,"digest_mismatch")&&!credential_path(path)){
+   const char *own_version=str(s->written_versions,path);
+   if(own_version)own_version_conflict=!strcmp(own_version,digest);
+   else if(s->saved_write_matches&&!fstat(s->root,&root)){
+    char device[32],inode[32];
+    snprintf(device,sizeof device,"%ju",(uintmax_t)root.st_dev);
+    snprintf(inode,sizeof inode,"%ju",(uintmax_t)root.st_ino);
+    own_version_conflict=s->saved_write_matches(s->saved_write_context,path,digest,device,inode);
+   }
+  }
   /* A repeated whole-file proposal that already matches the checked bytes
    * needs no effect, even if it references the previous version. */
   const char *desired=edit||restore||!strcmp(name,"patch_file")?NULL:str(args,dsh_write?"content":"text");
@@ -3442,6 +3451,14 @@ ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const c
 }
 void dc_project_tools_skills(ah_tool_service *tools,const char *directory,J *resolved){if(tools&&tools->ctx){files *s=tools->ctx;free(s->data_directory);json_object_put(s->skills);s->data_directory=strdup(directory);s->skills=json_object_get(resolved);}}
 void dc_project_tools_journal(ah_tool_service *tools,const dc_file_journal_v1 *journal){if(tools&&tools->ctx){files *s=tools->ctx;s->journal=journal&&journal->prepare&&journal->settle?*journal:(dc_file_journal_v1){0};}}
+void dc_project_tools_saved_writes(ah_tool_service *tools,void *context,
+    int (*matches)(void *,const char *,const char *,const char *,const char *)){
+ if(tools&&tools->ctx){
+  files *s=tools->ctx;
+  s->saved_write_context=context;
+  s->saved_write_matches=matches;
+ }
+}
 ah_status dc_project_file_restore(const char *root,J *args,const dc_file_journal_v1 *journal,char **out){
  if(!out)return AH_FAILED;*out=NULL;if(!journal||!journal->prepare||!journal->settle||!path_ok(str(args,"path"),0)||!str(args,"expected_sha256")||(!json_object_get_boolean(get(args,"remove"))&&!str(args,"text")))return result(out,AH_FAILED,"invalid explicit restore request");
  ah_tool_service tools={0};if(!dc_project_tools_open(&tools,root,"ask"))return result(out,AH_FAILED,"project unavailable");dc_project_tools_journal(&tools,journal);ah_status status=file_write(tools.ctx,"restore_file",args,NULL,30000,out);dc_project_tools_close(&tools);return status;

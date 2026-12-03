@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold retry of a same-turn CSS correction using the production macOS Desktop C host."""
+"""Recover same-turn CSS tool work using the production macOS Desktop C host."""
 import argparse
 from contextlib import closing
 import ctypes as C
@@ -25,11 +25,13 @@ PATH = "public/style.css"
 BEFORE = "/* 颜色 */\r\nbody { color: black; }\r\n"
 FIRST = BEFORE.replace("black", "green")
 FINAL = FIRST + "button { margin: 4px; }\r\n"
+EXTERNAL = FIRST + "/* external edit after interruption */\r\n"
 PRIOR = "Keep the stylesheet in CRLF."
 PRIOR_REPLY = "I will preserve CRLF."
 PROMPT = "Change the text color, then add button spacing."
 ANSWER = "CSS correction completed."
 CONSUMED = "tool correction interrupted; retry already consumed"
+SAVED_SIBLING_CASES = ("saved-sibling", "saved-sibling-external", "saved-sibling-no-history")
 P, S = C.c_void_p, C.c_char_p
 Event = C.CFUNCTYPE(None, P, S, S)
 Approval = C.CFUNCTYPE(C.c_int, P, S, S)
@@ -73,6 +75,11 @@ def worker(library, root, port, mode, token=""):
         "start": [(write_args(FIRST, BEFORE), BEFORE), (write_args(FINAL, BEFORE), FIRST)],
         "retry": [(write_args(FINAL, FIRST), FIRST)],
     }.get(mode, [])
+    if root.name in SAVED_SIBLING_CASES and mode == "resume":
+        current = EXTERNAL if root.name == "saved-sibling-external" else FIRST
+        expected = [(write_args(FINAL, BEFORE), current)]
+        if root.name == "saved-sibling":
+            expected.append((write_args(FINAL, FIRST), FIRST))
     approvals, starts, errors = [], [], []
 
     @Approval
@@ -93,6 +100,11 @@ def worker(library, root, port, mode, token=""):
     def event(_, name, raw):
         if name == b"tool.start":
             starts.append(raw.decode())
+        if (root.name in SAVED_SIBLING_CASES and mode == "start"
+                and name == b"tool.finalized" and raw == b"first-write"):
+            # Compact emits finalized after the paired receipt commit, before
+            # it can admit the next sibling. Kill only this isolated worker.
+            os.kill(os.getpid(), signal.SIGKILL)
 
     hooks = Hooks(None, event, approve, Cancel())
     store = lib.dc_open(os.fsencode(root / "state"))
@@ -111,10 +123,15 @@ def worker(library, root, port, mode, token=""):
             assert mode == "inspect"
             result = None
         assert not errors, errors
-        print(json.dumps(dict(result=result, approvals=approvals, starts=starts,
-                              messages=sdk.take(lib.dc_messages(store, CHAT)),
-                              receipts=sdk.get(store, "receipts.list", chat=CHAT.decode())["items"],
-                              outcomes=sdk.get(store, "chat.outcomes", chat=CHAT.decode()))))
+        report = dict(result=result, approvals=approvals, starts=starts,
+                      messages=sdk.take(lib.dc_messages(store, CHAT)),
+                      receipts=sdk.get(store, "receipts.list", chat=CHAT.decode())["items"],
+                      outcomes=sdk.get(store, "chat.outcomes", chat=CHAT.decode()))
+        if mode == "inspect" and root.name in SAVED_SIBLING_CASES:
+            lib.dc_chats.argtypes, lib.dc_chats.restype = [P], P
+            report["chats"] = sdk.take(lib.dc_chats(store))
+            report["recovery"] = sdk.request(store, "recovery.inspect", chat=CHAT.decode())
+        print(json.dumps(report))
     finally:
         lib.dc_close(store)
 
@@ -187,6 +204,9 @@ class Peer(BaseHTTPRequestHandler):
                                 call("stale-write", "write_file", write_args(FINAL, BEFORE))])
 
         tools = check_prefix(messages, fixture.receipts)
+        if fixture.scenario in SAVED_SIBLING_CASES:
+            assert fixture.scenario == "saved-sibling", "guard case dispatched a correction request"
+            step += 1  # This case resumes the open batch before any correction request.
         if step == 3:
             saved = checkpoint(fixture.root)
             assert saved["active"] and not saved.get("pending"), saved
@@ -285,6 +305,86 @@ def check_blocked_correction(outcome):
     assert "工具记录" in outcome["text"] and "下一步：依据已有结果继续" not in outcome["text"], outcome
 
 
+def saved_sibling(root, target, peer, command, invoke):
+    stopped = subprocess.run([*command, "start"], capture_output=True, text=True, timeout=15)
+    assert stopped.returncode == -signal.SIGKILL, (stopped.returncode, stopped.stdout, stopped.stderr)
+    saved = checkpoint(root)
+    assert saved["active"] and not saved.get("pending") and "repair" not in saved, saved
+    assert saved["rounds"] == 1 and len(peer.requests) == 2 and not peer.errors, saved
+    proposal, written = saved["messages"][-2:]
+    assert [call["id"] for call in proposal["tool_calls"]] == ["first-write", "stale-write"], proposal
+    assert written["tool_call_id"] == "first-write", written
+    receipt = json.loads(written["content"])
+    assert receipt["status"] == "written" and receipt["sha256"] == sha(FIRST), receipt
+
+    audit = "SELECT call_id,stage,result_sequence FROM tool_records WHERE chat='css' ORDER BY id"
+    effects = "SELECT call_id,state,before_hash,after_hash FROM file_operations WHERE chat='css' ORDER BY proposal"
+    first_position = len(saved["messages"]) - 1
+    rows = read_sql(root, audit)
+    assert rows == [("first-write", "committed", first_position), ("stale-write", "proposed", None)], rows
+    first_effect = ("first-write", "applied", sha(BEFORE), sha(FIRST))
+    assert read_sql(root, effects) == [first_effect]
+    assert target.read_bytes() == FIRST.encode()
+    print(json.dumps(dict(event="after SIGKILL", case=peer.scenario, workerExit=stopped.returncode, run=saved["_dunlin_run"],
+                          rounds=saved["rounds"], modelRequests=len(peer.requests), audit=rows,
+                          effects=[first_effect], receipt=receipt)), flush=True)
+
+    expected_effects = [first_effect]
+    if peer.scenario == "saved-sibling-external":
+        target.write_bytes(EXTERNAL.encode())
+    elif peer.scenario == "saved-sibling-no-history":
+        with closing(sqlite3.connect(root / "state" / "conversations.sqlite")) as conn, conn:
+            removed = conn.execute("DELETE FROM file_operations WHERE id=? AND state='applied'",
+                                   (receipt["operation_id"],))
+            assert removed.rowcount == 1
+        expected_effects = []
+
+    paired = read_sql(root, "SELECT arguments,result FROM tool_records WHERE chat='css' AND call_id='first-write'")
+    assert paired == [(proposal["tool_calls"][0]["function"]["arguments"], written["content"])], paired
+    assert checkpoint(root) == saved and read_sql(root, effects) == expected_effects
+    peer.interrupted_file = file_stamp(target)
+    inspected = invoke("inspect")
+    print(json.dumps(dict(event="before resume", case=peer.scenario, outcomes=inspected["outcomes"],
+                          chats=inspected["chats"], recovery=inspected["recovery"], effects=expected_effects,
+                          fileSHA256=hashlib.sha256(peer.interrupted_file[0]).hexdigest())), flush=True)
+
+    result = invoke("resume")
+    closed = checkpoint(root)
+    assert closed["_dunlin_run"] == saved["_dunlin_run"] and not closed["active"] and not closed.get("pending"), closed
+    assert closed["messages"][:len(saved["messages"])] == saved["messages"]
+    tools = check_prefix(closed["messages"])
+    conflict = json.loads(tools["stale-write"])
+    rows, operations = read_sql(root, audit), read_sql(root, effects)
+    assert rows[:2] == [("first-write", "committed", first_position),
+                        ("stale-write", "committed", first_position + 1)], rows
+    print(json.dumps(dict(event="after resume", status=result["result"]["status"],
+                          modelRequests=len(peer.requests), starts=result["starts"],
+                          approvals=result["approvals"], conflict=conflict, audit=rows,
+                          effects=operations, fileSHA256=hashlib.sha256(target.read_bytes()).hexdigest())),
+          flush=True)
+    stale_approval = write_args(FINAL, BEFORE)
+    if result["result"]["status"] == "failed" and len(peer.requests) == 2:
+        assert result["result"].get("retryRun") == saved["_dunlin_run"], result
+        assert result["starts"] == ["stale-write"] and result["approvals"] == [stale_approval], result
+        assert operations == expected_effects and file_stamp(target) == peer.interrupted_file
+        if peer.scenario != "saved-sibling":
+            print(f"PASS {peer.scenario}: no correction request, no replay, no file effect", flush=True)
+            return True
+        print("RED saved sibling: terminal digest_mismatch before correction dispatch; first write preserved",
+              flush=True)
+        return False
+
+    assert result["result"]["status"] == "completed" and result["result"]["text"] == ANSWER, result
+    assert len(peer.requests) == 5 and closed["rounds"] == 4
+    assert result["starts"] == ["stale-write", "retry-read", "retry-write"], result
+    assert result["approvals"] == [stale_approval, write_args(FINAL, FIRST)], result
+    assert operations == [first_effect, ("retry-write", "applied", sha(FIRST), sha(FINAL))], operations
+    assert target.read_bytes() == FINAL.encode()
+    print("PASS saved sibling: original write preserved, correction dispatched and remaining edit freshly approved",
+          flush=True)
+    return True
+
+
 def scenario(library, root, name):
     target = root / "work" / PATH
     target.parent.mkdir(parents=True)
@@ -304,6 +404,8 @@ def scenario(library, root, name):
             return json.loads(out)
 
         try:
+            if name in SAVED_SIBLING_CASES:
+                return saved_sibling(root, target, peer, command, invoke)
             if name == "crash":
                 with subprocess.Popen([*command, "start"], stdout=subprocess.DEVNULL) as start:
                     try:
@@ -402,7 +504,8 @@ def scenario(library, root, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda value: str(Path(value).resolve(strict=True)))
-    parser.add_argument("--scenario", choices=("transport", "crash", "budget", "guard", "all"), default="all")
+    parser.add_argument("--scenario", choices=("transport", "crash", "budget", "guard", "all", *SAVED_SIBLING_CASES),
+                        default="all")
     parser.add_argument("--worker", nargs="+", help=argparse.SUPPRESS)
     args = parser.parse_args()
     assert sys.platform == "darwin"
@@ -410,7 +513,7 @@ def main():
         root, port, mode, *token = args.worker
         worker(args.library, Path(root), int(port), mode, *token)
         return 0
-    cases = ("transport", "crash", "budget", "guard") if args.scenario == "all" else (args.scenario,)
+    cases = ("transport", "crash", "budget", "guard", *SAVED_SIBLING_CASES) if args.scenario == "all" else (args.scenario,)
     with tempfile.TemporaryDirectory(prefix="dunlin-interrupted-correction-") as tmp:
         results = [scenario(args.library, Path(tmp) / case, case) for case in cases]
     return 0 if all(results) else 1
