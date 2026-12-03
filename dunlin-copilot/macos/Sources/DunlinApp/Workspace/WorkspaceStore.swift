@@ -1887,7 +1887,6 @@ private struct ChatRunIssue {
     let externalTool = tool.hasPrefix("mcp__") || tool.hasPrefix("ext_")
     let delegation = tool == "delegate_agent"
     let values = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
-    let command = values?.count == 1 ? values?["command"] as? String : nil
     if delegation {
       alert.messageText = "允许委派这个任务？"
       alert.informativeText = "子任务独立执行，当前回合等待结果。请核对本次任务、模型和上下文。"
@@ -1915,21 +1914,10 @@ private struct ChatRunIssue {
     }
     label(fileChange ? "文件操作参数" : (externalTool || delegation) ? "调用参数" : "命令", heading: true)
     if externalTool && values?.isEmpty == true { label("无参数（空 JSON 对象）") }
-    let scroll = NSScrollView()
-    let text = NSTextView()
-    text.isEditable = false
-    text.isSelectable = true
-    text.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-    text.string = externalTool ? arguments : command ?? arguments
-    text.textContainerInset = NSSize(width: 6, height: 7)
-    text.isVerticallyResizable = true
-    text.textContainer?.widthTracksTextView = true
-    scroll.documentView = text
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
+    let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 180)
     stack.addArrangedSubview(scroll)
     scroll.widthAnchor.constraint(equalToConstant: 535).isActive = true
-    scroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
+    scroll.heightAnchor.constraint(equalToConstant: 180).isActive = true
     label("授权仅用于本次调用及当前参数。")
     if !fileChange && !delegation { label("停止进程后，已写入的文件会保留。") }
     label("等待审批 · 未开始执行", heading: true)

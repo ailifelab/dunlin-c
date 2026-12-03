@@ -983,17 +983,8 @@ extension WorkspaceStore {
     reloadAgentJobs()
     if status == "completed" {startNativePluginJobs()}
   }
-  private func agentApprovalArguments(_ arguments: String, width: CGFloat) -> NSScrollView {
-    let frame = NSRect(x: 0, y: 0, width: width, height: 220)
-    let scroll = NSScrollView(frame: frame)
-    let text = NSTextView(frame: frame)
-    text.isEditable = false
-    text.isSelectable = true
-    text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-    text.string = arguments
-    scroll.documentView = text
-    scroll.hasVerticalScroller = true
-    return scroll
+  private func agentApprovalArguments(_ tool: String, _ arguments: String, width: CGFloat) -> NSView {
+    ApprovalArgumentsView(tool: tool, arguments: arguments, width: width)
   }
 
   private func presentAgentApproval() {
@@ -1017,7 +1008,7 @@ extension WorkspaceStore {
         let panel = ToolApprovalPanel()
         panel.messageText = title
         panel.informativeText = description
-        let scroll = agentApprovalArguments(request.arguments, width: 520)
+        let scroll = agentApprovalArguments(request.tool, request.arguments, width: 520)
         let accessory = NSStackView(views: [scroll])
         accessory.orientation = .vertical
         accessory.alignment = .leading
@@ -1041,7 +1032,7 @@ extension WorkspaceStore {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = description
-        alert.accessoryView = agentApprovalArguments(request.arguments, width: 600)
+        alert.accessoryView = agentApprovalArguments(request.tool, request.arguments, width: 600)
         alert.addButton(withTitle: "仅允许这一次")
         alert.addButton(withTitle: "拒绝")
         alert.buttons[0].keyEquivalent = ""
