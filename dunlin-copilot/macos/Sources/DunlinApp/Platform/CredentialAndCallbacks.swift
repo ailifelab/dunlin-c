@@ -57,6 +57,7 @@ enum ModelCredentialError: Error, LocalizedError {
     case .unavailable(let status) where status == errSecNoSuchKeychain || status == errSecNoDefaultKeychain:
       return "找不到默认钥匙串"
     case .unavailable(let status) where status == errSecDatabaseLocked: return "钥匙串已锁定"
+    case .unavailable(let status) where status == errSecMissingEntitlement: return "应用签名缺少钥匙串授权"
     case .unavailable(let status) where status == errSecInteractionNotAllowed: return "需要授权访问钥匙串"
     case .unavailable: return "暂时无法读取钥匙串"
     case .invalid: return "凭据格式无效"
@@ -71,6 +72,8 @@ enum ModelCredentialError: Error, LocalizedError {
     case .unavailable(let status) where status == errSecNoSuchKeychain || status == errSecNoDefaultKeychain:
       return "请检查 macOS 登录钥匙串是否可用。"
     case .unavailable(let status) where status == errSecDatabaseLocked: return "请解锁钥匙串后重新授权。"
+    case .unavailable(let status) where status == errSecMissingEntitlement:
+      return "请使用包含当前应用身份授权的 macOS 签名构建，再到服务商设置迁移凭据。"
     case .unavailable(let status) where status == errSecInteractionNotAllowed:
       return "请使用「授权并发送」，或在服务商设置中主动测试连接。旧钥匙串授权可在当前应用会话中复用。"
     case .unavailable: return "请检查钥匙串是否已解锁，并允许访问此凭据。"
@@ -99,10 +102,18 @@ private func modelVaultAccessGroup() -> String? {
 func canMigrateCredentialForCommand() -> Bool {
   modelVaultAccessGroup() != nil
 }
+private func modelCredentialAccessGroup() -> String? {
+  if let shared = modelVaultAccessGroup() { return shared }
+  guard let bundle = Bundle.main.bundleIdentifier,
+        let group = dc_macos_vault_copy_application_group(bundle) else { return nil }
+  defer { dc_free(group) }
+  return String(cString: group)
+}
+func canMigrateModelCredential() -> Bool { modelCredentialAccessGroup() != nil }
 private func withDataModelVault<T>(allowInteraction: Bool,
                                    _ call: (inout dc_macos_vault, String?) -> T) -> T {
   withModelVault(allowInteraction: allowInteraction) { options in
-    return call(&options, modelVaultAccessGroup())
+    return call(&options, modelCredentialAccessGroup())
   }
 }
 private let legacyModelSession: LegacyModelVaultSession = {
@@ -124,7 +135,7 @@ private final class AuthorizedKimiVault {
 func withAgentModelVault<T>(
   authorizedKimiReference: String? = nil, _ call: (inout dc_model_vault) -> T
 ) -> T {
-  let legacy = modelVaultAccessGroup() == nil
+  let legacy = modelCredentialAccessGroup() == nil
   let context = authorizedKimiReference.flatMap { reference -> AuthorizedKimiVault? in
     guard legacy, reference.hasPrefix("plan-kimi-"), reference.utf8.count == 55,
           reference.dropLast(16).last == "-" else { return nil }
@@ -174,7 +185,7 @@ private func readModelVaultItem(
 
 func readCredential(_ id: String, allowInteraction: Bool = false) -> Result<String?, ModelCredentialError> {
   guard !id.isEmpty, id.utf8.count <= 256, !id.utf8.contains(0) else { return .failure(.invalid) }
-  if let group = modelVaultAccessGroup() {
+  if let group = modelCredentialAccessGroup() {
     return readModelVaultItem(id, group: group, allowInteraction: allowInteraction)
   }
   return legacyModelSession.read(id, allowInteraction: allowInteraction,
@@ -202,7 +213,7 @@ func modelCredential(
   allowAccountRefresh: Bool = true
 ) -> Result<String, ModelCredentialError> {
   let auth = profile.authentication ?? "auto"
-  let legacyPlan = modelVaultAccessGroup() == nil && ["chatgpt-account", "kimi-account"].contains(auth)
+  let legacyPlan = modelCredentialAccessGroup() == nil && ["chatgpt-account", "kimi-account"].contains(auth)
   let refresh = allowAccountRefresh && (!legacyPlan || allowInteraction)
   let context = CredentialReadContext(allowInteraction: allowInteraction)
   var vault = dc_model_vault(user: Unmanaged.passUnretained(context).toOpaque(), load: { raw, key, out in
@@ -254,7 +265,7 @@ func modelCredential(
 func writeCredential(_ id: String, _ value: String, allowInteraction: Bool) -> Result<Void, ModelCredentialError> {
   guard !id.isEmpty, id.utf8.count <= 256, !id.utf8.contains(0), value.utf8.count <= 16384,
         !value.contains("\n"), !value.contains("\r"), !value.utf8.contains(0) else { return .failure(.invalid) }
-  let group = modelVaultAccessGroup()
+  let group = modelCredentialAccessGroup()
   func persist() -> Result<Void, ModelCredentialError> {
     let (saved, status) = withModelVault(allowInteraction: allowInteraction) { options in
       let ok = group.map { dc_macos_data_vault_save(&options, $0, id, value) }
@@ -297,9 +308,15 @@ func deleteProviderCredential(_ reference: String, allowInteraction: Bool = true
 }
 
 func migrateCredentialForCommand(_ reference: String) -> OSStatus {
+  migrateLegacyCredential(reference, accessGroup: modelVaultAccessGroup())
+}
+func migrateModelCredential(_ reference: String) -> OSStatus {
+  migrateLegacyCredential(reference, accessGroup: modelCredentialAccessGroup())
+}
+private func migrateLegacyCredential(_ reference: String, accessGroup: String?) -> OSStatus {
   guard !reference.isEmpty, reference.utf8.count <= 256, !reference.utf8.contains(0)
   else { return errSecParam }
-  guard let group = modelVaultAccessGroup() else { return errSecMissingEntitlement }
+  guard let group = accessGroup else { return errSecMissingEntitlement }
   return withModelVault(allowInteraction: true) { source in
     return withModelVault(allowInteraction: false) { destination in
       _ = group.withCString { accessGroup in

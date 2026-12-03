@@ -218,9 +218,13 @@ struct ProviderEditor: View {
                 || ((original.authentication ?? "auto") == "auto" && (original.credentialRevision ?? 0) > 0)
               {
                 if canMigrateCredentialForCommand() {
-                  Button("迁移密钥到共享凭据库…", action: authorizeCommandCredential)
+                  Button("迁移密钥到共享凭据库…") { authorizeCredentialMigration(shared: true) }
                     .disabled(!canManageSavedCredential)
                     .accessibilityIdentifier("provider.key.authorizeCommand")
+                } else if canMigrateModelCredential() {
+                  Button("迁移密钥到应用凭据库…") { authorizeCredentialMigration(shared: false) }
+                    .disabled(!canManageSavedCredential)
+                    .accessibilityIdentifier("provider.key.migratePrivate")
                 } else {
                   Text("当前应用尚未获得共享凭据库的签名授权。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -228,7 +232,7 @@ struct ProviderEditor: View {
                 }
               }
               if commandCredentialAuthorized {
-                Text("已迁移到共享凭据库。").font(.caption)
+                Text(canMigrateCredentialForCommand() ? "已迁移到共享凭据库。" : "已迁移到应用凭据库。").font(.caption)
                   .accessibilityIdentifier("provider.key.commandAuthorized")
               }
               Button("删除已保存凭据…", role: .destructive, action: deleteCredential)
@@ -673,11 +677,14 @@ struct ProviderEditor: View {
       && !store.checkingConnection && !testing && !credentialDeleted
       && store.providers.first(where: { $0.id == original.id })?.keychainID == original.keychainID
   }
-  private func authorizeCommandCredential() {
-    guard canManageSavedCredential, canMigrateCredentialForCommand() else { return }
+  private func authorizeCredentialMigration(shared: Bool) {
+    guard canManageSavedCredential, shared ? canMigrateCredentialForCommand() : canMigrateModelCredential()
+    else { return }
     let alert = NSAlert()
-    alert.messageText = "将“" + original.name + "”的密钥迁移到共享凭据库？"
-    alert.informativeText = "迁移会复制这一项密钥并保留旧条目。Command 需要签名授权到同一个访问组才能读取新条目。"
+    alert.messageText = "将“" + original.name + "”的密钥迁移到" + (shared ? "共享凭据库？" : "应用凭据库？")
+    alert.informativeText = shared
+      ? "迁移会复制这一项密钥并保留旧条目。Command 需要签名授权到同一个访问组才能读取新条目。"
+      : "迁移会复制这一项密钥并保留旧条目。Dunlin Copilot 使用自己的签名授权读取新条目。"
     alert.addButton(withTitle: "迁移密钥")
     alert.addButton(withTitle: "取消")
     alert.buttons[0].keyEquivalent = ""
@@ -692,7 +699,7 @@ struct ProviderEditor: View {
     commandCredentialAuthorized = false
     error = ""
     DispatchQueue.global(qos: .userInitiated).async { [self] in
-      let status = migrateCredentialForCommand(reference)
+      let status = shared ? migrateCredentialForCommand(reference) : migrateModelCredential(reference)
       DispatchQueue.main.async { [self] in
         guard credentialMigration == attempt, editorInstance == instance else { return }
         credentialMigration = nil
@@ -703,8 +710,8 @@ struct ProviderEditor: View {
         case errSecSuccess: error = ""
         case errSecUserCanceled: error = "已取消钥匙串授权。"
         case errSecItemNotFound: error = "请先在服务商设置中保存 API 密钥。"
-        case errSecDuplicateItem: error = "共享凭据库中已有不同密钥。为避免覆盖，未修改任何条目。"
-        case errSecMissingEntitlement: error = "此应用未获共享凭据库的签名授权。旧条目已保留。"
+        case errSecDuplicateItem: error = "目标凭据库已有不同密钥，两个条目均已保留。"
+        case errSecMissingEntitlement: error = "此应用未获目标凭据库的签名授权。旧条目已保留。"
         case errSecNoSuchKeychain, errSecNoDefaultKeychain: error = "找不到可用的登录钥匙串，未迁移密钥。"
         case errSecDatabaseLocked: error = "登录钥匙串已锁定，未迁移密钥。"
         default: error = "密钥迁移失败（\(status)）。旧条目已保留，请检查应用签名访问组后重试。"

@@ -1,16 +1,27 @@
 import AppKit
 import CDesktop
+import Security
 import SwiftUI
 
 // Only native host callbacks touch credentials. C JSON contains safe state and
 // generation-bound credential references; no token crosses a view/RPC boundary.
 private let silentDeepSeekVault = NSObject()
-func openDeepSeekAccount(_ directory: URL, allowInteraction: Bool = true) -> OpaquePointer? {
-  let mode = allowInteraction ? nil : Unmanaged.passUnretained(silentDeepSeekVault).toOpaque()
+private let migrationDeepSeekVault = NSObject()
+func openDeepSeekAccount(_ directory: URL, allowInteraction: Bool = true,
+                         migrateLegacy: Bool = false) -> OpaquePointer? {
+  let mode = migrateLegacy ? Unmanaged.passUnretained(migrationDeepSeekVault).toOpaque()
+    : allowInteraction ? nil : Unmanaged.passUnretained(silentDeepSeekVault).toOpaque()
   var vault = dc_deepseek_vault(user: mode, load: { mode, key, output in
     guard let key, let output else { return 0 }
     output.pointee = nil
-    switch readCredential(String(cString: key), allowInteraction: mode == nil) {
+    let reference = String(cString: key)
+    var result = readCredential(reference, allowInteraction: mode == nil)
+    if mode == Unmanaged.passUnretained(migrationDeepSeekVault).toOpaque(),
+       case .success(nil) = result {
+      guard migrateModelCredential(reference) == errSecSuccess else { return 0 }
+      result = readCredential(reference)
+    }
+    switch result {
     case .success(let value):
       if let value { output.pointee = strdup(value) }
       return 1
@@ -18,7 +29,11 @@ func openDeepSeekAccount(_ directory: URL, allowInteraction: Bool = true) -> Opa
     }
   }, save: { mode, key, value in
     guard let key else { return 0 }
-    return saveCredential(String(cString: key), value.map { String(cString: $0) } ?? "",
+    let reference = String(cString: key)
+    if value == nil && mode == nil && canMigrateModelCredential() {
+      return deleteProviderCredential(reference) ? 1 : 0
+    }
+    return saveCredential(reference, value.map { String(cString: $0) } ?? "",
                           allowInteraction: mode == nil) ? 1 : 0
   })
   return dc_deepseek_account_open(directory.path, &vault, nil)
@@ -83,7 +98,7 @@ final class DeepSeekAccountStore: ObservableObject {
     perform("status")
   }
   func perform(_ operation: String, theme: String = "light", force: Bool = false,
-               authorizeStoredAccount: Bool = false) {
+               authorizeStoredAccount: Bool = false, migrateStoredAccount: Bool = false) {
     guard handle != nil || operation == "status" else { issue = "无法打开当前身份的账号服务。"; return }
     guard !working || force else { return }
     activeOperation = operation; issue = ""
@@ -95,7 +110,8 @@ final class DeepSeekAccountStore: ObservableObject {
     queue.async { [weak self, directory, handle] in
       let raw: UnsafeMutablePointer<CChar>?
       if operation == "status" {
-        let reader = openDeepSeekAccount(directory, allowInteraction: authorizeStoredAccount)
+        let reader = openDeepSeekAccount(directory, allowInteraction: authorizeStoredAccount,
+                                         migrateLegacy: migrateStoredAccount)
         raw = reader.flatMap { dc_deepseek_account_request($0, request) }
         if let reader { dc_deepseek_account_close(reader) }
       } else if let handle {
@@ -210,7 +226,19 @@ struct DeepSeekAccountPanel: View {
             Button(account.state.signedIn ? "重新登录…" : "网页登录 DeepSeek…") {
               account.perform("begin", theme: colorScheme == .dark ? "dark" : "light")
             }.accessibilityIdentifier("deepseek.signin")
-            if account.state.error == "account_storage_unavailable" {
+            if !account.state.signedIn && canMigrateModelCredential() {
+              Button("迁移已有登录…") {
+                let alert = NSAlert()
+                alert.messageText = "迁移当前身份的 DeepSeek 登录？"
+                alert.informativeText = "允许后会将旧登录凭据复制到应用已获授权的钥匙串，旧条目会保留。"
+                alert.addButton(withTitle: "迁移")
+                alert.addButton(withTitle: "取消")
+                alert.buttons[0].keyEquivalent = ""
+                if alert.runModal() == .alertFirstButtonReturn {
+                  account.perform("status", migrateStoredAccount: true)
+                }
+              }.accessibilityIdentifier("deepseek.account.migrateStored")
+            } else if account.state.error == "account_storage_unavailable" {
               Button("授权读取已登录账号") { account.perform("status", authorizeStoredAccount: true) }
                 .accessibilityIdentifier("deepseek.account.authorizeStored")
             }

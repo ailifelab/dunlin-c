@@ -4,6 +4,11 @@
 
 Xcode 使用 Debug 运行。Release 是同一 target 和同一源码的优化配置。签名从 Xcode 项目本地设置或未入库的 `Configuration/Signing.local.xcconfig` 读取。使用同一稳定签名可以沿用已有钥匙串授权；缓存清理不涉及钥匙串、账号、聊天或工作区。
 
+使用私有 Data Protection Keychain 时，Xcode 需为 `org.dunlin.desktop` 配置匹配团队和
+签名证书的 macOS 描述文件。构建后的 `com.apple.application-identifier` 应为该团队的精确
+应用标识。配置完成后，可在「服务商」中迁移已有凭据或 DeepSeek 登录。Command 的共享访问组
+使用各自获授权的描述文件。见 [权限与凭据策略](../../docs/permissions.md)。
+
 ## 工程布局
 
 | 目录 | 职责 |
