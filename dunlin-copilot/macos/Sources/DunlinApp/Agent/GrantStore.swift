@@ -82,14 +82,24 @@ struct GrantSettings: View {
   @State private var loading = false
   @State private var error = ""
   @State private var readID = UUID()
+  @State private var filterChat = ""
+  @State private var filterStatus = ""
+  @State private var filterTool = ""
+  @State private var toolInput = ""
+
+  private var filterKey: [String] {
+    [history ? "history" : "active", filterChat, filterStatus, filterTool]
+  }
 
   private func load(before: Int64 = 0) {
     let id = UUID()
+    let queryKey = filterKey, epoch = store.identityEpoch
     readID = id
     loading = true
     store.readLocalView(["op": "grants.list", "scope": history ? "history" : "active",
+                         "chat": filterChat, "tool": filterTool, "status": filterStatus,
                          "before": before, "limit": 200], as: [StoredGrant].self) { reply in
-      guard readID == id else { return }
+      guard readID == id, filterKey == queryKey, store.identityEpoch == epoch else { return }
       loading = false
       guard reply.ok, let page = reply.data else {
         error = store.workspaceError(reply.error); return
@@ -107,6 +117,37 @@ struct GrantSettings: View {
         Text("历史记录").tag(true)
       }.labelsHidden().pickerStyle(.segmented).fixedSize().accessibilityIdentifier("grant.state")
       PlatformGrantList(history: history)
+      Text("工具调用授权").font(.headline)
+      HStack(spacing: 16) {
+        Picker("来源聊天", selection: $filterChat) {
+          Text("全部聊天").tag("")
+          ForEach(store.chats) { Text($0.title).tag($0.id) }
+          if !filterChat.isEmpty && !store.chats.contains(where: { $0.id == filterChat }) {
+            Text("已移除或尚未加载的聊天").tag(filterChat)
+          }
+        }.frame(maxWidth: .infinity).accessibilityIdentifier("grant.filter.chat")
+        Picker("调用状态", selection: $filterStatus) {
+          Text("全部状态").tag("")
+          Text("等待审批").tag("awaiting")
+          Text("仅限当前调用").tag("issued_once")
+          Text("已拒绝").tag("denied")
+          Text("单次 · 已失效").tag("expired")
+          Text("中断待核对").tag("interrupted")
+        }.frame(maxWidth: .infinity).accessibilityIdentifier("grant.filter.status")
+      }.pickerStyle(.menu)
+      HStack {
+        TextField("工具名称（精确匹配）", text: $toolInput)
+          .accessibilityIdentifier("grant.filter.tool")
+          .onSubmit { filterTool = toolInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+        Button("筛选") { filterTool = toolInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+          .accessibilityIdentifier("grant.filter.apply")
+        Button("清除筛选") {
+          filterChat = ""; filterStatus = ""; filterTool = ""; toolInput = ""
+        }.disabled(filterChat.isEmpty && filterStatus.isEmpty && filterTool.isEmpty && toolInput.isEmpty)
+          .accessibilityIdentifier("grant.filter.clear")
+      }
+      Text("筛选仅影响下方工具调用记录；系统与账号授权在上方单独显示。")
+        .font(.callout).foregroundStyle(.secondary)
       ForEach(rows, id: \.id) { row in
         let grant = row.record
         HStack(spacing: 16) {
@@ -114,6 +155,8 @@ struct GrantSettings: View {
             Text(row.tool).fontWeight(.semibold)
             Text(store.chats.first { $0.id == row.chat }?.title ?? "所属对话")
               .font(.callout).foregroundStyle(.secondary)
+            Button("仅看此聊天") { filterChat = row.chat }
+              .buttonStyle(.link).accessibilityIdentifier("grant.filter.source.\(row.id)")
             DisclosureGroup("调用参数") {
               Text(row.arguments).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             }.font(.callout)
@@ -136,7 +179,7 @@ struct GrantSettings: View {
       if !error.isEmpty {
         HStack { Text(error).foregroundStyle(.red); Button("重试") { load() } }
       } else if rows.isEmpty && !loading {
-        Text(history ? "没有符合当前范围的历史工具授权。" : "没有生效中的工具调用授权。")
+        Text(history ? "没有符合当前筛选的历史工具授权。" : "没有符合当前筛选的生效中工具授权。")
           .font(.callout).foregroundStyle(.secondary)
       }
       if more, let last = rows.last {
@@ -146,8 +189,13 @@ struct GrantSettings: View {
         Link("系统麦克风、摄像头与自动化权限：查看系统设置 ↗", destination: url).font(.callout)
       }
     }.onAppear { load() }
-      .onChange(of: history) { _, _ in rows = []; more = false; load() }
-      .onChange(of: store.identityEpoch) { _, _ in rows = []; more = false; result = nil; load() }
+      .onChange(of: filterKey) { _, _ in rows = []; more = false; load() }
+      .onChange(of: store.identityEpoch) { _, _ in
+        rows = []; more = false; result = nil
+        filterChat = ""; filterStatus = ""; filterTool = ""; toolInput = ""
+        load()
+      }
+      .onDisappear { readID = UUID(); loading = false }
       .onChange(of: store.busy) { _, _ in load() }
       .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
         if store.busy && !history && !loading && !more { load() }
