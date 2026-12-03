@@ -59,9 +59,17 @@ struct NativeMCPRun: Sendable {
   func finish(_ result:[String:String], secret:String) {
     let status = result["status"] ?? "unknown"
     let state = status == "round_paused" ? "waiting_budget" : ["completed","cancelled","unknown"].contains(status) ? status : "failed"
-    // Provider failures can echo authentication material. Keep those diagnostics
-    // in native audit only, and redact the borrowed credential in public text.
-    let text = status == "completed" ? (result["text"] ?? "") : "Native turn status: \(status)"
+    // Publish only a fixed message for the exact native pre-execution refusal.
+    // Other failure details can contain credentials and stay in native audit.
+    let text: String
+    switch (status, result["text"]) {
+    case ("denied", "Local project command helper failed code signature validation"):
+      text = "Local command helper signature validation failed. The command did not run."
+    case ("completed", let response):
+      text = response ?? ""
+    default:
+      text = "Native turn status: \(status)"
+    }
     let safe = secret.isEmpty ? text : text.replacingOccurrences(of:secret,with:"[credential redacted]")
     service.finish(task,state:state,text:safe,redacted:safe != text)
   }
