@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat_followups.h"
-#include "dunlin/compact/agent.h"
 #include "dunlin/content_hash.h"
 #include <stdlib.h>
 #include <string.h>
@@ -14,24 +13,42 @@ struct dc_chat_followup {
     sqlite3_int64 revision;
 };
 
-int dc_chat_followups_schema(dc_store *s)
-{
-    return sqlite3_exec(s->db,
-        "CREATE TABLE IF NOT EXISTS chat_followup_versions(chat TEXT PRIMARY KEY,revision INTEGER NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS chat_followups(seq INTEGER PRIMARY KEY,chat TEXT NOT NULL,id TEXT NOT NULL,"
-        " body TEXT,digest TEXT NOT NULL,canonical_seq INTEGER,UNIQUE(chat,id));"
-        "CREATE INDEX IF NOT EXISTS chat_followups_pending ON chat_followups(chat,seq) WHERE canonical_seq IS NULL;"
-        "CREATE TRIGGER IF NOT EXISTS chat_followup_checkpoint AFTER UPDATE OF state ON chats"
-        " BEGIN UPDATE chat_followup_versions SET revision=revision+1 WHERE chat=NEW.id;END;"
-        "CREATE TRIGGER IF NOT EXISTS chat_followup_delete AFTER DELETE ON chats BEGIN"
-        " DELETE FROM chat_followups WHERE chat=OLD.id;DELETE FROM chat_followup_versions WHERE chat=OLD.id;END;",
-        NULL,NULL,NULL)==SQLITE_OK;
-}
+struct dc_chat_steer {
+    dc_store *store;
+    sqlite3_int64 seq, revision;
+    char chat[65], run[65], id[37], digest[65];
+    char body[];
+};
 
 static sqlite3_stmt *query(dc_store *s,const char *sql)
 {
     sqlite3_stmt *stmt=NULL;
     return sqlite3_prepare_v2(s->db,sql,-1,&stmt,NULL)==SQLITE_OK?stmt:NULL;
+}
+
+int dc_chat_followups_schema(dc_store *s)
+{
+    if(sqlite3_exec(s->db,
+        "CREATE TABLE IF NOT EXISTS chat_followup_versions(chat TEXT PRIMARY KEY,revision INTEGER NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS chat_followups(seq INTEGER PRIMARY KEY,chat TEXT NOT NULL,id TEXT NOT NULL,"
+        " body TEXT,digest TEXT NOT NULL,canonical_seq INTEGER,steer_run TEXT,UNIQUE(chat,id));"
+        "CREATE INDEX IF NOT EXISTS chat_followups_pending ON chat_followups(chat,seq) WHERE canonical_seq IS NULL;"
+        "CREATE TRIGGER IF NOT EXISTS chat_followup_checkpoint AFTER UPDATE OF state ON chats"
+        " BEGIN UPDATE chat_followup_versions SET revision=revision+1 WHERE chat=NEW.id;END;"
+        "CREATE TRIGGER IF NOT EXISTS chat_followup_delete AFTER DELETE ON chats BEGIN"
+        " DELETE FROM chat_followups WHERE chat=OLD.id;DELETE FROM chat_followup_versions WHERE chat=OLD.id;END;",
+        NULL,NULL,NULL)!=SQLITE_OK)return 0;
+
+    sqlite3_stmt *stmt=query(s,"PRAGMA table_info(chat_followups)");
+    if(!stmt)return 0;
+    int found=0,rc;
+    while((rc=sqlite3_step(stmt))==SQLITE_ROW){
+        const char *name=(const char *)sqlite3_column_text(stmt,1);
+        if(name&&!strcmp(name,"steer_run"))found=1;
+    }
+    sqlite3_finalize(stmt);
+    return rc==SQLITE_DONE&&(found||sqlite3_exec(s->db,
+        "ALTER TABLE chat_followups ADD COLUMN steer_run TEXT",NULL,NULL,NULL)==SQLITE_OK);
 }
 
 static int bind(sqlite3_stmt *stmt,int index,const char *text)
@@ -79,7 +96,17 @@ static J *pending(dc_store *s,const char *chat)
     return out;
 }
 
-static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body)
+static int run_hash(const char *run)
+{
+    return run&&strlen(run)==64&&strspn(run,"0123456789abcdef")==64;
+}
+
+static int submission_id(const char *id)
+{
+    return id&&strlen(id)==36&&strspn(id,"0123456789abcdef-")==36;
+}
+
+static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body,const char *run)
 {
     char digest[65];
     dc_sha256(body,strlen(body),digest);
@@ -92,10 +119,11 @@ static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body)
     const char *error=rc==SQLITE_ROW&&!repeat?"followup_submission_conflict":"followup_storage_error";
     int ok=repeat;
     if(rc==SQLITE_DONE){
-        stmt=query(s,"INSERT INTO chat_followups(chat,id,body,digest) SELECT ?1,?2,?3,?4"
+        stmt=query(s,"INSERT INTO chat_followups(chat,id,body,digest,steer_run) SELECT ?1,?2,?3,?4,?5"
             " WHERE EXISTS(SELECT 1 FROM chats c JOIN chat_properties p ON p.chat=c.id WHERE c.id=?1 AND p.archived=0)"
             " AND (SELECT count(*) FROM chat_followups WHERE chat=?1 AND canonical_seq IS NULL)<256");
         ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,body)&&bind(stmt,4,digest)&&
+            (run?bind(stmt,5,run):sqlite3_bind_null(stmt,5)==SQLITE_OK)&&
             sqlite3_step(stmt)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
         sqlite3_finalize(stmt);
         if(!ok)error="followup_chat_unavailable_or_queue_full";
@@ -127,11 +155,13 @@ J *dc_chat_followups_request(dc_store *s,J *request)
         return reply(snapshot,snapshot?NULL:"followup_chat_unavailable");
     }
     const char *id=field(request,"id"),*body=field(request,"text");
-    if(strcmp(op,"chat.followups.enqueue")||!id||strlen(id)!=36||
-       strspn(id,"0123456789abcdef-")!=36||!body||!*body||
+    if(strcmp(op,"chat.followups.enqueue")||!submission_id(id)||!body||!*body||
        strlen(body)>65536||!ah_utf8_text(body,strlen(body)))
         return reply(NULL,"followup_invalid_text");
-    return enqueue(s,chat,id,body);
+    const char *run=field(request,"steerRun");
+    if(json_object_object_get_ex(request,"steerRun",NULL)&&!run_hash(run))
+        return reply(NULL,"followup_invalid_steer_run");
+    return enqueue(s,chat,id,body,run);
 }
 
 static int eligible(dc_store *s,struct dc_chat_followup *delivery)
@@ -154,13 +184,17 @@ static int eligible(dc_store *s,struct dc_chat_followup *delivery)
     return ok;
 }
 
-int dc_chat_followup_source(dc_store *s,J *message)
+static int source_id(J *message,const char *source)
 {
-    if(!s->chat_followup)return 1;
-    J *id=json_object_new_string(s->chat_followup->id);
+    J *id=json_object_new_string(source);
     if(id&&json_object_object_add(message,"_dunlin_message_id",id)==0)return 1;
     json_object_put(id);
     return 0;
+}
+
+int dc_chat_followup_source(dc_store *s,J *message)
+{
+    return !s->chat_followup||source_id(message,s->chat_followup->id);
 }
 
 int dc_chat_followup_commit(dc_store *s,const char *chat,int64_t sequence,J *message)
@@ -189,6 +223,90 @@ int dc_chat_followup_commit(dc_store *s,const char *chat,int64_t sequence,J *mes
         sqlite3_step(stmt)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
     sqlite3_finalize(stmt);
     return ok;
+}
+
+ah_status dc_chat_steer_prepare(dc_store *s,const char *chat,const char *run,
+    const char **text,void **delivery)
+{
+    if(text)*text=NULL;
+    if(delivery)*delivery=NULL;
+    if(!text||!delivery||!s||!chat||!*chat||strlen(chat)>64||!run_hash(run))return AH_FAILED;
+    sqlite3_stmt *stmt=query(s,
+        "SELECT f.seq,f.id,f.body,f.digest,v.revision FROM chat_followups f"
+        " JOIN chat_followup_versions v ON v.chat=f.chat JOIN chats c ON c.id=f.chat"
+        " JOIN chat_properties p ON p.chat=f.chat WHERE f.chat=?1 AND f.steer_run=?2"
+        " AND f.canonical_seq IS NULL AND p.archived=0 AND CASE WHEN json_valid(c.state) THEN"
+        " json_type(c.state,'$.active')='true' AND json_extract(c.state,'$._dunlin_run')=?2"
+        " ELSE 0 END ORDER BY f.seq LIMIT 1");
+    int rc=stmt&&bind(stmt,1,chat)&&bind(stmt,2,run)?sqlite3_step(stmt):SQLITE_ERROR;
+    struct dc_chat_steer *d=NULL;
+    if(rc==SQLITE_ROW){
+        const char *id=(const char *)sqlite3_column_text(stmt,1);
+        const char *body=(const char *)sqlite3_column_text(stmt,2);
+        const char *digest=(const char *)sqlite3_column_text(stmt,3);
+        int bytes=sqlite3_column_bytes(stmt,2);
+        if(submission_id(id)&&body&&bytes>0&&bytes<=65536&&
+           strlen(body)==(size_t)bytes&&ah_utf8_text(body,(size_t)bytes)&&digest){
+            char hash[65];
+            dc_sha256(body,(size_t)bytes,hash);
+            if(!strcmp(hash,digest))d=malloc(sizeof *d+(size_t)bytes+1);
+            if(d){
+                d->store=s;
+                d->seq=sqlite3_column_int64(stmt,0);
+                d->revision=sqlite3_column_int64(stmt,4);
+                strcpy(d->chat,chat);
+                strcpy(d->run,run);
+                strcpy(d->id,id);
+                memcpy(d->digest,hash,sizeof d->digest);
+                memcpy(d->body,body,(size_t)bytes+1);
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if(d){
+        *text=d->body;
+        *delivery=d;
+    }
+    return d||rc==SQLITE_DONE?AH_DONE:AH_FAILED;
+}
+
+int dc_chat_steer_source(void *delivery,J *message)
+{
+    const struct dc_chat_steer *d=delivery;
+    return d&&json_object_is_type(message,json_type_object)&&source_id(message,d->id);
+}
+
+int dc_chat_steer_commit(dc_store *s,void *delivery,int64_t sequence,J *message)
+{
+    const struct dc_chat_steer *d=delivery;
+    if(!d||!s||s!=d->store||sequence<0||sqlite3_get_autocommit(s->db))return 0;
+    const char *id=field(message,"_dunlin_message_id"),*body=field(message,"content");
+    const char *role=field(message,"role");
+    if(!id||strcmp(id,d->id)||!body||!role||strcmp(role,"user"))return 0;
+    char digest[65];
+    dc_sha256(body,strlen(body),digest);
+    if(strcmp(digest,d->digest))return 0;
+
+    /* The checkpoint UPDATE advances the revision within this transaction.
+     * An intervening checkpoint change or a competing admission invalidates
+     * this delivery and the caller rolls back the append. */
+    sqlite3_stmt *stmt=query(s,"UPDATE chat_followups SET canonical_seq=?1,body=NULL"
+        " WHERE seq=?2 AND chat=?3 AND steer_run=?4 AND id=?5 AND digest=?6 AND canonical_seq IS NULL"
+        " AND EXISTS(SELECT 1 FROM chat_followup_versions WHERE chat=?3 AND revision-1=?7)"
+        " AND EXISTS(SELECT 1 FROM chats c JOIN chat_properties p ON p.chat=c.id"
+        " WHERE c.id=?3 AND p.archived=0 AND CASE WHEN json_valid(c.state) THEN"
+        " json_type(c.state,'$.active')='true' AND json_extract(c.state,'$._dunlin_run')=?4 ELSE 0 END)");
+    int ok=stmt&&sqlite3_bind_int64(stmt,1,sequence)==SQLITE_OK&&
+        sqlite3_bind_int64(stmt,2,d->seq)==SQLITE_OK&&bind(stmt,3,d->chat)&&bind(stmt,4,d->run)&&
+        bind(stmt,5,id)&&bind(stmt,6,digest)&&sqlite3_bind_int64(stmt,7,d->revision)==SQLITE_OK&&
+        sqlite3_step(stmt)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+void dc_chat_steer_finish(void *delivery)
+{
+    free(delivery);
 }
 
 char *dc_run_chat_followup(dc_store *s,const char *chat,const char *profile,const char *id,
