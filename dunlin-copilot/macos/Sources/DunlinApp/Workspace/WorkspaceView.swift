@@ -405,7 +405,7 @@ struct MainView: View {
     let liveToolAnchor = history.messages.last?.id ?? ""
     return ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 26) {
+        LazyVStack(alignment: .leading, spacing: 22) {
           ForEach(outcomes[-1] ?? []) { outcome in
             AgentTurnOutcomeView(store: store, outcome: outcome) { recoveryVisible = true }
           }
@@ -634,7 +634,7 @@ struct MainView: View {
     }
   }
   private var composer: some View {
-    VStack(spacing: 10) {
+    VStack(alignment: .leading, spacing: 8) {
       if let chat = store.selectedChat, !chat.workspace.isEmpty, chat.workspaceAvailable == false {
         Label("已绑定的工作区不可用。可以继续文字聊天。", systemImage: "exclamationmark.triangle")
           .font(.caption).foregroundStyle(.secondary)
@@ -667,72 +667,9 @@ struct MainView: View {
           }.padding(.top, 8)
         }.font(.caption).accessibilityIdentifier("chat.projectReferences")
       }
-      HStack(spacing: 8) {
-        Menu {
-          Button("添加文件…", action: store.chooseAttachment).disabled(!store.canOrganizeDraftAttachments)
-            .accessibilityIdentifier("attachment.choose")
-          Button("截图…", action: store.captureScreenshot).disabled(!store.canEditAttachment)
-            .accessibilityIdentifier("attachment.screenshot")
-          Divider()
-          Button("选择 Skills…") {
-            if let id = store.selected { store.skillScope = SkillScope(scope: "chat", scopeID: id) }
-          }.disabled(store.selected == nil || store.busy)
-          Button("查看工具授权…") { grantsVisible = true }
-        } label: {
-          ToolbarNavigationLabel(title: "添加附件与上下文", symbol: "plus", slot: 16)
-        }
-          .menuStyle(.borderlessButton).fixedSize().disabled(store.attachmentInteraction)
-          .accessibilityLabel("添加附件与上下文").accessibilityIdentifier("composer.add")
-        if let chat=store.selected { ChatCompanions(chat:chat) }
-        if let chat = store.selectedChat, chat.project.isEmpty {
-          Menu {
-            Button(chat.workspace.isEmpty ? "设置工作区…" : "更改工作区…", action: store.chooseChatWorkspace)
-              .accessibilityIdentifier("workspace.choose")
-            if !chat.workspace.isEmpty {
-              Button("清除工作区…", action: store.clearChatWorkspace)
-                .accessibilityIdentifier("workspace.clear")
-            }
-          } label: {
-            Label {
-              Text(chat.workspace.isEmpty ? "设置工作区" : URL(fileURLWithPath: chat.workspace).lastPathComponent)
-                .lineLimit(1)
-            } icon: {
-              NavigationSymbol(name: chat.workspace.isEmpty || chat.workspaceAvailable == true ?
-                "folder" : "folder.badge.questionmark", slot: 16)
-            }
-          }
-          .help(chat.workspace.isEmpty ? "为此聊天选择工作区" : chat.workspace)
-          .disabled(!store.canChooseChatWorkspace)
-          .accessibilityIdentifier("workspace.menu")
-        }
-        Spacer()
-        if store.selectedChatBusy && !isCompacting { Text("正在处理…").foregroundStyle(.secondary) }
-        Button { store.mediaVisible = true } label: {
-          Label { Text("通话") } icon: { NavigationSymbol(name: "phone", slot: 16) }
-        }.disabled(store.selected == nil || (store.busy && store.mediaCallID == nil)).accessibilityIdentifier("media.open")
-      }.font(.callout)
-      if store.attachmentBusy { ProgressView("正在读取附件…").controlSize(.small).frame(maxWidth: .infinity, alignment: .leading) }
-      if let chat = store.selected, store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
-        ScrollView(.vertical) {
-          LazyVStack(spacing: 8) {
-            if let attachment = store.pendingAttachment {
-              AttachmentCard(attachment: attachment, chat: chat, pending: true)
-            }
-            ForEach(store.queuedAttachments) { attachment in
-              AttachmentCard(attachment: attachment, chat: chat, pending: true)
-            }
-          }
-        }.frame(height: min(210, CGFloat(store.queuedAttachments.count + (store.pendingAttachment == nil ? 0 : 1)) * 76))
-          .accessibilityIdentifier("attachment.pending.list")
-      }
-      if !store.attachmentError.isEmpty {
-        HStack(alignment: .top) {
-          Text(store.attachmentError).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-          Spacer()
-          if !store.attachmentsLoaded { Button("重新读取") { store.reloadPendingAttachment() }.font(.caption) }
-        }
-      }
-      Divider()
+      QueuedMessagesView().id(store.selected)
+      composerAttachments
+      composerTools
       ComposerTextView(
         text: Binding(get: { store.draft }, set: { store.editDraft($0) }),
         sendKey: store.generalPreferences.sendKey,
@@ -743,61 +680,15 @@ struct MainView: View {
         unsupportedImage: { store.attachmentError = "此版本支持粘贴 PNG。请先保存为 PNG，或使用截图按钮。" },
         dropFiles: { store.receiveFileDrop($0, asPaths: true) }
       )
-      .frame(minHeight: 58, maxHeight: 98).accessibilityIdentifier("chat.input")
+      .frame(minHeight: 62, maxHeight: 94).accessibilityIdentifier("chat.input")
       .onDrop(of: [FileDropReader.type], isTargeted: nil) { store.receiveFileDrop($0, asPaths: true) }
-      Divider().overlay(Color.primary.opacity(0.035))
-      QueuedMessagesView()
-      ComposerControlsLayout {
-        if store.profiles.isEmpty {
-          SettingsLink {
-            Label { Text("配置模型") } icon: { NavigationSymbol(name: "cpu", slot: 16) }
-          }.simultaneousGesture(
-            TapGesture().onEnded { store.settingsSection = "模型" })
-        } else {
-          if store.selectedChatBusy, let chat = store.selected, store.isChatRunning(chat) {
-            DeferredChatModelPicker()
-          } else {
-            ChatModelPicker().disabled(
-              store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
-                || store.configSaving || store.selectedChat?.active == true || store.selectedChatChanges != nil)
-          }
-          if store.messages.contains(where: { $0.committedAttachments.contains { $0.format == "png" } }) || store.pendingAttachment?.format == "png" {
-            Button("图片传递…") { store.previewModelSwitch(to: store.profileID, allowSame: true) }
-              .buttonStyle(.plain).font(.caption).disabled(store.busy || store.switchingModel || store.attachmentInteraction)
-              .accessibilityIdentifier("model.imagePolicy")
-          }
-        }
-        ChatGoalButton()
-        ChatScheduleButton()
-        PlanModeButton()
-        PermissionModePicker()
-        if let chat = store.selectedChat, chat.workspace.isEmpty, chat.project.isEmpty {
-          Button("撤销临时路径授权", action: store.revokeTemporaryPaths)
-            .accessibilityIdentifier("permissions.paths.revoke")
-        }
-        HStack(spacing: 8) {
-          Text(store.generalPreferences.sendKey.hint).font(.caption).foregroundStyle(.secondary)
-          if store.selectedChatBusy || store.selectedFollowupsChecking {
-            Button(store.selectedChatStopping ? "正在停止…" : "停止", action: store.stopSelectedChat)
-              .disabled(store.selectedChatStopping)
-              .accessibilityIdentifier("chat.stop")
-          }
-          if store.selectedChatBusy {
-            Button("引导当前回合") { store.steerMessage() }
-              .disabled(!store.canSteerMessage)
-              .accessibilityIdentifier("chat.steer")
-              .help("在当前回合的下一次安全请求前送达。未送达时保留在队列中。")
-          }
-          Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
-            .buttonStyle(.borderedProminent)
-            .disabled(!store.canSendMessage || (!store.selectedChatBusy && store.selectedChatChanges != nil))
-            .accessibilityIdentifier("chat.send")
-        }
-      }.frame(maxWidth: .infinity, alignment: .leading)
+      Divider()
+      composerFooter
       if let chat = store.selected, let changes = store.selectedChatChanges {
-        HStack {
+        ComposerControlsLayout {
           if let model = changes.model {
             Text("待核对模型：\(store.profiles.first { $0.id == model.id }?.name ?? model.id)")
+              .lineLimit(1).truncationMode(.middle).frame(maxWidth: 200, alignment: .leading)
           }
           if !changes.schedules.isEmpty { Text("待处理的定时变更 \(changes.schedules.count) 项") }
           if !store.selectedChatBusy {
@@ -813,14 +704,176 @@ struct MainView: View {
           Button("撤回变更") { store.discardDeferredChatChanges(chat) }
             .disabled(changes.applying || changes.reviewID != nil || store.switchingModel)
             .accessibilityIdentifier("chat.deferred.discard")
-        }.font(.caption).accessibilityIdentifier("chat.deferred")
+        }.font(.caption).buttonStyle(.borderless).accessibilityIdentifier("chat.deferred")
       }
-    }.padding(14).background(
-      store.themeSurface, in: RoundedRectangle(cornerRadius: 12)
-    ).overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.14), lineWidth: 1))
-      .shadow(color: Color.black.opacity(store.themeScheme == .dark ? 0.20 : 0.07), radius: 7, x: 0, y: 4)
-      .chatContentColumn()
-      .padding(.bottom, 24).padding(.top, 8)
+    }
+    .padding(12)
+    .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
+    .overlay {
+      RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.12))
+        .allowsHitTesting(false)
+    }
+    .chatContentColumn()
+    .padding(.bottom, 18).padding(.top, 6)
+  }
+
+  private var composerTools: some View {
+    ComposerControlsLayout(alignLastTrailing: store.selectedChatBusy && !isCompacting) {
+      Menu {
+        Button("添加文件…", action: store.chooseAttachment).disabled(!store.canOrganizeDraftAttachments)
+          .accessibilityIdentifier("attachment.choose")
+        Button("截图…", action: store.captureScreenshot).disabled(!store.canEditAttachment)
+          .accessibilityIdentifier("attachment.screenshot")
+        Divider()
+        Button("选择 Skills…") {
+          if let id = store.selected { store.skillScope = SkillScope(scope: "chat", scopeID: id) }
+        }.disabled(store.selected == nil || store.busy)
+        Button("查看工具授权…") { grantsVisible = true }
+      } label: {
+        ToolbarNavigationLabel(title: "添加附件与上下文", symbol: "paperclip", slot: 16)
+      }
+      .menuStyle(.borderlessButton).fixedSize().disabled(store.attachmentInteraction)
+      .accessibilityLabel("添加附件与上下文").accessibilityIdentifier("composer.add")
+      if let chat = store.selected { ChatCompanions(chat: chat) }
+      if let chat = store.selectedChat, chat.project.isEmpty {
+        Menu {
+          Button(chat.workspace.isEmpty ? "设置工作区…" : "更改工作区…", action: store.chooseChatWorkspace)
+            .accessibilityIdentifier("workspace.choose")
+          if !chat.workspace.isEmpty {
+            Button("清除工作区…", action: store.clearChatWorkspace)
+              .accessibilityIdentifier("workspace.clear")
+          }
+        } label: {
+          Label {
+            Text(chat.workspace.isEmpty ? "设置工作区" : URL(fileURLWithPath: chat.workspace).lastPathComponent)
+              .lineLimit(1).truncationMode(.middle).frame(maxWidth: 128, alignment: .leading)
+          } icon: {
+            NavigationSymbol(name: chat.workspace.isEmpty || chat.workspaceAvailable == true ?
+              "folder" : "folder.badge.questionmark", slot: 16)
+          }
+        }
+        .help(chat.workspace.isEmpty ? "为此聊天选择工作区" : chat.workspace)
+        .disabled(!store.canChooseChatWorkspace)
+        .accessibilityIdentifier("workspace.menu")
+      }
+      ChatGoalButton()
+      ChatScheduleButton()
+      PlanModeButton()
+      Button { store.mediaVisible = true } label: {
+        ToolbarNavigationLabel(title: "通话", symbol: "phone", slot: 16)
+      }
+      .help("通话")
+      .disabled(store.selected == nil || (store.busy && store.mediaCallID == nil))
+      .accessibilityIdentifier("media.open")
+      if store.selectedChatBusy && !isCompacting {
+        Text("正在处理…").foregroundStyle(.secondary)
+      }
+    }
+    .font(.caption).controlSize(.small).buttonStyle(.borderless).menuStyle(.borderlessButton)
+  }
+
+  @ViewBuilder private var composerAttachments: some View {
+    if store.attachmentBusy { ProgressView("正在读取附件…").controlSize(.small).frame(maxWidth: .infinity, alignment: .leading) }
+    if let chat = store.selected, store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
+      ScrollView(.horizontal) {
+        HStack(spacing: 6) {
+          if let attachment = store.pendingAttachment {
+            composerAttachment(attachment, chat: chat)
+          }
+          ForEach(store.queuedAttachments) { attachment in
+            composerAttachment(attachment, chat: chat)
+          }
+        }
+      }
+      .frame(height: 40)
+      .accessibilityIdentifier("attachment.pending.list")
+    }
+    if !store.attachmentError.isEmpty {
+      HStack(alignment: .top) {
+        Text(store.attachmentError).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+        Spacer()
+        if !store.attachmentsLoaded { Button("重新读取") { store.reloadPendingAttachment() }.font(.caption) }
+      }
+    }
+  }
+
+  private func composerAttachment(_ attachment: ChatAttachment, chat: String) -> some View {
+    HStack(spacing: 6) {
+      Button { store.viewAttachment(attachment, chat: chat) } label: {
+        Label {
+          Text(attachment.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 144)
+        } icon: {
+          Image(systemName: attachment.format == "png" ? "photo" : "doc.text")
+            .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+      }
+      .disabled(store.attachmentBusy)
+      .help("\(attachment.name) · \(attachment.detail)")
+      .accessibilityIdentifier("attachment.pending.preview")
+      Button { store.removeAttachment(attachment) } label: {
+        Image(systemName: "xmark").foregroundStyle(.secondary)
+      }
+      .help("移除待发附件")
+      .accessibilityLabel("移除待发附件 \(attachment.name)")
+      .disabled(attachment.id == store.pendingAttachment?.id ? !store.canEditAttachment : !store.canOrganizeDraftAttachments)
+      .accessibilityIdentifier("attachment.remove")
+    }
+    .buttonStyle(.borderless)
+    .font(.caption)
+    .padding(.horizontal, 8)
+    .frame(minHeight: 26)
+    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+  }
+
+  private var composerFooter: some View {
+    ComposerControlsLayout(alignLastTrailing: true) {
+      if store.profiles.isEmpty {
+        SettingsLink {
+          Label { Text("配置模型") } icon: { NavigationSymbol(name: "cpu", slot: 16) }
+        }.simultaneousGesture(
+          TapGesture().onEnded { store.settingsSection = "模型" })
+      } else {
+        if store.selectedChatBusy, let chat = store.selected, store.isChatRunning(chat) {
+          DeferredChatModelPicker()
+        } else {
+          ChatModelPicker().disabled(
+            store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
+              || store.configSaving || store.selectedChat?.active == true || store.selectedChatChanges != nil)
+        }
+        if store.messages.contains(where: { $0.committedAttachments.contains { $0.format == "png" } }) || store.pendingAttachment?.format == "png" {
+          Button("图片传递…") { store.previewModelSwitch(to: store.profileID, allowSame: true) }
+            .buttonStyle(.plain).font(.caption).disabled(store.busy || store.switchingModel || store.attachmentInteraction)
+            .accessibilityIdentifier("model.imagePolicy")
+        }
+      }
+      PermissionModePicker()
+      if let chat = store.selectedChat, chat.workspace.isEmpty, chat.project.isEmpty {
+        Button("撤销临时路径授权", action: store.revokeTemporaryPaths)
+          .accessibilityIdentifier("permissions.paths.revoke")
+      }
+      HStack(spacing: 8) {
+        if store.selectedChatBusy || store.selectedFollowupsChecking {
+          Button(store.selectedChatStopping ? "正在停止…" : "停止", action: store.stopSelectedChat)
+            .buttonStyle(.bordered)
+            .disabled(store.selectedChatStopping)
+            .accessibilityIdentifier("chat.stop")
+        }
+        if store.selectedChatBusy {
+          Button("引导") { store.steerMessage() }
+            .accessibilityLabel("引导当前回合")
+            .disabled(!store.canSteerMessage)
+            .accessibilityIdentifier("chat.steer")
+            .help("在当前回合的下一次安全请求前送达。未送达时保留在队列中。")
+        }
+        Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
+          .buttonStyle(.borderedProminent)
+          .disabled(!store.canSendMessage || (!store.selectedChatBusy && store.selectedChatChanges != nil))
+          .help(store.generalPreferences.sendKey.hint)
+          .accessibilityIdentifier("chat.send")
+      }
+    }
+    .font(.caption).controlSize(.small).buttonStyle(.borderless).menuStyle(.borderlessButton)
   }
   private var isCompacting: Bool {
     store.compactingChat != nil && store.compactingChat == store.selected
@@ -1168,6 +1221,7 @@ struct MainView: View {
 
 // Keep stateful menus and sheets mounted while their controls wrap.
 private struct ComposerControlsLayout: Layout {
+  var alignLastTrailing = false
   private let columnSpacing: CGFloat = 8
   private let rowSpacing: CGFloat = 6
 
@@ -1176,8 +1230,13 @@ private struct ComposerControlsLayout: Layout {
     let size: CGSize
   }
 
-  private func items(_ subviews: Subviews) -> [Item] {
-    subviews.enumerated().map { Item(index: $0.offset, size: $0.element.sizeThatFits(.unspecified)) }
+  private func items(_ subviews: Subviews, maxWidth: CGFloat = .infinity) -> [Item] {
+    subviews.enumerated().map { index, subview in
+      let ideal = subview.sizeThatFits(.unspecified)
+      guard ideal.width > maxWidth else { return Item(index: index, size: ideal) }
+      let fitted = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+      return Item(index: index, size: CGSize(width: maxWidth, height: fitted.height))
+    }
   }
 
   private func rows(width: CGFloat, items: [Item]) -> [[Item]] {
@@ -1198,24 +1257,22 @@ private struct ComposerControlsLayout: Layout {
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let items = items(subviews)
-    let minimum = items.map(\.size.width).max() ?? 0
-    let ideal = items.reduce(CGFloat.zero) { $0 + $1.size.width }
-      + CGFloat(max(0, items.count - 1)) * columnSpacing
-    let offered = proposal.width ?? ideal
-    let width = offered.isFinite ? max(minimum, offered) : ideal
-    let rows = rows(width: width, items: items)
+    let offered = proposal.width ?? .infinity
+    let measurements = items(subviews, maxWidth: offered)
+    let width = offered.isFinite ? offered : measurements.reduce(CGFloat.zero) { $0 + $1.size.width }
+      + CGFloat(max(0, measurements.count - 1)) * columnSpacing
+    let rows = rows(width: width, items: measurements)
     let height = rows.reduce(CGFloat.zero) { $0 + ($1.map(\.size.height).max() ?? 0) }
     return CGSize(width: width, height: height + CGFloat(max(0, rows.count - 1)) * rowSpacing)
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
     var y = bounds.minY
-    for row in rows(width: bounds.width, items: items(subviews)) {
+    for row in rows(width: bounds.width, items: items(subviews, maxWidth: bounds.width)) {
       let height = row.map(\.size.height).max() ?? 0
       var x = bounds.minX
       for item in row {
-        if item.index == subviews.count - 1 { x = bounds.maxX - item.size.width }
+        if alignLastTrailing && item.index == subviews.count - 1 { x = bounds.maxX - item.size.width }
         subviews[item.index].place(at: CGPoint(x: x, y: y + (height - item.size.height) / 2),
                                    anchor: .topLeading, proposal: ProposedViewSize(item.size))
         x += item.size.width + columnSpacing
