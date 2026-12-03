@@ -385,6 +385,14 @@ private struct PlatformGrantContent: View {
   @State private var batchStopped=false
   @State private var alive=false
   @State private var readID = UUID()
+
+  private var batchSummary: String {
+    let skipped = batchResults.count(where: \.skipped)
+    let settled = batchResults.count - skipped
+    let progress = "已结算 \(settled) / \(batchSelection.count) 项"
+    return skipped == 0 ? progress : progress + " · 未执行 \(skipped) 项"
+  }
+
   var body:some View {
     VStack(alignment:.leading,spacing:12) {
       if let chat, !chat.isEmpty {
@@ -464,7 +472,7 @@ private struct PlatformGrantContent: View {
             if revoking {Button("停止后续项目"){batchStopped=true}.disabled(batchStopped)}
             Button("完成"){batchPresented=false}.disabled(revoking)
           }
-          Text("已结算 \(batchResults.count) / \(batchSelection.count) 项").foregroundStyle(.secondary)
+          Text(batchSummary).foregroundStyle(.secondary)
           if revoking {ProgressView(batchStopped ? "等待当前项目结算…":"正在逐项撤销…")}
           ScrollView {VStack(alignment:.leading,spacing:12) {
             ForEach(batchResults) {item in
@@ -524,7 +532,9 @@ private struct PlatformGrantContent: View {
     guard alive else{revoking=false;return}
     guard index<batchSelection.count else{revoking=false;reload();return}
     if batchStopped {
-      batchResults += batchSelection.dropFirst(index).map{PermissionRevokeItem(id:$0.id,title:permissionTitle($0),result:"未执行 · 已停止后续项目")}
+      batchResults += batchSelection.dropFirst(index).map {
+        PermissionRevokeItem(id: $0.id, title: permissionTitle($0), result: "未执行 · 已停止后续项目", skipped: true)
+      }
       revoking=false;reload();return
     }
     let row=batchSelection[index]
@@ -634,4 +644,10 @@ private struct PlatformGrantContent: View {
   private func openPrivacy(_ camera:Bool,speech:Bool) {if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?\(speech ? "Privacy_SpeechRecognition":camera ? "Privacy_Camera":"Privacy_Microphone")") {NSWorkspace.shared.open(url)}}
 }
 
-private struct PermissionRevokeItem:Identifiable {let id:String;let title:String;let result:String;var retryable=false}
+private struct PermissionRevokeItem: Identifiable {
+  let id: String
+  let title: String
+  let result: String
+  var retryable = false
+  var skipped = false
+}
