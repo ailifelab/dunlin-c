@@ -166,6 +166,9 @@ static J *schema(void *opaque)
     if(json_object_is_type(array,json_type_array)){
         for(int i=0;i<JOB_TOOL_COUNT;i++) {
             if(!run->effects&&dc_background_tool_effect(names[i]))continue;
+#ifdef __APPLE__
+            if(i==START&&!run->turn->store->workspace_guest)continue;
+#endif
             if(!push(array,definition(i)))goto failure;
         }
         return array;

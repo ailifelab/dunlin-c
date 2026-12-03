@@ -529,6 +529,24 @@ private struct ChatRunIssue {
     rootDirectory.appendingPathComponent("command-environment-path")
   }
 
+  private func discoverCommandTemplate() -> URL? {
+    if let saved = try? String(contentsOf: commandTemplatePreference, encoding: .utf8),
+       saved.hasPrefix("/") {
+      return URL(fileURLWithPath: saved, isDirectory: true)
+    }
+    let directory = rootDirectory.appendingPathComponent("workspace-guest-template", isDirectory: true)
+    // An interrupted install can leave a marker after losing the files needed by the guest cloner.
+    let files = ["installed", "disk.img", "auxiliary.img", "hardware-model", "machine-identifier"]
+    let complete = files.allSatisfy { name in
+      let file = directory.appendingPathComponent(name)
+      guard let values = try? file.resourceValues(forKeys: [
+        .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
+      ]) else { return false }
+      return values.isRegularFile == true && values.isSymbolicLink == false && (values.fileSize ?? 0) > 0
+    }
+    return complete ? directory : nil
+  }
+
   func chooseCommandTemplate() {
     guard handle != nil else { return }
     let epoch = identityEpoch
@@ -609,12 +627,9 @@ private struct ChatRunIssue {
     openingDesktop = true
     workspaceStartupError = nil
     let selectedDirectory = URL(fileURLWithPath: current.directory, isDirectory: true)
-    let defaultTemplate = rootDirectory.appendingPathComponent("workspace-guest-template", isDirectory: true)
-    let savedTemplate = try? String(contentsOf: commandTemplatePreference, encoding: .utf8)
-    let template = savedTemplate.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil }
-      ?? defaultTemplate
     let principal = current.id
     queue.async {
+      let template = self.discoverCommandTemplate()
       var commandEnvironmentLoaded = false
       let h = dc_open(selectedDirectory.path).flatMap { raw -> NativeStoreReference? in
         guard dc_bind_identity(raw, principal) != 0 else {
@@ -622,7 +637,7 @@ private struct ChatRunIssue {
           return nil
         }
         _ = dc_configure_platform_grants(raw, Bundle.main.bundleIdentifier ?? "org.dunlin.copilot")
-        commandEnvironmentLoaded = dc_configure_workspace_guest(raw, template.path) != 0
+        commandEnvironmentLoaded = template.map { dc_configure_workspace_guest(raw, $0.path) != 0 } ?? false
         configureMCPVault(raw)
         configureWebSearchVault(raw)
         return NativeStoreReference(raw: raw)
@@ -641,7 +656,7 @@ private struct ChatRunIssue {
         self.identities = rows
         self.restoreDesktopSettings()
         self.commandTemplate = template
-        self.activeCommandTemplatePath = template.path
+        self.activeCommandTemplatePath = template?.path
         self.commandTemplateNeedsRestart = false
         self.commandEnvironmentLoaded = templateOpened
         self.handle = h
