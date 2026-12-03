@@ -2,6 +2,7 @@
 #include "project_files.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,43 @@ static const char *field(struct json_object *rows, size_t row, const char *name)
     struct json_object *value = NULL;
     assert(json_object_object_get_ex(json_object_array_get_idx(rows, row), name, &value));
     return json_object_get_string(value);
+}
+
+static const char *receipt_string(struct json_object *receipt, const char *name) {
+    struct json_object *value = NULL;
+    assert(json_object_object_get_ex(receipt, name, &value));
+    assert(json_object_is_type(value, json_type_string));
+    const char *text = json_object_get_string(value);
+    assert(text && *text && strlen(text) == (size_t)json_object_get_string_len(value));
+    return text;
+}
+
+static struct json_object *no_effect_receipt(const char *raw, const char *error) {
+    assert(raw);
+    struct json_object *receipt = json_tokener_parse(raw), *applied = NULL;
+    assert(receipt && json_object_is_type(receipt, json_type_object));
+    assert(!strcmp(receipt_string(receipt, "error"), error));
+    assert(!strcmp(receipt_string(receipt, "path"), "out/sharecard.html"));
+    assert(json_object_object_get_ex(receipt, "effectApplied", &applied));
+    assert(json_object_is_type(applied, json_type_boolean) && !json_object_get_boolean(applied));
+    assert(*receipt_string(receipt, "message"));
+    return receipt;
+}
+
+static void absent(const char *root, const char *relative) {
+    char path[4096];
+    assert(snprintf(path, sizeof path, "%s/%s", root, relative) < (int)sizeof path);
+    struct stat state;
+    assert(lstat(path, &state) == -1 && errno == ENOENT);
+}
+
+static void unchanged_owned_file(const char *root) {
+    char path[4096], bytes[5];
+    assert(snprintf(path, sizeof path, "%s/out/sharecard.html", root) < (int)sizeof path);
+    FILE *file = fopen(path, "rb");
+    assert(file && fread(bytes, 1, sizeof bytes, file) == sizeof bytes);
+    assert(!memcmp(bytes, "owned", sizeof bytes) && fgetc(file) == EOF && !ferror(file));
+    assert(!fclose(file));
 }
 
 static void check_inventory_variants(ah_tool_service *service, const char *root) {
@@ -94,16 +132,24 @@ static void check_workspace_correction(ah_tool_service *service, const char *roo
         char error[256] = "";
         int approval = -1, effect = -1;
         assert(service->check(service->ctx, "shell", args, &approval, &effect,
-               error, sizeof error) == AH_TOOL_UNAVAILABLE);
+               error, sizeof error) == (i == 4 ? AH_TOOL_UNAVAILABLE : AH_DENIED));
         assert(strstr(error, i == 4 ? "project-relative" : "Automatic package installation"));
+        if(i < 4)assert(strstr(error, "ask the user before arranging installation"));
         json_object_put(args);
     }
     struct json_object *args = json_tokener_parse(
         "{\"path\":\"out/sharecard.html\",\"text\":\"owned\",\"expected_sha256\":\"new\"}");
+    absent(root, "out");
+    absent(root, "out/sharecard.html");
     char *raw = NULL;
-    assert(service->call(service->ctx, "write_file", args, NULL, 8192, 1000, &raw) ==
-           AH_TOOL_REPORTED_FAILURE);
-    assert(raw && strstr(raw, "workspace_parent_missing") && strstr(raw, "mkdir_workspace"));
+    ah_status status = service->call(service->ctx, "write_file", args, NULL, 8192, 1000, &raw);
+    fprintf(stderr, "missing-parent status=%d receipt=%s\n", status, raw ? raw : "(null)");
+    assert(status == AH_TOOL_REPORTED_FAILURE);
+    struct json_object *receipt = no_effect_receipt(raw, "parent_missing");
+    assert(!strcmp(receipt_string(receipt, "fix"), "先用 mkdir_workspace 创建 out，再只重试这次写入"));
+    json_object_put(receipt);
+    absent(root, "out");
+    absent(root, "out/sharecard.html");
     free(raw);
     raw = NULL;
 
@@ -122,8 +168,15 @@ static void check_workspace_correction(ah_tool_service *service, const char *roo
     assert(service->call(service->ctx, "write_file", args, NULL, 8192, 1000, &raw) == AH_DONE);
     free(raw);
     raw = NULL;
-    assert(service->call(service->ctx, "write_file", args, NULL, 8192, 1000, &raw) == AH_FAILED);
-    assert(raw && strstr(raw, "file_version_conflict") && strstr(raw, "target_exists"));
+    unchanged_owned_file(root);
+    status = service->call(service->ctx, "write_file", args, NULL, 8192, 1000, &raw);
+    fprintf(stderr, "version-conflict status=%d receipt=%s\n", status, raw ? raw : "(null)");
+    assert(status == AH_TOOL_REPORTED_FAILURE);
+    receipt = no_effect_receipt(raw, "file_version_conflict");
+    assert(!strcmp(receipt_string(receipt, "reason"), "target_exists"));
+    assert(strstr(receipt_string(receipt, "message"), "expected_sha256"));
+    json_object_put(receipt);
+    unchanged_owned_file(root);
     free(raw);
     raw = NULL;
     json_object_put(args);
