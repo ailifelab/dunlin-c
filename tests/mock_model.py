@@ -48,15 +48,20 @@ def repair_fixture(prompt, steps):
         assert steps[1] == {'role':'tool','tool_call_id':'id-first','content':'already ran'}
     feedback = steps[feedback_index]
     assert feedback['role'] == 'tool' and feedback['tool_call_id'] == 'id-bad'
-    assert expected in feedback['content'] and 'same tool once' in feedback['content']
+    assert expected in feedback['content'] and 'did not run' in feedback['content']
     if len(steps) == feedback_index + 1:
-        if variant == 'text': return '16353'
+        if variant == 'text': return 'Arguments rejected; no calculation executed.'
         if variant == 'switch': return [call('other','echo',{'text':'16353'})]
         if variant == 'reuse-id': return [call('bad',name,valid)]
         return [call('new',name,invalid if variant == 'twice' else valid)]
+    if variant == 'twice':
+        assert len(steps) == feedback_index + 3
+        assert expected in steps[-1]['content']
+        return [call('third',name,invalid)]
     assert len(steps) == feedback_index + 3
-    assert steps[-2]['tool_calls'] == [call('new',name,valid)]
-    assert steps[-1] == {'role':'tool','tool_call_id':'id-new','content':'16353'}
+    expected_call=call('other','echo',{'text':'16353'}) if variant=='switch' else call('new',name,valid)
+    assert steps[-2]['tool_calls'] == [expected_call]
+    assert steps[-1] == {'role':'tool','tool_call_id':'id-other' if variant=='switch' else 'id-new','content':'16353'}
     return steps[-1]['content']
 
 
@@ -113,13 +118,16 @@ def completion(req):
         assert steps[1]['tool_call_id'] == 'id-broken'
         assert 'exit_code=127' in steps[1]['content'] and 'printf original' in steps[1]['content']
         if len(steps) == 2:
-            assert 'executed' in msgs[0]['content'] and 'side effects' in msgs[0]['content']
+            assert msgs[0]['role']=='user' and msgs[0]['content']=='multiple'
             assert [m['content'] for m in msgs if m['role']=='user']==['multiple',prompt]
-            assert not any(m.get('tool_calls') for m in msgs[:pos])
+            assert any(m.get('tool_calls') for m in msgs[:pos])
             if mode == 'prose': return 'not installed'
-            if mode == 'twice': return [call('fixed','shell',{'command':'"printf original"'})]
+            if mode in ('twice','recover'): return [call('fixed','shell',{'command':'"printf original"'})]
             # Use a real write effect: pure printf is correctly approval-free under current read-only policy.
             return [call('fixed','shell',{'command':'printf observed > command-repair-output; cat command-repair-output'})]
+        if mode in ('twice','recover') and len(steps)==4:
+            assert 'exit_code=127' in steps[-1]['content']
+            return [call('third','shell',{'command':'"printf original"' if mode=='twice' else 'printf observed > command-repair-output; cat command-repair-output'})]
         assert steps[-1]['content'] == 'exit_code=0\nobserved'
         assert [m['content'] for m in msgs if m['role']=='user']==['multiple',prompt]
         assert req.get('tools')
@@ -127,14 +135,7 @@ def completion(req):
         return 'observed'
     if prompt.startswith('repair-'):
         assert req['max_tokens'] == 96 and req['enable_thinking'] is False
-        correcting = (msgs[0]['role'] == 'system')
-        if correcting:
-            name = 'write_file' if prompt == 'repair-approval' else 'calc'
-            assert [entry['function']['name'] for entry in req['tools']] == [name]
-            assert 'must call' in msgs[0]['content'] and steps[-1]['tool_call_id'] == 'id-bad'
-            assert [m['content'] for m in msgs if m['role']=='user']==[prompt]
-        else:
-            assert not steps or steps[-1]['tool_call_id'] == 'id-new'
+        assert not any(m['role']=='system' and 'last tool call failed validation' in str(m.get('content','')) for m in msgs)
         return repair_fixture(prompt, steps)
     if 'next-step-context' in str(msgs[-1].get('content','')):
         assert msgs[-1]['role']=='system'
@@ -156,10 +157,13 @@ def completion(req):
         if not steps:return [call('broken','shell',{'command':'sh repaired.sh 50'})]
         if len(steps)==2:return [call('fix','write_file',{'path':'repaired.sh','text':'printf \'%s\\n\' "$@"'})]
         if len(steps)==4:
-            assert [t['function']['name'] for t in req['tools']]==['shell']
-            if prompt.endswith('twice'):return [call('fix-again','write_file',{'path':'repaired.sh','text':'printf fake'})]
+            legacy=msgs[0]['role']=='system' and 'executed; partial side effects possible' in msgs[0]['content']
+            assert {t['function']['name'] for t in req['tools']}==({'shell'} if legacy else {'shell','write_file'})
+            if prompt.endswith('twice'):return [call('fix-again','write_file',{'path':'repaired.sh','text':'printf \'%s\\n\' "$@"'})]
             return [call('rerun','shell',{'command':'sh repaired.sh 50'})]
-        if len(steps)==6:
+        if prompt.endswith('twice') and len(steps)==6:
+            return [call('rerun','shell',{'command':'sh repaired.sh 50'})]
+        if len(steps)==(8 if prompt.endswith('twice') else 6):
             assert steps[-1]['content']=='exit_code=0\n50\n'
             return [call('remaining','shell',{'command':'sh repaired.sh 25 123454321 12345678987654321'})]
         assert steps[-1]['content']=='exit_code=0\n25\n123454321\n12345678987654321\n'
@@ -176,7 +180,7 @@ def completion(req):
             if not steps:return [call('bad-save','write_file',{'path':'parameterized.sh','text':7})]
             if len(steps)==2:
                 if prompt=='proposal-during-args' and not regenerated:return {'provider_reject':'invalid_tool_call'}
-                assert len(req['tools'])==1 and req['tools'][0]['function']['name']=='write_file'
+                assert {t['function']['name'] for t in req['tools']}=={'write_file','shell'}
                 return [call('fixed-save','write_file',{'path':'parameterized.sh','text':'printf \'%s\\n\' "$@"'})]
             if len(steps)==4:
                 assert steps[-1]['content']=='written'
@@ -210,9 +214,12 @@ def completion(req):
                 candidate=feedback.split('CLI observed executable paths (not executed): ')[1].split('\n')[0].split(', ')[0]
             else:
                 assert 'ONE executable' in feedback and 'outer quotes' in feedback,feedback
-                candidate=feedback.split('Paths (not run): ')[1].split('. Correct the arguments')[0].split(', ')[0]
+                candidate=feedback.split('Paths (not run): ')[1].split('. This tool')[0].split(', ')[0]
             assert candidate.endswith('/dunlin-runner3'),candidate
             return [call('fixed-command','shell',bad if prompt.endswith('twice') else {'command':candidate+' quote-script.sh'})]
+        if prompt.endswith('twice'):
+            assert len(steps)==4
+            return [call('third-command','shell',bad)]
         assert steps[-1]['content']=='exit_code=0\n11',steps
         return '11'
     if prompt == 'ui-date' and not steps:
