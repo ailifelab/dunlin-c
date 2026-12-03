@@ -23,6 +23,13 @@ int workspace_local_host_store_open(workspace_guest_host_store *, const char *st
 ah_status workspace_local_host_execute(void *, int workspace_fd, const char *operation,
     const char *const argv[], int include_status, const ah_hooks *, size_t cap,
     unsigned timeout_ms, char **result);
+/* Host-classified version/syntax probe. The authenticated App Sandbox helper
+ * receives ONLY a private input snapshot, never a grant for workspace_fd.
+ * input is NULL or a relative syntax file; only it and ancestor package.json
+ * files are copied. Borrowed synchronous inputs, owned bounded JSON result:
+ * exit_code, actual cwd and output. No publication or effect reservation. */
+ah_status workspace_local_host_probe(const workspace_guest_host_store *,int workspace_fd,
+    const char *const argv[],const char *input,const ah_hooks *,size_t,unsigned,char **);
 
 typedef ah_status (*workspace_guest_admit_process)(const ah_tool_service *,const char *,
     const char *,struct json_object *,const ah_hooks *,size_t,unsigned,

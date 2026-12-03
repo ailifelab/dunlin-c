@@ -32,6 +32,7 @@
 typedef struct json_object J;
 typedef enum { ECHO, CALC, READ_FILE, WRITE_FILE, EXEC, HTTP_GET, SHELL, COUNT } tool_id;
 typedef struct { int dir; unsigned enabled; char *child_path, *child_home; int registration; const workspace_peers *peers; const char *temporary; const ah_process_output_v1 *process_output; } tool_state;
+#define COMMAND_PROBE_GUIDANCE " Receipts include exit_code and an absolute cwd. Do not append echo $? to collect the exit code. Do not add 2>/dev/null: output is already merged and bounded. Multi-target probes may be written on one line. For node/npm/python versions, first inspect_environment, then use the actual reported path with --version."
 static const struct {
     const char *name, *desc, *params;
     unsigned count;
@@ -40,7 +41,7 @@ static const struct {
     {"calc", "Compute a binary arithmetic operation.", "{\"op\":{\"type\":\"string\",\"enum\":[\"add\",\"sub\",\"mul\",\"div\"]},\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}}", 3},
     {"read_file", "Read a UTF-8 regular file by basename in the authorized directory.", "{\"path\":{\"type\":\"string\"}}", 1},
     {"write_file", "Atomically replace a UTF-8 regular file by basename. Requires approval.", "{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", 2},
-    {"exec", "Run an absolute executable with literal argv (excluding argv[0]) in the workspace. Recognized trusted system-information and version-only probes run without approval; other commands require the configured approval policy. For a version query use the program's version flag, not an interpreter script. Interpreter -c scripts are arbitrary code and require review, even if intended to print metadata. Literal read-only probes may be combined with ; and &&; each segment is checked independently.", "{\"executable\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}", 2},
+    {"exec", "Run an absolute executable with literal argv (excluding argv[0]) in the workspace. Recognized trusted system-information and version-only probes run without approval; other commands require the configured approval policy. For a version query use the program's version flag, not an interpreter script. Interpreter -c scripts are arbitrary code and require review, even if intended to print metadata. Literal read-only probes may be combined with ; and &&; each segment is checked independently." COMMAND_PROBE_GUIDANCE, "{\"executable\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}", 2},
     {"http_get", "Read bounded UTF-8 text from a public HTTPS URL. GET only; no credentials, headers, body or redirects; no approval. Use this instead of shell/curl for public web reads.", "{\"url\":{\"type\":\"string\"}}", 1},
     {"shell",
 #ifdef __APPLE__
@@ -57,7 +58,7 @@ static const struct {
         "Do not repeatedly probe administrator or desktop capabilities already declared unavailable. "
         "A pipeline reports the last command status, so exit_code=0 with empty output does not prove tools exist. "
         "After an empty inventory result, change the diagnostic command or summarize the observation; "
-        "never repeat the same inventory command unchanged. Report the actual execution environment, including containers.", "{\"command\":{\"type\":\"string\"}}", 1}
+        "never repeat the same inventory command unchanged. Report the actual execution environment, including containers." COMMAND_PROBE_GUIDANCE, "{\"command\":{\"type\":\"string\"}}", 1}
 };
 static int find_tool(const char *name) {
     for (int i=0; i<COUNT; ++i) if (name && !strcmp(name,catalog[i].name)) return i;

@@ -57,6 +57,19 @@ int dc_workspace_local_command_available(void) {
     return workspace_local_bundle_available();
 }
 
+ah_status dc_workspace_local_probe(void *user,int workspace,const char *const argv[],const char *input,
+    const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+    dc_workspace_guest_route *route=user;
+    workspace_guest_host_store local;
+    if(!route||route->guest||!route->local_state||
+       !workspace_local_host_store_open(&local,route->local_state)){
+        *out=strdup("Private probe runner unavailable");return AH_READ_FAILED;
+    }
+    ah_status status=workspace_local_host_probe(&local,workspace,argv,input,hooks,cap,timeout,out);
+    workspace_guest_host_store_close(&local);
+    return status;
+}
+
 static ah_status execute(void *user, const ah_tool_service *tools, const char *operation,
     const char *name, struct json_object *args, const ah_hooks *hooks, size_t cap,
     unsigned timeout, char **out) {

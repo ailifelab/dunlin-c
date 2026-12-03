@@ -50,6 +50,9 @@ typedef struct temporary_path_run temporary_path_run;
 typedef int (*page_cursor_lookup)(void *,const char *,const char *);
 typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;
  J *written_versions; /* Confirmed writes made by this pinned tool service. */
+ J *observed_programs; /* Host inventory receipts, never model arguments. */
+ void *probe_context;
+ dc_project_probe_runner probe_runner;
  void *saved_write_context;
  int (*saved_write_matches)(void *,const char *,const char *,const char *,const char *);
 } files;
@@ -3142,7 +3145,7 @@ static J *schema(void *ctx){
   if(!image){json_object_put(a);return NULL;}json_object_array_add(a,image);
  }
  add_search_schema(a,0,s->sample_glob);add_search_schema(a,1,0);
- J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability on the project tool service's PATH, without shell scripts, program execution or approval. A separate command runner can have a different PATH. Use this first for installed developer-tool/input-framework inventory. Missing from PATH is not proof a package is uninstalled; versions are not queried. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
+ J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability on the project tool service's PATH, without shell scripts, program execution or approval. A separate command runner can have a different PATH. Use this first for installed developer-tool/input-framework inventory. Missing from PATH is not proof a package is uninstalled; versions are not queried by this tool. For node/npm/python version probes, first inspect_environment to get actual paths, then use <reported path> --version. Only paths from actual inventory receipts in this chat can qualify for a no-approval version probe. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
  const char *names[]={"read_file","list_files","write_file","patch_file"};
  const char *desc[]={"Read project-relative UTF8 regular file up to 1 MiB as bounded pages. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use an empty path for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write project-relative file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. Always requires approval.","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. Always requires approval."};
  const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
@@ -3314,7 +3317,8 @@ static J *workspace_read_alias(const files *source,const char *name,J *args,cons
 
 #ifdef __APPLE__
 typedef enum { probe_unknown,probe_lookup,probe_system_lookup,probe_app,probe_directory,probe_pwd,
-               probe_macos_version,probe_listing,probe_python_version } inventory_probe;
+               probe_macos_version,probe_listing,probe_python_version,probe_absolute_listing,
+               probe_echo,probe_program_version,probe_node_syntax } inventory_probe;
 static const char *probe_arg(J *argv,size_t i){return json_object_get_string(json_object_array_get_idx(argv,i));}
 
 static int application_probe_path(const char *path){
@@ -3373,6 +3377,11 @@ static inventory_probe probe_kind(const files *s,J *argv){
  }else if(!strcmp(program,"ls")||!strcmp(program,"/bin/ls")){
   if(n==3&&(!strcmp(probe_arg(argv,1),"-d")||!strcmp(probe_arg(argv,1),"-ld"))&&application_probe_path(last))
    return probe_app;
+  if(n>=3&&(!strcmp(probe_arg(argv,1),"-d")||!strcmp(probe_arg(argv,1),"-ld"))){
+   int absolute=1;
+   for(size_t i=2;i<n;i++)if(probe_arg(argv,i)[0]!='/')absolute=0;
+   if(absolute)return probe_absolute_listing;
+  }
   char normalized[PATH_MAX];
   if(path_ok(listing_path(s,workspace_ls_path(argv),normalized),1))return probe_listing;
  }else if((!strcmp(program,"test")||!strcmp(program,"/bin/test"))&&n==3&&!strcmp(probe_arg(argv,1),"-d")){
@@ -3386,15 +3395,36 @@ static inventory_probe probe_kind(const files *s,J *argv){
    (n==1||(n==2&&(!strcmp(last,"-productVersion")||!strcmp(last,"-buildVersion"))))){
   return probe_macos_version;
  }
- return inventory_python_version(argv)?probe_python_version:probe_unknown;
+ if(inventory_python_version(argv))return probe_python_version;
+ if(!strcmp(program,"echo")||!strcmp(program,"/bin/echo")||!strcmp(program,"/usr/bin/echo"))return probe_echo;
+ if(s->probe_runner){
+  int kind=dc_inventory_program_probe(argv,s->observed_programs);
+  if(kind==1)return probe_program_version;
+  if(kind==2){
+   const char *path=probe_arg(argv,2);
+   if(!strncmp(path,"./",2))path+=2;
+   if(path_ok(path,0)&&!credential_path(path))return probe_node_syntax;
+  }
+ }
+ return probe_unknown;
 }
 
 /* Desktop inventory observes host metadata. It never starts a shell or
  * acquires authority for an unrecognized segment. Guest commands keep their
  * original route and approval rules. */
 static J *workspace_inventory_plan(const files *s,const char *name,J *args){
- if(!s->protect_credentials||s->isolated_commands==1||strcmp(name,"shell"))return NULL;
- J *plan=dc_literal_shell_segments(str(args,"command"));
+ if(!s->protect_credentials||s->isolated_commands==1)return NULL;
+ J *plan=NULL;
+ if(!strcmp(name,"shell"))plan=dc_literal_shell_segments(str(args,"command"));
+ else if(!strcmp(name,"exec")){
+  J *argv=dc_literal_command_argv(name,args),*segment=json_object_new_object();
+  plan=json_object_new_array();
+  if(!argv||!segment||!plan){json_object_put(argv);json_object_put(segment);json_object_put(plan);return NULL;}
+  json_object_object_add(segment,"argv",argv);
+  json_object_object_add(segment,"requiresSuccess",json_object_new_boolean(0));
+  json_object_object_add(segment,"statusVariables",json_object_new_array());
+  if(json_object_array_add(plan,segment)){json_object_put(segment);json_object_put(plan);return NULL;}
+ }
  if(!plan)return NULL;
  for(size_t i=0;i<json_object_array_length(plan);i++){
   J *segment=json_object_array_get_idx(plan,i);
@@ -3529,12 +3559,38 @@ static int inventory_add(J *row,const char *key,J *value){
  json_object_put(value);return 0;
 }
 
+static J *probe_echo_value(J *segment,int previous){
+ J *argv=get(segment,"argv"),*variables=get(segment,"statusVariables");
+ char buffer[32769],code[16];size_t used=0;
+ snprintf(code,sizeof code,"%d",previous);
+ size_t begin=json_object_array_length(argv)>1&&!strcmp(probe_arg(argv,1),"-n")?2:1;
+ for(size_t i=begin;i<json_object_array_length(argv);i++){
+  if(i>begin)buffer[used++]=' ';
+  const char *word=probe_arg(argv,i);
+  for(size_t at=0;word[at];at++){
+   int expand=0;
+   for(size_t j=0;variables&&j<json_object_array_length(variables);j++){
+    J *position=json_object_array_get_idx(variables,j);
+    if(json_object_get_int64(get(position,"argument"))==(int64_t)i&&
+       json_object_get_int64(get(position,"byteOffset"))==(int64_t)at){expand=1;break;}
+   }
+   size_t length=expand?strlen(code):1;
+   if(used+length+2>=sizeof buffer)return NULL;
+   if(expand){memcpy(buffer+used,code,length);at++;}else buffer[used]=word[at];
+   used+=length;
+  }
+ }
+ if(begin==1)buffer[used++]='\n';
+ buffer[used]=0;return json_object_new_string_len(buffer,(int)used);
+}
+
 static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  J *rows=json_object_new_array();
  if(!rows)return result(out,AH_FAILED,"could not allocate inventory output");
  size_t bytes=sizeof("{\"hostObservations\":[]}")-1;
+ if(bytes>=cap){json_object_put(rows);return result(out,AH_BUDGET,"no budget for probe observations");}
  uint64_t start=ah_os_now_ms(NULL);
- int previous_ok=1;
+ int previous_ok=1,previous_code=0,program_execution=0;
  for(size_t i=0;i<json_object_array_length(plan);i++){
   if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
    json_object_put(rows);return result(out,AH_CANCELLED,"cancelled");
@@ -3543,7 +3599,9 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
   inventory_probe kind=json_object_get_int(get(segment,"kind"));
   char value[PATH_MAX]="";
   const char *status="skipped";
-  J *listing=NULL;
+  J *listing=NULL,*execution=NULL,*echo=NULL,*paths=NULL;
+  const char *observed_value=value;
+  int code=previous_code;
   if(previous_ok||!json_object_get_boolean(get(segment,"requiresSuccess"))){
    if(kind==probe_listing){
     char *page=NULL;
@@ -3561,18 +3619,71 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
     if(listed!=AH_DONE&&listed!=AH_READ_FAILED){
      json_object_put(rows);return result(out,listed,"inventory listing did not complete");
     }
-    status=listing?"found":"unavailable";
-   }else status=probe_observation(s,kind,argv,hooks,value);
+    status=listing?"found":"unavailable";code=listing?0:1;
+   }else if(kind==probe_echo){
+    echo=probe_echo_value(segment,previous_code);
+    if(!echo){json_object_put(rows);return result(out,AH_FAILED,"could not retain literal echo result");}
+    observed_value=json_object_get_string(echo);status="found";code=0;
+   }else if(kind==probe_absolute_listing){
+    paths=json_object_new_array();code=0;
+    if(!paths){json_object_put(rows);return AH_FAILED;}
+    for(size_t j=2;j<json_object_array_length(argv);j++){
+     const char *path=probe_arg(argv,j);struct stat info;
+     int exists=!lstat(path,&info);if(!exists)code=1;
+     J *entry=json_object_new_object();
+     if(!inventory_add(entry,"path",json_object_new_string(path))||
+        !inventory_add(entry,"status",json_object_new_string(exists?"found":"not_found"))||
+        json_object_array_add(paths,entry)){
+      json_object_put(entry);json_object_put(paths);json_object_put(rows);return AH_FAILED;
+     }
+    }
+    status=code?"not_found":"found";
+   }else if(kind==probe_program_version||kind==probe_node_syntax){
+    uint64_t elapsed=ah_os_now_ms(NULL)-start;
+    if(timeout&&elapsed>=timeout){json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out");}
+    const char *command[67]={0};
+    for(size_t j=0;j<json_object_array_length(argv);j++)command[j]=probe_arg(argv,j);
+    const char *input=kind==probe_node_syntax?command[2]:NULL;
+    char *raw=NULL;
+    ah_status ran=s->probe_runner(s->probe_context,s->root,command,input,hooks,cap-bytes,
+                                 timeout?timeout-(unsigned)elapsed:30000,&raw);
+    if(raw&&strnlen(raw,cap-bytes+1)>cap-bytes){
+     free(raw);json_object_put(rows);return result(out,AH_BUDGET,"private probe receipt exceeds output budget");
+    }
+    if(ran==AH_DONE||ran==AH_EXEC_FAILED)execution=raw?dunlin_json_parse(raw,strlen(raw)):NULL;
+    free(raw);
+    if(!execution){json_object_put(rows);return result(out,ran==AH_DONE?AH_FAILED:ran,"private input probe did not complete");}
+    J *exit_value=get(execution,"exit_code");
+    const char *execution_cwd=str(execution,"cwd");
+    if(!json_object_is_type(exit_value,json_type_int)||json_object_get_int64(exit_value)<0||
+       json_object_get_int64(exit_value)>255||!execution_cwd||execution_cwd[0]!='/'){
+     json_object_put(execution);json_object_put(rows);return result(out,AH_FAILED,"invalid private probe receipt");
+    }
+    code=json_object_get_int(exit_value);
+    if((ran==AH_DONE)!=(code==0)){
+     json_object_put(execution);json_object_put(rows);return result(out,AH_FAILED,"inconsistent private probe exit code");
+    }
+    program_execution=1;
+    observed_value=str(execution,"output");
+    if(!observed_value){json_object_put(execution);json_object_put(rows);return AH_FAILED;}
+    status=code?"failed":"found";
+   }else{status=probe_observation(s,kind,argv,hooks,value);code=strcmp(status,"found")!=0;}
   }
   previous_ok=!strcmp(status,"found");
+  if(strcmp(status,"skipped"))previous_code=code;
   J *row=json_object_new_object();
-  if((listing&&!inventory_add(row,"listing",listing))||
+  int extras=(!listing||inventory_add(row,"listing",listing));
+  if(paths&&!inventory_add(row,"paths",paths))extras=0;
+  if(execution&&!inventory_add(row,"execution",execution))extras=0;
+  if(!extras||
      !inventory_add(row,"argv",json_object_get(argv))||
      !inventory_add(row,"status",json_object_new_string(status))||
-     !inventory_add(row,"value",json_object_new_string(value))){
-   json_object_put(row);json_object_put(rows);
+     !inventory_add(row,"exit_code",json_object_new_int(code))||
+     !inventory_add(row,"value",json_object_new_string(observed_value))){
+   json_object_put(echo);json_object_put(row);json_object_put(rows);
    return result(out,AH_FAILED,"could not allocate inventory output");
   }
+  json_object_put(echo);
   const char *encoded=json_object_to_json_string_ext(row,JSON_C_TO_STRING_PLAIN);
   if(!encoded){json_object_put(row);json_object_put(rows);return result(out,AH_FAILED,"could not encode inventory row");}
   bytes+=strlen(encoded)+(i!=0);
@@ -3588,9 +3699,17 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
  if(!inventory||json_object_object_add(inventory,"hostObservations",rows)){
   json_object_put(rows);json_object_put(inventory);return result(out,AH_FAILED,"could not allocate inventory output");
  }
+ char cwd[PATH_MAX];
+ if(fcntl(s->root,F_GETPATH,cwd)<0||
+    !inventory_add(inventory,"cwd",json_object_new_string(cwd))||
+    !inventory_add(inventory,"cwdKind",json_object_new_string("workspace"))||
+    !inventory_add(inventory,"exit_code",json_object_new_int(previous_code))){
+  json_object_put(inventory);return result(out,AH_FAILED,"could not retain probe working directory");
+ }
  const char *text=json_object_to_json_string_ext(inventory,JSON_C_TO_STRING_PLAIN);
  ah_status status=!text?result(out,AH_FAILED,"could not encode inventory output"):
-   strlen(text)>cap?result(out,AH_BUDGET,"inventory exceeds output budget"):result(out,AH_DONE,text);
+   strlen(text)>cap?result(out,AH_BUDGET,"inventory exceeds output budget"):
+   result(out,program_execution&&previous_code?AH_EXEC_FAILED:AH_DONE,text);
  json_object_put(inventory);
  return status;
 }
@@ -3599,6 +3718,29 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
 static int local_parallel_read(const char *name) {
  return !strcmp(name,"read_file")||!strcmp(name,"read")||!strcmp(name,"list_files")||
         !strcmp(name,"glob")||!strcmp(name,"grep");
+}
+static int remember_programs(files *s,J *programs){
+ if(!json_object_is_type(programs,json_type_array))return 0;
+ J *next=json_object_new_array();
+ if(!next)return 0;
+ for(size_t i=0;s->observed_programs&&i<json_object_array_length(s->observed_programs);i++){
+  J *row=json_object_get(json_object_array_get_idx(s->observed_programs,i));
+  if(json_object_array_add(next,row)){json_object_put(row);json_object_put(next);return 0;}
+ }
+ for(size_t i=0;i<json_object_array_length(programs);i++){
+  J *row=json_object_array_get_idx(programs,i);
+  const char *name=str(row,"name"),*path=str(row,"path");
+  J *available=get(row,"available");
+  if(!name||!*name||!path||!json_object_is_type(available,json_type_boolean)){json_object_put(next);return 0;}
+  size_t at=0;
+  for(;at<json_object_array_length(next);at++)
+   if(!strcmp(name,str(json_object_array_get_idx(next,at),"name")))break;
+  if(at>=256)continue;
+  J *copy=json_object_get(row);
+  if(json_object_array_put_idx(next,at,copy)){json_object_put(copy);json_object_put(next);return 0;}
+ }
+ json_object_put(s->observed_programs);s->observed_programs=next;
+ return 1;
 }
 static ah_status check_arguments(void *ctx,const char *name,J *args,int *approval,int *effect,char *error,size_t cap){
  files *s=ctx;int list=!strcmp(name,"list_files"),read=!strcmp(name,"read_file"),write=!strcmp(name,"write_file"),patch=!strcmp(name,"patch_file");
@@ -3804,7 +3946,9 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))return result(out,AH_CANCELLED,"cancelled");
   J *facts=dl_environment_inventory(s->root,ah_linux_tools_search_path(&s->commands),release,get(args,"programs"),hooks,cap);
   if(!facts)return result(out,hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)?AH_CANCELLED:AH_FAILED,"environment inventory unavailable or exceeds output budget");
-  ah_status status=result(out,AH_DONE,json_object_to_json_string_ext(facts,JSON_C_TO_STRING_PLAIN));json_object_put(facts);return status;
+  ah_status status=result(out,AH_DONE,json_object_to_json_string_ext(facts,JSON_C_TO_STRING_PLAIN));
+  if(status==AH_DONE&&!remember_programs(s,get(facts,"programs"))){free(*out);*out=NULL;status=result(out,AH_FAILED,"could not retain observed executable paths");}
+  json_object_put(facts);return status;
  }
  if(!strcmp(name,"write_file")||!strcmp(name,"patch_file")||!strcmp(name,"write")||!strcmp(name,"edit"))
   return file_write(s,name,args,hooks,timeout,out);
@@ -3905,7 +4049,7 @@ int dc_project_tools_open(ah_tool_service *out,const char *root,const char *poli
  }
  *out=(ah_tool_service){s,schema,check,call};return 1;
 }
-void dc_project_tools_close(ah_tool_service *tools){if(tools&&tools->ctx){files *s=tools->ctx;if(s->root>=0){ah_linux_tools_close(&s->commands);close(s->root);}temporary_run_close(s->temporary);free(s->data_directory);free(s->bound_read_path);json_object_put(s->skills);json_object_put(s->written_versions);free(s);*tools=(ah_tool_service){0};}}
+void dc_project_tools_close(ah_tool_service *tools){if(tools&&tools->ctx){files *s=tools->ctx;if(s->root>=0){ah_linux_tools_close(&s->commands);close(s->root);}temporary_run_close(s->temporary);free(s->data_directory);free(s->bound_read_path);json_object_put(s->skills);json_object_put(s->written_versions);json_object_put(s->observed_programs);free(s);*tools=(ah_tool_service){0};}}
 int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
  if(!tools||tools->schema!=schema||!tools->ctx||!root||root[0]!='/'||!root[1])return 0;
  files *s=tools->ctx;
@@ -3915,6 +4059,11 @@ int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
 }
 void dc_project_tools_require_isolated_commands(ah_tool_service *tools,int guest){
  if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=guest?1:2;
+}
+void dc_project_tools_probes(ah_tool_service *tools,void *context,dc_project_probe_runner runner,J *programs){
+ if(!tools||tools->schema!=schema||!tools->ctx)return;
+ files *s=tools->ctx;s->probe_context=context;s->probe_runner=runner;
+ if(programs&&!remember_programs(s,programs))s->probe_runner=NULL;
 }
 void dc_project_tools_enable_dsh_mutations(ah_tool_service *tools){
  if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->dsh_mutations=1;

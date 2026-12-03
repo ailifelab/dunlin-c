@@ -1704,6 +1704,39 @@ static ah_status stage_nested_extension_attachment(void *ctx,const char *call,J 
 }
 /* A separate reader sees only settled tool results, including those
  * recovered from a checkpoint, and works on parallel read workers. */
+#ifdef __APPLE__
+static J *settled_inventory_programs(const lease *l){
+    const char *path=sqlite3_db_filename(l->store->db,"main");
+    sqlite3 *db=NULL;sqlite3_stmt *q=NULL;
+    J *programs=json_object_new_array(),*seen=json_object_new_object();
+    if(!programs||!seen||!path||sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK||
+       sqlite3_prepare_v2(db,"SELECT result FROM tool_records WHERE chat=? AND name='inspect_environment' "
+          "AND stage='committed' AND outcome='completed' AND historical=0 AND result_sequence IS NOT NULL "
+          "ORDER BY id DESC LIMIT 64",-1,&q,NULL)!=SQLITE_OK)goto failed;
+    bind(q,1,l->id);
+    int rc;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *raw=(const char *)sqlite3_column_text(q,0);
+        J *receipt=raw?dunlin_json_parse(raw,strlen(raw)):NULL,*rows=get(receipt,"programs");
+        for(size_t i=0;json_object_is_type(rows,json_type_array)&&i<json_object_array_length(rows);i++){
+            J *row=json_object_array_get_idx(rows,i),*available=get(row,"available");
+            const char *name=json_object_get_string(get(row,"name")),*found=json_object_get_string(get(row,"path"));
+            if(!name||!*name||strlen(name)>128||!found||!json_object_is_type(available,json_type_boolean)||get(seen,name))continue;
+            if(json_object_array_length(programs)>=256)break;
+            J *marker=json_object_new_boolean(1);
+            if(!marker){json_object_put(receipt);goto failed;}
+            if(json_object_object_add(seen,name,marker)){json_object_put(marker);json_object_put(receipt);goto failed;}
+            J *copy=json_object_get(row);
+            if(json_object_array_add(programs,copy)){json_object_put(copy);json_object_put(receipt);goto failed;}
+        }
+        json_object_put(receipt);
+    }
+    if(rc!=SQLITE_DONE)goto failed;
+    sqlite3_finalize(q);sqlite3_close(db);json_object_put(seen);return programs;
+failed:
+    sqlite3_finalize(q);if(db)sqlite3_close(db);json_object_put(programs);json_object_put(seen);return NULL;
+}
+#endif
 static int issued_byte_one(void *ctx,const char *path,const char *hash)
 {
     const lease *l=ctx;
@@ -2968,6 +3001,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             "Use these read-only tools without a shell. A command backend failure does not make the bound files unavailable.":
             "\nThe current tool policy does not permit filesystem access.";
         const char *write_note="";
+        const char *terminal_note="\n凡是要用户在终端执行的命令（最终回复里的命令块），必须 cd 到绝对目录或使用绝对路径，"
+            "形如：cd /abs/project && node --check /abs/file 或直接 /abs/path/node --check /abs/file。禁止只给相对路径命令。"
+            "优先使用上述当前工作目录；不得让用户 cd 到工具的私有输入快照 cwd。路径含空格时正确引用。";
 #ifdef __APPLE__
         if(disclose_workspace&&!strcmp(effective_policy,"ask"))
             write_note="\nFor output files, create any missing project-relative parent with mkdir_workspace before write_file. "
@@ -2975,11 +3011,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
                 "If a required program is unavailable, report it and continue independent work. Ask the user before arranging installation.";
 #endif
         size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
-            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+7;
+            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+strlen(terminal_note)+7;
         char *prompt=host_contract&&(!disclose_workspace||root_label)?malloc(n):NULL;
         if(!prompt){json_object_put(root_label);free(host_contract);json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
-        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
-            read_note,write_note,structured?"\n\n":"",structured?structured:"");
+        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
+            read_note,write_note,terminal_note,structured?"\n\n":"",structured?structured:"");
         json_object_put(root_label);
         json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);free(host_contract);
     }
@@ -3369,6 +3405,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             .local_state=local_command?s->directory:NULL};
         ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
         if(guest_route.guest||local_command)dunlin_set_approved_effects(r,&guest_effects);
+        if(use_adapter&&local_command&&!guest_route.guest){
+            J *programs=settled_inventory_programs(&l);
+            dc_project_tools_probes(&file_tools,&guest_route,dc_workspace_local_probe,programs);
+            json_object_put(programs);
+        }
 #endif
         dunlin_set_model_trace(r,1);
         tool_records.inner=ak_get(dunlin_scope(r),"tool.pipeline",1);

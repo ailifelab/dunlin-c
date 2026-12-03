@@ -9,6 +9,7 @@
 #include "../workspace_registry.h"
 
 #include <errno.h>
+#include <json-c/json.h>
 #include <fcntl.h>
 #include <removefile.h>
 #include <stdio.h>
@@ -230,15 +231,24 @@ static int stream_text(const char *bytes, size_t *size, int potentially_cut) {
     return 1;
 }
 
-static ah_status project(const workspace_guest_host_output *result, int include_status,
+static ah_status project(const workspace_guest_host_output *result, int include_status,const char *cwd,
     const ah_hooks *hooks, size_t cap, char **out) {
     static const char truncated[] = "\n[output truncated]\n";
     static const char omitted[] = "[non-UTF-8 output omitted]\n";
     int failed = result->command.code != 0 || result->command.signalled;
-    char label[48];
+    char label[6*PATH_MAX+96];
     size_t header = (size_t)snprintf(label, sizeof label,
         result->command.signalled ? "signal=%u\n" : "exit_code=%u\n", result->command.code);
-    size_t prefix = include_status || failed ? header : 0;
+    if(cwd){
+        struct json_object *path=json_object_new_string(cwd);
+        if(!path)return AH_UNKNOWN;
+        const char *encoded=json_object_to_json_string_ext(path,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE);
+        if(!encoded){json_object_put(path);return AH_UNKNOWN;}
+        header+=(size_t)snprintf(label+header,sizeof label-header,"cwd=%s\n",
+            encoded);
+        json_object_put(path);
+    }
+    size_t prefix = include_status || failed || cwd ? header : 0;
     if (prefix > cap) return message(out, cap, AH_UNKNOWN, "command exit status exceeds output limit");
     const char *first = result->out ? result->out : "";
     const char *second = result->err ? result->err : "";
@@ -275,6 +285,8 @@ typedef struct {
     uint64_t deadline;
     char *output;
     size_t output_size;
+    char cwd[PATH_MAX];
+    size_t receipt_cap;
 } local_job;
 
 static unsigned local_remaining(const local_job *job) {
@@ -298,6 +310,13 @@ static int run_local(void *context, int stage, int *code) {
     local_job *job = context;
     job->command.timeout_ms = local_remaining(job);
     if (!job->command.timeout_ms) { errno = ETIMEDOUT; return -1; }
+    if(fcntl(stage,F_GETPATH,job->cwd)<0)return -1;
+    struct json_object *path=json_object_new_string(job->cwd);
+    const char *encoded=path?json_object_to_json_string_ext(path,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE):NULL;
+    if(!encoded){json_object_put(path);errno=ENOMEM;return -1;}
+    size_t required=strlen(encoded)+sizeof("exit_code=255\ncwd=\n\n[output truncated]\n");
+    json_object_put(path);
+    if(required>job->receipt_cap){errno=EOVERFLOW;return -1;}
     return workspace_local_command_run(&job->command, stage, code);
 }
 
@@ -319,7 +338,7 @@ ah_status workspace_local_host_execute(void *context, int workspace, const char 
     if (attempt < 0) return message(out, cap, status, reason);
     int job_fd = child_directory(attempt, "job");
     int gate = openat(store->registry, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    local_job job = {.hooks = hooks, .deadline = start + timeout, .output = malloc(cap + 1)};
+    local_job job = {.hooks = hooks, .deadline = start + timeout, .output = malloc(cap + 1),.receipt_cap=cap};
     status = AH_FAILED;
     reason = "Could not prepare private local command workspace";
     if (job_fd >= 0 && gate >= 0 && job.output) {
@@ -337,7 +356,7 @@ ah_status workspace_local_host_execute(void *context, int workspace, const char 
             workspace_guest_host_output output = {.command = {.code = (unsigned)result.exit_code},
                 .out = job.output, .out_size = job.output_size > cap ? cap : job.output_size,
                 .truncated = job.output_size > cap};
-            status = project(&output, include_status, hooks, cap, out);
+            status = project(&output, include_status,job.cwd, hooks, cap, out);
             reason = "Local command output could not be collected";
         } else if (result.publication.applied || result.publication.uncertain) {
             status = AH_UNKNOWN;
@@ -345,6 +364,9 @@ ah_status workspace_local_host_execute(void *context, int workspace, const char 
         } else if (error == ECANCELED || error == ETIMEDOUT) {
             status = error == ETIMEDOUT || !local_remaining(&job) ? AH_TIMEOUT : AH_CANCELLED;
             reason = status == AH_TIMEOUT ? "Local project command timed out" : "Local project command cancelled";
+        } else if (error == EOVERFLOW) {
+            status=AH_BUDGET;
+            reason="Command not started: output budget cannot retain absolute cwd and exit_code";
         } else if (error == ESTALE) {
             reason = "Project changed while the local command was running; staged edits could not be applied";
         } else {
@@ -393,7 +415,7 @@ ah_status workspace_guest_host_execute_job_output(const workspace_guest_host_sto
         .log = log, .merge_log = merge_log, .sink = sink};
     status = launch_attempt(attempt, store, workspace, request, operation, argv,
         hooks, cap, timeout_ms, start, &result);
-    if (status == AH_DONE) status = project(&result, sink || include_status, hooks, cap, out);
+    if (status == AH_DONE) status = project(&result, sink || include_status,NULL, hooks, cap, out);
     workspace_guest_host_output_dispose(&result);
     if (status != AH_UNKNOWN && !cleanup_attempt(attempt) && hooks->event) {
         static const char detail[] = "guest scratch retained after cleanup failure";
@@ -445,4 +467,127 @@ ah_status workspace_guest_host_execute(void *store, int workspace, const char *o
     unsigned timeout_ms, char **out) {
     return workspace_guest_host_execute_job(store, workspace, operation, argv, include_status, 0,
         NULL, NULL, NULL, 0, hooks, cap, timeout_ms, out);
+}
+
+/* Copy only requested syntax input/configuration into the private sandbox.
+ * No source symlinks, hard links or publication path are accepted. */
+static int probe_copy_input(int source,int snapshot,const char *path,int required,size_t *remaining){
+    if(!path||!*path||path[0]=='/'||strlen(path)>=PATH_MAX)return 0;
+    char copy[PATH_MAX];snprintf(copy,sizeof copy,"%s",path);
+    int from=dup(source),to=dup(snapshot),ok=0,in=-1,out=-1;
+    if(from<0||to<0)goto done;
+    char *leaf=copy;
+    for(char *slash; (slash=strchr(leaf,'/')); leaf=slash+1){
+        *slash=0;
+        if(!*leaf||!strcmp(leaf,".")||!strcmp(leaf,".."))goto done;
+        int next=openat(from,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(next<0)goto done;
+        close(from);from=next;
+        if(mkdirat(to,leaf,0700)&&errno!=EEXIST)goto done;
+        next=openat(to,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(next<0)goto done;
+        close(to);to=next;
+    }
+    if(!*leaf||!strcmp(leaf,".")||!strcmp(leaf,".."))goto done;
+    in=openat(from,leaf,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+    if(in<0){ok=!required&&errno==ENOENT;goto done;}
+    struct stat before,after;
+    if(fstat(in,&before)||!S_ISREG(before.st_mode)||before.st_nlink!=1||before.st_size<0||
+       before.st_size>1048576||(uintmax_t)before.st_size>*remaining)goto done;
+    out=openat(to,leaf,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(out<0)goto done;
+    char bytes[8192];size_t used=0;
+    for(;;){
+        ssize_t n=read(in,bytes,sizeof bytes);
+        if(n<0&&errno==EINTR)continue;
+        if(n<0||used+(size_t)n>(size_t)before.st_size)goto done;
+        if(!n)break;
+        size_t at=0;
+        while(at<(size_t)n){ssize_t wrote=write(out,bytes+at,(size_t)n-at);if(wrote<0&&errno==EINTR)continue;if(wrote<=0)goto done;at+=(size_t)wrote;}
+        used+=(size_t)n;
+    }
+    if(used!=(size_t)before.st_size||fstat(in,&after)||before.st_dev!=after.st_dev||
+       before.st_ino!=after.st_ino||before.st_size!=after.st_size||
+       before.st_mtimespec.tv_sec!=after.st_mtimespec.tv_sec||before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec||
+       before.st_ctimespec.tv_sec!=after.st_ctimespec.tv_sec||before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec)goto done;
+    *remaining-=used;ok=1;
+done:
+    if(in>=0)close(in);if(out>=0)close(out);if(from>=0)close(from);if(to>=0)close(to);
+    return ok;
+}
+
+static int probe_add(struct json_object *object,const char *key,struct json_object *value){
+    if(value&&!json_object_object_add(object,key,value))return 1;
+    json_object_put(value);return 0;
+}
+
+ah_status workspace_local_host_probe(const workspace_guest_host_store *store,int workspace,
+    const char *const argv[],const char *input,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+    if(!out)return AH_INVALID_ARGUMENTS;
+    *out=NULL;
+    if(!store||!argv||!argv[0]||argv[0][0]!='/'||!hooks||!hooks->now_ms||!timeout||
+       !cap||cap>16*1024*1024||!private_directory(store->tasks))return AH_INVALID_ARGUMENTS;
+    if(hooks->cancelled&&hooks->cancelled(hooks->user))return AH_CANCELLED;
+    workspace_local_bundle bundle;
+    if(!workspace_local_bundle_resolve(&bundle))return message(out,cap,AH_READ_FAILED,"Authenticated private probe helper unavailable");
+    if(has_ancestor(store->tasks,workspace)!=0||has_ancestor(workspace,store->tasks)!=0)
+        return message(out,cap,AH_DENIED,"Probe snapshot must be disjoint from the project");
+    uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/UINT64_C(1000000);
+    unsigned char random[16];arc4random_buf(random,sizeof random);
+    char name[40]="probe-";
+    for(size_t i=0;i<sizeof random;i++)snprintf(name+6+2*i,3,"%02x",random[i]);
+    if(mkdirat(store->tasks,name,0700))return message(out,cap,AH_FAILED,"Could not create private probe input");
+    int snapshot=openat(store->tasks,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    ah_status status=AH_READ_FAILED;const char *reason="Could not copy a stable, bounded syntax input";
+    char cwd[PATH_MAX];size_t remaining=4*1024*1024;
+    local_job job={.hooks=hooks,.deadline=start+timeout};
+    if(snapshot<0||!private_directory(snapshot)||fcntl(snapshot,F_GETPATH,cwd)<0)goto finish;
+    if(input){
+        if(!strncmp(input,"./",2))input+=2;
+        if(!probe_copy_input(workspace,snapshot,input,1,&remaining))goto finish;
+        char package[PATH_MAX];
+        if(strcmp(input,"package.json")&&!probe_copy_input(workspace,snapshot,"package.json",0,&remaining))goto finish;
+        const char *slash=input;
+        while((slash=strchr(slash,'/'))){
+            size_t prefix=(size_t)(++slash-input);
+            if(prefix+sizeof "package.json">sizeof package)goto finish;
+            memcpy(package,input,prefix);memcpy(package+prefix,"package.json",sizeof "package.json");
+            if(strcmp(input,package)&&!probe_copy_input(workspace,snapshot,package,0,&remaining))goto finish;
+        }
+    }
+    /* Reserve worst-case JSON escaping before starting a process. */
+    size_t overhead=6*strlen(cwd)+512;
+    if(cap<=overhead){status=AH_BUDGET;reason="No output budget for absolute probe cwd";goto finish;}
+    size_t capture=(cap-overhead)/6;
+    job.output=malloc(capture+1);
+    if(!job.output){status=AH_FAILED;reason="Could not allocate probe output";goto finish;}
+    job.command=(workspace_local_command){bundle.supervisor,bundle.runner,argv,local_remaining(&job),
+        capture,local_cancelled,local_output,&job};
+    if(!job.command.timeout_ms){status=AH_TIMEOUT;reason="Probe timed out before launch";goto finish;}
+    int code=-1;
+    if(workspace_local_command_run(&job.command,snapshot,&code)){
+        status=errno==ETIMEDOUT||!local_remaining(&job)?AH_TIMEOUT:
+            errno==ECANCELED?AH_CANCELLED:AH_READ_FAILED;
+        reason="Private probe process did not return a verified result";goto finish;
+    }
+    if(!ah_utf8_text(job.output,job.output_size)){reason="Private probe output is not UTF-8";goto finish;}
+    struct json_object *receipt=json_object_new_object();
+    if(!receipt){status=AH_FAILED;reason="Could not retain private probe result";goto finish;}
+    if(!probe_add(receipt,"exit_code",json_object_new_int(code))||
+       !probe_add(receipt,"cwd",json_object_new_string(cwd))||
+       !probe_add(receipt,"inputSnapshot",json_object_new_boolean(1))||
+       !probe_add(receipt,"outputLimitReached",json_object_new_boolean(job.output_size==capture))||
+       !probe_add(receipt,"output",json_object_new_string_len(job.output,(int)job.output_size))){
+        json_object_put(receipt);status=AH_FAILED;reason="Could not retain probe receipt fields";goto finish;
+    }
+    const char *encoded=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);
+    status=encoded?message(out,cap,code?AH_EXEC_FAILED:AH_DONE,encoded):AH_FAILED;
+    json_object_put(receipt);
+finish:
+    free(job.output);
+    if(snapshot>=0)close(snapshot);
+    if(removefileat(store->tasks,name,NULL,REMOVEFILE_RECURSIVE)){
+        free(*out);*out=NULL;return message(out,cap,AH_UNKNOWN,"Private probe cleanup failed; retained input needs host inspection");
+    }
+    return *out?status:message(out,cap,status,reason);
 }

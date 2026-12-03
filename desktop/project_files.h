@@ -29,6 +29,16 @@ int dc_project_tools_temporary(ah_tool_service *,dc_temporary_paths *,const char
 int dc_project_tools_bound_reads(ah_tool_service *,const char *canonical_root);
 /* Use the approved process route for commands the host runs in a VM. */
 void dc_project_tools_require_isolated_commands(ah_tool_service *,int workspace_guest);
+/* Configure before publishing. Probe execution borrows the pinned workspace
+ * and literal argv; input is NULL for version-only or a validated relative
+ * syntax input. The host MUST grant only a private input snapshot, never
+ * publish changes, and enforce cancellation/output limits. Owned JSON receipt:
+ * exit_code, actual absolute cwd, output. No model-supplied inventory is used.
+ * Historical programs must come only from committed successful inventory
+ * tool records in this chat. Both callbacks/settings are borrowed until close. */
+typedef ah_status (*dc_project_probe_runner)(void *,int,const char *const [],const char *,
+    const ah_hooks *,size_t,unsigned,char **);
+void dc_project_tools_probes(ah_tool_service *,void *,dc_project_probe_runner,struct json_object *programs);
 /* Select before publishing the schema or invoking check/call. Serialized. */
 void dc_project_tools_enable_dsh_mutations(ah_tool_service *);
 void dc_project_tools_enable_web_fetch(ah_tool_service *,int admit_http_errors,int report_redirect);
