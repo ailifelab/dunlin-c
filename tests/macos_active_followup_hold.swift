@@ -73,16 +73,17 @@ import Foundation
       store.editDraft("New unsent draft.")
       if scenario == "stop" { store.stopSelectedChat() }
       try Data().write(to: root.appendingPathComponent("release"))
-      try await wait("held queue after terminal result") {
-        !store.selectedChatBusy && !store.selectedFollowupsChecking && store.canContinueFollowups
-      }
-      try await Task.sleep(for: .milliseconds(350))
-      precondition(store.selectedFollowupQueue?.count == 1 && store.draft == "New unsent draft.")
       if scenario == "stop" {
+        try await wait("held queue after Stop") {
+          !store.selectedChatBusy && !store.selectedFollowupsChecking && store.canContinueFollowups
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        precondition(store.selectedFollowupQueue?.count == 1 && store.draft == "New unsent draft.")
         print("PASS stop held retained text and preserved a newer draft")
         return
       }
-      store.continueQueuedFollowups()
+      // The admitted first turn fails with a known 401 and has no open
+      // tool effects. The queue must advance without clicking Continue.
       try await wait("staged setting applied to next fresh turn") { store.livePermissionSelection?.mode == "full-access" }
       try Data().write(to: root.appendingPathComponent("release-followup"))
     }
@@ -93,6 +94,6 @@ import Foundation
     if scenario == "cold" {
       precondition(store.queuedAttachments.map(\.name) == ["unsent.txt"])
     }
-    print("PASS \(scenario) held until explicit continuation, exact retained text consumed, newer draft preserved")
+    print("PASS \(scenario) kept exact queued text and preserved the newer draft, newer draft preserved")
   }
 }

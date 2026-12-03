@@ -188,6 +188,17 @@ private struct PlanDraftPanel: View {
   @State private var loading = false
   @State private var issue = ""
   private var dirty: Bool { text != saved?.plan }
+  private var planWritesPending: Bool { store.pendingChatChanges(for: chat)?.plans.isEmpty == false }
+  private var canSave: Bool {
+    !loading && saved != nil && dirty && !planWritesPending && (!store.busy || store.isChatRunning(chat))
+  }
+  private var canSubmit: Bool {
+    guard !loading, let saved, saved.pendingReview == nil else { return false }
+    if store.busy {
+      return store.canDeferPlanDraftSubmit(chat: chat, revision: saved.draftRevision, text: text, dirty: dirty)
+    }
+    return !planWritesPending && !dirty && saved.draftRevision > 0
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -206,9 +217,11 @@ private struct PlanDraftPanel: View {
         .frame(minHeight: 125)
         .accessibilityIdentifier("plan.draft.text")
       HStack {
-        Button("保存草稿") { save() }.disabled(loading || saved == nil || !dirty || store.busy)
-        Button("提交审核") { submit() }
-          .disabled(store.busy || loading || dirty || (saved?.draftRevision ?? 0) == 0 || saved?.pendingReview != nil)
+        Button(store.isChatRunning(chat) ? "排队保存" : "保存草稿") { save() }
+          .disabled(!canSave).accessibilityIdentifier("plan.draft.save")
+        Button(store.isChatRunning(chat) ? "排队提交审核" : "提交审核") { submit() }
+          .disabled(!canSubmit).accessibilityIdentifier("plan.draft.submit")
+        if planWritesPending { Text("已排队").font(.caption) }
       }
       if let review = saved?.pendingReview {
         GroupBox("审核草稿版本 \(review.draftRevision ?? 0)") {
@@ -244,6 +257,9 @@ private struct PlanDraftPanel: View {
       }
     }.padding(16).frame(minWidth: 560)
       .task { load(initial: true); loadHistory(nil) }
+    .onChange(of: planWritesPending) { _, pending in
+      if !pending { load(); loadHistory(nil) }
+    }
   }
 
   private func request<T: Decodable>(_ op: String, _ values: [String: Any], as type: T.Type,
@@ -282,7 +298,13 @@ private struct PlanDraftPanel: View {
   }
 
   private func save() {
-    guard let saved else { return }
+    guard canSave, let saved else { return }
+    if store.isChatRunning(chat) {
+      if !store.deferPlanDraftSave(chat: chat, revision: saved.draftRevision, text: text) {
+        issue = "计划草稿未排队，请核对输入与回合状态。"
+      }
+      return
+    }
     request("plan.draft.save", ["draftRevision": saved.draftRevision, "plan":text], as: PlanDraft.self) { value in
       self.saved = value
       loadHistory(nil)
@@ -290,7 +312,13 @@ private struct PlanDraftPanel: View {
   }
 
   private func submit() {
-    guard let saved else { return }
+    guard canSubmit, let saved else { return }
+    if store.isChatRunning(chat) {
+      if !store.deferPlanDraftSubmit(chat: chat, revision: saved.draftRevision, text: text, dirty: dirty) {
+        issue = "计划审核请求未排队，请核对当前草稿。"
+      }
+      return
+    }
     request("plan.draft.submit", ["draftRevision": saved.draftRevision], as: DraftReview.self) { _ in
       load()
       loadHistory(nil)

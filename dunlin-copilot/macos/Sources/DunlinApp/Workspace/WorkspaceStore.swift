@@ -88,6 +88,7 @@ private struct ChatRunIssue {
   var message = ""
   var unknownEffect = false
   var retry: (chat: String, run: String, expandContext: Bool)?
+  var settledFollowupFailure = false
   var compactionFailed = false
   var compactionCancelled = false
   var credential: (epoch: Int64, chat: String, model: String)?
@@ -439,7 +440,7 @@ private struct ChatRunIssue {
   var draftRevisions: [String: UUID] = [:]
   @Published var followupQueues: [String: (epoch: Int64, queue: ChatFollowupQueue)] = [:]
   @Published var followupSubmissions: [String: ChatFollowupSubmission] = [:]
-  var followupRetrySubmissions: [String: ChatFollowupSubmission] = [:]
+  @Published var followupRetrySubmissions: [String: ChatFollowupSubmission] = [:]
   @Published var followupChecks: [String: UUID] = [:] {
     didSet { deferredFollowupResumes = deferredFollowupResumes.filter { followupChecks[$0.key] == $0.value.attempt } }
   }
@@ -468,12 +469,13 @@ private struct ChatRunIssue {
 
   var canSendMessage: Bool {
     guard composerAvailable, let chat = selected,
-          followupSubmission(for: chat) == nil else { return false }
+          followupSubmission(for: chat) == nil, !needsFollowupAcknowledgment(chat) else { return false }
     if selectedChatBusy {
       guard let run = chatRuns[chat], run.epoch == identityEpoch,
             !run.callbacks.isCancelled(), route == "chat", conversationPage == "chat",
-            !attachmentInteraction else { return false }
-      return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !attachmentInteraction, attachmentsLoaded, attachmentQueueRevision != nil else { return false }
+      return (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        pendingAttachment != nil || !queuedAttachments.isEmpty)
         && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
     }
     return !selectedFollowupsChecking && selectedFollowupQueue?.count == 0
@@ -484,6 +486,7 @@ private struct ChatRunIssue {
 
   var canSteerMessage: Bool {
     selectedChatBusy && canSendMessage && livePlanCheckpoint != nil && livePermissionSelection != nil
+      && pendingAttachment == nil && queuedAttachments.isEmpty
   }
 
   func steerMessage() {
@@ -491,8 +494,15 @@ private struct ChatRunIssue {
     enqueueFollowup(chat, steerRun: checkpoint)
   }
 
+  var followupsAwaitRecovery: Bool {
+    guard let chat = selectedChat else { return false }
+    return chat.active || ["budget_exhausted", "budget", "round_paused", "unknown"].contains(chat.lastStatus ?? "")
+      || (failedTurn?.chat == chat.id && chatRunIssues[chat.id]?.settledFollowupFailure != true)
+      || needsUnknownEffectReview
+  }
+
   var canContinueFollowups: Bool {
-    composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
+    !followupsAwaitRecovery && composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
       && selectedFollowupQueue?.head != nil && selectedChatChanges == nil && attachmentsLoaded && !attachmentInteraction
   }
 
@@ -1391,10 +1401,13 @@ private struct ChatRunIssue {
         if result["status"] == "unknown" || result["status"] == nil {
           self.pendingIdentitySwitch = nil
         }
-        let drainID = foreground && result["status"] == "completed" && !box.isCancelled() ? UUID() : nil
+        let safeTerminal = result["status"] == "completed" ||
+          (result["status"] == "failed" && result["followupTerminal"] == "settled")
+        let drainID = foreground && safeTerminal && !box.isCancelled() ? UUID() : nil
         if let drainID { self.followupChecks[id] = drainID }
         self.endChatRun(id)
         var issue = ChatRunIssue()
+        issue.settledFollowupFailure = result["followupTerminal"] == "settled"
         let outputLimit = result["budgetKind"] == "model_output"
         if let token=result["retryRun"], agent == nil, result["status"] != "unknown" {
           issue.retry=(id,token,result["contextRetry"] == "expand")
