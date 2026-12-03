@@ -30,6 +30,7 @@ typedef struct dc_recovered_context {
 struct dc_compactor {
  dc_store *store;char *chat;char strategy[82],failed_source[65];J *external,*pins;
  dc_extension_strategy_pin external_pin;uint64_t budget,maximum_input;unsigned retain,summary_output;
+ dc_context_capabilities capabilities;uint64_t input_limit;
  double threshold;int automatic,shorten_tools,can_expand,recover_context;const dc_hooks *hooks;
  dunlin_context_projector_v1 service;
  J *journal;size_t committed_rows;
@@ -679,11 +680,39 @@ static int text_cost_supported(J *history){
  }
  return 1;
 }
+/* Only call after complete-turn selection found no removable prefix and the
+ * existing recovery path declined. Price this unchanged inner snapshot, not an
+ * irreducible minimum over other recovery views or an outer transient tail. */
+static dunlin_model_status protected_budget_error(dc_compactor *c,size_t input,
+ char *err,size_t size){
+ dc_context_range range;
+ dc_context_status status=dc_context_budget_with_protected_input(&c->capabilities,
+     c->input_limit,input,&range);
+ if(status==DC_CONTEXT_UNKNOWN||!range.minimum)
+  return error(err,size,"当前保留内容超过预算，暂时无法估算所需窗口；请缩短输入或切换模型。");
+ char body[640];
+ snprintf(body,sizeof body,"{\"error\":\"budget_unsatisfiable\","
+  "\"measure\":\"heuristic-token-estimate\",\"scope\":\"unchanged-inner-request\",\"protectedInput\":%" PRIu64 ","
+  "\"minimumWindow\":%" PRIu64 ",\"maximumWindow\":%" PRIu64 ","
+  "\"selectedWindow\":%" PRIu64 ",\"outputReserve\":%" PRIu64 ","
+  "\"protocolReserve\":%" PRIu64 ",\"inputLimit\":%" PRIu64 ","
+  "\"canRaiseWithinLimits\":%s}",
+  (uint64_t)input,range.minimum,range.maximum,range.selected,range.output,
+  c->capabilities.overhead_reserve,c->input_limit,c->can_expand?"true":"false");
+ event(c,"context.budget_unsatisfiable",body);
+ if(err&&size)snprintf(err,size,
+  "当前保留内容超出预算；按原样发送的窗口估算至少 %" PRIu64 "（含输出与协议余量）。%s",
+  range.minimum,c->can_expand?"请提高预算后重试。":"已超出可用上限，请缩短输入或切换模型。");
+ return DUNLIN_MODEL_LIMIT;
+}
 static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
  dc_compactor *c=ctx;*out=NULL;size_t n=json_object_array_length(history);
  if(!text_cost_supported(history))
   return error(err,size,"当前计量策略尚未配置媒体定价，不能保证媒体上下文预算。");
- size_t before_tokens=dc_context_text_tokens(history),schemas=dc_context_tool_tokens(tools),input=before_tokens+schemas;
+ size_t before_tokens=dc_context_text_tokens(history),schemas=dc_context_tool_tokens(tools);
+ if(before_tokens>SIZE_MAX-schemas)
+  return error(err,size,"上下文计量超出可表示范围，未发送请求；请缩短输入。");
+ size_t input=before_tokens+schemas;
  c->can_expand=input>=c->budget&&input<c->maximum_input;
  if(c->external&&!external_pin_matches(c)){
   error(err,size,"外部压缩策略的启用实例、配置或依赖已失效。");
@@ -721,7 +750,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
    }
    if(*recovery_error){if(err&&size)snprintf(err,size,"%s",recovery_error);return status;}
   }
-  return error(err,size,"最近回合或系统与工具内容已超过预算，无法安全拆分。");
+  return protected_budget_error(c,input,err,size);
  }
  size_t before=bytes(history);
  J *source=json_object_new_array();for(size_t i=0;i<cut;i++)json_object_array_add(source,json_object_get(json_object_array_get_idx(history,i)));
@@ -1735,6 +1764,7 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
   char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_put(identity);
   snprintf(c->strategy,sizeof c->strategy,"external:%s",hash);
  }
+ c->capabilities=caps;c->input_limit=input_limit;
  if(get(settings,"reinclude")){
   const char *failure=NULL;
   c->pins=selected_quotes(s,chat,get(settings,"reinclude"),hooks,&failure);

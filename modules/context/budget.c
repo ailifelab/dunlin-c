@@ -27,6 +27,24 @@ dc_context_status dc_context_budget(const dc_context_capabilities *c,dc_context_
  return dc_context_budget_with_input_limit(c,0,r);
 }
 
+dc_context_status dc_context_budget_with_protected_input(const dc_context_capabilities *c,
+    uint64_t input_limit, uint64_t protected_input, dc_context_range *r) {
+    if (!r) return DC_CONTEXT_INVALID;
+    *r = (dc_context_range){0};
+    dc_context_status status = dc_context_budget_with_input_limit(c, input_limit, r);
+    /* A nonzero output means legacy output/reserve validation succeeded, even
+     * if capability, selection or ceiling validation subsequently failed. */
+    if (!r->output) return status;
+    uint64_t minimum = r->output + c->overhead_reserve + 1;
+    if (protected_input > UINT64_MAX - minimum) {
+        *r = (dc_context_range){0};
+        return DC_CONTEXT_INVALID;
+    }
+    r->minimum = minimum + protected_input;
+    if (status != DC_CONTEXT_VALID) return status;
+    return protected_input < r->input_budget ? DC_CONTEXT_VALID : DC_CONTEXT_INVALID;
+}
+
 dc_context_status dc_context_editor_budget(const dc_context_capabilities *caps,
     int has_choice, int64_t choice, dc_context_range *range) {
     if (!caps || !range) return DC_CONTEXT_INVALID;
