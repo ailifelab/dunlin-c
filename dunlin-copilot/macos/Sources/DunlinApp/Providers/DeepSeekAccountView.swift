@@ -15,12 +15,10 @@ func openDeepSeekAccount(_ directory: URL, allowInteraction: Bool = true,
     guard let key, let output else { return 0 }
     output.pointee = nil
     let reference = String(cString: key)
-    var result = readCredential(reference, allowInteraction: mode == nil)
-    if mode == Unmanaged.passUnretained(migrationDeepSeekVault).toOpaque(),
-       case .success(nil) = result {
+    if mode == Unmanaged.passUnretained(migrationDeepSeekVault).toOpaque() {
       guard migrateModelCredential(reference) == errSecSuccess else { return 0 }
-      result = readCredential(reference)
     }
+    let result = readCredential(reference, allowInteraction: mode == nil)
     switch result {
     case .success(let value):
       if let value { output.pointee = strdup(value) }
