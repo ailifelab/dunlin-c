@@ -30,6 +30,18 @@ private struct CatalogAssetReview:Identifiable { let id:String }
 struct CatalogEntry:Decodable,Identifiable {
   var id:String{packageId}
   let packageId:String;let kind:String;let displayName:String;let description:String?;let publisher:String;let license:String;let versions:[CatalogVersion]
+
+  private enum CodingKeys: String, CodingKey { case packageId, kind, displayName, description, publisher, license, versions }
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    packageId = try fields.decode(String.self, forKey: .packageId)
+    kind = try fields.decode(String.self, forKey: .kind)
+    displayName = try fields.decode(String.self, forKey: .displayName)
+    description = try? fields.decode(String.self, forKey: .description)
+    publisher = try fields.decode(String.self, forKey: .publisher)
+    license = try fields.decode(String.self, forKey: .license)
+    versions = try fields.decode([CatalogVersion].self, forKey: .versions)
+  }
 }
 struct CatalogSource:Decodable,Identifiable {
   let id:String;let url:String;let title:String;let publicKey:String;let catalogID:String;let revision:Int64;let verifiedAt:Int64;let expiresAt:Int64;let error:String;let enabled:Bool;let entries:[CatalogEntry]
@@ -71,6 +83,17 @@ enum CatalogDependencyResult: Decodable {
     else { self = .problem(try CatalogDependencyProblem(from: decoder)) }
   }
 }
+private struct CatalogReply<T: Decodable>: Decodable {
+  let ok: Bool
+  let typedReply: WorkspaceReply<T>?
+
+  private enum CodingKeys: String, CodingKey { case ok }
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    ok = try fields.decode(Bool.self, forKey: .ok)
+    typedReply = try? WorkspaceReply<T>(from: decoder)
+  }
+}
 extension WorkspaceStore {
   func catalogRequest<T:Decodable>(_ body:[String:Any],as:T.Type,cancel:Callbacks?=nil,completion:@escaping(WorkspaceReply<T>)->Void) {
     guard let handle,let data=try? JSONSerialization.data(withJSONObject:body),let raw=String(data:data,encoding:.utf8) else{return}
@@ -81,13 +104,14 @@ extension WorkspaceStore {
       var hooks=dc_hooks(user:Unmanaged.passUnretained(box).toOpaque(),event:nil,approve:nil,cancelled:{ctx in
         guard let ctx else{return 1};return Unmanaged<Callbacks>.fromOpaque(ctx).takeUnretainedValue().isCancelled() ? 1:0
       })
-      let result=self.decode(dc_catalog_call(handle.raw,raw,&hooks),as:WorkspaceReply<T>.self) ?? WorkspaceReply(ok:false,error:"商店服务未返回有效结果",data:nil)
+      let reply = self.decode(dc_catalog_call(handle.raw,raw,&hooks), as: CatalogReply<T>.self)
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch else { return }
-        if result.ok && (operation == "catalog.refresh" || operation == "catalog.verify") {
+        // The C transaction can commit before the native catalog rows are decoded.
+        if reply?.ok == true && (operation == "catalog.refresh" || operation == "catalog.verify") {
           self.refreshThemes()
         }
-        completion(result)
+        completion(reply?.typedReply ?? WorkspaceReply(ok:false,error:"商店服务未返回有效结果",data:nil))
       }
     }
   }
