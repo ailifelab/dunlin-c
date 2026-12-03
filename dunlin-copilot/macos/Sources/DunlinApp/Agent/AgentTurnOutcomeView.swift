@@ -74,9 +74,15 @@ struct AgentTurnOutcomeView: View {
         }
       }
       if let detail = outcome.detail, !detail.isEmpty {
-        DisclosureGroup("技术详情") {
-          ScrollView { Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
+        if outcome.status == 4 { // AH_BUDGET from the shared C outcome projection.
+          ScrollView { Text(verbatim: detail).font(.callout).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
+            .accessibilityIdentifier("chat.outcome.budget-detail")
+        } else {
+          DisclosureGroup("技术详情") {
+            ScrollView { Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
+          }
         }
       }
       if outcome.requiresRecovery == true {
