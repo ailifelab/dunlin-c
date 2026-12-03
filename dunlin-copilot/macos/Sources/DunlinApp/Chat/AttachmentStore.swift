@@ -75,6 +75,10 @@ extension WorkspaceStore {
     !busy && !creatingChat && !switchingModel && !attachmentInteraction
       && !workspaceTransitioning && attachmentsLoaded && selected != nil && selectedChat?.active != true
   }
+  var canOrganizeDraftAttachments: Bool {
+    canEditAttachment || (livePlanCheckpoint != nil && !creatingChat && !switchingModel
+      && !attachmentInteraction && !workspaceTransitioning && attachmentsLoaded)
+  }
   func resetAttachments() {
     attachmentRequestID = UUID()
     fileDropGeneration = UUID()
@@ -110,7 +114,8 @@ extension WorkspaceStore {
     }
   }
   func addAttachmentFiles(_ files: [URL]) {
-    guard canEditAttachment, let chat = selected, !files.isEmpty else { return }
+    guard canOrganizeDraftAttachments, let chat = selected, !files.isEmpty else { return }
+    let draftRun = selectedChatBusy ? livePlanCheckpoint : nil
     let epoch = identityEpoch
     attachmentBusy = true
     attachmentError = ""
@@ -124,8 +129,10 @@ extension WorkspaceStore {
       }
       let file = files[index]
       let access = file.startAccessingSecurityScopedResource()
-      self.workspaceRequest(["op":"attachments.queueFile", "chat":chat, "path":file.path,
-        "format":file.pathExtension.lowercased() == "png" ? "png" : "file"], as: ChatAttachment.self) { reply in
+      var request = ["op":"attachments.queueFile", "chat":chat, "path":file.path,
+        "format":file.pathExtension.lowercased() == "png" ? "png" : "file"]
+      if let draftRun { request["draftRun"] = draftRun }
+      self.workspaceRequest(request, as: ChatAttachment.self) { reply in
           if access { file.stopAccessingSecurityScopedResource() }
           guard self.identityEpoch == epoch, self.selected == chat else { return }
           if !reply.ok { failures.append(file.lastPathComponent + "：" + self.attachmentMessage(reply.error)) }
@@ -136,12 +143,19 @@ extension WorkspaceStore {
   }
   func receiveFileDrop(_ providers: [NSItemProvider], asPaths: Bool) -> Bool {
     guard let chat = selected, !creatingChat,
-      asPaths || (route == "chat" && canEditAttachment) else { return false }
+      asPaths || (route == "chat" && canOrganizeDraftAttachments) else { return false }
     let epoch = identityEpoch, generation = fileDropGeneration
+    let run = chatStreamRunID
     let accepted = FileDropReader.read(providers) { result in
       guard self.identityEpoch == epoch, self.selected == chat,
         self.fileDropGeneration == generation else { return }
-      if !asPaths { self.attachmentBusy = false }
+      if !asPaths {
+        self.attachmentBusy = false
+        guard self.chatStreamRunID == run else {
+          self.attachmentError = "回合已变化，请重新拖入文件。"
+          return
+        }
+      }
       switch result {
       case .success(let files):
         if asPaths {
@@ -156,20 +170,23 @@ extension WorkspaceStore {
     return accepted
   }
   func removeAttachment(_ attachment: ChatAttachment) {
-    guard canEditAttachment, let chat = selected else { return }
+    guard canOrganizeDraftAttachments, let chat = selected else { return }
     if pendingAttachment?.id == attachment.id { removePendingAttachment(); return }
     let epoch = identityEpoch
     attachmentBusy = true
-    workspaceRequest(["op":"attachments.removeQueued", "chat":chat, "id":attachment.id,
-      "revision":attachmentQueueRevision ?? ""], as: JSONValue.self) { reply in
+    var request = ["op":"attachments.removeQueued", "chat":chat, "id":attachment.id,
+      "revision":attachmentQueueRevision ?? ""]
+    if let run = livePlanCheckpoint { request["draftRun"] = run }
+    workspaceRequest(request, as: JSONValue.self) { reply in
         guard self.identityEpoch == epoch, self.selected == chat else { return }
         self.attachmentBusy = false
         self.reloadPendingAttachment(preservingError: reply.ok ? "" : self.attachmentMessage(reply.error))
       }
   }
   func chooseAttachment() {
-    guard canEditAttachment, let chat = selected else { return }
+    guard canOrganizeDraftAttachments, let chat = selected else { return }
     let epoch = identityEpoch
+    let run = chatStreamRunID
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -179,7 +196,7 @@ extension WorkspaceStore {
     }
     panel.message = "可多选文件，单个文件最多 1 MiB。二进制文件先发送基本信息，允许读取工具时模型可按需读取。"
     panel.prompt = "添加附件"
-    guard panel.runModal() == .OK, identityEpoch == epoch, selected == chat else { return }
+    guard panel.runModal() == .OK, identityEpoch == epoch, selected == chat, chatStreamRunID == run else { return }
     addAttachmentFiles(panel.urls)
   }
   func previewAttachmentFile(_ url: URL) {
@@ -274,7 +291,8 @@ extension WorkspaceStore {
     guard canEditAttachment, let chat = selected, let attachment = pendingAttachment else { return }
     let epoch = identityEpoch
     attachmentBusy = true
-    workspaceRequest(["op": "attachments.remove", "chat": chat, "expectedID": attachment.id], as: NoData.self) { result in
+    let request = ["op": "attachments.remove", "chat": chat, "expectedID": attachment.id]
+    workspaceRequest(request, as: NoData.self) { result in
       guard self.identityEpoch == epoch, self.selected == chat else { return }
       self.attachmentBusy = false
       self.reloadPendingAttachment(preservingError: result.ok ? "" : self.attachmentMessage(result.error))

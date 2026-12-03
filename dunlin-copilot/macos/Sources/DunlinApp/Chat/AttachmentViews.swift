@@ -26,7 +26,8 @@ struct AttachmentCard: View {
         if pending {
           Button { store.removeAttachment(attachment) } label: {
             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-          }.buttonStyle(.plain).help("移除本轮附件").disabled(!store.canEditAttachment)
+          }.buttonStyle(.plain).help("移除待发附件")
+            .disabled(attachment.id == store.pendingAttachment?.id ? !store.canEditAttachment : !store.canOrganizeDraftAttachments)
             .accessibilityIdentifier("attachment.remove")
         }
       }

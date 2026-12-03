@@ -97,7 +97,7 @@ struct PlanModeButton: View {
       .accessibilityValue(selection?.wanted == true ? "开启" : "关闭")
       .help("回合进行时从下一模型步骤生效。工具操作继续遵循当前权限设置。")
       Button("计划草稿…") { showDraft = true }
-        .disabled(store.selected == nil || store.busy || store.creatingChat)
+        .disabled(store.selected == nil || store.creatingChat || store.pendingIdentitySwitch != nil)
         .accessibilityIdentifier("plan.draft.open")
     }
     .sheet(isPresented: $showDraft, onDismiss: { update(nil) }) {
@@ -195,6 +195,10 @@ private struct PlanDraftPanel: View {
         Text("计划草稿").font(.title3.weight(.semibold))
         if let saved { Text("版本 \(saved.draftRevision)").foregroundStyle(.secondary) }
         Spacer()
+        if store.isChatRunning(chat) {
+          Button(store.selectedChatStopping ? "正在停止…" : "停止当前回合") { store.stopChatRun(chat) }
+            .disabled(store.selectedChatStopping).accessibilityIdentifier("plan.draft.stop")
+        }
         Button("关闭") { dismiss() }.disabled(loading)
       }
       TextEditor(text: $text).font(.body.monospaced())
@@ -202,9 +206,9 @@ private struct PlanDraftPanel: View {
         .frame(minHeight: 125)
         .accessibilityIdentifier("plan.draft.text")
       HStack {
-        Button("保存草稿") { save() }.disabled(loading || saved == nil || !dirty)
+        Button("保存草稿") { save() }.disabled(loading || saved == nil || !dirty || store.busy)
         Button("提交审核") { submit() }
-          .disabled(loading || dirty || (saved?.draftRevision ?? 0) == 0 || saved?.pendingReview != nil)
+          .disabled(store.busy || loading || dirty || (saved?.draftRevision ?? 0) == 0 || saved?.pendingReview != nil)
       }
       if let review = saved?.pendingReview {
         GroupBox("审核草稿版本 \(review.draftRevision ?? 0)") {
@@ -218,7 +222,7 @@ private struct PlanDraftPanel: View {
               Button("批准计划") { decide(review, "approved") }
               Button("退回修改") { decide(review, "returned") }
               Button("关闭审核") { decide(review, "dismissed") }
-            }.disabled(loading || dirty)
+            }.disabled(store.busy || loading || dirty)
           }.padding(5)
         }
       }
@@ -244,13 +248,14 @@ private struct PlanDraftPanel: View {
 
   private func request<T: Decodable>(_ op: String, _ values: [String: Any], as type: T.Type,
         success: @escaping (T) -> Void) {
-    guard store.selected == chat else { return }
+    let reading = op == "plan.draft.get"
+    guard store.selected == chat, reading || !store.busy else { return }
     var body = values
     body["op"] = op
     body["chat"] = chat
     loading = true
     issue = ""
-    store.workspaceRequest(body, as: type) { response in
+    let finish: (WorkspaceReply<T>) -> Void = { response in
       guard store.selected == chat else { return }
       loading = false
       if response.ok, let data = response.data { success(data) }
@@ -265,6 +270,8 @@ private struct PlanDraftPanel: View {
         }
       }
     }
+    if reading { store.readLocalView(body, as: type, completion: finish) }
+    else { store.workspaceRequest(body, as: type, completion: finish) }
   }
 
   private func load(initial: Bool = false) {

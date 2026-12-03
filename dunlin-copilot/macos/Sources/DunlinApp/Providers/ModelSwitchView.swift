@@ -68,7 +68,8 @@ struct ModelSwitchView: View {
             set: {
               store.previewModelSwitch(
                 to: review.targetID, imagePolicy: $0 ? "textOnly" : "images",
-                allowSame: true, thinkingControl: review.thinkingControl)
+                allowSame: true, thinkingControl: review.thinkingControl,
+                deferred: store.isDeferredModelReview(review))
             }
           )).toggleStyle(.checkbox).disabled(store.switchingModel)
             .accessibilityIdentifier("model.switch.textOnly")
@@ -111,7 +112,8 @@ struct ModelSwitchView: View {
           Button("重新检查") {
             store.previewModelSwitch(
               to: review.targetID, imagePolicy: review.imagePolicy ?? "images",
-              allowSame: true, thinkingControl: review.thinkingControl)
+              allowSame: true, thinkingControl: review.thinkingControl,
+              deferred: store.isDeferredModelReview(review))
           }
         }
         Spacer()
@@ -122,7 +124,8 @@ struct ModelSwitchView: View {
           .keyboardShortcut(.defaultAction)
           .accessibilityIdentifier("model.switch.apply")
       }.disabled(store.switchingModel)
-    }.padding(32).frame(width: 760).interactiveDismissDisabled(store.switchingModel)
+    }.padding(32).frame(width: 760)
+      .interactiveDismissDisabled(store.switchingModel || store.isDeferredModelReview(review))
       .accessibilityElement(children: .contain).accessibilityIdentifier("model.switch.review")
   }
   private var protocolName: String {
@@ -163,13 +166,15 @@ func modelSwitchExplanation(_ error: String?) -> String {
 extension WorkspaceStore {
   func cancelModelSwitch() {
     guard !switchingModel else { return }
+    let review = modelSwitchPlan
     modelSwitchRequestID = UUID()
     modelSwitchPlan = nil
     modelSwitchError = ""
+    if let review { finishDeferredModelReview(review) }
   }
   func previewModelSwitch(
     to target: String, imagePolicy: String = "images", allowSame: Bool = false,
-    thinkingControl: String? = nil
+    thinkingControl: String? = nil, deferred: Bool = false
   ) {
     guard !busy, !creatingChat, !switchingModel, !configSaving, !checkingConnection,
       configurationReady,
@@ -206,6 +211,7 @@ extension WorkspaceStore {
         self.switchingModel = false
         guard self.selected == chat else { return }
         if let reply, reply.ok, let review = reply.data {
+          if deferred { self.markDeferredModelReview(review) }
           self.modelSwitchPlan = review
         } else {
           let message = modelSwitchExplanation(reply?.error)
@@ -256,6 +262,7 @@ extension WorkspaceStore {
           self.modelSwitchPlan = nil
           self.saveSettings()
           self.reload()
+          self.finishDeferredModelReview(review)
         } else {
           self.modelSwitchError = modelSwitchExplanation(reply?.error)
         }

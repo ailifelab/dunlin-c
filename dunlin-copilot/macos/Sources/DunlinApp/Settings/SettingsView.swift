@@ -52,9 +52,14 @@ struct SettingsView: View {
             Text(subtitle).foregroundStyle(.secondary).font(.body)
           }
           Divider()
-          content.id(store.identityEpoch).padding(.top,4).disabled(
-            (store.busy && store.settingsSection != "授权记录" && store.settingsSection != "身份与家庭") || store.creatingChat || store.switchingModel || store.workspaceTransitioning
-          )
+          if store.busy && (store.settingsSection == "模型" || store.settingsSection == "服务商") {
+            runningModelInventory.padding(.top, 4)
+          } else {
+            content.id(store.identityEpoch).padding(.top,4).disabled(
+              (store.busy && store.settingsSection != "授权记录" && store.settingsSection != "身份与家庭")
+                || store.creatingChat || store.switchingModel || store.workspaceTransitioning
+            )
+          }
           Spacer(minLength: 20)
         }.padding(.horizontal,32).padding(.top,24).padding(.bottom,36).frame(maxWidth: .infinity, alignment: .topLeading)
       }.frame(maxWidth: .infinity, maxHeight: .infinity).background {PluginAppearanceBackdrop(conversation:false)}.foregroundStyle(store.themeText)
@@ -173,6 +178,22 @@ struct SettingsView: View {
       }
       Text("首次配置由应用维护者使用 Dunlin 安装器准备模板。在虚拟机中完成 macOS 首次设置、安装 Dunlin 工作区服务并关机后，再选择目录。")
     }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var runningModelInventory: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("回合运行中。可在聊天工具栏选择下一轮模型。")
+        .font(.callout).foregroundStyle(.secondary)
+      if store.settingsSection == "模型" {
+        ForEach(store.profiles) { model in
+          LabeledContent(model.name, value: model.model)
+        }
+      } else {
+        ForEach(store.providers) { provider in
+          LabeledContent(provider.name, value: provider.protocolName)
+        }
+      }
+    }.accessibilityIdentifier("settings.runningModelInventory")
   }
 
   @ViewBuilder private var content: some View {

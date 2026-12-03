@@ -355,7 +355,8 @@ J *dc_schedule_request(dc_store *s,J *request)
     const char *op=string(request,"op"),*chat=string(request,"chat");
     if(!op||!valid(chat)||dc_agents_job_input(s))return reply("schedule_root_chat_required",NULL);
     if(!strcmp(op,"schedule.get"))return request_schedule(s,request,op,chat);
-    if(sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)
+    const char *transaction=!strcmp(op,"schedule.listPage")?"BEGIN":"BEGIN IMMEDIATE";
+    if(sqlite3_exec(s->db,transaction,NULL,NULL,NULL)!=SQLITE_OK)
         return reply("schedule_storage_error",NULL);
     J *out=request_schedule(s,request,op,chat);
     if(json_object_get_boolean(get(out,"ok"))&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)

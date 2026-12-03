@@ -202,6 +202,21 @@ static const char *chat_check(dc_store *s,const char *chat,int idle){
     }
     sqlite3_finalize(q);json_object_put(value);return error;
 }
+/* Only next-message draft edits may use this exception. The run record and
+ * active checkpoint are published in the same transaction as input binding. */
+const char *dc_attachment_draft_check(dc_store *s,J *request,const char *chat){
+    J *field=get(request,"draftRun");
+    if(!field)return chat_check(s,chat,1);
+    const char *run=str(request,"draftRun");
+    if(!run||strlen(run)!=64||strspn(run,"0123456789abcdef")!=64)return "attachment_selection_changed";
+    const char *error=chat_check(s,chat,0);if(error)return error;
+    sqlite3_stmt *q=prepare(s,"SELECT 1 FROM chats c JOIN run_records r ON r.chat=c.id AND r.id=?2"
+        " WHERE c.id=?1 AND r.status='running' AND json_extract(c.state,'$.active')=1"
+        " AND json_extract(c.state,'$._dunlin_run')=r.id");
+    if(q){bind(q,1,chat);bind(q,2,run);}
+    int same=q&&sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);
+    return same?NULL:"attachment_selection_changed";
+}
 static J *stage(dc_store *s,const char *chat,const char *expected,const char *name,const char *origin,int format,const void *bytes,size_t n){
     if(!s)return reply(NULL,"attachment_invalid_store");
     const char *error=chat_check(s,chat,1);if(error)return reply(NULL,error);
@@ -229,7 +244,8 @@ char *dc_attachment_stage(dc_store *s,const char *chat,const char *expected,cons
 static J *stage_file(dc_store *s,J *r){
     const char *chat=str(r,"chat"),*path=str(r,"path"),*format=str(r,"format"),*expected=str(r,"expectedID");
     if(get(r,"expectedID")&&!expected)return reply(NULL,"attachment_selection_invalid");
-    const char *error=chat_check(s,chat,1);if(error)return reply(NULL,error);
+    int queued=equal(str(r,"op"),"attachments.queueFile");
+    const char *error=queued?dc_attachment_draft_check(s,r,chat):chat_check(s,chat,1);if(error)return reply(NULL,error);
     dl_attachment_format type=equal(format,"png")?DL_ATTACHMENT_PNG:equal(format,"text")?DL_ATTACHMENT_TEXT:
         equal(format,"file")?DL_ATTACHMENT_FILE:0;
     if(!type||!path||path[0]!='/'||strlen(path)>4095)return reply(NULL,"attachment_file_invalid");
@@ -250,7 +266,7 @@ static J *stage_file(dc_store *s,J *r){
     J *out=NULL;
     if(!ok)out=reply(NULL,"attachment_file_changed_during_read");
     else if(equal(str(r,"op"),"attachments.previewFile"))out=preview(name,"file",type,p,n);
-    else if(equal(str(r,"op"),"attachments.queueFile"))out=dc_attachment_queue_stage(s,chat,name,type,p,n);
+    else if(queued)out=dc_attachment_queue_stage(s,r,chat,name,type,p,n);
     else{
         const char *hash=str(r,"expectedSHA");dl_attachment_info info;
         if(get(r,"expectedSHA")&&(!hash||dl_attachment_inspect(type,p,n,&info)!=DL_ATTACHMENT_OK||strcmp(hash,info.sha256)))out=reply(NULL,"attachment_file_changed_since_preview");
@@ -400,7 +416,9 @@ ah_tool_service dc_attachment_read_tools(dc_attachment_tools *tools){
 J *dc_attachments_request(dc_store *s,J *r){
     const char *op=str(r,"op"),*chat=str(r,"chat");if(!s||!op)return reply(NULL,"attachment_invalid_request");
     if(equal(op,"attachments.stageFile")||equal(op,"attachments.previewFile")||equal(op,"attachments.queueFile"))return stage_file(s,r);
-    const char *error=chat_check(s,chat,equal(op,"attachments.remove")||equal(op,"attachments.removeQueued"));if(error)return reply(NULL,error);
+    const char *error=equal(op,"attachments.removeQueued")?dc_attachment_draft_check(s,r,chat)
+        :chat_check(s,chat,equal(op,"attachments.remove"));if(error)return reply(NULL,error);
+    if(equal(op,"attachments.remove")&&get(r,"draftRun"))return reply(NULL,"attachment_selection_changed");
     if(!dc_attachments_initialize(s,0))return reply(NULL,"attachment_schema_invalid");
     if(equal(op,"attachments.pendingList")||equal(op,"attachments.removeQueued")||equal(op,"attachments.readQueued"))return dc_attachment_queue_request(s,r);
     if(equal(op,"attachments.pending")){
