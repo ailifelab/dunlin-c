@@ -6,7 +6,8 @@ void dc_turn_feedback_note_interruption(dc_store *,const char *chat,const char *
     struct json_object *checkpoint,int status,const char *detail);
 #ifdef __APPLE__
 /* Only the exclusive Desktop owner calls recovery on open. */
-int dc_turn_feedback_recover_model_requests(dc_store *);
+int dc_turn_feedback_recover_interruptions(dc_store *);
+int dc_turn_feedback_claim_tool_batch(dc_store *,const char *run);
 void dc_turn_feedback_begin_model_request(dc_store *,const char *chat,const char *run,
     struct json_object *checkpoint,unsigned max_rounds);
 void dc_turn_feedback_clear_model_request(dc_store *,const char *run);

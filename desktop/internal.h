@@ -55,6 +55,9 @@ int dc_workspace_schema(dc_store *);
 int dc_insert_chat(dc_store *,const char *,const char *,const char *);
 int dc_chat_foreground_turn(dc_store *,const char *,struct json_object *);
 int dc_chat_settled_receipts(dc_store *,const char *,struct json_object *);
+#ifdef __APPLE__
+int dc_chat_open_batch_receipts(dc_store *,const char *,struct json_object *);
+#endif
 int dc_chat_recovery_receipts_blocked(dc_store *,const char *,struct json_object *);
 int dc_chat_retryable_input(dc_store *,const char *,struct json_object *);
 typedef enum {

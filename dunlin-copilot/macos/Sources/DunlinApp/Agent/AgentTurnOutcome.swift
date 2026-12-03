@@ -17,6 +17,7 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let requiresRecovery: Bool?
   let expandContext: Bool?
   let continuationKind: String?
+  let interruptionKind: String?
 
   var isOutputLimit: Bool { budgetKind == "model_output" }
   var isFileConflict: Bool { continuationKind == "file_version_conflict" }

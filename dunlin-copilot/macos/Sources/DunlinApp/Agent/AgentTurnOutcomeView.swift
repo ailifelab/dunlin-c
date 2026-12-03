@@ -38,6 +38,7 @@ struct AgentTurnOutcomeView: View {
               outcome.needsReceiptCheck ? (outcome.isOutputLimit ? "输出续跑待核对" : "工具纠错续跑待核对") :
               outcome.isOutputLimit ? "模型达到本次输出上限" :
               outcome.isFileConflict ? "文件版本冲突" :
+              outcome.interruptionKind == "tool_batch" ? "工具批次中断" :
               outcome.resumeRun != nil ? "模型请求中断" :
               outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
             systemImage: outcome.retryRun != nil || outcome.resumeRun != nil ||
