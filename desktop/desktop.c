@@ -2119,6 +2119,7 @@ static uint64_t desktop_now(void *ctx){dc_observer *o=ctx;uint64_t now=ah_linux_
 static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
     (void)unused;(void)args;
     return !strcmp(name,"write_file")||!strcmp(name,"patch_file")||
+           !strcmp(name,"mkdir_workspace")||
            !strcmp(name,"write")||!strcmp(name,"edit")?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
 }
 static int approval(void *ctx,const char *name,const char *args){
@@ -2665,7 +2666,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     int local_command=adapter_ok&&use_adapter&&!no_work_root&&!s->workspace_guest&&
         dc_workspace_local_command_available();
     if(adapter_ok&&use_adapter&&(s->workspace_guest||local_command))
-        dc_project_tools_require_isolated_commands(&file_tools);
+        dc_project_tools_require_isolated_commands(&file_tools,s->workspace_guest!=NULL);
 #endif
     json_object_object_del(cfg,"desktop_tools");
     if(!adapter_ok){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"无法打开项目工具服务\"}");}
@@ -2697,12 +2698,19 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             "If a listing reports truncated=true, use nextAfter as after to continue listing the same path. "
             "Use these read-only tools without a shell. A command backend failure does not make the bound files unavailable.":
             "\nThe current tool policy does not permit filesystem access.";
+        const char *write_note="";
+#ifdef __APPLE__
+        if(disclose_workspace&&!strcmp(effective_policy,"ask"))
+            write_note="\nFor output files, create any missing project-relative parent with mkdir_workspace before write_file. "
+                "Use .tmp/ inside the project for scratch files. Never write to /tmp, /private/tmp or other absolute paths. "
+                "If a required program is unavailable, report it and continue independent work. Ask the user before arranging installation.";
+#endif
         size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
-            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+7;
+            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+7;
         char *prompt=host_contract&&(!disclose_workspace||root_label)?malloc(n):NULL;
         if(!prompt){json_object_put(root_label);free(host_contract);json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
-        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
-            read_note,structured?"\n\n":"",structured?structured:"");
+        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
+            read_note,write_note,structured?"\n\n":"",structured?structured:"");
         json_object_put(root_label);
         json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);free(host_contract);
     }

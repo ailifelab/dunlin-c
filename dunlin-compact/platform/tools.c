@@ -41,12 +41,18 @@ static const struct {
     {"write_file", "Atomically replace a UTF-8 regular file by basename. Requires approval.", "{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", 2},
     {"exec", "Run an absolute executable with literal argv (excluding argv[0]) in the workspace. Recognized trusted system-information and version-only probes run without approval; other commands require the configured approval policy. For a version query use the program's version flag, not an interpreter script. Interpreter -c scripts are arbitrary code and require review, even if intended to print metadata. Prefer a separate literal call for each independent check.", "{\"executable\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}", 2},
     {"http_get", "Read bounded UTF-8 text from a public HTTPS URL. GET only; no credentials, headers, body or redirects; no approval. Use this instead of shell/curl for public web reads.", "{\"url\":{\"type\":\"string\"}}", 1},
-    {"shell", "Execute the exact command string with /bin/sh -c in the workspace. Recognized literal read-only probes run without approval; compound scripts and other commands require the configured approval policy. For simple program or version checks prefer the dedicated inventory tool or separate literal exec calls, not a combined script. "
+    {"shell",
 #ifdef __APPLE__
+        "Run a command in the workspace. Recognized literal read-only probes run without approval. "
+        "In a macOS host project, simple command -v and literal application bundle checks can be combined with semicolons or &&; each segment must be a supported observation. "
         "With a configured Dunlin guest, use a separate literal xcodebuild command for offline compilation with read-only sources. Use a new workspace output directory for -derivedDataPath, or omit it for .dunlin-xcode/DerivedData. "
-#endif
+        "Prefer inspect_environment for program/OS inventory when that read-only tool is advertised. "
+        "Other commands require the configured approval policy. "
+#else
+        "Execute the exact command string with /bin/sh -c in the workspace. Recognized literal read-only probes run without approval; compound scripts and other commands require the configured approval policy. For simple program or version checks prefer the dedicated inventory tool or separate literal exec calls, not a combined script. "
         "Prefer inspect_environment for program/OS inventory when that read-only tool is advertised. "
         "For other independent checks use short, separate calls with actual observed paths. "
+#endif
         "Do not repeatedly probe administrator or desktop capabilities already declared unavailable. "
         "A pipeline reports the last command status, so exit_code=0 with empty output does not prove tools exist. "
         "After an empty inventory result, change the diagnostic command or summarize the observation; "

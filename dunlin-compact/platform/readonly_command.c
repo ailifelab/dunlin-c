@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "dunlin/compact/readonly_command.h"
+#include "readonly_command_internal.h"
 #include <json-c/json.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,53 @@ static J *literal(const char *s) {
     }
     free(word);if(count)return out;json_object_put(out);return NULL;
 invalid:free(word);json_object_put(out);return NULL;
+}
+
+J *dc_literal_shell_segments(const char *command) {
+    if(!command||!*command||strlen(command)>16384)return NULL;
+    char *copy=strdup(command);
+    J *segments=json_object_new_array();
+    if(!copy||!segments)goto invalid_segments;
+    char quote=0,*begin=copy;
+    int requires_success=0;
+    for(char *p=copy;;++p){
+        char ch=*p;
+        if(!ch||(!quote&&(ch==';'||ch=='&'))){
+            int next_requires_success=ch=='&';
+            if(next_requires_success&&p[1]!='&')goto invalid_segments;
+            *p=0;
+            if(!ch&&!requires_success&&begin!=copy&&!begin[strspn(begin," \t")])break;
+            J *argv=literal(begin);
+            J *item=json_object_new_object();
+            J *condition=json_object_new_boolean(requires_success);
+            if(!argv||!item||!condition){json_object_put(argv);json_object_put(item);json_object_put(condition);goto invalid_segments;}
+            if(json_object_object_add(item,"argv",argv)){
+                json_object_put(argv);json_object_put(item);json_object_put(condition);goto invalid_segments;
+            }
+            if(json_object_object_add(item,"requiresSuccess",condition)){
+                json_object_put(item);json_object_put(condition);goto invalid_segments;
+            }
+            if(json_object_array_length(segments)>=16||json_object_array_add(segments,item)){
+                json_object_put(item);goto invalid_segments;
+            }
+            if(!ch)break;
+            if(next_requires_success)++p;
+            requires_success=next_requires_success;
+            begin=p+1;
+        }else if(ch=='\\'&&quote!='\''){
+            if(!p[1])goto invalid_segments;
+            ++p;
+        }else if(ch=='\''||ch=='"'){
+            if(ch==quote)quote=0;
+            else if(!quote)quote=ch;
+        }
+    }
+    free(copy);
+    return segments;
+invalid_segments:
+    free(copy);
+    json_object_put(segments);
+    return NULL;
 }
 static const char *system_program(const char *name,const char *program,char selected[256]) {
     const char *dirs[]={"/usr/bin","/bin"};

@@ -28,7 +28,7 @@ int dc_project_tools_temporary(ah_tool_service *,dc_temporary_paths *,const char
 /* Enable the canonical spelling of the pinned root for read-only paths. */
 int dc_project_tools_bound_reads(ah_tool_service *,const char *canonical_root);
 /* Use the approved process route for commands the host runs in a VM. */
-void dc_project_tools_require_isolated_commands(ah_tool_service *);
+void dc_project_tools_require_isolated_commands(ah_tool_service *,int workspace_guest);
 /* Select before publishing the schema or invoking check/call. Serialized. */
 void dc_project_tools_enable_dsh_mutations(ah_tool_service *);
 void dc_project_tools_enable_web_fetch(ah_tool_service *,int admit_http_errors,int report_redirect);
