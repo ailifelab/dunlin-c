@@ -11,6 +11,10 @@ int dc_macos_vault_save(void *,const char *reference,const char *value);
 /* Match the current process's signed team and exact access group for a
  * host-supplied suffix. Return a malloc-owned UTF-8 group or NULL. Thread-safe. */
 char *dc_macos_vault_copy_access_group(const char *suffix);
+/* Return the current process's exact signed application identifier as an
+ * owned private access group for the supplied bundle ID, or NULL. Security
+ * still validates its provisioning when an item is accessed. */
+char *dc_macos_vault_copy_application_group(const char *bundle_identifier);
 /* Use the Data Protection Keychain with an explicit, provisioned access
  * group. The host supplies a noninteractive LAContext for silent operations.
  * No operation falls back to the file Keychain. Borrow all inputs during the

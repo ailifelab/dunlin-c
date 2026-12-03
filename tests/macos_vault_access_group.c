@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static CFTypeRef team, groups;
+static CFTypeRef team, groups, app;
 
 SecTaskRef fixture_task(CFAllocatorRef allocator) {
     (void)allocator;
@@ -16,6 +16,7 @@ CFTypeRef fixture_entitlement(SecTaskRef task, CFStringRef name, CFErrorRef *err
     assert(!error);
     CFTypeRef value;
     if (CFEqual(name, CFSTR("com.apple.developer.team-identifier"))) value = team;
+    else if (CFEqual(name, CFSTR("com.apple.application-identifier"))) value = app;
     else {
         assert(CFEqual(name, CFSTR("keychain-access-groups")));
         value = groups;
@@ -41,5 +42,19 @@ int main(void) {
     team = CFSTR("abcde12345");
     assert(!dc_macos_vault_copy_access_group(suffix));
     CFRelease(groups);
+    groups = NULL;
+
+    team = CFSTR("ABCDE12345");
+    assert(!dc_macos_vault_copy_application_group("org.dunlin.desktop"));
+    app = CFSTR("ABCDE12345.*");
+    assert(!dc_macos_vault_copy_application_group("org.dunlin.desktop"));
+    app = CFSTR("ZZZZZZZZZZ.org.dunlin.desktop");
+    assert(!dc_macos_vault_copy_application_group("org.dunlin.desktop"));
+    app = CFSTR("ABCDE12345.org.dunlin.desktop");
+    assert(!dc_macos_vault_copy_application_group("org.dunlin.command"));
+    result = dc_macos_vault_copy_application_group("org.dunlin.desktop");
+    assert(result && !strcmp(result, "ABCDE12345.org.dunlin.desktop"));
+    free(result);
+    assert(!dc_macos_vault_copy_access_group(suffix));
     return 0;
 }

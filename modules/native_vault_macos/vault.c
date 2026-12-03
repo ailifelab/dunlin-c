@@ -30,6 +30,31 @@ char *dc_macos_vault_copy_access_group(const char *suffix) {
  return result;
 }
 
+char *dc_macos_vault_copy_application_group(const char *bundle_identifier) {
+ if(!bundle_identifier||!*bundle_identifier||strlen(bundle_identifier)>245)return NULL;
+ SecTaskRef task=SecTaskCreateFromSelf(NULL);
+ if(!task)return NULL;
+ CFTypeRef team=SecTaskCopyValueForEntitlement(task,CFSTR("com.apple.developer.team-identifier"),NULL);
+ CFTypeRef identity=SecTaskCopyValueForEntitlement(task,CFSTR("com.apple.application-identifier"),NULL);
+ CFRelease(task);
+ char expected[257],*result=NULL;
+ if(team&&CFGetTypeID(team)==CFStringGetTypeID()&&CFStringGetLength(team)==10&&
+    CFStringGetCString(team,expected,11,kCFStringEncodingASCII)&&
+    strspn(expected,"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==10&&
+    identity&&CFGetTypeID(identity)==CFStringGetTypeID()){
+  expected[10]='.';
+  memcpy(expected+11,bundle_identifier,strlen(bundle_identifier)+1);
+  CFStringRef group=CFStringCreateWithCString(NULL,expected,kCFStringEncodingUTF8);
+  if(group){
+   if(CFEqual(identity,group))result=strdup(expected);
+   CFRelease(group);
+  }
+ }
+ if(identity)CFRelease(identity);
+ if(team)CFRelease(team);
+ return result;
+}
+
 static CFMutableDictionaryRef query(dc_macos_vault *s,const char *reference){
  if(!s||!s->service||!reference||!*reference||strlen(reference)>256)return NULL;
  if(!s->allow_interaction&&!s->authentication_context){s->status=errSecInteractionNotAllowed;return NULL;}
