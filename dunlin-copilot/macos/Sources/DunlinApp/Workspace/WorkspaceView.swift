@@ -746,6 +746,7 @@ struct MainView: View {
       .frame(minHeight: 58, maxHeight: 98).accessibilityIdentifier("chat.input")
       .onDrop(of: [FileDropReader.type], isTargeted: nil) { store.receiveFileDrop($0, asPaths: true) }
       Divider().overlay(Color.primary.opacity(0.035))
+      QueuedMessagesView()
       ComposerControlsLayout {
         if store.profiles.isEmpty {
           SettingsLink {
@@ -813,29 +814,6 @@ struct MainView: View {
             .disabled(changes.applying || changes.reviewID != nil || store.switchingModel)
             .accessibilityIdentifier("chat.deferred.discard")
         }.font(.caption).accessibilityIdentifier("chat.deferred")
-      }
-      if store.selectedChatBusy && (store.pendingAttachment != nil || !store.queuedAttachments.isEmpty) {
-        Text("运行期间发送文字。待发附件保留在输入框。")
-          .font(.caption).foregroundStyle(.secondary)
-          .accessibilityIdentifier("chat.followups.textOnly")
-      }
-      if let queue = store.selectedFollowupQueue, queue.count > 0 {
-        HStack {
-          Text("已排队 \(queue.count) 条文字消息")
-            .font(.caption).foregroundStyle(.secondary)
-          if !store.selectedChatBusy && !store.selectedFollowupsChecking {
-            Button("继续发送队列", action: store.continueQueuedFollowups)
-              .disabled(!store.canContinueFollowups || store.selectedChatChanges != nil)
-              .accessibilityIdentifier("chat.followups.continue")
-            if store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
-              Text("待发附件会保留在输入框。").font(.caption).foregroundStyle(.secondary)
-            }
-          }
-        }.accessibilityIdentifier("chat.followups.pending")
-      } else if !store.selectedChatBusy && !store.selectedFollowupsChecking
-                  && store.selectedFollowupQueue == nil, let chat = store.selected {
-        Button("重新读取发送队列") { store.readFollowups(chat) }
-          .font(.caption).accessibilityIdentifier("chat.followups.reload")
       }
     }.padding(14).background(
       store.themeSurface, in: RoundedRectangle(cornerRadius: 12)

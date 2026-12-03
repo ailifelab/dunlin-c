@@ -6,9 +6,22 @@ struct ChatFollowup: Decodable, Sendable {
   let text: String
 }
 
+struct QueuedMessage: Decodable, Identifiable {
+  let id: String
+  let receipt: String
+  let preview: String
+  let attachmentCount: Int
+}
+
 struct ChatFollowupQueue: Decodable {
   let count: Int
   let head: ChatFollowup?
+  let items: [QueuedMessage]
+}
+
+struct FollowupAttachmentSnapshot: Equatable {
+  let revision: String
+  let ids: [String]
 }
 
 struct ChatFollowupTarget: Sendable {
@@ -22,6 +35,7 @@ struct ChatFollowupSubmission {
   let draftRevision: UUID?
   let epoch: Int64
   let steerRun: String?
+  let attachments: FollowupAttachmentSnapshot?
 }
 
 struct FutureChatPermission {
@@ -71,42 +85,85 @@ extension WorkspaceStore {
   }
 
   func enqueueFollowup(_ chat: String, steerRun: String? = nil) {
-    let previous = followupRetrySubmissions[chat]
-    let submission = previous.flatMap {
-      $0.epoch == identityEpoch && $0.text == draft && $0.draftRevision == draftRevisions[chat] &&
-        $0.steerRun == steerRun ? $0 : nil
-    } ?? ChatFollowupSubmission(id: UUID().uuidString.lowercased(), text: draft,
-      draftRevision: draftRevisions[chat], epoch: identityEpoch, steerRun: steerRun)
+    let attachments = steerRun == nil ? attachmentQueueRevision.map {
+      FollowupAttachmentSnapshot(revision: $0, ids: [pendingAttachment?.id].compactMap { $0 } + queuedAttachments.map(\.id))
+    } : nil
+    if needsFollowupAcknowledgment(chat) {
+      resolveFollowupAcknowledgment(chat)
+      return
+    }
+    let submission = ChatFollowupSubmission(id: UUID().uuidString.lowercased(), text: draft,
+      draftRevision: draftRevisions[chat], epoch: identityEpoch, steerRun: steerRun, attachments: attachments)
     drafts[chat] = submission.text
-    followupSubmissions[chat] = submission
     draftSave?.cancel()
     // The same serial queue orders this write with any earlier debounced draft.
-    var request = ["op": "chat.followups.enqueue", "chat": chat,
-                   "id": submission.id, "text": submission.text]
-    if let steerRun { request["steerRun"] = steerRun }
+    submitFollowup(submission, chat: chat)
+  }
+
+  func needsFollowupAcknowledgment(_ chat: String) -> Bool {
+    followupRetrySubmissions[chat]?.epoch == identityEpoch
+  }
+
+  func resolveFollowupAcknowledgment(_ chat: String) {
+    guard selected == chat, pendingIdentitySwitch == nil, !terminating,
+          followupSubmission(for: chat) == nil,
+          let submission = followupRetrySubmissions[chat], submission.epoch == identityEpoch else { return }
+    submitFollowup(submission, chat: chat)
+  }
+
+  private func submitFollowup(_ submission: ChatFollowupSubmission, chat: String) {
+    followupSubmissions[chat] = submission
+    var request: [String: Any] = ["op": "chat.followups.enqueue", "chat": chat,
+                                  "id": submission.id, "text": submission.text]
+    if let steerRun = submission.steerRun { request["steerRun"] = steerRun }
+    if let attachments = submission.attachments {
+      request["attachmentRevision"] = attachments.revision
+      request["attachmentIDs"] = attachments.ids
+    }
     followupRequest(request) { reply in
       guard self.followupSubmission(for: chat)?.id == submission.id else { return }
       self.followupSubmissions.removeValue(forKey: chat)
       if let queue = reply?.data, reply?.ok == true {
         self.followupRetrySubmissions.removeValue(forKey: chat)
         self.followupQueues[chat] = (self.identityEpoch, queue)
+        if self.selected == chat, submission.attachments?.ids.isEmpty == false {
+          self.reloadPendingAttachment()
+        }
         if self.draftRevisions[chat] == submission.draftRevision && self.drafts[chat] == submission.text {
           self.drafts[chat] = ""
           if self.selected == chat && self.draft == submission.text { self.draft = "" }
         }
       } else {
-        self.followupRetrySubmissions[chat] = submission
+        let ambiguous = reply == nil || reply?.ok == true
+        self.followupRetrySubmissions[chat] = ambiguous ? submission : nil
         if self.selected == chat {
-          self.error = "后续消息未保存，草稿已保留。请重试。"
-          self.persistDraft(chat)
-        } else if let latest = self.drafts[chat] {
+          self.error = ambiguous ? "未收到排队回执。请核对上次排队。" : "后续消息未保存，草稿已保留。请重试。"
+          if reply?.error == "attachment_selection_changed" { self.reloadPendingAttachment() }
+          if !ambiguous || self.draftRevisions[chat] != submission.draftRevision {
+            self.persistDraft(chat)
+          }
+        } else if let latest = self.drafts[chat],
+                  !ambiguous || self.draftRevisions[chat] != submission.draftRevision {
           self.persistDraft(chat, text: latest)
         }
       }
     }
   }
 
-  private func followupRequest(_ request: [String: String],
+  func withdrawFollowup(_ item: QueuedMessage, chat: String) {
+    guard selected == chat, !terminating, pendingIdentitySwitch == nil else { return }
+    followupRequest(["op": "chat.followups.withdraw", "chat": chat, "id": item.id,
+                     "receipt": item.receipt]) { reply in
+      if let queue = reply?.data, reply?.ok == true {
+        self.followupQueues[chat] = (self.identityEpoch, queue)
+      } else {
+        self.readFollowups(chat)
+        if self.selected == chat { self.error = "消息已变化，请核对发送队列。" }
+      }
+    }
+  }
+
+  private func followupRequest(_ request: [String: Any],
                                completion: @escaping (WorkspaceReply<ChatFollowupQueue>?) -> Void) {
     guard let handle, let data = try? JSONSerialization.data(withJSONObject: request) else {
       completion(nil)

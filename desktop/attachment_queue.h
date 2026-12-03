@@ -1,5 +1,6 @@
 #ifndef DUNLIN_ATTACHMENT_QUEUE_H
 #define DUNLIN_ATTACHMENT_QUEUE_H
+#define DC_FOLLOWUP_SINGLE_OWNER_PREFIX "followup-single-"
 #define DC_QUEUED_ATTACHMENT_PARENT "_dunlin_queued_attachment_parent"
 #include "attachments.h"
 int dc_attachment_queue_has_files(dc_store *,const char *);
@@ -13,4 +14,11 @@ int dc_attachment_queue_prepare(dc_store *,const char *,const char *revision,str
 int dc_attachment_queue_inject(struct json_object **state,struct json_object *queued,const char *profile,size_t *start);
 int dc_attachment_queue_bind(dc_store *,const char *,struct json_object *queued,struct json_object *state,size_t start);
 int dc_attachment_queue_delete(dc_store *,const char *);
+/* Frozen follow-up scopes are internal keys, not attachment owners. */
+int dc_attachment_queue_move(dc_store *,const char *chat,const char *scope,const char *revision,struct json_object *ids);
+int dc_attachment_queue_prepare_from(dc_store *,const char *scope,const char *chat,const char *revision,size_t count,
+    struct json_object *settings,struct json_object **queued);
+int dc_attachment_queue_bind_from(dc_store *,const char *scope,const char *chat,struct json_object *queued,
+    struct json_object *state,size_t start);
+int dc_attachment_queue_delete_scope(dc_store *,const char *scope);
 #endif

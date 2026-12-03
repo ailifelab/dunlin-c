@@ -8,6 +8,10 @@ struct json_object *dc_chat_followups_request(dc_store *, struct json_object *);
 int dc_chat_followup_source(dc_store *, struct json_object *);
 int dc_chat_followup_commit(dc_store *, const char *, int64_t, struct json_object *);
 
+const char *dc_chat_followup_scope(dc_store *,const char **revision,size_t *count);
+int dc_chat_followup_recovery_context(dc_store *);
+int dc_chat_followup_safe_failure(dc_store *,const char *,struct json_object *);
+
 /* Run-thread only. AH_DONE with null outputs means no eligible row.
  * The returned text is borrowed until finish. Source tags the new user
  * message before serialization. Commit follows the canonical chats UPDATE

@@ -19,6 +19,7 @@ P, S = C.c_void_p, C.c_char_p
 I = C.POINTER(C.c_int)
 for name, parameters, result in [
     ("dc_chat_draft_request", [P, S], P), ("dc_open_chat_worker", [P, S], P),
+    ("dc_bind_identity", [P, S], C.c_int), ("dc_transcript_restore", [P, S, S, S], C.c_int),
     ("dc_live_permissions_open", [], P), ("dc_live_permissions_close", [P], None),
     ("dc_live_permissions_set", [P, S], C.c_int),
     ("dc_run_message_with_live_permissions", [P, S, S, S, P, S, S, I, P, S, P, P], P),
@@ -104,6 +105,80 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
             return result["status"], committed.value
         finally:
             lib.dc_close(worker)
+
+    cold_chat = b"cold-empty-snapshot"
+    assert lib.dc_add_chat(owner, cold_chat, cold_chat, bytes(work))
+    sdk.get(owner, "chats.update", id=cold_chat.decode(), field="model", value="fixture")
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='attachment_drafts'").fetchone() is None
+    empty = sdk.get(owner, "attachments.pendingList", chat=cold_chat.decode())
+    cold_text = dict(id="dddddddd-dddd-4ddd-addd-dddddddddddd", text="Cold text.",
+                     attachmentRevision=empty["revision"], attachmentIDs=[])
+    assert request("chat.followups.enqueue", chat=cold_chat.decode(), **cold_text)["ok"]
+    assert pending(cold_chat.decode())["head"]["text"] == cold_text["text"]
+
+    cleanup_chat = b"cross-connection-cleanup"
+    assert lib.dc_add_chat(owner, cleanup_chat, cleanup_chat, bytes(work))
+    worker = lib.dc_open_chat_worker(owner, cleanup_chat)
+    assert worker
+    cleanup_file = work / "cross-connection-private.txt"
+    cleanup_file.write_text("Only the frozen draft references this resource.")
+    try:
+        single = sdk.get(worker, "attachments.stageFile", chat=cleanup_chat.decode(),
+                         path=str(cleanup_file), format="text")
+        staged = sdk.get(worker, "attachments.pendingList", chat=cleanup_chat.decode())
+        assert staged["singleID"] == single["id"]
+    finally:
+        lib.dc_close(worker)
+    cleanup_item = dict(id=str(uuid4()), text="", attachmentRevision=staged["revision"],
+                        attachmentIDs=[single["id"]])
+    assert request("chat.followups.enqueue", chat=cleanup_chat.decode(), **cleanup_item)["ok"]
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        scope = "followup:" + cleanup_chat.decode() + ":" + cleanup_item["id"]
+        private_owner, = db.execute("SELECT owner FROM chat_attachment_queue WHERE chat=?", (scope,)).fetchone()
+        assert private_owner.startswith("followup-single-")
+        assert db.execute("SELECT 1 FROM attachment_drafts WHERE scope=1 AND owner=? AND id=?",
+                          (private_owner, single["id"])).fetchone() == (1,)
+        try:
+            db.execute("UPDATE chat_followups SET canonical_seq=0,body=NULL WHERE chat=?",
+                       (cleanup_chat.decode(),))
+            raise AssertionError("legacy input commit replaced a frozen attachment")
+        except isolated_sqlite.IntegrityError as error:
+            assert "followup_attachment_binding_required" in str(error)
+        db.rollback()
+        db.create_function("dunlin_attachment_writer_v1", 0, lambda: 1)
+        db.create_function("dunlin_workspace_writer_v1", 0, lambda: 1)
+        try:
+            db.execute("DELETE FROM chats WHERE id=?", (cleanup_chat.decode(),))
+            raise AssertionError("legacy chat deletion left a frozen attachment")
+        except isolated_sqlite.IntegrityError as error:
+            assert "followup_attachment_cleanup_required" in str(error)
+        db.rollback()
+    assert not lib.dc_add_chat(owner, private_owner.encode(), b"Collision", bytes(work))
+    observer = lib.dc_open_chat_worker(owner, b"other")
+    assert observer
+    try:
+        for op, fields in (("attachments.pending", {}),
+                           ("attachments.read", {"draftID": single["id"]}),
+                           ("attachments.remove", {"expectedID": single["id"]})):
+            refusal = sdk.request(observer, op, chat=private_owner, **fields)
+            assert refusal["error"] == "attachment_chat_missing", refusal
+        assert not sdk.request(observer, "attachments.readQueued", chat="other", id=single["id"])["ok"]
+        assert not sdk.request(observer, "attachments.remove", chat="other", expectedID=single["id"])["ok"]
+    finally:
+        lib.dc_close(observer)
+    # This owner was opened before the worker created attachment tables. Use
+    # the same owner and delete before any attachment call on an existing chat.
+    assert lib.dc_delete_chat(owner, cleanup_chat)
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        assert db.execute("SELECT 1 FROM chat_followups WHERE chat=?", (cleanup_chat.decode(),)).fetchone() is None
+        assert db.execute("SELECT 1 FROM chat_attachment_queue WHERE chat=?", (scope,)).fetchone() is None
+        assert db.execute("SELECT 1 FROM attachment_drafts WHERE id=?", (single["id"],)).fetchone() is None
+        assert db.execute("SELECT 1 FROM attachment_resources WHERE sha=?", (single["sha256"],)).fetchone() is None
+    assert lib.dc_bind_identity(owner, b"fixture-owner")
+    archive = wire(dict(title="Owned transcript", messages=[]))
+    assert not lib.dc_transcript_restore(owner, private_owner.encode(), b"fixture-owner", archive)
+    assert lib.dc_transcript_restore(owner, b"ordinary-restored", b"fixture-owner", archive)
 
     entered, release = Event(), Event()
     source_runs = []
@@ -214,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         assert all("Attachment stays staged" not in json.dumps(r) for r in server.requests[-2:])
         assert sdk.get(owner, "attachments.pendingList", chat="chat") == items
         with isolated_sqlite.connect(state / "conversations.sqlite") as db:
-            rows = db.execute("SELECT id,canonical_seq,digest,body FROM chat_followups ORDER BY seq").fetchall()
+            rows = db.execute("SELECT id,canonical_seq,digest,body FROM chat_followups WHERE chat='chat' ORDER BY seq").fetchall()
             history = json.loads(db.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0])["messages"]
             assert len(rows) == 2, rows
             for (ident, seq, digest, body), expected in zip(rows, (first, second)):
@@ -222,6 +297,49 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
                 assert digest == sha256(expected["text"].encode()).hexdigest()
                 assert history[seq]["_dunlin_message_id"] == ident and history[seq]["content"] == expected["text"]
         print("PASS FIFO, exact scope, attachments retained, unknown blocked, atomic rollback, stale writer and no replay")
+        for name in ("withdraw", "attached"):
+            assert lib.dc_add_chat(owner, name.encode(), name.encode(), bytes(work))
+            sdk.get(owner, "chats.update", id=name, field="model", value="fixture")
+        cancelled = dict(id="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", text="Withdraw this.")
+        waiting = dict(id="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", text="Keep this.")
+        assert request("chat.followups.enqueue", chat="withdraw", **cancelled)["ok"]
+        assert request("chat.followups.enqueue", chat="withdraw", **waiting)["ok"]
+        receipt = pending("withdraw")["items"][0]["receipt"]
+        assert not request("chat.followups.withdraw", chat="withdraw", id=cancelled["id"], receipt="0")["ok"]
+        for _ in range(2):
+            withdrawn = request("chat.followups.withdraw", chat="withdraw", id=cancelled["id"], receipt=receipt)
+            assert withdrawn["ok"] and withdrawn["data"]["head"] == waiting
+        assert request("chat.followups.enqueue", chat="withdraw", **cancelled)["data"]["count"] == 1
+        changed = request("chat.followups.enqueue", chat="withdraw", steerRun="a" * 64, **cancelled)
+        assert changed["error"] == "followup_submission_conflict"
+        with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+            assert db.execute("SELECT id FROM chat_followups WHERE chat='withdraw' AND canonical_seq IS NULL "
+                              "ORDER BY seq LIMIT 1").fetchone() == (waiting["id"],)
+        assert send(waiting, chat=b"withdraw") == ("completed", 1)
+        frozen_file = work / "owned-frozen.txt"
+        frozen_file.write_text("First queued attachment.")
+        sdk.get(owner, "attachments.queueFile", chat="attached", path=str(frozen_file), format="text")
+        frozen = sdk.get(owner, "attachments.pendingList", chat="attached")
+        attached = dict(id="cccccccc-cccc-4ccc-accc-cccccccccccc", text="",
+                        attachmentRevision=frozen["revision"],
+                        attachmentIDs=[item["id"] for item in frozen["items"]])
+        assert request("chat.followups.enqueue", chat="attached", **attached)["ok"]
+        assert not sdk.get(owner, "attachments.pendingList", chat="attached")["items"]
+        later_file = work / "owned-later.txt"
+        later_file.write_text("Later composer attachment.")
+        sdk.get(owner, "attachments.queueFile", chat="attached", path=str(later_file), format="text")
+        later = sdk.get(owner, "attachments.pendingList", chat="attached")
+        assert request("chat.followups.enqueue", chat="attached", **attached)["data"]["count"] == 1
+        changed = dict(attached, attachmentRevision=later["revision"],
+                       attachmentIDs=[item["id"] for item in later["items"]])
+        assert request("chat.followups.enqueue", chat="attached", **changed)["error"] == "followup_submission_conflict"
+        assert pending("attached")["items"][0]["attachmentCount"] == 1
+        assert send(pending("attached")["head"], chat=b"attached") == ("completed", 1)
+        assert sdk.get(owner, "attachments.pendingList", chat="attached") == later
+        with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+            attachment = db.execute("SELECT id FROM attachment_messages WHERE scope=1 AND owner='attached'").fetchall()
+            assert attachment == [(frozen["items"][0]["id"],)]
+        assert request("chat.followups.enqueue", chat="attached", **attached)["data"]["count"] == 0
         if sys.platform == "darwin":
             for name, stop, rounds in (("steer-after-text", False, 2),
                                        ("steer-round-limit", False, 1), ("steer-stop", True, 1)):
@@ -278,7 +396,9 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
                     assert len(set(checkpoint)) == 1
                     assert send(queued, chat=chat) == ("busy", 0)
                     continue
-                assert pending(name) == dict(count=1, head=queued)
+                retained = pending(name)
+                assert retained["count"] == 1 and retained["head"] == queued
+                assert retained["items"][0]["id"] == queued["id"]
                 before = len(server.requests)
                 assert send(queued, chat=chat) == ("completed", 1)
                 assert len(server.requests) == before + 1 and pending(name)["count"] == 0

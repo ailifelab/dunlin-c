@@ -202,7 +202,8 @@ static J *chat_update(dc_store *s,J *r){
 J *dc_chat_draft_update(dc_store *s,J *r){
  const char *op=str(r,"op"),*field=str(r,"field");
  if(op&&(!strcmp(op,"plan.status")||!strcmp(op,"plan.setActive")))return dc_plan_review_request(s,r);
- if(op&&(!strcmp(op,"chat.followups.list")||!strcmp(op,"chat.followups.enqueue")))return dc_chat_followups_request(s,r);
+ if(op&&(!strcmp(op,"chat.followups.list")||!strcmp(op,"chat.followups.enqueue")||
+         !strcmp(op,"chat.followups.withdraw")))return dc_chat_followups_request(s,r);
  if(!op||strcmp(op,"chats.update")||!field||strcmp(field,"draft"))return fail("unsupported_operation");
  return chat_update(s,r);
 }

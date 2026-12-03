@@ -39,13 +39,16 @@ class Peer(BaseHTTPRequestHandler):
             else:
                 assert prompt == "Queued text."
                 assert "OWNED_UNSENT_ATTACHMENT" not in json.dumps(data)
+                if server.mode == "failure":
+                    system = "\n".join(row["content"] for row in data["messages"] if row["role"] == "system")
+                    assert "前一轮已结算的工具结果" in system, data
                 (server.root / "held-followup").touch()
                 release = "release-followup" if server.mode in ("failure", "cross-chat") else None
             expires = time.monotonic() + 12
             while release and not (server.root / release).exists():
                 assert time.monotonic() < expires
                 time.sleep(.025)
-            if prompt == "First turn." and server.mode != "cross-chat":
+            if prompt == "First turn." and server.mode != "cross-chat" and len(server.requests) == 1:
                 self.send_error(401, "Owned synthetic terminal failure")
                 return
             frame = dict(choices=[dict(index=0, delta=dict(content="Owned terminal reply."), finish_reason="stop")])

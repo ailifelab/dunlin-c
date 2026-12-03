@@ -5,13 +5,19 @@ struct DeferredChatChanges {
     let id: String
     let effort: String?
   }
+  enum PlanWrite {
+    case save(UUID, Int64, String)
+    case submit(Int64)
+    case submitAfterSave(UUID)
+  }
   let epoch: Int64
   var model: Model?
+  var plans: [PlanWrite] = []
   var schedules: [[String: Any]] = []
   var applying = false
   var reviewID: String?
 
-  var isEmpty: Bool { model == nil && schedules.isEmpty }
+  var isEmpty: Bool { model == nil && schedules.isEmpty && plans.isEmpty }
 }
 
 extension WorkspaceStore {
@@ -44,6 +50,52 @@ extension WorkspaceStore {
     changes.schedules.append(request)
     deferredChatChanges[chat] = changes
     return true
+  }
+
+  func deferPlanDraftSave(chat: String, revision: Int64, text: String) -> Bool {
+    guard selected == chat, isChatRunning(chat), pendingIdentitySwitch == nil, !terminating,
+          !text.utf8.contains(0), text.utf8.count <= 16_384 else { return false }
+    var changes = pendingChatChanges(for: chat) ?? DeferredChatChanges(epoch: identityEpoch)
+    guard changes.plans.isEmpty else { return false }
+    changes.plans = [.save(UUID(), revision, text)]
+    deferredChatChanges[chat] = changes
+    return true
+  }
+
+  func canDeferPlanDraftSubmit(chat: String, revision: Int64, text: String, dirty: Bool) -> Bool {
+    guard selected == chat, isChatRunning(chat), pendingIdentitySwitch == nil, !terminating else { return false }
+    let plans = pendingChatChanges(for: chat)?.plans ?? []
+    if plans.isEmpty { return !dirty && revision > 0 }
+    if plans.count == 1, case .save(_, let base, let queuedText) = plans[0] {
+      return base == revision && queuedText == text
+    }
+    return false
+  }
+
+  func deferPlanDraftSubmit(chat: String, revision: Int64, text: String, dirty: Bool) -> Bool {
+    guard canDeferPlanDraftSubmit(chat: chat, revision: revision, text: text, dirty: dirty) else { return false }
+    var changes = pendingChatChanges(for: chat) ?? DeferredChatChanges(epoch: identityEpoch)
+    if let first = changes.plans.first, case .save(let id, _, _) = first {
+      changes.plans.append(.submitAfterSave(id))
+    } else {
+      changes.plans.append(.submit(revision))
+    }
+    deferredChatChanges[chat] = changes
+    return true
+  }
+
+  private func applyDeferredPlanWrite(_ action: DeferredChatChanges.PlanWrite, chat: String,
+                                      completion: @escaping (Bool, Int64?) -> Void) {
+    switch action {
+    case .save(_, let revision, let body):
+      workspaceRequest(["op": "plan.draft.save", "chat": chat, "draftRevision": revision, "plan": body],
+                       as: PlanDraft.self) { reply in completion(reply.ok && reply.data != nil, reply.data?.draftRevision) }
+    case .submit(let revision):
+      workspaceRequest(["op": "plan.draft.submit", "chat": chat, "draftRevision": revision],
+                       as: NoData.self) { reply in completion(reply.ok, nil) }
+    case .submitAfterSave:
+      completion(false, nil)
+    }
   }
 
   // Called after a safe terminal result, before the text FIFO admits its head.
@@ -79,6 +131,35 @@ extension WorkspaceStore {
                                         completion: completion)
         } else {
           if self.selected == chat { self.error = "待处理的定时变更未保存，请核对当前任务或撤回变更。" }
+          completion(false)
+        }
+      }
+      return
+    }
+    if let action = changes.plans.first {
+      changes.applying = true
+      deferredChatChanges[chat] = changes
+      applyDeferredPlanWrite(action, chat: chat) { ok, appliedRevision in
+        guard self.identityEpoch == epoch, var current = self.pendingChatChanges(for: chat) else {
+          completion(false)
+          return
+        }
+        current.applying = false
+        if ok {
+          current.plans.removeFirst()
+          if case .save(let id, _, _) = action, let appliedRevision,
+             let next = current.plans.first, case .submitAfterSave(let savedID) = next, savedID == id {
+            current.plans[0] = .submit(appliedRevision)
+          }
+        }
+        self.deferredChatChanges[chat] = current.isEmpty ? nil : current
+        if ok && shouldContinue() {
+          self.applyDeferredChatChanges(chat: chat, epoch: epoch, shouldContinue: shouldContinue,
+                                        completion: completion)
+        } else {
+          if !ok && self.selected == chat {
+            self.error = "待处理的计划操作未提交，请核对草稿修订或撤回变更。"
+          }
           completion(false)
         }
       }

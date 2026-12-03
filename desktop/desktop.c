@@ -430,7 +430,7 @@ char *dc_plan_feedback_request(dc_store *owner,const char *raw){
 }
 char *dc_chat_draft_request(dc_store *owner,const char *raw){
     /* Include worst-case JSON escaping of a valid draft plus its envelope. */
-    return dc_concurrent_request(owner,raw,6*65536+1024,3000,dc_chat_draft_update,0);
+    return dc_concurrent_request(owner,raw,6*65536+4096,3000,dc_chat_draft_update,0);
 }
 #ifdef DUNLIN_WITH_DSH
 void dc_desktop_install_dsh(dc_store *);
@@ -757,7 +757,7 @@ static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
         if(!check)return 0;bind(check,1,id);int rc=sqlite3_step(check);if(rc==SQLITE_ROW&&sqlite3_column_int(check,0))unfinished=1;else if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE)unfinished=1;sqlite3_finalize(check);
     }
     json_object_put(checkpoint);
-    if(unfinished||!exec(s,"BEGIN IMMEDIATE"))return 0;
+    if(unfinished||!dc_attachments_initialize(s,0)||!exec(s,"BEGIN IMMEDIATE"))return 0;
     if(!dc_background_jobs_drop_chat(s,id)||!dc_shell_drop_chat(s->shell_pool,id)){exec(s,"ROLLBACK");return 0;}
     if(preserve){
         sqlite3_stmt *keep=prepare(s,"UPDATE graph_nodes SET independent=1,revision=revision+1,updated=unixepoch() "
@@ -770,7 +770,8 @@ static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
     char *trace_key=dc_trajectory_chat_key(s,id);
     int derived_ok=dc_helpers_drop_chat(s,id)&&dc_media_drop_chat(s,id)&&dc_agents_forget_chat(s,id)&&dc_knowledge_drop_chat(s,id)&&dc_file_history_drop_chat(s,id)
         &&dc_ptc_drop_attachments(s,id)
-        &&(!s->attachments||(dc_attachment_queue_delete(s,id)&&dl_attachments_delete_owner(s->attachments,DL_ATTACHMENT_CHAT,id)==DL_ATTACHMENT_OK));
+        &&dc_attachment_queue_delete(s,id)
+        &&(!s->attachments||dl_attachments_delete_owner(s->attachments,DL_ATTACHMENT_CHAT,id)==DL_ATTACHMENT_OK);
     sqlite3_stmt *deletion=prepare(s,"INSERT OR IGNORE INTO index_deletions(chat) VALUES(?)");
     if(deletion)bind(deletion,1,id);
     derived_ok=derived_ok&&deletion&&sqlite3_step(deletion)==SQLITE_DONE;
@@ -1179,13 +1180,22 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         sqlite3_finalize(q);
         if(bad)return AH_FAILED;
     }
-    /* A saved text follow-up belongs to its own submission. Keep any
-     * subsequently staged composer attachments available for a new send. */
-    if(l->input&&!l->synthesize_output&&!l->store->chat_followup){
-        J *cfg=dunlin_json_parse(l->snapshot,strlen(l->snapshot));const char *expected=json_object_get_string(get(cfg,"desktop_attachment_queue"));
-        int ok=dc_attachment_queue_prepare(l->store,l->id,expected,cfg,&l->queued);json_object_put(cfg);
-        if(!ok||!dc_attachment_queue_inject(&j,l->queued,l->profile,&l->queued_start)){if(j!=l->original){json_object_put(l->original);l->original=j;}return AH_FAILED;}
-        l->original=j;
+    if(l->input&&!l->synthesize_output){
+        const char *revision=NULL;
+        size_t count=0;
+        const char *scope=dc_chat_followup_scope(l->store,&revision,&count);
+        if(scope||!l->store->chat_followup){
+            J *cfg=dunlin_json_parse(l->snapshot,strlen(l->snapshot));
+            const char *expected=json_object_get_string(get(cfg,"desktop_attachment_queue"));
+            int ok=scope?dc_attachment_queue_prepare_from(l->store,scope,l->id,revision,count,cfg,&l->queued):
+                dc_attachment_queue_prepare(l->store,l->id,expected,cfg,&l->queued);
+            json_object_put(cfg);
+            if(!ok||!dc_attachment_queue_inject(&j,l->queued,l->profile,&l->queued_start)){
+                if(j!=l->original){json_object_put(l->original);l->original=j;}
+                return AH_FAILED;
+            }
+            l->original=j;
+        }
     }
     if(l->retry_run){
         const char *last=json_object_get_string(get(j,"_dunlin_run"));
@@ -1989,7 +1999,12 @@ static int session_save(void *ctx,J *value){
     }
     else ok=0;
     sqlite3_finalize(q);
-    if(ok&&input_sequence>=0&&!l->queued_bound)ok=dc_attachment_queue_bind(s,l->id,l->queued,saved,l->queued_start);
+    if(ok&&input_sequence>=0&&!l->queued_bound){
+        const char *revision=NULL;
+        size_t count=0;
+        const char *scope=dc_chat_followup_scope(s,&revision,&count);
+        ok=dc_attachment_queue_bind_from(s,scope?scope:l->id,l->id,l->queued,saved,l->queued_start);
+    }
     if(ok&&input_sequence>=0&&l->attachment.id[0]){
         char hash[65];ok=dc_attachment_message_hash(json_object_array_get_idx(messages,(size_t)input_sequence),hash)
             &&dl_attachments_bind(s->attachments,DL_ATTACHMENT_CHAT,l->id,l->attachment.id,input_sequence,hash)==DL_ATTACHMENT_OK;
@@ -2432,7 +2447,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_put(basis);
         if(!matches){json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"Native followup chat or model binding changed; review in GUI\"}");}
     }
-    int preserve_draft=input&&(followup_basis||queued_turn||round_slicing);
+    int preserve_draft=input&&(followup_basis||queued_turn||round_slicing||s->chat_followup);
     /* Fresh desktop requests may include local cold loading or thinking. Keep
      * explicit limits and old frozen/legacy recovery contracts unchanged. */
     if(freeze_metadata&&!get(cfg,"timeout_ms")){
@@ -2450,6 +2465,26 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(input&&(!preserve_draft||attachment_id)&&
        !dc_attachment_admit(s,id,attachment_id,cfg,&pending,attachment_error,sizeof attachment_error)){
         J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(attachment_error));char *r=copyjson(out);json_object_put(out);json_object_put(cfg);return r;
+    }
+    const char *followup_attachment_revision=NULL;
+    size_t followup_attachment_count=0;
+    const char *followup_scope=dc_chat_followup_scope(s,&followup_attachment_revision,&followup_attachment_count);
+    if(followup_scope){
+        J *rows=NULL;
+        int ok=dc_attachment_queue_prepare_from(s,followup_scope,id,followup_attachment_revision,
+            followup_attachment_count,cfg,&rows);
+        json_object_put(rows);
+        if(!ok){json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"排队附件需要核对；消息仍保留。\"}");}
+    }
+    if(dc_chat_followup_recovery_context(s)){
+        const char *hint="前一轮已结算的工具结果保存在对话及工具回执中。先使用这些结果；不得从头重做已经完成的外部操作。";
+        const char *base=json_object_get_string(get(cfg,"system_prompt"));
+        size_t size=strlen(base?base:"")+strlen(hint)+3;
+        char *prompt=malloc(size);
+        if(!prompt){json_object_put(cfg);return NULL;}
+        snprintf(prompt,size,"%s\n\n%s",base?base:"",hint);
+        json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));
+        free(prompt);
     }
     dc_secret_transport transport={0};
     const char *authentication=json_object_get_string(get(cfg,"desktop_auth"));
@@ -2505,10 +2540,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     /* An empty admitted queue still freezes its projection. There may be no
      * attachment message from which to rediscover it after a process restart. */
     int queued_input=input&&!s->chat_followup&&get(cfg,"desktop_attachment_queue")!=NULL;
-    J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||get(frozen,"_media_projection")!=NULL,history_images=0;
+    J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||followup_scope||get(frozen,"_media_projection")!=NULL,history_images=0;
     int review_on_recovery=(prior_active||retry_run)&&get(prior_checkpoint,DC_LIVE_PERMISSION_CHECKPOINT);
     host.require_interaction|=review_on_recovery;
-    int binary_attachment=pending.content.format==DL_ATTACHMENT_FILE||(queued_input&&dc_attachment_queue_has_files(s,id));
+    int binary_attachment=pending.content.format==DL_ATTACHMENT_FILE||(queued_input&&dc_attachment_queue_has_files(s,id))
+        ||(followup_scope&&dc_attachment_queue_has_files(s,followup_scope));
     const char *prior_profile=json_object_get_string(get(prior_checkpoint,"_dunlin_profile"));
     if(prior_active&&prior_profile&&strlen(prior_profile)==16){
         json_object_put(prior_checkpoint);json_object_put(workspace_snapshot);json_object_put(project);json_object_put(cfg);free(workspace);
@@ -3241,6 +3277,14 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             if(context_retry(l.original))json_object_object_add(out,"contextRetry",json_object_new_string("expand"));
         }
         json_object_put(current);
+    }
+    if(!goal_round&&!schedule&&!host.grant_error&&saved_run&&!strcmp(saved_run,l.run)&&
+       result.status==AH_FAILED&&!dc_compactor_source_changed(compactor)){
+        J *checkpoint=state(s,id);
+        const char *current=json_object_get_string(get(checkpoint,"_dunlin_run"));
+        if(current&&!strcmp(current,l.run)&&dc_chat_followup_safe_failure(s,id,checkpoint))
+            json_object_object_add(out,"followupTerminal",json_object_new_string("settled"));
+        json_object_put(checkpoint);
     }
     char *answer=copyjson(out);
     json_object_put(out);
