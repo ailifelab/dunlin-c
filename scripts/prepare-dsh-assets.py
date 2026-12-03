@@ -128,22 +128,26 @@ shutil.copyfile(browser_out/'runtime.js',dest/'web/runtime.js')
 shutil.copyfile(browser_out/'runtime.css',dest/'web/runtime.css')
 shutil.copyfile(root/'compat/dsh/web/pin.json',dest/'web/pin.json')
 # Match the immutable image workbench's embedded tldraw SDK exactly.
-canvas_pin=json.loads((root/'compat/dsh/web/static-assets.json').read_text());canvas_notice=root/'compat/dsh/web'/canvas_pin['notice']
-assert hashlib.sha256(canvas_notice.read_bytes()).hexdigest()==canvas_pin['notice_sha256']
-assert json.loads(lock.read_text())['packages']['node_modules/@tldraw/assets']['integrity']==canvas_pin['integrity']
-canvas_assets=web/'node_modules/@tldraw/assets'
-assert json.loads((canvas_assets/'package.json').read_text())['version']=='5.3.0'
-canvas_dest=dest/'web/tldraw/5.3.0';canvas_dest.mkdir(parents=True,exist_ok=True)
-for directory in ['fonts','icons','translations','embed-icons','watermarks']:
- if (canvas_assets/directory).is_dir():shutil.copytree(canvas_assets/directory,canvas_dest/directory,dirs_exist_ok=True,ignore=shutil.ignore_patterns('.DS_Store'))
+notices=dest/'web/licenses';notices.mkdir(exist_ok=True)
+if args.macos_manifest_tool:
+ subprocess.run([str(args.macos_manifest_tool.resolve()),'canvas-assets',str(web),
+                 str(root/'compat/dsh/web'),str(dest/'web')],check=True)
+else:
+ canvas_pin=json.loads((root/'compat/dsh/web/static-assets.json').read_text());canvas_notice=root/'compat/dsh/web'/canvas_pin['notice']
+ assert hashlib.sha256(canvas_notice.read_bytes()).hexdigest()==canvas_pin['notice_sha256']
+ assert json.loads(lock.read_text())['packages']['node_modules/@tldraw/assets']['integrity']==canvas_pin['integrity']
+ canvas_assets=web/'node_modules/@tldraw/assets'
+ assert json.loads((canvas_assets/'package.json').read_text())['version']=='5.3.0'
+ canvas_dest=dest/'web/tldraw/5.3.0';canvas_dest.mkdir(parents=True,exist_ok=True)
+ for directory in ['fonts','icons','translations','embed-icons','watermarks']:
+  if (canvas_assets/directory).is_dir():shutil.copytree(canvas_assets/directory,canvas_dest/directory,dirs_exist_ok=True,ignore=shutil.ignore_patterns('.DS_Store'))
+ shutil.copyfile(canvas_notice,notices/'tldraw-5.3.0-LICENSE.md')
+ shutil.copyfile(root/'compat/dsh/web/static-assets.json',notices/'tldraw-assets-provenance.json')
 
 for name in ['react','react-dom','use-sync-external-store']:
  shutil.copyfile(web/'node_modules'/name/'LICENSE',dest/'web'/(name+'-LICENSE.txt'))
 shutil.copyfile(root/'compat/dsh/web/vendor/ui-slots/LICENSE',dest/'web/DSH-LICENSE.txt')
 # Retain notices for every locked browser dependency, including embedded fonts.
-notices=dest/'web/licenses';notices.mkdir(exist_ok=True)
-shutil.copyfile(canvas_notice,notices/'tldraw-5.3.0-LICENSE.md')
-shutil.copyfile(root/'compat/dsh/web/static-assets.json',notices/'tldraw-assets-provenance.json')
 if args.macos_manifest_tool:
  subprocess.run([str(args.macos_manifest_tool.resolve()),'notices',str(web),str(lock),str(notices)],check=True)
 else:

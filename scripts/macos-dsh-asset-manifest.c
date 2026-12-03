@@ -307,6 +307,135 @@ static bool copy_notice(int package, const char *name, int notices, const char *
     return ok;
 }
 
+static bool copy_canvas_tree(int source, int destination, unsigned depth, bool *has_file) {
+    if (depth > 16) return false;
+    int copy = dup(source);
+    if (copy < 0) return false;
+    DIR *entries = fdopendir(copy);
+    if (!entries) {
+        close(copy);
+        return false;
+    }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) {
+            ok = errno == 0;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".DS_Store")) continue;
+        struct stat info;
+        if (fstatat(source, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            ok = false;
+        } else if (S_ISDIR(info.st_mode)) {
+            int child = openat(source, name, notice_directory_flags);
+            int output = child >= 0 && mkdirat(destination, name, 0777) == 0 ?
+                openat(destination, name, notice_directory_flags) : -1;
+            ok = output >= 0 && copy_canvas_tree(child, output, depth + 1, has_file);
+            if (output >= 0) close(output);
+            if (child >= 0) close(child);
+        } else {
+            ok = S_ISREG(info.st_mode) && copy_notice(source, name, destination, name);
+            if (ok) *has_file = true;
+        }
+    }
+    closedir(entries);
+    return ok;
+}
+
+static bool canvas_identity(const char *pin, const char *lock, const char *package, const char *notice) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(notice, (CC_LONG)strlen(notice), digest);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (size_t i = 0; i < sizeof digest; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+
+    sqlite3 *db = NULL;
+    sqlite3_stmt *query = NULL;
+    const char *sql =
+        "SELECT 1 WHERE json_valid(?1) AND json_valid(?2) AND json_valid(?3) "
+        "AND json_extract(?1,'$.package')='@tldraw/assets' "
+        "AND json_extract(?1,'$.version')='5.3.0' AND json_extract(?3,'$.version')='5.3.0' "
+        "AND json_extract(?1,'$.notice')='notices/tldraw-5.3.0-LICENSE.md' "
+        "AND json_extract(?1,'$.notice_sha256')=?4 "
+        "AND json_type(?1,'$.integrity')='text' AND length(json_extract(?1,'$.integrity'))>0 "
+        "AND json_extract(?1,'$.integrity')=json_extract(?2,'$.packages.\"node_modules/@tldraw/assets\".integrity') "
+        "AND json_extract(?2,'$.packages.\"node_modules/@tldraw/assets\".version')='5.3.0'";
+    bool ok = sqlite3_open(":memory:", &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, sql, -1, &query, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(query, 1, pin, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(query, 2, lock, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(query, 3, package, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(query, 4, hex, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(query) == SQLITE_ROW;
+    sqlite3_finalize(query);
+    sqlite3_close(db);
+    return ok;
+}
+
+static bool write_canvas_notice(int directory, const char *name, const char *bytes) {
+    int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    FILE *out = fdopen(fd, "w");
+    if (!out) {
+        close(fd);
+        return false;
+    }
+    bool ok = fputs(bytes, out) != EOF;
+    return fclose(out) == 0 && ok;
+}
+
+static int canvas_assets(const char *root, const char *spec, const char *stage) {
+    if (root[0] != '/' || spec[0] != '/' || stage[0] != '/') return 2;
+    int web = open(root, notice_directory_flags);
+    int inputs = open(spec, notice_directory_flags);
+    int output = open(stage, notice_directory_flags);
+    char label[PATH_MAX];
+    int package = web >= 0 ? open_package(web, "node_modules/@tldraw/assets", label) : -1;
+    int notices = inputs >= 0 ? openat(inputs, "notices", notice_directory_flags) : -1;
+    const char *const license = "tldraw-5.3.0-LICENSE.md";
+    char *pin = inputs >= 0 ? read_package_json(inputs, "static-assets.json") : NULL;
+    char *lock = inputs >= 0 ? read_package_json(inputs, "package-lock.json") : NULL;
+    char *version = package >= 0 ? read_package_json(package, "package.json") : NULL;
+    char *text = notices >= 0 ? read_package_json(notices, license) : NULL;
+    bool ok = output >= 0 && pin && lock && version && text && canvas_identity(pin, lock, version, text);
+    if (!ok) fputs("Invalid pinned tldraw asset identity or license\n", stderr);
+
+    int tldraw = ok && mkdirat(output, "tldraw", 0777) == 0 ?
+        openat(output, "tldraw", notice_directory_flags) : -1;
+    int version_output = tldraw >= 0 && mkdirat(tldraw, "5.3.0", 0777) == 0 ?
+        openat(tldraw, "5.3.0", notice_directory_flags) : -1;
+    ok = version_output >= 0;
+    const char *const directories[] = {"fonts", "icons", "translations", "embed-icons", "watermarks"};
+    for (size_t i = 0; ok && i < sizeof directories / sizeof *directories; ++i) {
+        const char *name = directories[i];
+        int source = openat(package, name, notice_directory_flags);
+        if (source < 0 && errno == ENOENT && !strcmp(name, "watermarks")) continue;
+        int destination = source >= 0 && mkdirat(version_output, name, 0777) == 0 ?
+            openat(version_output, name, notice_directory_flags) : -1;
+        bool has_file = false;
+        ok = destination >= 0 && copy_canvas_tree(source, destination, 0, &has_file) && has_file;
+        if (!ok) fprintf(stderr, "Missing, empty or invalid pinned tldraw asset directory: %s\n", name);
+        if (destination >= 0) close(destination);
+        if (source >= 0) close(source);
+    }
+    int licenses = ok ? openat(output, "licenses", notice_directory_flags) : -1;
+    if (ok) {
+        ok = licenses >= 0 && write_canvas_notice(licenses, license, text) &&
+            write_canvas_notice(licenses, "tldraw-assets-provenance.json", pin);
+        if (!ok) fputs("Unable to stage tldraw license provenance\n", stderr);
+    }
+    const int opened[] = {licenses, version_output, tldraw, notices, package, output, inputs, web};
+    for (size_t i = 0; i < sizeof opened / sizeof *opened; ++i)
+        if (opened[i] >= 0) close(opened[i]);
+    free(text);
+    free(version);
+    free(lock);
+    free(pin);
+    return ok ? 0 : 1;
+}
+
 static bool write_package_notices(FILE *index, int package, int notices, const char *label) {
     int copy = dup(package);
     if (copy < 0) return false;
@@ -450,6 +579,7 @@ static int notices(const char *root, const char *lock_path, const char *output) 
 }
 
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "canvas-assets")) return canvas_assets(argv[2], argv[3], argv[4]);
     if (argc == 5 && !strcmp(argv[1], "notices")) return notices(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "publish")) return publish(argv[2], argv[3], false);
     if (argc == 5 && !strcmp(argv[1], "check-web-cache")) return browser_cache(argv[2], argv[3], argv[4]);
@@ -461,6 +591,7 @@ int main(int argc, char **argv) {
         fputs("usage: macos-dsh-asset-manifest /asset-root /output commit compiler node\n"
               "       macos-dsh-asset-manifest publish /stage /destination\n"
               "       macos-dsh-asset-manifest notices /web-toolchain /lock-file /notice-directory\n"
+              "       macos-dsh-asset-manifest canvas-assets /web-toolchain /web-spec /staged-web-directory\n"
               "       macos-dsh-asset-manifest check-web-cache /web-toolchain /lock-file arch\n"
               "       macos-dsh-asset-manifest publish-web-cache /stage /web-toolchain /lock-file arch\n", stderr);
         return 2;
