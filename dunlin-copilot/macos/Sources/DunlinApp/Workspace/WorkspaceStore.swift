@@ -529,12 +529,11 @@ private struct ChatRunIssue {
     rootDirectory.appendingPathComponent("command-environment-path")
   }
 
-  private func discoverCommandTemplate() -> URL? {
-    if let saved = try? String(contentsOf: commandTemplatePreference, encoding: .utf8),
+  private nonisolated static func discoverCommandTemplate(default directory: URL, preference: URL) -> URL? {
+    if let saved = try? String(contentsOf: preference, encoding: .utf8),
        saved.hasPrefix("/") {
       return URL(fileURLWithPath: saved, isDirectory: true)
     }
-    let directory = rootDirectory.appendingPathComponent("workspace-guest-template", isDirectory: true)
     // An interrupted install can leave a marker after losing the files needed by the guest cloner.
     let files = ["installed", "disk.img", "auxiliary.img", "hardware-model", "machine-identifier"]
     let complete = files.allSatisfy { name in
@@ -627,9 +626,11 @@ private struct ChatRunIssue {
     openingDesktop = true
     workspaceStartupError = nil
     let selectedDirectory = URL(fileURLWithPath: current.directory, isDirectory: true)
+    let defaultTemplate = rootDirectory.appendingPathComponent("workspace-guest-template", isDirectory: true)
+    let templatePreference = commandTemplatePreference
     let principal = current.id
     queue.async {
-      let template = self.discoverCommandTemplate()
+      let template = Self.discoverCommandTemplate(default: defaultTemplate, preference: templatePreference)
       var commandEnvironmentLoaded = false
       let h = dc_open(selectedDirectory.path).flatMap { raw -> NativeStoreReference? in
         guard dc_bind_identity(raw, principal) != 0 else {
