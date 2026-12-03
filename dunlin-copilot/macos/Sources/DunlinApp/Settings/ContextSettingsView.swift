@@ -71,6 +71,7 @@ struct ContextSettingsView: View {
   @State private var sources: [ContextSource] = []
   @State private var selectedSources: Set<String> = []
   @State private var choosingSources = false
+  @State private var previewSource: ContextSource?
   @State private var confirmOmitImages = false
   @State private var showBudgetDetails = false
   @State private var strategyInventory = ContextStrategyInventory()
@@ -196,10 +197,12 @@ struct ContextSettingsView: View {
             Text("来源摘要：\(row.sourceHash)").font(.caption2.monospaced()).textSelection(.enabled)
             Button("查看记录与来源…") {
               guard let chat = store.selected else { return }
+              let identity = store.identityEpoch
               reading = row; summary = ""; sourceError = ""; sources=[];choosingSources=false
+              previewSource = nil
               selectedSources = store.reincludeSelections[chat].flatMap { $0.record==row.id ? Set($0.digests):nil } ?? []
               store.workspaceRequest(["op":"context.sources","chat":chat,"id":row.id],as:[ContextSource].self){result in
-                guard reading?.id==row.id,store.selected==chat else{return}
+                guard reading?.id == row.id, store.selected == chat, store.identityEpoch == identity else { return }
                 sources = result.data ?? []
                 if result.error == "context_source_budget" {
                   sourceError = "这次整理的原文超出读取预算。"
@@ -208,7 +211,7 @@ struct ContextSettingsView: View {
                 }
               }
               store.workspaceRequest(["op":"context.record","chat":chat,"id":row.id],as:String.self) { result in
-                guard reading?.id == row.id, store.selected == chat else { return }
+                guard reading?.id == row.id, store.selected == chat, store.identityEpoch == identity else { return }
                 summary = result.ok ? (result.data ?? "") : "无法读取这条记录。"
               }
             }
@@ -234,13 +237,36 @@ struct ContextSettingsView: View {
           metric(String(row.sourceCount), "来源消息")
         }
         if !sourceError.isEmpty { Text(sourceError).foregroundStyle(.orange) }
-        if choosingSources {
+        if let previewSource {
+          Text("完整原文").font(.headline)
+          ScrollView {
+            Text(verbatim: previewSource.text)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .accessibilityIdentifier("context.source.fullText")
+          }
+          HStack {
+            Button("返回原文选择") { self.previewSource = nil }
+            Spacer()
+          }
+        } else if choosingSources {
           Text("选择下一次请求保留的原文").font(.headline)
-          ScrollView { VStack(alignment:.leading,spacing:12){ForEach(sources){item in
-            Toggle(isOn:Binding(get:{selectedSources.contains(item.selectionKey)},set:{if $0 {selectedSources.insert(item.selectionKey)}else{selectedSources.remove(item.selectionKey)}})) {
-              Text(item.text).lineLimit(6).textSelection(.enabled)
-            }.toggleStyle(.checkbox)
-          }}}
+          ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+              ForEach(sources) { item in
+                VStack(alignment: .leading, spacing: 4) {
+                  Toggle(isOn: Binding(
+                    get: { selectedSources.contains(item.selectionKey) },
+                    set: { if $0 { selectedSources.insert(item.selectionKey) } else { selectedSources.remove(item.selectionKey) } }
+                  )) {
+                    Text(item.text).lineLimit(6).textSelection(.enabled)
+                  }.toggleStyle(.checkbox)
+                  Button("查看完整原文…") { previewSource = item }
+                    .accessibilityIdentifier("context.source.preview.\(item.seq)")
+                }
+              }
+            }
+          }
           HStack {Button("返回摘要"){choosingSources=false};Spacer();Button("应用选择"){
             guard let chat=store.selected else{return}
             store.reincludeSelections[chat]=selectedSources.isEmpty ? nil : ContextSourceSelection(record:row.id,digests:selectedSources.sorted())
@@ -295,6 +321,7 @@ struct ContextSettingsView: View {
   }
   private func reload() {
     reading = nil
+    previewSource = nil
     summary = ""
     records = []
     error = ""
