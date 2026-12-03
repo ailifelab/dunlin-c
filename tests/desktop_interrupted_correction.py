@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 from desktop_skill_draft_management import SDK, wire
@@ -94,16 +95,23 @@ def worker(library, root, port, mode, token=""):
         if args != proposal or target.read_bytes() != current.encode():
             errors.append("approval did not precede the exact proposed write")
             return 0
+        if mode == "resume" and index == 0:
+            if any(row.get("resumeRun") for row in read_outcomes(library, root)):
+                errors.append("a live resumed batch still exposed its cold Continue action")
+                return 0
         return 1
 
     @Event
     def event(_, name, raw):
         if name == b"tool.start":
             starts.append(raw.decode())
-        if (root.name in SAVED_SIBLING_CASES and mode == "start"
-                and name == b"tool.finalized" and raw == b"first-write"):
-            # Compact emits finalized after the paired receipt commit, before
-            # it can admit the next sibling. Kill only this isolated worker.
+        boundary = (b"tool.finalized" if root.name in SAVED_SIBLING_CASES else
+                    b"tool.post_execute" if root.name == "saved-pending-effect" else None)
+        if boundary and mode == "start" and name == boundary and raw == b"first-write":
+            # Hold the live owner at the exact checkpoint the parent will
+            # inspect again after killing this isolated worker.
+            (root / "boundary").touch()
+            sys.stdin.buffer.read(1)
             os.kill(os.getpid(), signal.SIGKILL)
 
     hooks = Hooks(None, event, approve, Cancel())
@@ -127,7 +135,7 @@ def worker(library, root, port, mode, token=""):
                       messages=sdk.take(lib.dc_messages(store, CHAT)),
                       receipts=sdk.get(store, "receipts.list", chat=CHAT.decode())["items"],
                       outcomes=sdk.get(store, "chat.outcomes", chat=CHAT.decode()))
-        if mode == "inspect" and root.name in SAVED_SIBLING_CASES:
+        if mode == "inspect" and (root.name in SAVED_SIBLING_CASES or root.name == "saved-pending-effect"):
             lib.dc_chats.argtypes, lib.dc_chats.restype = [P], P
             report["chats"] = sdk.take(lib.dc_chats(store))
             report["recovery"] = sdk.request(store, "recovery.inspect", chat=CHAT.decode())
@@ -305,9 +313,36 @@ def check_blocked_correction(outcome):
     assert "工具记录" in outcome["text"] and "下一步：依据已有结果继续" not in outcome["text"], outcome
 
 
-def saved_sibling(root, target, peer, command, invoke):
-    stopped = subprocess.run([*command, "start"], capture_output=True, text=True, timeout=15)
-    assert stopped.returncode == -signal.SIGKILL, (stopped.returncode, stopped.stdout, stopped.stderr)
+def read_outcomes(library, root):
+    sdk = SDK(library)
+    sdk.lib.dc_read_view.argtypes, sdk.lib.dc_read_view.restype = [S, S], P
+    payload = wire(dict(op="chat.outcomes", chat=CHAT.decode()))
+    reply = sdk.take(sdk.lib.dc_read_view(os.fsencode(root / "state"), payload))
+    assert reply["ok"], reply
+    return reply["data"]
+
+
+def interrupt_saved_batch(library, root, command):
+    with subprocess.Popen([*command, "start"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as owner:
+        try:
+            deadline = time.monotonic() + 12
+            while not (root / "boundary").exists() and owner.poll() is None and time.monotonic() < deadline:
+                time.sleep(.03)
+            assert (root / "boundary").exists() and owner.poll() is None
+            live = checkpoint(root)
+            assert live["active"] and read_outcomes(library, root) == []
+            print("PASS live owner has no cold interruption action", root.name, flush=True)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+            stdout, stderr = owner.communicate(timeout=5)
+    assert owner.returncode == -signal.SIGKILL, (owner.returncode, stdout, stderr)
+    assert checkpoint(root) == live
+
+
+def saved_sibling(library, root, target, peer, command, invoke):
+    interrupt_saved_batch(library, root, command)
     saved = checkpoint(root)
     assert saved["active"] and not saved.get("pending") and "repair" not in saved, saved
     assert saved["rounds"] == 1 and len(peer.requests) == 2 and not peer.errors, saved
@@ -325,7 +360,7 @@ def saved_sibling(root, target, peer, command, invoke):
     first_effect = ("first-write", "applied", sha(BEFORE), sha(FIRST))
     assert read_sql(root, effects) == [first_effect]
     assert target.read_bytes() == FIRST.encode()
-    print(json.dumps(dict(event="after SIGKILL", case=peer.scenario, workerExit=stopped.returncode, run=saved["_dunlin_run"],
+    print(json.dumps(dict(event="after SIGKILL", case=peer.scenario, run=saved["_dunlin_run"],
                           rounds=saved["rounds"], modelRequests=len(peer.requests), audit=rows,
                           effects=[first_effect], receipt=receipt)), flush=True)
 
@@ -344,14 +379,27 @@ def saved_sibling(root, target, peer, command, invoke):
     assert checkpoint(root) == saved and read_sql(root, effects) == expected_effects
     peer.interrupted_file = file_stamp(target)
     inspected = invoke("inspect")
+    assert len(inspected["outcomes"]) == 1, inspected["outcomes"]
+    [interrupted] = inspected["outcomes"]
+    assert interrupted["interruptionKind"] == "tool_batch" and interrupted["resumeRun"] == saved["_dunlin_run"]
+    assert not interrupted.get("requiresRecovery") and interrupted["through"] == first_position
     print(json.dumps(dict(event="before resume", case=peer.scenario, outcomes=inspected["outcomes"],
                           chats=inspected["chats"], recovery=inspected["recovery"], effects=expected_effects,
                           fileSHA256=hashlib.sha256(peer.interrupted_file[0]).hexdigest())), flush=True)
+    if peer.scenario == "saved-sibling-no-history":
+        with closing(sqlite3.connect(root / "state" / "conversations.sqlite")) as conn:
+            with conn:
+                conn.execute("UPDATE tool_records SET result='mismatched audit' WHERE call_id='first-write'")
+            assert read_outcomes(library, root) == []
+            with conn:
+                conn.execute("UPDATE tool_records SET result=? WHERE call_id='first-write'", (written["content"],))
+        assert read_outcomes(library, root) == [interrupted]
 
     result = invoke("resume")
     closed = checkpoint(root)
     assert closed["_dunlin_run"] == saved["_dunlin_run"] and not closed["active"] and not closed.get("pending"), closed
     assert closed["messages"][:len(saved["messages"])] == saved["messages"]
+    assert not any(row.get("resumeRun") for row in result["outcomes"])
     tools = check_prefix(closed["messages"])
     conflict = json.loads(tools["stale-write"])
     rows, operations = read_sql(root, audit), read_sql(root, effects)
@@ -385,6 +433,21 @@ def saved_sibling(root, target, peer, command, invoke):
     return True
 
 
+def saved_pending_effect(library, root, target, peer, command, invoke):
+    interrupt_saved_batch(library, root, command)
+    saved = checkpoint(root)
+    stamp = file_stamp(target)
+    assert saved["pending"] == "first-write" and stamp[0] == FIRST.encode()
+    [unknown] = invoke("inspect")["outcomes"]
+    assert unknown["requiresRecovery"] and not unknown.get("resumeRun") and not unknown.get("retryRun")
+    assert checkpoint(root) == saved and len(peer.requests) == 2 and file_stamp(target) == stamp
+    result = invoke("resume")
+    assert result["result"]["status"] == "unknown" and not result["starts"] and not result["approvals"]
+    assert len(peer.requests) == 2 and file_stamp(target) == stamp
+    print("PASS interrupted pending effect requires explicit recovery and never replays", flush=True)
+    return True
+
+
 def scenario(library, root, name):
     target = root / "work" / PATH
     target.parent.mkdir(parents=True)
@@ -405,7 +468,9 @@ def scenario(library, root, name):
 
         try:
             if name in SAVED_SIBLING_CASES:
-                return saved_sibling(root, target, peer, command, invoke)
+                return saved_sibling(library, root, target, peer, command, invoke)
+            if name == "saved-pending-effect":
+                return saved_pending_effect(library, root, target, peer, command, invoke)
             if name == "crash":
                 with subprocess.Popen([*command, "start"], stdout=subprocess.DEVNULL) as start:
                     try:
@@ -504,8 +569,8 @@ def scenario(library, root, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda value: str(Path(value).resolve(strict=True)))
-    parser.add_argument("--scenario", choices=("transport", "crash", "budget", "guard", "all", *SAVED_SIBLING_CASES),
-                        default="all")
+    cases = ("transport", "crash", "budget", "guard", *SAVED_SIBLING_CASES, "saved-pending-effect")
+    parser.add_argument("--scenario", choices=("all", *cases), default="all")
     parser.add_argument("--worker", nargs="+", help=argparse.SUPPRESS)
     args = parser.parse_args()
     assert sys.platform == "darwin"
@@ -513,9 +578,9 @@ def main():
         root, port, mode, *token = args.worker
         worker(args.library, Path(root), int(port), mode, *token)
         return 0
-    cases = ("transport", "crash", "budget", "guard", *SAVED_SIBLING_CASES) if args.scenario == "all" else (args.scenario,)
     with tempfile.TemporaryDirectory(prefix="dunlin-interrupted-correction-") as tmp:
-        results = [scenario(args.library, Path(tmp) / case, case) for case in cases]
+        selected = cases if args.scenario == "all" else (args.scenario,)
+        results = [scenario(args.library, Path(tmp) / case, case) for case in selected]
     return 0 if all(results) else 1
 
 

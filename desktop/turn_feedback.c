@@ -1,6 +1,7 @@
 #include "turn_feedback.h"
 #include "session_outcomes.h"
 #include "dunlin/agent_presentation.h"
+#include "dunlin/content_hash.h"
 #include "dunlin/compact/agent.h"
 #include "dunlin/compact/json.h"
 #include <stdlib.h>
@@ -19,15 +20,65 @@ static int ordinary_model_request(dc_store *s,const char *chat,J *state){
  return active_resume_candidate(s,chat,state)&&!get(state,"repair")&&!get(state,"required_retry")&&
      !get(state,"proposal_retry")&&!get(state,"model_retry");
 }
-int dc_turn_feedback_recover_model_requests(dc_store *s){
- return sqlite3_exec(s->db,
+static int checkpoint_digest(J *state,char hash[65]){
+ const char *raw=json_object_to_json_string_ext(state,JSON_C_TO_STRING_PLAIN);
+ if(!raw)return 0;
+ dc_sha256(raw,strlen(raw),hash);
+ return 1;
+}
+int dc_turn_feedback_recover_interruptions(dc_store *s){
+ int ok=sqlite3_exec(s->db,
+     "BEGIN IMMEDIATE;"
      "CREATE TABLE IF NOT EXISTS desktop_model_requests("
      "run TEXT PRIMARY KEY,chat TEXT NOT NULL,rounds INTEGER NOT NULL,"
      "through INTEGER NOT NULL,can_resume INTEGER NOT NULL,interrupted INTEGER NOT NULL);"
      "CREATE TRIGGER IF NOT EXISTS desktop_model_request_run_deleted AFTER DELETE ON run_records "
      "BEGIN DELETE FROM desktop_model_requests WHERE run=OLD.id; END;"
-     "UPDATE desktop_model_requests SET interrupted=1 WHERE interrupted=0;",
-     NULL,NULL,NULL)==SQLITE_OK;
+     "UPDATE desktop_model_requests SET interrupted=1 WHERE interrupted=0;"
+     "CREATE TABLE IF NOT EXISTS desktop_interrupted_tool_runs(run TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);"
+     "CREATE TRIGGER IF NOT EXISTS desktop_interrupted_tool_run_deleted AFTER DELETE ON run_records "
+     "BEGIN DELETE FROM desktop_interrupted_tool_runs WHERE run=OLD.id; END;"
+     "DELETE FROM desktop_interrupted_tool_runs;",NULL,NULL,NULL)==SQLITE_OK;
+ sqlite3_stmt *read=NULL,*write=NULL;
+ if(ok)ok=sqlite3_prepare_v2(s->db,"SELECT r.id,c.state FROM run_records r JOIN chats c ON c.id=r.chat "
+     "WHERE r.status='running' AND r.finished IS NULL AND c.state IS NOT NULL",-1,&read,NULL)==SQLITE_OK&&
+     sqlite3_prepare_v2(s->db,"INSERT INTO desktop_interrupted_tool_runs VALUES(?,?)",-1,&write,NULL)==SQLITE_OK;
+ int rc=SQLITE_ERROR;
+ while(ok&&(rc=sqlite3_step(read))==SQLITE_ROW){
+  const char *run=(const char*)sqlite3_column_text(read,0),*raw=(const char*)sqlite3_column_text(read,1);
+  J *state=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(read,1)):NULL;
+  if(same(str(state,"_dunlin_run"),run)&&json_object_get_boolean(get(state,"active"))){
+   char hash[65];
+   ok=checkpoint_digest(state,hash)&&sqlite3_bind_text(write,1,run,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+      sqlite3_bind_text(write,2,hash,-1,SQLITE_TRANSIENT)==SQLITE_OK&&sqlite3_step(write)==SQLITE_DONE&&
+      sqlite3_reset(write)==SQLITE_OK;
+  }
+  json_object_put(state);
+ }
+ sqlite3_finalize(read);sqlite3_finalize(write);
+ if(ok&&rc==SQLITE_DONE&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return 1;
+ sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
+ return 0;
+}
+int dc_turn_feedback_claim_tool_batch(dc_store *s,const char *run){
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"DELETE FROM desktop_interrupted_tool_runs WHERE run=?",-1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ int ok=sqlite3_step(q)==SQLITE_DONE;
+ sqlite3_finalize(q);
+ return ok;
+}
+static int cold_tool_checkpoint(dc_store *s,const char *run,J *state){
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"SELECT checkpoint FROM desktop_interrupted_tool_runs WHERE run=?",-1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ int interrupted=0;
+ if(sqlite3_step(q)==SQLITE_ROW){
+  char hash[65];
+  interrupted=checkpoint_digest(state,hash)&&same((const char*)sqlite3_column_text(q,0),hash);
+ }
+ sqlite3_finalize(q);
+ return interrupted;
 }
 void dc_turn_feedback_begin_model_request(dc_store *s,const char *chat,const char *run,J *state,
  unsigned max_rounds){
@@ -136,8 +187,10 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  int receipts_blocked=terminal_foreground&&run&&same(run,str(state,"_dunlin_run"))&&
      dc_chat_recovery_receipts_blocked(s,chat,state);
  int cold=json_object_get_boolean(get(row,"coldModel"));
+ int tool_batch=json_object_get_boolean(get(row,"coldToolBatch"));
  if(cold&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
- char *body=cold?
+ char *body=tool_batch?strdup("工具批次中断。已保存的结果会保留，继续本轮可处理剩余操作。"):
+     cold?
      strdup(receipts_blocked?"模型请求中断。工具回执需要先核对，已保存的操作保留。":
        status==AH_BUDGET?"模型请求中断，且本轮额度已用完。已保存的工具结果保留。":
        "应用关闭时模型请求尚未保存结果。继续本轮会重新请求模型，已保存的工具操作保留。"):
@@ -151,6 +204,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  json_object_object_add(out,"id",json_object_new_string(id));json_object_object_add(out,"message",json_object_new_int64(first));json_object_object_add(out,"through",json_object_new_int64(through));
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
+ if(tool_batch)json_object_object_add(out,"interruptionKind",json_object_new_string("tool_batch"));
  if(receipts_blocked)json_object_object_add(out,"retryBlocked",json_object_new_string("tool_receipts"));
  const char *detail=str(row,"detail");
  if(status==AH_UNKNOWN&&run&&same(str(state,"_dunlin_run"),run)&&
@@ -195,14 +249,24 @@ J *dc_turn_feedback_request(dc_store *s,J *request){
   int unknown=same(run_status,"unknown"),status=same(run_status,"timeout")?AH_TIMEOUT:AH_FAILED;
   int interrupted=(same(run_status,"failed")||same(run_status,"timeout"))&&
       stream_interruption(status,detail)&&active_resume_candidate(s,chat,state);
-  int cold=0,budget=0;
+  int cold=0,budget=0,tool_batch=0;
 #ifdef __APPLE__
-  if(!unknown&&!interrupted)
+  if(!unknown&&!interrupted){
    cold=cold_model_request(s,chat,run,state,&budget);
+   if(!cold&&same(run_status,"running")&&cold_tool_checkpoint(s,run,state)){
+    unknown=json_object_get_boolean(get(state,"active"))&&get(state,"pending");
+    tool_batch=!unknown&&ordinary_model_request(s,chat,state)&&dc_chat_open_batch_receipts(s,chat,state);
+   }
+  }
 #endif
   if(cold){
    status=budget?AH_BUDGET:AH_FAILED;
    detail="Application stopped before the model result was committed";
+   interrupted=1;
+  }
+  if(tool_batch){
+   status=AH_FAILED;
+   detail="Application stopped between tool operations";
    interrupted=1;
   }
   if(unknown||interrupted){
@@ -223,6 +287,7 @@ J *dc_turn_feedback_request(dc_store *s,J *request){
     json_object_object_add(row,"run",json_object_new_string(run));
     if(interrupted)json_object_object_add(row,"interrupted",json_object_new_boolean(1));
     if(cold)json_object_object_add(row,"coldModel",json_object_new_boolean(1));
+    if(tool_batch)json_object_object_add(row,"coldToolBatch",json_object_new_boolean(1));
     json_object_array_add(rows,row);
    }
   }

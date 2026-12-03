@@ -472,7 +472,7 @@ dc_store *dc_open(const char *directory){
     if(!dc_workspace_schema(s)||!dc_chat_workspaces_schema(s)||!dc_skills_schema(s)||!dc_grants_schema(s)||!dc_compaction_schema(s)||!dc_preparation_schema(s)||!exec(s,"CREATE TABLE IF NOT EXISTS run_records(id TEXT PRIMARY KEY,chat TEXT NOT NULL,profile TEXT NOT NULL,snapshot TEXT NOT NULL,started INTEGER NOT NULL DEFAULT(unixepoch()),finished INTEGER,status TEXT NOT NULL DEFAULT 'running');CREATE INDEX IF NOT EXISTS runs_chat ON run_records(chat,started DESC);CREATE INDEX IF NOT EXISTS runs_chat_profile ON run_records(chat,profile,started DESC);")){dc_close(s);return NULL;}
     if(!dc_index_schema(s)||!dc_catalog_schema(s)||!dc_extensions_schema(s)||!dc_mcp_schema(s)||!dc_knowledge_schema(s)||!dc_recovery_schema(s)||!dc_trajectory_schema(s)||!dc_file_history_schema(s)||!dc_config_schema(s)||!dc_tool_records_schema(s)||!dc_ptc_schema(s)||!dc_tool_records_import(s)||!dc_attachments_initialize(s,0)||!dc_schedules_initialize(s)){dc_close(s);return NULL;}
 #ifdef __APPLE__
-    if(!dc_turn_feedback_recover_model_requests(s)){dc_close(s);return NULL;}
+    if(!dc_turn_feedback_recover_interruptions(s)){dc_close(s);return NULL;}
 #endif
     char canonical[4096];
     if(!realpath(p,canonical)||!(s->background_jobs=dc_background_jobs_open(canonical))){dc_close(s);return NULL;}
@@ -866,7 +866,7 @@ static int receipt_text_matches(sqlite3_stmt *q,int column,J *value)
 /* Check each closed canonical batch in the order used by Compact's
  * checkpoint. Every proposal needs its own durable receipt, including
  * operations that were not executed or were denied. */
-int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
+static int chat_tool_receipts(dc_store *s,const char *chat,J *state,int open_batch)
 {
     size_t count=message_count(state),first=count;
     J *messages=get(state,"messages");
@@ -882,8 +882,10 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
     }
     if(!has_user)return 0;
     sqlite3_stmt *q=prepare(s,
-        "SELECT proposal,result_sequence,call_id,name,result,arguments,stage IN('committed','denied','not_executed') "
-        "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3 ORDER BY result_sequence");
+        "SELECT proposal,result_sequence,call_id,name,result,arguments,stage IN('committed','denied','not_executed'),"
+        "stage='proposed' AND grant_id IS NULL AND started IS NULL AND outcome IS NULL AND result IS NULL,run "
+        "FROM tool_records WHERE chat=?1 AND proposal>=?2 AND proposal<?3 "
+        "ORDER BY result_sequence IS NULL,result_sequence,id");
     if(!q)return 0;
     bind(q,1,chat);
     sqlite3_bind_int64(q,2,(sqlite3_int64)first);
@@ -915,10 +917,31 @@ int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
             receipt_text_matches(q,5,get(function,"arguments"));
         if(settled)paired++;
     }
-    settled=settled&&(!calls||paired==json_object_array_length(calls))&&sqlite3_step(q)==SQLITE_DONE;
+    if(open_batch){
+        size_t length=calls?json_object_array_length(calls):0;
+        settled=settled&&paired>0&&paired<length;
+        for(;settled&&paired<length;paired++){
+            J *call=json_object_array_get_idx(calls,paired),*function=get(call,"function");
+            settled=sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,7)&&
+                sqlite3_column_int64(q,0)==(sqlite3_int64)proposal&&sqlite3_column_type(q,1)==SQLITE_NULL&&
+                receipt_text_matches(q,2,get(call,"id"))&&receipt_text_matches(q,3,get(function,"name"))&&
+                receipt_text_matches(q,5,get(function,"arguments"))&&receipt_text_matches(q,8,get(state,"_dunlin_run"));
+        }
+    }else settled=settled&&(!calls||paired==json_object_array_length(calls));
+    settled=settled&&sqlite3_step(q)==SQLITE_DONE;
     sqlite3_finalize(q);
     return settled;
 }
+int dc_chat_settled_receipts(dc_store *s,const char *chat,J *state)
+{
+    return chat_tool_receipts(s,chat,state,0);
+}
+#ifdef __APPLE__
+int dc_chat_open_batch_receipts(dc_store *s,const char *chat,J *state)
+{
+    return chat_tool_receipts(s,chat,state,1);
+}
+#endif
 
 #ifdef __APPLE__
 typedef struct {
@@ -1244,6 +1267,12 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         *out=l;
         return AH_DONE;
     }
+#ifdef __APPLE__
+    if(!l->input&&json_object_get_boolean(get(j,"active"))&&!dc_turn_feedback_claim_tool_batch(l->store,l->run)){
+        json_object_put(*value);*value=NULL;
+        return AH_FAILED;
+    }
+#endif
     l->trace=dc_trajectory_begin(l->store,l->id,l->run,l->trace_model?l->trace_model:"",l->trace_protocol?l->trace_protocol:"",(long long)message_count(j),l->trace_secret);
     const char *start_kind=l->retry_run?"retry":json_object_get_boolean(get(j,"active"))?"resume":"input";
     dl_trajectory_event(l->trace,"turn.start",start_kind,strlen(start_kind));
