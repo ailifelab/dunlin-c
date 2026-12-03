@@ -114,7 +114,7 @@ struct ChatWorkspaceView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 24) {
       Text(operationTitle).font(.title.weight(.semibold))
-      Text(review.path.isEmpty ? "后续可继续聊天，文件和命令工具需要重新选择工作区。" :
+      Text(review.path.isEmpty ? "清除后仍可聊天。读取指定的外部文件时可重新申请临时授权。" :
         "这个目录用于此聊天后续的文件与命令操作。")
         .font(.callout).foregroundStyle(.secondary)
       VStack(alignment: .leading, spacing: 18) {
