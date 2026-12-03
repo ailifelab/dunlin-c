@@ -15,12 +15,12 @@ extension WorkspaceStore {
     }
   }
 
-  func prepareOutcomeContinuation(_ outcome: AgentTurnOutcome) {
+  func prepareOutcomeContinuation(_ outcome: AgentTurnOutcome, draftText: String? = nil) {
     guard !busy, !messagesLoading, !attachmentInteraction, outcome.canContinue,
       turnOutcomes.contains(outcome), draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return }
-    if outcome.canSkipBlockedCommand == true {
-      draft = "请跳过刚才因系统权限受阻的命令，依据已保存的工具结果继续其他未完成事项。先核对这条命令是否已产生部分效果，不要重跑它或重复已完成的操作。"
+    if let draftText {
+      draft = draftText
     } else if outcome.isOutputLimit && outcome.hasToolResults != true {
       draft = "请继续回答上一条请求。先给出最重要的结论，剩余内容分成简短的几部分，每次只回答一部分。"
     } else {
@@ -59,10 +59,17 @@ struct AgentTurnOutcomeView: View {
               .accessibilityIdentifier("chat.outcome.command-records")
           }
           if outcome.canSkipBlockedCommand == true {
-            Button("跳过受阻步骤…") { store.prepareOutcomeContinuation(outcome) }
-              .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
-                || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-              .accessibilityIdentifier("chat.outcome.skip-command")
+            Group {
+              Button("我已处理…") {
+                store.prepareOutcomeContinuation(outcome, draftText:
+                  "我已处理刚才因系统权限受阻的步骤。请先核对当前状态，依据已保存的工具结果继续剩余事项。不要重跑刚才的命令或重复已完成的操作。")
+              }.accessibilityIdentifier("chat.outcome.command-handled")
+              Button("跳过受阻步骤…") {
+                store.prepareOutcomeContinuation(outcome, draftText:
+                  "请跳过刚才因系统权限受阻的命令，依据已保存的工具结果继续其他未完成事项。先核对这条命令是否已产生部分效果，不要重跑它或重复已完成的操作。")
+              }.accessibilityIdentifier("chat.outcome.skip-command")
+            }.disabled(store.busy || store.messagesLoading || store.attachmentInteraction
+              || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           }
         }
       }
@@ -89,7 +96,8 @@ struct AgentTurnOutcomeView: View {
                 outcome.isOutputLimit || outcome.isFileConflict ? "继续本轮" : "重试") { store.retryTurn(outcome) }
           .disabled(!store.canRetryTurn(outcome))
           .accessibilityIdentifier("chat.outcome.retry")
-      } else if outcome.canContinue && !outcome.isOutputLimit && outcome.status == 3 {
+      } else if outcome.canContinue && !outcome.isOutputLimit && outcome.status == 3
+        && outcome.canSkipBlockedCommand != true {
         Button("继续未完成部分…") { store.prepareOutcomeContinuation(outcome) }
           .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
             || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
