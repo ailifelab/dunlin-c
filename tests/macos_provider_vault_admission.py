@@ -50,22 +50,32 @@ final class NSAlert {
 
 enum Style { case caption, secondary }
 struct Control {
+  var action: (() -> Void)? = nil
   func disabled(_ disabled: Bool) -> Self { self }
   func font(_ style: Style) -> Self { self }
   func foregroundStyle(_ style: Style) -> Self { self }
-  func accessibilityIdentifier(_ id: String) { controls.append(id) }
+  func accessibilityIdentifier(_ id: String) {
+    controls.append(id)
+    renderedAction = action
+  }
 }
-func Button(_ title: String, action: () -> Void) -> Control { Control() }
+func Button(_ title: String, action: @escaping () -> Void) -> Control { Control(action: action) }
 func Text(_ title: String) -> Control { Control() }
 var controls: [String] = []
-var entitled = false
+var renderedAction: (() -> Void)?
+var sharedScope = false, privateScope = false
 var migratorResult = errSecSuccess
-var attemptedReferences: [String] = []
+var sharedReferences: [String] = [], privateReferences: [String] = []
 
-func canMigrateCredentialForCommand() -> Bool { entitled }
+func canMigrateCredentialForCommand() -> Bool { sharedScope }
+func canMigrateModelCredential() -> Bool { sharedScope || privateScope }
 func migrateCredentialForCommand(_ reference: String) -> OSStatus {
-  attemptedReferences.append(reference)
-  return entitled ? migratorResult : errSecMissingEntitlement
+  sharedReferences.append(reference)
+  return sharedScope ? migratorResult : errSecMissingEntitlement
+}
+func migrateModelCredential(_ reference: String) -> OSStatus {
+  privateReferences.append(reference)
+  return canMigrateModelCredential() ? migratorResult : errSecMissingEntitlement
 }
 
 final class Editor {
@@ -82,7 +92,7 @@ final class Editor {
     store.providers = [original]
   }
 
-  func invoke() { authorizeCommandCredential() }
+  func invoke(shared: Bool) { authorizeCredentialMigration(shared: shared) }
   func settleMigration() {
     let deadline = Date().addingTimeInterval(5)
     while credentialMigration != nil && Date() < deadline {
@@ -91,6 +101,12 @@ final class Editor {
     precondition(credentialMigration == nil, "migration fixture did not settle")
   }
   func render() {
+    controls.removeAll()
+    renderedAction = nil
+    // The production view is a struct. Bridge the class fixture's explicit capture.
+    func authorizeCredentialMigration(shared: Bool) {
+      self.authorizeCredentialMigration(shared: shared)
+    }
 ''' + section + r'''
   }
 ''' + handler + r'''
@@ -102,51 +118,90 @@ func require(_ condition: Bool, _ label: String) {
 }
 
 let provider = Provider(id: "fixture", name: "Synthetic provider", keychainID: "fixture-ref")
-let editor = Editor(provider)
-editor.invoke()
-require(NSAlert.presented == 0 && attemptedReferences.isEmpty,
-        "missing grant stops before consent and migration")
-editor.render()
-require(controls == ["provider.key.commandSharingUnavailable"], "missing grant shows unavailable state")
+let noScope = Editor(provider)
+noScope.invoke(shared: true)
+noScope.invoke(shared: false)
+require(NSAlert.presented == 0 && sharedReferences.isEmpty && privateReferences.isEmpty,
+        "no scope stops both actions before consent or migration")
+noScope.render()
+require(controls == ["provider.key.commandSharingUnavailable"] && renderedAction == nil,
+        "no scope shows unavailable state")
 
-entitled = true
-controls = []
-editor.render()
-require(controls == ["provider.key.authorizeCommand"], "host grant shows migration action")
-let automatic = Editor(Provider(id: "auto", name: "Automatic", keychainID: "auto-ref", authentication: nil))
-controls = []
-automatic.render()
-require(controls == ["provider.key.authorizeCommand"], "bound automatic authentication stays eligible")
+privateScope = true
+noScope.invoke(shared: true)
+require(NSAlert.presented == 0 && sharedReferences.isEmpty && privateReferences.isEmpty,
+        "private scope cannot authorize shared migration")
 let anonymous = Editor(Provider(id: "none", name: "No auth", keychainID: "", authentication: "none"))
-controls = []
 anonymous.render()
-require(controls.isEmpty, "no-auth provider shows neither control")
+require(controls.isEmpty && renderedAction == nil, "no-auth provider shows neither action")
 
-NSAlert.response = .cancel
-editor.invoke()
-require(NSAlert.presented == 1 && attemptedReferences.isEmpty, "cancel has no effect")
+for shared in [false, true] {
+  sharedScope = shared
+  let label = shared ? "shared" : "private"
+  let control = shared ? "provider.key.authorizeCommand" : "provider.key.migratePrivate"
+  let bound = shared
+    ? Provider(id: "auto", name: "Automatic", keychainID: "auto-ref", authentication: nil)
+    : provider
+  let editor = Editor(bound)
+  let replacement = Provider(id: bound.id, name: bound.name, keychainID: "replacement-ref")
+  NSAlert.presented = 0
+  sharedReferences.removeAll()
+  privateReferences.removeAll()
+  migratorResult = errSecSuccess
 
-NSAlert.response = .alertFirstButtonReturn
-NSAlert.duringModal = {
-  editor.store.providers = [Provider(id: provider.id, name: provider.name, keychainID: "replacement-ref")]
+  editor.render()
+  require(controls == [control] && renderedAction != nil, "\(label) scope selects the correct action")
+  let action = renderedAction!
+  func attemptedOnlyBoundReference(_ count: Int) -> Bool {
+    let expected = Array(repeating: bound.keychainID, count: count)
+    return shared
+      ? sharedReferences == expected && privateReferences.isEmpty
+      : privateReferences == expected && sharedReferences.isEmpty
+  }
+
+  editor.store.identityEpoch += 1
+  action()
+  require(NSAlert.presented == 0 && attemptedOnlyBoundReference(0),
+          "\(label) stale editor stops before consent")
+  editor.store.identityEpoch = editor.ownerEpoch
+
+  NSAlert.response = .cancel
+  action()
+  require(NSAlert.presented == 1 && attemptedOnlyBoundReference(0), "\(label) cancel has no effect")
+
+  NSAlert.response = .alertFirstButtonReturn
+  NSAlert.duringModal = { editor.store.providers = [replacement] }
+  action()
+  require(NSAlert.presented == 2 && attemptedOnlyBoundReference(0),
+          "\(label) changed credential blocks migration after consent")
+  editor.store.providers = [bound]
+
+  NSAlert.duringModal = { editor.store.identityEpoch += 1 }
+  action()
+  require(NSAlert.presented == 3 && attemptedOnlyBoundReference(0),
+          "\(label) changed identity blocks migration after consent")
+  editor.store.identityEpoch = editor.ownerEpoch
+  NSAlert.duringModal = nil
+
+  action()
+  editor.store.providers = [replacement]
+  editor.settleMigration()
+  require(attemptedOnlyBoundReference(1) && !editor.commandCredentialAuthorized,
+          "\(label) late completion cannot authorize a replacement credential")
+  editor.store.providers = [bound]
+
+  action()
+  editor.settleMigration()
+  require(NSAlert.presented == 5 && attemptedOnlyBoundReference(2)
+          && editor.commandCredentialAuthorized && editor.error.isEmpty,
+          "\(label) consent migrates the original reference to the selected vault")
+
+  migratorResult = errSecDuplicateItem
+  action()
+  editor.settleMigration()
+  require(attemptedOnlyBoundReference(3) && !editor.commandCredentialAuthorized && !editor.error.isEmpty,
+          "\(label) conflict has no success indicator")
 }
-editor.invoke()
-require(NSAlert.presented == 2 && attemptedReferences.isEmpty, "changed credential blocks migration")
-editor.store.providers = [provider]
-NSAlert.duringModal = { editor.store.identityEpoch += 1 }
-editor.invoke()
-require(NSAlert.presented == 3 && attemptedReferences.isEmpty, "changed identity blocks migration")
-editor.store.identityEpoch = editor.ownerEpoch
-NSAlert.duringModal = nil
-editor.invoke()
-editor.settleMigration()
-require(NSAlert.presented == 4 && attemptedReferences == [provider.keychainID]
-        && editor.commandCredentialAuthorized && editor.error.isEmpty, "consent migrates the original reference")
-
-migratorResult = errSecDuplicateItem
-editor.invoke()
-editor.settleMigration()
-require(!editor.commandCredentialAuthorized && !editor.error.isEmpty, "conflict has no success indicator")
 '''
 
 swift = out / "provider-vault-admission.swift"
