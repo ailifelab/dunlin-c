@@ -75,7 +75,7 @@ enum ModelCredentialError: Error, LocalizedError {
     case .unavailable(let status) where status == errSecMissingEntitlement:
       return "请使用包含当前应用身份授权的 macOS 签名构建，再到服务商设置迁移凭据。"
     case .unavailable(let status) where status == errSecInteractionNotAllowed:
-      return "请使用「授权并发送」，或在服务商设置中主动测试连接。旧钥匙串授权可在当前应用会话中复用。"
+      return "当前无法无交互读取受保护的凭据。请检查钥匙串是否已解锁，或在服务商设置中核对凭据。"
     case .unavailable: return "请检查钥匙串是否已解锁，并允许访问此凭据。"
     case .invalid: return "密钥格式无效，请检查长度和换行字符。"
     case .missing: return "请在服务商设置中保存新的 API 密钥后重试。"
@@ -116,32 +116,13 @@ private func withDataModelVault<T>(allowInteraction: Bool,
     return call(&options, modelCredentialAccessGroup())
   }
 }
-private let legacyModelSession: LegacyModelVaultSession = {
-  let session = LegacyModelVaultSession()
-  let center = NSWorkspace.shared.notificationCenter
-  for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification] {
-    _ = center.addObserver(forName: name, object: nil, queue: nil) { _ in session.clear() }
-  }
-  return session
-}()
-
-func clearLegacyModelCredentials() { legacyModelSession.clear() }
-
-private final class AuthorizedKimiVault {
-  let key: String
-  init(_ key: String) { self.key = key }
-}
+// The identity-switch caller still invokes this hook. Model credentials are no longer cached.
+func clearLegacyModelCredentials() {}
 
 func withAgentModelVault<T>(
-  authorizedKimiReference: String? = nil, _ call: (inout dc_model_vault) -> T
+  authorizedKimiReference _: String? = nil, _ call: (inout dc_model_vault) -> T
 ) -> T {
-  let legacy = modelCredentialAccessGroup() == nil
-  let context = authorizedKimiReference.flatMap { reference -> AuthorizedKimiVault? in
-    guard legacy, reference.hasPrefix("plan-kimi-"), reference.utf8.count == 55,
-          reference.dropLast(16).last == "-" else { return nil }
-    return AuthorizedKimiVault(String(reference.dropLast(17)))
-  }
-  var vault = dc_model_vault(user: context.map { Unmanaged.passUnretained($0).toOpaque() }, load: { _, key, out in
+  var vault = dc_model_vault(user: nil, load: { _, key, out in
     guard let key, let out else { return 0 }
     out.pointee = nil
     switch readCredential(String(cString: key), allowInteraction: false) {
@@ -150,27 +131,22 @@ func withAgentModelVault<T>(
       return 1
     case .failure: return 0
     }
-  }, save: { raw, key, value in
+  }, save: { _, key, value in
     guard let key else { return 0 }
     let id = String(cString: key)
-    if let raw {
-      let context = Unmanaged<AuthorizedKimiVault>.fromOpaque(raw).takeUnretainedValue()
-      guard id == context.key, value != nil else { return 0 }
-    }
     return saveCredential(id, value.map { String(cString: $0) } ?? "",
-                          allowInteraction: raw != nil) ? 1 : 0
+                          allowInteraction: false) ? 1 : 0
   })
-  if legacy && context == nil { vault.save = nil }
-  return withExtendedLifetime(context) { call(&vault) }
+  if modelCredentialAccessGroup() == nil { vault.save = nil }
+  return call(&vault)
 }
 
 private func readModelVaultItem(
-  _ id: String, group: String?, allowInteraction: Bool
+  _ id: String, group: String, allowInteraction: Bool
 ) -> Result<String?, ModelCredentialError> {
   var item: UnsafeMutablePointer<CChar>?
   let (ok, status) = withModelVault(allowInteraction: allowInteraction) { options in
-    let ok = group.map { dc_macos_data_vault_load(&options, $0, id, &item) }
-      ?? dc_macos_vault_load(&options, id, &item)
+    let ok = dc_macos_data_vault_load(&options, group, id, &item)
     return (ok != 0, OSStatus(options.status))
   }
   defer { if let item { dc_free(item) } }
@@ -185,13 +161,8 @@ private func readModelVaultItem(
 
 func readCredential(_ id: String, allowInteraction: Bool = false) -> Result<String?, ModelCredentialError> {
   guard !id.isEmpty, id.utf8.count <= 256, !id.utf8.contains(0) else { return .failure(.invalid) }
-  if let group = modelCredentialAccessGroup() {
-    return readModelVaultItem(id, group: group, allowInteraction: allowInteraction)
-  }
-  return legacyModelSession.read(id, allowInteraction: allowInteraction,
-    unavailable: .unavailable(errSecInteractionNotAllowed)) {
-      readModelVaultItem(id, group: nil, allowInteraction: true)
-  }
+  guard let group = modelCredentialAccessGroup() else { return .failure(.unavailable(errSecMissingEntitlement)) }
+  return readModelVaultItem(id, group: group, allowInteraction: allowInteraction)
 }
 // An explicit authorization retry can wait for macOS. Keep that wait off the UI thread.
 func readEditorCredential(
@@ -204,31 +175,27 @@ func readEditorCredential(
   }
 }
 private final class CredentialReadContext {
-  let allowInteraction: Bool
   var failure: ModelCredentialError?
-  init(allowInteraction: Bool) { self.allowInteraction = allowInteraction }
 }
 func modelCredential(
-  _ profile: ModelProfile, directory: URL? = nil, allowInteraction: Bool = false,
+  _ profile: ModelProfile, directory: URL? = nil, allowInteraction _: Bool = false,
   allowAccountRefresh: Bool = true
 ) -> Result<String, ModelCredentialError> {
   let auth = profile.authentication ?? "auto"
   if auth == "auto", (profile.credentialRevision ?? 0) > 0 {
     // A saved credential may still need migration. Require it before the
     // resolver can interpret an empty vault result as anonymous access.
-    return readCredential(profile.keychainID, allowInteraction: allowInteraction).flatMap { value in
+    return readCredential(profile.keychainID).flatMap { value in
       guard let value, !value.isEmpty else { return .failure(.missing) }
       return .success(value)
     }
   }
-  let legacyPlan = modelCredentialAccessGroup() == nil && ["chatgpt-account", "kimi-account"].contains(auth)
-  let refresh = allowAccountRefresh && (!legacyPlan || allowInteraction)
-  let context = CredentialReadContext(allowInteraction: allowInteraction)
+  let context = CredentialReadContext()
   var vault = dc_model_vault(user: Unmanaged.passUnretained(context).toOpaque(), load: { raw, key, out in
     guard let raw, let key, let out else { return 0 }
     let context = Unmanaged<CredentialReadContext>.fromOpaque(raw).takeUnretainedValue()
     out.pointee = nil
-    switch readCredential(String(cString: key), allowInteraction: context.allowInteraction) {
+    switch readCredential(String(cString: key)) {
     case .failure(let failure): context.failure = failure; return 0
     case .success(let value):
       if let value {
@@ -238,14 +205,13 @@ func modelCredential(
       }
       return 1
     }
-  }, save: { raw, key, value in
-    guard let raw, let key else { return 0 }
-    let context = Unmanaged<CredentialReadContext>.fromOpaque(raw).takeUnretainedValue()
+  }, save: { _, key, value in
+    guard let key else { return 0 }
     return saveCredential(String(cString:key), value.map { String(cString:$0) } ?? "",
-                          allowInteraction: context.allowInteraction) ? 1 : 0
+                          allowInteraction: false) ? 1 : 0
   })
-  if !refresh { vault.save = nil }
-  let resolve = refresh ? dc_account_model_credential : dc_account_model_credential_current
+  if !allowAccountRefresh { vault.save = nil }
+  let resolve = allowAccountRefresh ? dc_account_model_credential : dc_account_model_credential_current
   var code: Int32 = 0
   let token: UnsafeMutablePointer<CChar>?
   if let directory {
@@ -256,11 +222,7 @@ func modelCredential(
   guard let token else {
     if let failure = context.failure { return .failure(failure) }
     switch Int(code) {
-    case DC_CREDENTIAL_SIGN_IN:
-      if legacyPlan && allowAccountRefresh && !allowInteraction {
-        return .failure(.unavailable(errSecInteractionNotAllowed))
-      }
-      return .failure(.accountSignInRequired)
+    case DC_CREDENTIAL_SIGN_IN: return .failure(.accountSignInRequired)
     case DC_CREDENTIAL_INVALID: return .failure(.invalid)
     case DC_CREDENTIAL_MISSING: return .failure(.missing)
     default: return .failure(.unavailable(errSecNotAvailable))
@@ -273,27 +235,18 @@ func modelCredential(
 func writeCredential(_ id: String, _ value: String, allowInteraction: Bool) -> Result<Void, ModelCredentialError> {
   guard !id.isEmpty, id.utf8.count <= 256, !id.utf8.contains(0), value.utf8.count <= 16384,
         !value.contains("\n"), !value.contains("\r"), !value.utf8.contains(0) else { return .failure(.invalid) }
-  let group = modelCredentialAccessGroup()
-  func persist() -> Result<Void, ModelCredentialError> {
-    let (saved, status) = withModelVault(allowInteraction: allowInteraction) { options in
-      let ok = group.map { dc_macos_data_vault_save(&options, $0, id, value) }
-        ?? dc_macos_vault_save(&options, id, value)
-      return (ok != 0, OSStatus(options.status))
-    }
-    if saved { return .success(()) }
-    if status == errSecUserCanceled { return .failure(.cancelled) }
-    if status == errSecAuthFailed {
-      return .failure(allowInteraction ? .denied : .unavailable(errSecInteractionNotAllowed))
-    }
-    if status == errSecParam || status == errSecDecode { return .failure(.invalid) }
-    return .failure(.unavailable(status))
+  guard let group = modelCredentialAccessGroup() else { return .failure(.unavailable(errSecMissingEntitlement)) }
+  let (saved, status) = withModelVault(allowInteraction: allowInteraction) { options in
+    let ok = dc_macos_data_vault_save(&options, group, id, value)
+    return (ok != 0, OSStatus(options.status))
   }
-  if group != nil {
-    legacyModelSession.invalidate(id)
-    return persist()
+  if saved { return .success(()) }
+  if status == errSecUserCanceled { return .failure(.cancelled) }
+  if status == errSecAuthFailed {
+    return .failure(allowInteraction ? .denied : .unavailable(errSecInteractionNotAllowed))
   }
-  return legacyModelSession.change(id, value: value.isEmpty ? nil : value,
-    allowInteraction: allowInteraction, unavailable: .unavailable(errSecInteractionNotAllowed), persist: persist)
+  if status == errSecParam || status == errSecDecode { return .failure(.invalid) }
+  return .failure(.unavailable(status))
 }
 
 func saveCredential(_ id: String, _ value: String, allowInteraction: Bool = true) -> Bool {
@@ -302,17 +255,11 @@ func saveCredential(_ id: String, _ value: String, allowInteraction: Bool = true
 }
 
 func deleteProviderCredential(_ reference: String, allowInteraction: Bool = true) -> Bool {
-  guard !reference.isEmpty, reference.utf8.count <= 256, !reference.utf8.contains(0)
+  guard allowInteraction, !reference.isEmpty, reference.utf8.count <= 256, !reference.utf8.contains(0)
   else { return false }
-  let result = legacyModelSession.change(reference, value: nil, allowInteraction: allowInteraction,
-    unavailable: ModelCredentialError.unavailable(errSecInteractionNotAllowed)) {
-      let (ok, status) = withDataModelVault(allowInteraction: true) { options, group in
-        (dc_macos_vault_delete_migrated(&options, group, reference) != 0, OSStatus(options.status))
-      }
-      return ok ? .success(()) : .failure(.unavailable(status))
+  return withDataModelVault(allowInteraction: true) { options, group in
+    dc_macos_vault_delete_migrated(&options, group, reference) != 0
   }
-  if case .success = result { return true }
-  return false
 }
 
 func migrateCredentialForCommand(_ reference: String) -> OSStatus {
