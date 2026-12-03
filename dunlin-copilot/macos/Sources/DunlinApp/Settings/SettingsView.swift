@@ -571,7 +571,7 @@ struct ModelEditor: View {
                 .accessibilityIdentifier("model.contextBudget.precise")
               if !budgetNotice.isEmpty { Text(budgetNotice).font(.caption).foregroundStyle(.secondary) }
               Text(
-                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。窗口上限取模型与部署限制的较小值。当前输入计量采用保守 UTF-8 字节估算，并非厂商精确 tokenizer。"
+                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。窗口上限取模型与部署限制的较小值。输入和工具定义采用启发式 token 估算，可能低估实际用量。这里的下限仅用于配置校验；发送前会另行检查当前请求。"
               ).font(.caption).foregroundStyle(.secondary)
               LabeledContent(
                 "预算分配",
