@@ -175,6 +175,10 @@ extension WorkspaceStore {
         self.selectedProject = nil
         self.knowledgeProjectRemoved.send(project.id)
         self.route = "projects"
+        if self.searchProject == project.id {
+          self.invalidateHistorySearch()
+          self.searchProject = ""
+        }
         self.reloadProjects()
         self.reload()
       } else {
