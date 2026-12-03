@@ -5,13 +5,28 @@ import AppKit
 import Speech
 
 extension WorkspaceStore {
-  func reloadGrants(chat: String = "", before: Int64 = 0) {
-    let token=UUID();grantRequestID=token
-    readLocalView(["op":"grants.list","chat":chat,"before":before,"limit":200],as:[StoredGrant].self) { result in
-      guard self.grantRequestID==token else{return}
-      guard result.ok,let rows=result.data else {self.error=self.workspaceError(result.error);return}
+  func reloadGrants(chat: String? = nil, before: Int64 = 0) {
+    guard let chat = chat ?? selected, chat == selected, !chat.isEmpty else { return }
+    if before != 0 {
+      guard !grantsLoading, before == grantOlderCursor,
+            currentGrants.contains(where: { $0.recordID == before }) else { return }
+    }
+    let token = UUID()
+    let pageSize = 200
+    grantRequestID = token
+    grantsLoading = true
+    readLocalView(["op": "grants.list", "chat": chat, "before": before, "limit": pageSize],
+                  as: [StoredGrant].self) { result in
+      guard self.grantRequestID == token, self.selected == chat else { return }
+      self.grantsLoading = false
+      guard result.ok, let rows = result.data else {
+        self.error = self.workspaceError(result.error)
+        return
+      }
       let values = rows.map(\.record)
-      if before==0 {self.grants=values} else {self.grants.append(contentsOf:values)}
+      if before == 0 { self.grants = values }
+      else { self.grants.append(contentsOf: values) }
+      self.grantOlderCursor = rows.count == pageSize ? rows.last?.id : nil
     }
   }
   func revokeGrant(_ record: GrantRecord, report: @escaping (ToolGrantReceipt) -> Void) {

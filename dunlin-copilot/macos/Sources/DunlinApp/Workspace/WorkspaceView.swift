@@ -992,7 +992,7 @@ struct MainView: View {
       ScrollView {
         VStack(alignment:.leading,spacing:14) {
           PlatformGrantList(chat:store.selected ?? "")
-          if store.currentGrants.isEmpty {
+          if store.currentGrants.isEmpty && !store.grantsLoading {
             ContentUnavailableView("还没有工具授权记录",systemImage:"lock.shield",
               description:Text("本聊天中的工具授权会记录在这里。普通回复无需工具授权。")).frame(maxWidth:.infinity)
           }
@@ -1017,15 +1017,16 @@ struct MainView: View {
               }.padding(8)
             }
           }
-          if let id=store.currentGrants.last?.recordID,store.currentGrants.count>=200 {
-            Button("加载更早的记录") {store.reloadGrants(chat:store.selected ?? "",before:id)}
+          if let id = store.grantOlderCursor {
+            Button("加载更早的记录") { store.reloadGrants(before: id) }
+              .disabled(store.grantsLoading)
           }
         }
       }
 
     }.padding(24).frame(width: 760, height: 560).onAppear {
-      store.reloadGrants(chat: store.selected ?? "")
-    }.grantResult($grantResultText).onChange(of: store.busy) { _, _ in store.reloadGrants(chat: store.selected ?? "") }
+      store.reloadGrants()
+    }.grantResult($grantResultText).onChange(of: store.busy) { _, _ in store.reloadGrants() }
   }
   private var skillSuggestionSource: SkillDraftSuggestion? {
     guard store.generalPreferences.suggestSkillDrafts, store.route == "chat", !store.busy,

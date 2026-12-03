@@ -389,6 +389,8 @@ private struct ChatRunIssue {
   @Published var knowledgePreferences = KnowledgePreferences()
   @Published var inspectorVisible = true
   @Published var grants: [GrantRecord] = []
+  @Published var grantsLoading = false
+  @Published var grantOlderCursor: Int64?
   @Published var receiptRows: [FileReceipt] = []
   @Published var receiptMore = false
   @Published var receiptError = ""
@@ -2070,6 +2072,9 @@ private struct ChatRunIssue {
     receiptError = ""
     selectedReceipt = nil
     receiptRequestID = UUID()
+    grantRequestID = UUID()
+    grantsLoading = false
+    grantOlderCursor = nil
     loadMessages()
     reloadPendingAttachment()
     reloadReceipts()
