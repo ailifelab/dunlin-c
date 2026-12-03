@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-agent-file-pages-') as tmp:
  store=lib.dc_open(str(state).encode());assert store
  try:
   assert lib.dc_add_chat(store,b'owned',b'Owned paged files',str(work).encode())
-  cfg=dict(base_url='http://127.0.0.1:%d/v1'%server.server_port,model='owned',protocol='chat',stream=False,desktop_tools='readOnly')
+  cfg=dict(base_url='http://127.0.0.1:%d/v1'%server.server_port,model='owned',protocol='chat',stream=False,desktop_tools='readOnly',max_output_bytes=16384)
   result=decode(lib.dc_run(store,b'owned',json.dumps(cfg).encode(),b'Read both project files completely and list docs. No changes or commands.',C.byref(hooks)))
   assert not failures,failures;assert result['status']=='completed',result;assert result['text']=='Owned complete file pages observed.';assert not approvals,approvals;assert observed['missing']['error']=='file_not_found'
   for name,text in sources.items():
