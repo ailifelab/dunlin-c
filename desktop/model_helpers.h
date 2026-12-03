@@ -2,10 +2,10 @@
 #define DUNLIN_MODEL_HELPERS_H
 #include "internal.h"
 #include "secret_transport.h"
-enum { DC_CHAT_TITLE_CHARS=28 };
+enum { DC_CHAT_TITLE_CHARS=28, DC_CHAT_TITLE_TIMEOUT_MS=8000 };
 /* Borrow the current run credentials. Return an owned short title or NULL. */
 char *dc_model_chat_title(struct json_object *config,const dc_secret_transport *,
-    struct json_object *source,const dc_hooks *);
+    struct json_object *source,const dc_hooks *,long timeout_ms);
 int dc_helpers_schema(dc_store *);
 /* Called on the serialized extension owner, before entering optional code. */
 struct json_object *dc_helpers_plan(dc_store *,const char *call,struct json_object *request);

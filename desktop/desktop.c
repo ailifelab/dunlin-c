@@ -306,7 +306,8 @@ static int name_chat_from_messages(dc_store *s,const char *chat,J *messages,int 
     sqlite3_finalize(q);
     return ok;
 }
-static void summarize_chat_title(lease *l,J *config,const dc_secret_transport *transport,const dc_hooks *hooks){
+static void summarize_chat_title(lease *l,J *config,const dc_secret_transport *transport,
+    const dc_hooks *hooks,long timeout_ms){
     sqlite3_stmt *q=prepare(l->store,"SELECT 1 FROM chat_metadata WHERE chat=? AND named=2");
     if(!q)return;
     bind(q,1,l->id);
@@ -331,7 +332,7 @@ static void summarize_chat_title(lease *l,J *config,const dc_secret_transport *t
             json_object_put(value);json_object_put(source);return;
         }
     }
-    char *title=dc_model_chat_title(config,transport,source,hooks);
+    char *title=dc_model_chat_title(config,transport,source,hooks,timeout_ms);
     json_object_put(source);
     if(!title)return;
     q=prepare(l->store,"UPDATE chats SET title=?1 WHERE id=?2 AND "
@@ -2998,6 +2999,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     ah_result result={
         AH_FAILED,NULL}
     ;
+#ifdef __APPLE__
+    uint64_t turn_started=0;
+    unsigned turn_timeout_ms=0;
+#endif
     ah_tool_service agent_tools={0};
     int agent_adapter_ok=!delegation_allowed||dc_agents_tools(s,&file_tools,&agent_tools);
     if(agent_adapter_ok&&ordinary_delegation&&use_adapter&&!agent_tools.ctx)
@@ -3145,7 +3150,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
 #ifdef __APPLE__
-        uint64_t started=desktop_now(&host);
+        turn_started=desktop_now(&host);
+        turn_timeout_ms=limits->task_timeout_ms;
 #endif
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
@@ -3161,7 +3167,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         if(host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
            l.trace_protocol&&!strcmp(l.trace_protocol,"chat"))
             synthesize_settled_output(r,&host,&transport,&observer,&store,&clock,
-                plan.next,*limits,started,&result);
+                plan.next,*limits,turn_started,&result);
 #endif
         dunlin_close(r);
         dc_compactor_knowledge_authority(compactor,NULL);
@@ -3185,8 +3191,19 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         result.status=AH_UNKNOWN;
     if(schedule&&l.input_committed&&!dc_schedule_settle(s,id,l.run,result.status))
         result.status=AH_UNKNOWN;
-    if(semantic_title&&!l.synthesize_output&&result.status==AH_DONE&&l.input_committed&&!cancelled(&host))
-        summarize_chat_title(&l,trace_config,&transport,&traced_hooks);
+    if(semantic_title&&!l.synthesize_output&&result.status==AH_DONE&&l.input_committed&&!cancelled(&host)){
+        long title_timeout_ms=DC_CHAT_TITLE_TIMEOUT_MS;
+#ifdef __APPLE__
+        /* Give the optional title only the time left on the same clock as the turn. */
+        if(turn_timeout_ms){
+            uint64_t elapsed=desktop_now(&host)-turn_started;
+            uint64_t remaining=elapsed<turn_timeout_ms?turn_timeout_ms-elapsed:0;
+            if(remaining<(uint64_t)title_timeout_ms)title_timeout_ms=(long)remaining;
+        }
+#endif
+        if(title_timeout_ms>0)
+            summarize_chat_title(&l,trace_config,&transport,&traced_hooks,title_timeout_ms);
+    }
     if(!l.trace){l.trace=dc_trajectory_begin(s,id,l.run,l.trace_model?l.trace_model:"",l.trace_protocol?l.trace_protocol:"",-1,secret);const char *detail=*error?error:"no admitted run or trace unavailable";dl_trajectory_event(l.trace,"admission.result",detail,strlen(detail));}
     dl_trajectory_finish(l.trace,ah_status_name(result.status),(long long)message_count(l.original));l.trace=NULL;json_object_put(trace_config);
     dl_live_stream_end(s->live_stream,id,l.run);

@@ -50,7 +50,8 @@ static dunlin_protocol configured_protocol(const char *wire){
     eq(wire,"ollama")?DUNLIN_PROTOCOL_OLLAMA:
     eq(wire,"gemini")?DUNLIN_PROTOCOL_GEMINI:DUNLIN_PROTOCOL_CHAT;
 }
-char *dc_model_chat_title(J *config,const dc_secret_transport *transport,J *source,const dc_hooks *hooks){
+char *dc_model_chat_title(J *config,const dc_secret_transport *transport,J *source,const dc_hooks *hooks,
+    long timeout_ms){
  const char *endpoint=str(config,"base_url"),*model_id=str(config,"model");
  if(!endpoint||!model_id)return NULL;
  J *messages=json_object_new_array(),*system=json_object_new_object(),*user=json_object_new_object();
@@ -71,7 +72,7 @@ char *dc_model_chat_title(J *config,const dc_secret_transport *transport,J *sour
  auxiliary.kimi_account=NULL;
  auxiliary.observe=NULL;
  auxiliary.renewal=NULL;
- dunlin_model_config model={.base_url=endpoint,.model=model_id,.timeout_ms=8000,
+ dunlin_model_config model={.base_url=endpoint,.model=model_id,.timeout_ms=timeout_ms,
    .stream=json_object_get_boolean(get(config,"stream")),.max_response_bytes=65536,.http=&auxiliary.v1};
  dunlin_protocol_options options={.protocol=configured_protocol(str(config,"protocol")),
    .max_tokens=128,.http=&auxiliary.v2,.reasoning_supported=capabilities(config)};
