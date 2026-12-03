@@ -570,7 +570,12 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  int exists=fstatat(dir,base,&now,AT_SYMLINK_NOFOLLOW)==0;int missing_error=errno;
  char *current=exists?read_at(dir,base,1048576,NULL):NULL;char current_hash[65];if(current)dc_sha256(current,strlen(current),current_hash);
  int conflict=present?(!exists||!current||!same(&original,&now)||strcmp(digest,current_hash)):exists||missing_error!=ENOENT;
- free(current);if(conflict){failure="conflict: target changed; no overwrite performed";goto cleanup;}
+ free(current);
+ if(conflict){
+  failure="conflict: target changed; no overwrite performed";
+  if(!restore)version_conflict="target_changed";
+  goto cleanup;
+ }
  if(s->journal.prepare){
   char dev[32],ino[32];if(fstat(s->root,&root)){failure="cannot verify project directory identity";goto cleanup;}
   snprintf(dev,sizeof dev,"%ju",(uintmax_t)root.st_dev);snprintf(ino,sizeof ino,"%ju",(uintmax_t)root.st_ino);
@@ -589,7 +594,11 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  exists=fstatat(dir,base,&now,AT_SYMLINK_NOFOLLOW)==0;missing_error=errno;
  current=exists?read_at(dir,base,1048576,NULL):NULL;if(current)dc_sha256(current,strlen(current),current_hash);
  conflict=present?(!exists||!current||!same(&original,&now)||strcmp(digest,current_hash)):exists||missing_error!=ENOENT;free(current);
- if(conflict){failure="conflict after history preparation; no overwrite performed";goto cleanup;}
+ if(conflict){
+  failure="conflict after history preparation; no overwrite performed";
+  if(!restore)version_conflict="target_changed";
+  goto cleanup;
+ }
  if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){status=AH_CANCELLED;failure="cancelled before publication";goto cleanup;}
  if(remove?unlinkat(dir,base,0):renameat(dir,temporary,dir,base)){failure="atomic file publication failed";goto cleanup;}
  applied=1;
@@ -603,7 +612,7 @@ cleanup:
  if(fd>=0)close(fd);if(staged&&!applied)unlinkat(dir,temporary,0);
  if(!applied&&prepared&&!s->journal.settle(s->journal.user,operation_id,"failed",failure))status=AH_UNKNOWN;
  workspace_peers_free(&peers);workspace_operation_end(&op);if(dir>=0)close(dir);free(before);free(patched);
- if(version_conflict){
+ if(version_conflict&&status==AH_FAILED){
   J *receipt=json_object_new_object();
   if(receipt){
    json_object_object_add(receipt,"error",json_object_new_string("file_version_conflict"));

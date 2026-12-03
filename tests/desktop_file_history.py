@@ -178,3 +178,53 @@ else:
     stage.write_bytes(intended[:10]);assert local('receipts.cleanup')['data']['pendingStages']==0 and not stage.exists()
    assert lib.dc_delete_chat(db,b'crash');assert not (work/'crash.txt').exists() and unrelated.exists();lib.dc_close(db)
   print('PASS genuinely killed C process after durable authorization/preparation; no original publication/replay, partial UTF-8 staging recovery, unmatched/unowned files retained and later verified cleanup')
+  for scenario in ('late-unsettled', 'late-settled'):
+   private=root/(scenario+'-state');private.mkdir(mode=0o700)
+   work=root/(scenario+'-project');work.mkdir()
+   db=lib.dc_open(os.fsencode(private));assert db
+   assert lib.dc_add_chat(db,b'crash',b'Late file conflict',os.fsencode(work))
+   lib.dc_close(db)
+   target=work/'crash.txt'
+   with subprocess.Popen([binary,private,work,scenario],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE,text=True) as process:
+    try:
+     with selectors.DefaultSelector() as selector:
+      selector.register(process.stdout,selectors.EVENT_READ)
+      assert selector.select(10),'timed out waiting for real journal prepare'
+     prepared=process.stdout.readline().strip()
+     assert prepared.startswith('PREPARED '),prepared
+     operation=prepared.split()[1]
+     assert not target.exists() and not list(work.glob('.dunlin-*'))
+     with target.open('xb') as editor:
+      editor.write(b'owned external file created after prepare\n')
+     stdout,stderr=process.communicate('\n',timeout=8)
+    finally:
+     if process.poll() is None:
+      process.kill()
+      process.communicate()
+   assert process.returncode==0,(stdout,stderr)
+   assert target.read_bytes()==b'owned external file created after prepare\n'
+   assert not list(work.glob('.dunlin-*'))
+   result,receipt=stdout.strip().split(' ',1)
+   with sqlite3.connect(private/'conversations.sqlite') as database:
+    row=database.execute('SELECT state FROM file_operations WHERE id=?',(operation,)).fetchone()
+    assert row==(('failed' if scenario=='late-settled' else 'prepared'),),row
+   db=lib.dc_open(os.fsencode(private));assert db
+   try:
+    reply=val(lib.dc_workspace_request(db,b'{"op":"receipts.list","chat":"crash"}'))
+    saved,=reply['data']['items']
+    assert saved['id']==operation
+    assert saved['state']==('failed' if scenario=='late-settled' else 'unknown'),saved
+   finally:
+    lib.dc_close(db)
+   assert target.read_bytes()==b'owned external file created after prepare\n'
+   print('Observed late file race',scenario,result,receipt,flush=True)
+   if scenario=='late-settled':
+    assert result=='failed',result
+    structured=json.loads(receipt)
+    assert structured['error']=='file_version_conflict' and structured['reason']=='target_changed',structured
+    assert structured['path']=='crash.txt' and structured['effectApplied'] is False,structured
+    assert 'read_file' in structured['message'],structured
+   else:
+    assert result=='unknown' and 'effectApplied' not in receipt,(result,receipt)
+  print('PASS late file conflict is structured after settlement; unavailable history remains unknown with no replay')
