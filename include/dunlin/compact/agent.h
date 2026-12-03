@@ -88,6 +88,11 @@ typedef struct { ah_agent base; const ah_tool_pipeline_v1 *pipeline; } ah_agent_
 /* Durable transcript row excluded from later model requests after cancellation. */
 #define AH_CANCELLED_INPUT_MESSAGE_KEY "_dunlin_cancelled_input"
 #define AH_STEP_INPUT_MESSAGE_KEY "_dunlin_step_input"
+/* Trusted runtime-only input in a request copy, never a durable transcript
+ * row or tool authorization. Host projectors preserve this provenance across
+ * knowledge/media transforms; serializers omit it. Session adapters must
+ * reject it in canonical checkpoints rather than reinterpret stored input. */
+#define AH_TRANSIENT_INPUT_MESSAGE_KEY "_dunlin_transient_input"
 /* Optional runtime checkpoint field for session adapters that materialize
  * deferred tool contexts outside the Compact journal. Set true on open or
  * successful save when the trailing tool batch has such a committed context.
