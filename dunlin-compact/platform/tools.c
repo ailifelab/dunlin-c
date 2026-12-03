@@ -39,19 +39,19 @@ static const struct {
     {"calc", "Compute a binary arithmetic operation.", "{\"op\":{\"type\":\"string\",\"enum\":[\"add\",\"sub\",\"mul\",\"div\"]},\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}}", 3},
     {"read_file", "Read a UTF-8 regular file by basename in the authorized directory.", "{\"path\":{\"type\":\"string\"}}", 1},
     {"write_file", "Atomically replace a UTF-8 regular file by basename. Requires approval.", "{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", 2},
-    {"exec", "Run an absolute executable with literal argv (excluding argv[0]) in the workspace. Recognized trusted system-information and version-only probes run without approval; other commands require the configured approval policy. For a version query use the program's version flag, not an interpreter script. Interpreter -c scripts are arbitrary code and require review, even if intended to print metadata. Prefer a separate literal call for each independent check.", "{\"executable\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}", 2},
+    {"exec", "Run an absolute executable with literal argv (excluding argv[0]) in the workspace. Recognized trusted system-information and version-only probes run without approval; other commands require the configured approval policy. For a version query use the program's version flag, not an interpreter script. Interpreter -c scripts are arbitrary code and require review, even if intended to print metadata. Literal read-only probes may be combined with ; and &&; each segment is checked independently.", "{\"executable\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}", 2},
     {"http_get", "Read bounded UTF-8 text from a public HTTPS URL. GET only; no credentials, headers, body or redirects; no approval. Use this instead of shell/curl for public web reads.", "{\"url\":{\"type\":\"string\"}}", 1},
     {"shell",
 #ifdef __APPLE__
         "Run a command in the workspace. Recognized literal read-only probes run without approval. "
-        "In a macOS host project, simple command -v and literal application bundle checks can be combined with semicolons or &&; each segment must be a supported observation. "
+        "Literal read-only probes may be combined with ; and &&; each segment is checked independently. "
         "With a configured Dunlin guest, use a separate literal xcodebuild command for offline compilation with read-only sources. Use a new workspace output directory for -derivedDataPath, or omit it for .dunlin-xcode/DerivedData. "
         "Prefer inspect_environment for program/OS inventory when that read-only tool is advertised. "
         "Other commands require the configured approval policy. "
 #else
-        "Execute the exact command string with /bin/sh -c in the workspace. Recognized literal read-only probes run without approval; compound scripts and other commands require the configured approval policy. For simple program or version checks prefer the dedicated inventory tool or separate literal exec calls, not a combined script. "
+        "Execute the exact command string with /bin/sh -c in the workspace. Recognized literal read-only probes run without approval. Literal read-only probes may be combined with ; and &&; each segment is checked independently. Other commands require the configured approval policy. "
         "Prefer inspect_environment for program/OS inventory when that read-only tool is advertised. "
-        "For other independent checks use short, separate calls with actual observed paths. "
+        "Use actual observed paths for independent checks. "
 #endif
         "Do not repeatedly probe administrator or desktop capabilities already declared unavailable. "
         "A pipeline reports the last command status, so exit_code=0 with empty output does not prove tools exist. "
