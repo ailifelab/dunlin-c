@@ -114,7 +114,7 @@ const char *ah_status_name(ah_status st) {
 }
 ah_limits ah_default_limits(void) {
     /* Zero means no model-request-count ceiling; other budgets still apply. */
-    return (ah_limits){0,256,16,512*1024,64*1024,16*1024,0,10000};
+    return (ah_limits){0,256,16,2*1024*1024,64*1024,128*1024,0,10000};
 }
 ah_status ah_tool_admit(const ah_tool_service *tools,const ah_tool_pipeline_v1 *pipeline,
     const char *id,const char *name,J **arguments,ah_tool_admission *admission,char *error,size_t error_size) {

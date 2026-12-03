@@ -54,6 +54,7 @@ struct fixture {
     unsigned observer_approvals, observer_clocks;
     int readonly_failure, tool_failure, timeout_before_dispatch;
     int first_read_reports_failure;
+    size_t default_output_bytes;
     unsigned recoverable_failures;
     unsigned recoverable_mask;
     ah_status recoverable_status;
@@ -1637,7 +1638,70 @@ static void parallel_failure_limit(void) {
         CHECK(!pthread_cond_destroy(&p.changed)&&!pthread_mutex_destroy(&p.lock));
     }
 }
+/* Exercise admitted content and complete tool/result pairs with the actual
+ * defaults, rather than asserting the numeric values of those defaults. */
+static ah_status default_budget_call(void *user,const char *name,J *args,const ah_hooks *hooks,
+                                    size_t cap,unsigned timeout,char **output) {
+    fixture *f=user;
+    ah_status status=call_tool(user,name,args,hooks,cap,timeout,output);
+    CHECK(status==AH_DONE);
+    free(*output);
+    *output=malloc(f->default_output_bytes+1); CHECK(*output);
+    memset(*output,'r',f->default_output_bytes); (*output)[f->default_output_bytes]=0;
+    return status;
+}
+static void default_budget_behavior(int context) {
+    fixture f;begin_fixture(&f,context?"default context retains a large current turn":"default output preserves 32 KiB tool result");
+    f.limits=ah_default_limits();
+    f.default_output_bytes=context?12*1024:32*1024;
+    f.tools.call=default_budget_call;
+    char *result=malloc(f.default_output_bytes+1);CHECK(result);
+    memset(result,'r',f.default_output_bytes);result[f.default_output_bytes]=0;
+    /* Nine 48 KiB proposals plus their 12 KiB results exceed the former
+     * 512 KiB context without approaching the per-message or call limits. */
+    size_t calls=context?9:1;
+    step steps[10]={0};char ids[9][24];char *responses[9]={0};
+    for(size_t i=0;i<calls;i++) {
+        snprintf(ids[i],sizeof ids[i],"default-get-%zu",i+1);
+        J *response=json_tokener_parse(GET);CHECK(response);
+        J *call=json_object_array_get_idx(field(response,"tool_calls"),0);
+        CHECK(!json_object_object_add(call,"id",json_object_new_string(ids[i])));
+        if(context) {
+            char *content=malloc(48*1024+1);CHECK(content);
+            memset(content,'c',48*1024);content[48*1024]=0;
+            CHECK(!json_object_object_add(response,"content",json_object_new_string(content)));
+            free(content);
+        }
+        responses[i]=strdup(json_object_to_json_string_ext(response,JSON_C_TO_STRING_PLAIN));
+        CHECK(responses[i]);json_object_put(response);
+        steps[i]=(step){.user="keep complete results",.users=1,.pair=i?ids[i-1]:NULL,
+            .result=i?result:NULL,.response=responses[i]};
+    }
+    steps[calls]=(step){.user="keep complete results",.users=1,.pair=ids[calls-1],.result=result,.response=FINAL};
+    script(&f,steps,calls+1);
+    turn(&f,"default-budget","keep complete results",AH_DONE,"observed 7");
+    CHECK(f.calls==calls && f.reads==calls && !f.writes && !f.approvals && f.position==calls+1);
+    J *state=checkpoint(&f,"default-budget"),*rows=field(state,"messages");
+    CHECK(!json_object_get_boolean(field(state,"active")) && !field(state,"pending"));
+    CHECK(json_object_array_length(rows)==2*calls+2);
+    for(size_t i=0;i<calls;i++) {
+        J *proposal=json_object_array_get_idx(rows,2*i+1),*output=json_object_array_get_idx(rows,2*i+2);
+        CHECK(equal(string(json_object_array_get_idx(field(proposal,"tool_calls"),0),"id"),ids[i]));
+        CHECK(equal(string(output,"role"),"tool") && equal(string(output,"tool_call_id"),ids[i]));
+        CHECK(equal(string(output,"content"),result));
+        if(context)CHECK(strlen(string(proposal,"content"))==48*1024);
+        free(responses[i]);
+    }
+    json_object_put(state);free(result);end_fixture(&f);
+}
 int main(void) {
+    const char *budget_case=getenv("DUNLIN_DEFAULT_BUDGET_CASE");
+    if(budget_case && !equal(budget_case,"output") && !equal(budget_case,"context")) {
+        fprintf(stderr,"unknown DUNLIN_DEFAULT_BUDGET_CASE: %s\n",budget_case);return EXIT_FAILURE;
+    }
+    if(!budget_case || equal(budget_case,"output"))default_budget_behavior(0);
+    if(!budget_case || equal(budget_case,"context"))default_budget_behavior(1);
+    if(budget_case)return EXIT_SUCCESS;
     recoverable_observations();
     parallel_failure_limit();
     pipeline_trace=getenv("DUNLIN_RESULT_PIPELINE_TRACE")!=NULL;
