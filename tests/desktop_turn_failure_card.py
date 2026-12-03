@@ -23,6 +23,7 @@ HOST = r'''
 #include <string.h>
 static struct json_object *facts;
 static struct json_object *get(struct json_object *o,const char *k){struct json_object *v=NULL;json_object_object_get_ex(o,k,&v);return v;}
+#ifndef DC_CARD_NATIVE_LIBRARY
 static int flag(const char *k,int fallback){struct json_object *v=get(facts,k);return v?json_object_get_boolean(v):fallback;}
 int dc_chat_foreground_turn(dc_store *s,const char *c,struct json_object *v){(void)s;(void)c;(void)v;return flag("foreground",1);}
 int dc_chat_settled_receipts(dc_store *s,const char *c,struct json_object *v){(void)s;(void)c;(void)v;return flag("settled",1);}
@@ -30,6 +31,7 @@ int dc_chat_recovery_receipts_blocked(dc_store *s,const char *c,struct json_obje
 int dc_chat_retryable_input(dc_store *s,const char *c,struct json_object *v){(void)s;(void)c;(void)v;return flag("retryable",0);}
 #ifdef __APPLE__
 int dc_chat_open_batch_receipts(dc_store *s,const char *c,struct json_object *v){(void)s;(void)c;(void)v;return 0;}
+#endif
 #endif
 static void check(int ok){if(!ok){fputs("host fixture setup failed\n",stderr);exit(2);}}
 int main(void){
@@ -91,6 +93,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--native-library", type=Path,
+                        help="Run admission-card regressions only against a supplied current macOS dylib, with real host eligibility helpers")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -100,17 +104,24 @@ def main():
     sources = ["desktop/turn_feedback.c", "modules/agent_presentation/presentation.c",
                "dunlin-compact/runtime/json.c", "dunlin-compact/plugins/text.c",
                "modules/content/hash.c"]
-    deps = Path("/opt/homebrew/opt/json-c")
+    deps = ROOT / "build/native-deps/macos26" if args.native_library else Path("/opt/homebrew/opt/json-c")
     flags = ["-std=c11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror",
              "-I" + str(ROOT), "-I" + str(ROOT / "include"), "-I" + str(deps / "include")]
     if args.sanitize:
         flags += ["-g", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    command = ["cc", *flags, str(source), *[str(ROOT / s) for s in sources],
-               str(deps / "lib/libjson-c.a"), "-lsqlite3", "-o", str(binary)]
+    if args.native_library:
+        assert not args.sanitize, "The supplied SDK itself is not sanitizer-instrumented"
+        command = ["cc", *flags, "-DDC_CARD_NATIVE_LIBRARY", str(source),
+                   str(args.native_library.resolve()), "-lsqlite3", "-o", str(binary)]
+    else:
+        command = ["cc", *flags, str(source), *[str(ROOT / s) for s in sources],
+                   str(deps / "lib/libjson-c.a"), "-lsqlite3", "-o", str(binary)]
     inputs = [ROOT / s for s in sources] + [Path(__file__).resolve()]
     inputs += sorted((ROOT / "include").rglob("*.h"))
     inputs += [ROOT / "desktop" / s for s in ("internal.h", "turn_feedback.h", "session_outcomes.h")]
     inputs += sorted((deps / "include/json-c").glob("*.h")) + [deps / "lib/libjson-c.a"]
+    if args.native_library:
+        inputs.append(args.native_library.resolve())
     manifest = dict(environment=platform.platform(), command=command,
                     compiler=subprocess.check_output(["cc", "--version"], text=True),
                     inputs=[dict(path=str(p), sha256=digest(p)) for p in inputs])
@@ -164,6 +175,111 @@ def main():
         assert "PRIVATE_REASONING" not in rows[0]["text"]
         assert "FAILURE_BEFORE" not in rows[0]["text"]
         return rows[0]
+
+    validation = ('Invalid arguments. {"error":"invalid_offset","nextOffset":0,'
+                  '"message":"offset must be a nonnegative integer no greater than INT64_MAX. '
+                  'Retry read_file with offset=0, then continue from nextOffset."}. '
+                  'This tool did not run. Continue from the settled results; '
+                  'correct the arguments or choose another suitable tool.')
+    admission_detail = ("Tool read_file failed with identical arguments 3 consecutive times; "
+                        "review the cause before proposing another call. Last failure: " + validation)
+
+    def admission_fixture(payload, change=None):
+        listing = '[{"path":"AI_MEMORY.md","directory":false}]'
+        messages = [dict(role="user", content="Read the owned file."),
+                    dict(role="assistant", content=None, tool_calls=[dict(id="list-1", type="function",
+                         function=dict(name="list_files", arguments='{"path":""}'))]),
+                    dict(role="tool", tool_call_id="list-1", content=listing)]
+        tools = [dict(run="run", proposal=1, call_id="list-1", name="list_files", arguments='{"path":""}',
+                      result=listing, result_sequence=2, stage="committed", outcome="completed")]
+        for index in range(3):
+            call = "invalid-%d" % index
+            arguments = json.dumps(dict(path="AI_MEMORY.md", offset=-1, max_bytes=1048576), sort_keys=bool(index))
+            proposal = len(messages)
+            messages += [dict(role="assistant", content=None, tool_calls=[dict(id=call, type="function",
+                         function=dict(name="read_file", arguments=arguments))]),
+                         dict(role="tool", tool_call_id=call, content=validation)]
+            tools.append(dict(run="run", proposal=proposal, call_id=call, name="read_file", arguments=arguments,
+                              result=validation, result_sequence=proposal+1, stage="not_executed", outcome=None))
+        payload["state"].update(messages=messages, repair=dict(kind="observation", phase="used", name="read_file", id="invalid-0"),
+                                _dunlin_job_turn=False)
+        payload["tools"] = tools
+        if change:
+            change(payload)
+
+    def admission(change=None, **kwargs):
+        return card(validation, detail=kwargs.pop("detail", admission_detail),
+                    amend=lambda p: admission_fixture(p, change), **kwargs)
+
+    helped = admission()
+    assert "同一工具和相同参数已连续失败3次，需要协助" in helped["text"], helped
+    assert "read_file" in helped["text"] and "AI_MEMORY.md" in helped["text"], helped
+    assert "offset=-1" in helped["text"] and "INT64_MAX" in helped["text"], helped
+    assert "offset 改为 0" in helped["text"] and "nextOffset" in helped["text"], helped
+    assert "前序操作未完成" not in helped["text"] and "模型未提供失败后的下一步" in helped["text"], helped
+    assert "已保存 1 次工具结果，其中 0 次失败；另有 3 次未执行" in helped["text"], helped
+    assert helped["status"] == 1 and helped["detail"] == admission_detail
+    assert "需要协助" not in admission(detail="tool failed 3 times")["text"]
+    assert "需要协助" not in admission(detail=admission_detail.replace("Tool read_file", "Tool write_file"))["text"]
+    for key, value in [("stage", "pending"), ("result_sequence", None), ("result_sequence", 7),
+                       ("proposal", 5), ("arguments", '{"path":"unrelated"}'), ("outcome", "unknown")]:
+        row = admission(lambda p, k=key, v=value: p["tools"][-1].update({k: v}))
+        assert "同一工具和相同参数已连续失败3次" not in row["text"], row
+    def mismatched_admission(payload):
+        payload["state"]["messages"][-1]["tool_call_id"] = "unrelated-call"
+    assert "同一工具和相同参数已连续失败3次" not in admission(mismatched_admission)["text"]
+    assert "同一工具和相同参数已连续失败3次" not in admission(
+        lambda p: p["state"]["messages"][-1].update(content="unmatched receipt"))["text"]
+    def skipped_admission(payload):
+        payload["tools"][-1]["result"] = "not executed: preceding command failed; awaiting correction"
+        payload["state"]["messages"][-1].update(content=payload["tools"][-1]["result"], _dunlin_observation="skipped")
+    assert "同一工具和相同参数已连续失败3次" not in admission(skipped_admission)["text"]
+    def skipped_sibling(payload):
+        arguments = '{"path":"other.txt"}'
+        payload["state"]["messages"][-2]["tool_calls"].append(dict(id="skip-1", type="function",
+             function=dict(name="read_file", arguments=arguments)))
+        skipped = "not executed: preceding command failed; awaiting correction"
+        payload["state"]["messages"].append(dict(role="tool", tool_call_id="skip-1", content=skipped, _dunlin_observation="skipped"))
+        payload["tools"].append(dict(run="run", proposal=7, call_id="skip-1", name="read_file", arguments=arguments,
+                                     result=skipped, result_sequence=9, stage="not_executed", outcome=None))
+    with_sibling = admission(skipped_sibling)
+    assert "同一工具和相同参数已连续失败3次，需要协助" in with_sibling["text"]
+    assert "另有 4 次未执行" in with_sibling["text"] and "offset 改为 0" in with_sibling["text"]
+    def differing_arguments(payload):
+        for index, record in enumerate(payload["tools"][1:]):
+            arguments=json.dumps(dict(path="AI_MEMORY.md", offset=-1-index, max_bytes=1048576))
+            record["arguments"]=arguments
+            payload["state"]["messages"][record["proposal"]]["tool_calls"][0]["function"]["arguments"]=arguments
+    def forged_later_failure(payload):
+        differing_arguments(payload)
+        arguments='{"path":"out/fixture","text":"owned","expected_sha256":"new"}'
+        payload["state"]["messages"] += [dict(role="assistant", content=None, tool_calls=[dict(id="later-effect", type="function",
+             function=dict(name="write_file", arguments=arguments))]),
+             dict(role="tool", tool_call_id="later-effect", content=admission_detail)]
+        payload["tools"].append(dict(run="run", proposal=9, call_id="later-effect", name="write_file", arguments=arguments,
+                                     result=admission_detail, result_sequence=10, stage="committed", outcome="failed"))
+    forged=admission(forged_later_failure)
+    assert "参数校验未通过的工具：read_file" not in forged["text"] and "offset 改为 0" not in forged["text"]
+    assert "同一工具和相同参数已连续失败3次" not in forged["text"]
+    assert "已保存 2 次工具结果，其中 1 次失败；另有 3 次未执行" in forged["text"]
+    assert "同一工具和相同参数已连续失败3次" not in admission(differing_arguments)["text"]
+    unknown_admission = admission(status=5, active=True, run_status="unknown")
+    assert unknown_admission["requiresRecovery"] and not unknown_admission["canContinue"]
+    assert "offset 改为 0" not in unknown_admission["text"]
+    open_pending = admission(active=True, run_status="unknown")
+    assert "offset 改为 0" not in open_pending["text"] and not open_pending["canContinue"]
+    if not args.native_library:
+        blocked_admission = admission(facts=dict(blocked=True, retryable=True))
+        assert blocked_admission["retryBlocked"] == "tool_receipts" and not blocked_admission["canContinue"]
+        assert "offset 改为 0" not in blocked_admission["text"] and "retryRun" not in blocked_admission
+
+    if args.native_library:
+        for p, recorded in zip(inputs, manifest["inputs"]):
+            assert digest(p) == recorded["sha256"], "input changed during check: " + str(p)
+        manifest.update(cases=len(observations), result="pass", scope="Current native SDK admission-card integration only")
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print("PASS %d current-native SDK admission-card regression cases; zero projection writes" % len(observations))
+        return
 
     parent = dict(error="parent_missing", path="out/卡片.html", effectApplied=False,
                   fix="先创建项目内的 out 目录，再仅重试这个文件。")

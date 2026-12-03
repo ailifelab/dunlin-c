@@ -185,8 +185,11 @@ static const char *folded_read_page(const files *s,J *args,char clean[1025],size
   if(*digits<'0'||*digits>'9')return NULL;
   size_t number=0;
   do {
-   number=number*10+(size_t)(*digits++-'0');
-   if(number>1048576)return NULL;
+   size_t digit=(size_t)(*digits++-'0');
+   uint64_t limit=index?1048576:INT64_MAX;
+   if(limit>SIZE_MAX)limit=SIZE_MAX;
+   if(number>(limit-digit)/10)return NULL;
+   number=number*10+digit;
   } while(*digits>='0'&&*digits<='9');
   if(*digits||(index&&!number)||((set&(1u<<index))&&numbers[index]!=number))return NULL;
   if(json_object_object_get_ex(args,index?"max_bytes":"offset",&value)&&
@@ -247,7 +250,7 @@ static ah_status encode_file_page(const char *path,char *text,size_t offset,size
  dc_content_window_status status;
  char *page=dc_content_text_page(path,text,strlen(text),offset,maximum,cap,&status);free(text);
  if(page){*out=page;return AH_DONE;}
- return result(out,status==DC_CONTENT_WINDOW_BUDGET?AH_BUDGET:status==DC_CONTENT_WINDOW_INVALID_RANGE?AH_INVALID_ARGUMENTS:AH_FAILED,status==DC_CONTENT_WINDOW_BUDGET?"file page cannot fit output budget; request must allow at least one UTF-8 character plus metadata":status==DC_CONTENT_WINDOW_INVALID_RANGE?"offset must be within the file and on a UTF-8 boundary":"cannot encode file page");
+ return result(out,status==DC_CONTENT_WINDOW_BUDGET?AH_BUDGET:status==DC_CONTENT_WINDOW_INVALID_RANGE?AH_INVALID_ARGUMENTS:AH_FAILED,status==DC_CONTENT_WINDOW_BUDGET?"file page cannot fit output budget; request must allow at least one UTF-8 character plus metadata":status==DC_CONTENT_WINDOW_INVALID_RANGE?"{\"error\":\"invalid_offset\",\"nextOffset\":0,\"message\":\"Use a nonnegative integer byte offset no greater than INT64_MAX. Retry with offset=0, then continue from nextOffset.\"}":"cannot encode file page");
 }
 /* Model reads page within the existing output budget. GUI preview/full-file
  * consumers retain file_read's all-or-nothing contract. */
@@ -282,7 +285,10 @@ static ah_status file_read_page(files *s,J *args,size_t cap,char **out){
  /* DSH's ordinary read starts at line one. Accept that spelling from a
   * model starting a byte read, unless one is an issued byte cursor for the
   * same snapshot. Direct byte API callers still have literal offsets. */
- if(offset==1&&s->page_cursor){
+ /* Keep the legacy in-range line-one spelling only for an actual byte
+  * boundary. Let the encoder see invalid/EOF cursors verbatim so adjustment
+  * receipts retain the requested offset. */
+ if(offset==1&&strlen(text)>1&&((unsigned char)text[1]&0xc0)!=0x80&&s->page_cursor){
   char hash[65];dc_sha256(text,strlen(text),hash);
   if(s->page_cursor(s->page_context,path,hash)==0)offset=0;
  }
@@ -3139,7 +3145,7 @@ static J *schema(void *ctx){
  J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability on the project tool service's PATH, without shell scripts, program execution or approval. A separate command runner can have a different PATH. Use this first for installed developer-tool/input-framework inventory. Missing from PATH is not proof a package is uninstalled; versions are not queried. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
  const char *names[]={"read_file","list_files","write_file","patch_file"};
  const char *desc[]={"Read project-relative UTF8 regular file up to 1 MiB as bounded pages. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use an empty path for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write project-relative file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. Always requires approval.","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. Always requires approval."};
- const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
+ const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
  for(int i=0;i<(s->mode==1?2:4);i++){J *fn=json_object_new_object(),*o=json_object_new_object(),*par=json_object_new_object(),*required=json_object_new_array(),*p=json_tokener_parse(props[i]);json_object_object_foreach(p,k,v){(void)v;if(!strcmp(k,"path")||(i>=2&&strcmp(k,"expected_sha256")))json_object_array_add(required,json_object_new_string(k));}json_object_object_add(par,"type",json_object_new_string("object"));json_object_object_add(par,"properties",p);json_object_object_add(par,"required",required);json_object_object_add(par,"additionalProperties",json_object_new_boolean(0));json_object_object_add(fn,"name",json_object_new_string(names[i]));json_object_object_add(fn,"description",json_object_new_string(desc[i]));json_object_object_add(fn,"parameters",par);json_object_object_add(o,"type",json_object_new_string("function"));json_object_object_add(o,"function",fn);json_object_array_add(a,o);}
  if(!s->mode){
 #ifdef __APPLE__
@@ -3738,7 +3744,20 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
    return AH_INVALID_ARGUMENTS;
   }
  }
- if(read){const char *keys[]={"offset","max_bytes"};for(unsigned i=0;i<2;i++){J *value=get(args,keys[i]);if(value&&(!json_object_is_type(value,json_type_int)||json_object_get_int64(value)<(i?1:0)||json_object_get_int64(value)>1048576)){snprintf(error,cap,"offset/max_bytes must be bounded integer byte counts");return AH_INVALID_ARGUMENTS;}}}
+ if(read){
+  J *offset=NULL,*maximum=NULL;
+  int has_offset=json_object_object_get_ex(args,"offset",&offset);
+  int has_maximum=json_object_object_get_ex(args,"max_bytes",&maximum);
+  if(has_offset&&(!json_object_is_type(offset,json_type_int)||json_object_get_int64(offset)<0||
+      json_object_get_uint64(offset)>INT64_MAX||json_object_get_uint64(offset)>SIZE_MAX)){
+   snprintf(error,cap,"{\"error\":\"invalid_offset\",\"nextOffset\":0,\"message\":\"offset must be a nonnegative integer no greater than INT64_MAX. Retry read_file with offset=0, then continue from nextOffset.\"}");
+   return AH_INVALID_ARGUMENTS;
+  }
+  if(has_maximum&&(!json_object_is_type(maximum,json_type_int)||json_object_get_int64(maximum)<1||
+      json_object_get_uint64(maximum)>1048576)){
+   snprintf(error,cap,"max_bytes must be an integer from 1 to 1048576; keep offset unchanged");return AH_INVALID_ARGUMENTS;
+  }
+ }
  if((write&&!str(args,"text"))||(patch&&(!str(args,"old_text")||!*str(args,"old_text")||!str(args,"new_text")||!str(args,"expected_sha256")))){snprintf(error,cap,"missing file contents or expected_sha256");return AH_INVALID_ARGUMENTS;}
  *approval=*effect=write||patch;return AH_DONE;
 }

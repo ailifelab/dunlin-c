@@ -16,7 +16,7 @@ static ah_status unknown_with_reply_oom(void *user,const char *name,J *args,cons
  (void)call_tool(user,name,args,hooks,cap,timeout,out);reply_fail=1;return AH_UNKNOWN;
 }
 static void compare_allocation_case(int position){
- fixture f;begin_fixture(&f,"comparison parser allocation failure cannot reset failure streak");
+ fixture f;begin_fixture(&f,"comparison allocation failure settles and preserves the third-failure limit");
  f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=4;f.recoverable_status=AH_EXEC_FAILED;
  const step steps[]={
   {.user="recover",.users=1,.response=RECOVERY_CALL("one","get","{\\\"a\\\":1,\\\"b\\\":2}")},
@@ -25,11 +25,58 @@ static void compare_allocation_case(int position){
  };
  script(&f,steps,3);f.current_session="compare-oom";comparison_fixture=&f;comparison_fail=position;comparison_triggered=0;
  ah_result r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"compare-oom","recover");
- CHECK(comparison_triggered&&r.status==AH_FAILED&&f.calls==2&&f.requests==2);free(r.text);
+ /* Comparison is advisory bookkeeping: a transient parse allocation failure
+  * settles the second receipt. The next comparable failure still reaches the
+  * original three-call limit, rather than terminating at two or resetting it. */
+ CHECK(comparison_triggered&&r.status==AH_FAILED&&f.calls==3&&f.requests==3);
+ CHECK(r.text&&strstr(r.text,"3 consecutive times"));free(r.text);
  J *state=checkpoint(&f,"compare-oom");CHECK(equal(string(field(state,"repair"),"id"),"one")&&!field(state,"pending"));json_object_put(state);
+ unsigned calls=f.calls,requests=f.requests;
+ r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"compare-oom",NULL);
+ CHECK(r.status==AH_FAILED&&f.calls==calls&&f.requests==requests);free(r.text);
  comparison_fixture=NULL;end_fixture(&f);
 }
-static void compare_allocation_regression(void){for(int i=1;i<=4;i++)compare_allocation_case(i);}
+static void changed_compare_allocation_case(int position,int cold){
+ fixture f;begin_fixture(&f,cold?"changed failure after comparison OOM survives durable second receipt and cold resume":
+     "changed failure after comparison OOM stops on the third B, not a fourth B");
+ f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=5;f.recoverable_status=AH_EXEC_FAILED;
+ const step steps[]={
+  {.user="recover",.users=1,.response=RECOVERY_CALL("one","get","{\\\"offset\\\":-1}")},
+  {.user="recover",.users=1,.pair="one",.result="fixture known failure",.response=RECOVERY_CALL("two","get","{\\\"offset\\\":-2}")},
+  {.user="recover",.users=1,.pair="two",.result="fixture known failure",.response=RECOVERY_CALL("three","get","{\\\"offset\\\":-2}")},
+  {.user="recover",.users=1,.pair="three",.result="fixture known failure",.response=RECOVERY_CALL("four","get","{\\\"offset\\\":-2}")},
+  {.user="recover",.users=1,.pair="four",.result="fixture known failure",.response=RECOVERY_CALL("five","get","{\\\"offset\\\":-2}")}
+ };
+ script(&f,steps,5);f.current_session="changed-compare-oom";comparison_fixture=&f;comparison_fail=position;comparison_triggered=0;
+ if(cold){f.fail_phase="result";f.fail_call_id="two";f.commit_before_failure=1;}
+ ah_result r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"changed-compare-oom","recover");
+ CHECK(comparison_triggered);
+ if(cold){
+  CHECK(r.status==AH_UNKNOWN&&f.calls==2&&f.requests==2);free(r.text);
+  J *saved=checkpoint(&f,"changed-compare-oom"),*rows=field(saved,"messages");
+  CHECK(json_object_get_boolean(field(saved,"active"))&&json_object_array_length(rows)==5);
+  CHECK(equal(string(field(saved,"repair"),"id"),"one"));
+  CHECK(!field(saved,"pending")&&!field(saved,"pending_arguments")&&!field(saved,AH_PENDING_OPERATION_KEY));
+  J *second=json_object_array_get_idx(rows,4);
+  CHECK(equal(string(second,"tool_call_id"),"two")&&equal(string(second,"content"),"fixture known failure"));
+  fprintf(stderr,"durable second receipt: calls=2 requests=2 anchor=one pending=clear pair=two\n");
+  json_object_put(saved);restart_app(&f);f.tools.check=recovery_check;f.tools.call=recovery_call;
+  script(&f,steps+2,3);r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"changed-compare-oom",NULL);
+ }
+ fprintf(stderr,"A/B/B/B compare OOM position=%d cold=%d: calls=%u requests=%u\n",position,cold,f.calls,f.requests);
+ CHECK(r.status==AH_FAILED&&f.calls==4&&f.requests==4);
+ CHECK(r.text&&strstr(r.text,"3 consecutive times"));free(r.text);
+ J *state=checkpoint(&f,"changed-compare-oom");
+ CHECK(equal(string(field(state,"repair"),"id"),"two")&&!field(state,"pending"));json_object_put(state);
+ unsigned calls=f.calls,requests=f.requests;
+ r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"changed-compare-oom",NULL);
+ CHECK(r.status==AH_FAILED&&f.calls==calls&&f.requests==requests);free(r.text);
+ comparison_fixture=NULL;end_fixture(&f);
+}
+static void compare_allocation_regression(void){
+ for(int i=1;i<=4;i++)compare_allocation_case(i);
+ for(int cold=1;cold>=0;cold--)for(int i=1;i<=2;i++)changed_compare_allocation_case(i,cold);
+}
 static void unknown_reply_allocation_regression(void){
  fixture f;begin_fixture(&f,"reply text allocation failure preserves unknown and pending without replay");
  f.tools.call=unknown_with_reply_oom;script(&f,write_steps,1);f.current_session="unknown-oom";
