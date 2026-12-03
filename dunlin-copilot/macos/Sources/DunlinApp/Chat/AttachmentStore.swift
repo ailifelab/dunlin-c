@@ -145,8 +145,8 @@ extension WorkspaceStore {
       switch result {
       case .success(let files):
         if asPaths {
-          if !self.draft.isEmpty && !self.draft.hasSuffix("\n") { self.draft += "\n" }
-          self.draft += files.map(\.path).joined(separator: "\n")
+          let separator = self.draft.isEmpty || self.draft.hasSuffix("\n") ? "" : "\n"
+          self.editDraft(self.draft + separator + files.map(\.path).joined(separator: "\n"))
         } else { self.addAttachmentFiles(files) }
       case .failure(.limit): self.attachmentError = "一次最多拖入 64 个文件，请分批添加。"
       case .failure(.unreadable): self.attachmentError = "无法读取拖入的文件地址，请重新拖入；已有草稿和附件保留。"
