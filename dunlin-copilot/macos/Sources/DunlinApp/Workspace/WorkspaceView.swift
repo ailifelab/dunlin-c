@@ -773,13 +773,19 @@ struct MainView: View {
               .disabled(store.selectedChatStopping)
               .accessibilityIdentifier("chat.stop")
           }
+          if store.selectedChatBusy {
+            Button("引导当前回合") { store.steerMessage() }
+              .disabled(!store.canSteerMessage)
+              .accessibilityIdentifier("chat.steer")
+              .help("在当前回合的下一次安全请求前送达。未送达时保留在队列中。")
+          }
           Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
             .buttonStyle(.borderedProminent)
             .disabled(!store.canSendMessage).accessibilityIdentifier("chat.send")
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
       if store.selectedChatBusy && (store.pendingAttachment != nil || !store.queuedAttachments.isEmpty) {
-        Text("运行期间仅可排队发送文字，附件需在回合结束后发送。")
+        Text("运行期间发送文字。待发附件保留在输入框。")
           .font(.caption).foregroundStyle(.secondary)
           .accessibilityIdentifier("chat.followups.textOnly")
       }

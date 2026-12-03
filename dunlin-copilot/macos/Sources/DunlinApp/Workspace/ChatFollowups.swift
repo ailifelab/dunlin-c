@@ -21,6 +21,7 @@ struct ChatFollowupSubmission {
   let text: String
   let draftRevision: UUID?
   let epoch: Int64
+  let steerRun: String?
 }
 
 struct FutureChatPermission {
@@ -69,18 +70,21 @@ extension WorkspaceStore {
     }
   }
 
-  func enqueueFollowup(_ chat: String) {
+  func enqueueFollowup(_ chat: String, steerRun: String? = nil) {
     let previous = followupRetrySubmissions[chat]
     let submission = previous.flatMap {
-      $0.epoch == identityEpoch && $0.text == draft && $0.draftRevision == draftRevisions[chat] ? $0 : nil
+      $0.epoch == identityEpoch && $0.text == draft && $0.draftRevision == draftRevisions[chat] &&
+        $0.steerRun == steerRun ? $0 : nil
     } ?? ChatFollowupSubmission(id: UUID().uuidString.lowercased(), text: draft,
-      draftRevision: draftRevisions[chat], epoch: identityEpoch)
+      draftRevision: draftRevisions[chat], epoch: identityEpoch, steerRun: steerRun)
     drafts[chat] = submission.text
     followupSubmissions[chat] = submission
     draftSave?.cancel()
     // The same serial queue orders this write with any earlier debounced draft.
-    followupRequest(["op": "chat.followups.enqueue", "chat": chat,
-                     "id": submission.id, "text": submission.text]) { reply in
+    var request = ["op": "chat.followups.enqueue", "chat": chat,
+                   "id": submission.id, "text": submission.text]
+    if let steerRun { request["steerRun"] = steerRun }
+    followupRequest(request) { reply in
       guard self.followupSubmission(for: chat)?.id == submission.id else { return }
       self.followupSubmissions.removeValue(forKey: chat)
       if let queue = reply?.data, reply?.ok == true {
@@ -93,7 +97,7 @@ extension WorkspaceStore {
       } else {
         self.followupRetrySubmissions[chat] = submission
         if self.selected == chat {
-          self.error = "排队消息未保存，草稿已保留。请重试。"
+          self.error = "后续消息未保存，草稿已保留。请重试。"
           self.persistDraft(chat)
         } else if let latest = self.drafts[chat] {
           self.persistDraft(chat, text: latest)

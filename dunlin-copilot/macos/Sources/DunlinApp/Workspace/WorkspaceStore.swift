@@ -463,9 +463,9 @@ private struct ChatRunIssue {
     guard composerAvailable, let chat = selected,
           followupSubmission(for: chat) == nil else { return false }
     if selectedChatBusy {
-      guard let run = chatRuns[chat], run.foreground, run.epoch == identityEpoch,
+      guard let run = chatRuns[chat], run.epoch == identityEpoch,
             !run.callbacks.isCancelled(), route == "chat", conversationPage == "chat",
-            !attachmentInteraction, pendingAttachment == nil, queuedAttachments.isEmpty else { return false }
+            !attachmentInteraction else { return false }
       return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
     }
@@ -473,6 +473,15 @@ private struct ChatRunIssue {
       && selectedChatReadyToSend && profiles.contains(where: { $0.id == profileID })
       && !messagesLoading && messageReadError == nil && attachmentsLoaded && !attachmentInteraction
       && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingAttachment != nil || !queuedAttachments.isEmpty)
+  }
+
+  var canSteerMessage: Bool {
+    selectedChatBusy && canSendMessage && livePlanCheckpoint != nil && livePermissionSelection != nil
+  }
+
+  func steerMessage() {
+    guard canSteerMessage, let chat = selected, let checkpoint = livePlanCheckpoint else { return }
+    enqueueFollowup(chat, steerRun: checkpoint)
   }
 
   var canContinueFollowups: Bool {
@@ -1056,6 +1065,10 @@ private struct ChatRunIssue {
         guard self.identityEpoch == runEpoch, let run = self.chatRuns[id], run.id == uiRun else { return }
         if name == "permissions.live" {
           if self.selected == id { self.objectWillChange.send() }
+          return
+        }
+        if name == "chat.steer.committed" {
+          self.readFollowups(id)
           return
         }
         if name == "model.request" {

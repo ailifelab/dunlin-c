@@ -222,6 +222,69 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
                 assert digest == sha256(expected["text"].encode()).hexdigest()
                 assert history[seq]["_dunlin_message_id"] == ident and history[seq]["content"] == expected["text"]
         print("PASS FIFO, exact scope, attachments retained, unknown blocked, atomic rollback, stale writer and no replay")
+        if sys.platform == "darwin":
+            for name, stop, rounds in (("steer-after-text", False, 2),
+                                       ("steer-round-limit", False, 1), ("steer-stop", True, 1)):
+                chat = name.encode()
+                assert lib.dc_add_chat(owner, chat, chat, bytes(work))
+                sdk.get(owner, "chats.update", id=name, field="model", value="fixture")
+                worker = lib.dc_open_chat_worker(owner, chat)
+                live = lib.dc_live_permissions_open()
+                assert worker and live
+                request_ready, release_request, stopping = Event(), Event(), Event()
+                checkpoint, result = [], []
+
+                @EVENT
+                def hold_request(_user, topic, data):
+                    if topic == b"chat.commit":
+                        checkpoint.append(json.loads(data)["run"])
+                    if topic == b"model.request":
+                        request_ready.set()
+                        release_request.wait(8)
+
+                @CANCEL
+                def cancellation(_user):
+                    return stopping.is_set()
+
+                controlled = Hooks(None, hold_request, APPROVE(), cancellation)
+                config = json.loads(settings)
+                config["max_rounds"] = rounds
+
+                def run():
+                    result.append(take(lib.dc_run_message_with_live_permissions(
+                        worker, chat, wire(config), b"Review the next source.", C.byref(controlled),
+                        b"", None, None, None, None, None, live)))
+
+                running = Thread(target=run)
+                running.start()
+                try:
+                    assert request_ready.wait(8) and checkpoint
+                    queued = dict(id=str(uuid4()), text="Steering retained for the next turn.")
+                    payload = dict(queued, steerRun=checkpoint[-1])
+                    assert request("chat.followups.enqueue", chat=name, **payload)["ok"]
+                    assert request("chat.followups.enqueue", chat=name, **payload)["data"]["count"] == 1
+                    if stop:
+                        stopping.set()
+                finally:
+                    release_request.set()
+                    running.join(10)
+                    assert not running.is_alive()
+                    lib.dc_live_permissions_close(live)
+                    lib.dc_close(worker)
+                assert result[0]["status"] == ("cancelled" if stop else "completed"), result
+                if rounds > 1:
+                    assert pending(name)["count"] == 0
+                    assert server.requests[-1]["messages"][-1]["content"] == queued["text"]
+                    assert len(set(checkpoint)) == 1
+                    assert send(queued, chat=chat) == ("busy", 0)
+                    continue
+                assert pending(name) == dict(count=1, head=queued)
+                before = len(server.requests)
+                assert send(queued, chat=chat) == ("completed", 1)
+                assert len(server.requests) == before + 1 and pending(name)["count"] == 0
+                assert server.requests[-1]["messages"][-1]["content"] == queued["text"]
+                assert send(queued, chat=chat) == ("busy", 0)
+            print("PASS steering after a text response stays in the same run; round limit and Stop keep the unsent item")
     finally:
         release.set()
         turn.join(10)

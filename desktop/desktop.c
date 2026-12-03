@@ -48,6 +48,7 @@
 #include "preparation.h"
 #include "index_control.h"
 #include "agents.h"
+#include "chat_followups.h"
 #include "dunlin/compact/runtime.h"
 #include "dunlin/compact/session.h"
 #include "dunlin/compact/json.h"
@@ -150,6 +151,8 @@ typedef struct {
     const dc_goal_round *goal_round;
     const dc_schedule_batch *schedule;
     void *step_delivery;
+    void *steer_delivery;
+    int native_steering, agent_step_input;
     int synthesize_output;
     int native_resume_invalid;
     int media,input_committed,preserve_draft,live_permission_recovery;
@@ -1629,11 +1632,23 @@ static int issued_byte_one(void *ctx,const char *path,const char *hash)
 static ah_status step_prepare(void *ctx,const char **text)
 {
     lease *l=ctx;
-    return dc_agents_step_prepare(l->store,l->id,l->hooks,text,&l->step_delivery);
+    *text=NULL;
+    if(l->native_steering){
+        ah_status status=dc_chat_steer_prepare(l->store,l->id,l->run,text,&l->steer_delivery);
+        if(status!=AH_DONE||*text)return status;
+    }
+    return l->agent_step_input?
+        dc_agents_step_prepare(l->store,l->id,l->hooks,text,&l->step_delivery):AH_DONE;
 }
 static ah_status step_finish(void *ctx,int committed)
 {
     lease *l=ctx;
+    if(l->steer_delivery){
+        dc_chat_steer_finish(l->steer_delivery);
+        l->steer_delivery=NULL;
+        if(committed&&l->hooks&&l->hooks->event)l->hooks->event(l->hooks->user,"chat.steer.committed","");
+        return AH_DONE;
+    }
     void *delivery=l->step_delivery;
     l->step_delivery=NULL;
     return dc_agents_step_finish(l->store,delivery,committed);
@@ -1795,7 +1810,8 @@ static int session_save(void *ctx,J *value){
             }
             const char *role=json_object_get_string(get(m,"role")),*content=json_object_get_string(get(m,"content"));
             if(get(m,AH_STEP_INPUT_MESSAGE_KEY)){
-                if(step_sequence>=0||!l->step_delivery||!role||strcmp(role,"user")||!content){
+                if(step_sequence>=0||(!l->step_delivery&&!l->steer_delivery)||!role||strcmp(role,"user")||!content||
+                   (l->steer_delivery&&!dc_chat_steer_source(l->steer_delivery,m))){
                     json_object_put(saved);
                     return -1;
                 }
@@ -1859,7 +1875,7 @@ static int session_save(void *ctx,J *value){
             }
         }
     }
-    if(l->step_delivery&&step_sequence<0){json_object_put(saved);return -1;}
+    if((l->step_delivery||l->steer_delivery)&&step_sequence<0){json_object_put(saved);return -1;}
     if(input_sequence>=0&&!dc_agents_source_message(s,json_object_array_get_idx(messages,(size_t)input_sequence))){json_object_put(saved);return -1;}
     if(input_sequence>=0&&l->goal_round){
         J *source=json_object_new_object();
@@ -1966,8 +1982,11 @@ static int session_save(void *ctx,J *value){
             commit_extension_batch(s,&l->extension_batch,DL_ATTACHMENT_CHAT,l->id,extension_sequence,hash);
     }
     if(ok)ok=dc_agents_commit_output(s,messages,before);
-    if(ok&&step_sequence>=0)
-        ok=dc_agents_step_commit(l->step_delivery,step_sequence,json_object_array_get_idx(messages,(size_t)step_sequence));
+    if(ok&&step_sequence>=0){
+        J *step_message=json_object_array_get_idx(messages,(size_t)step_sequence);
+        ok=l->steer_delivery?dc_chat_steer_commit(s,l->steer_delivery,step_sequence,step_message):
+            dc_agents_step_commit(l->step_delivery,step_sequence,step_message);
+    }
     if(ok&&input_sequence>=0){
         ok=dc_agents_commit_input(s,l->id,input_sequence,
             json_object_array_get_idx(messages,(size_t)input_sequence),l->preserve_draft);
@@ -3053,8 +3072,6 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         dunlin_set_context_projector(r,&plan_projector);
         dunlin_context_projector_v1 context_recovery={compactor,dc_compactor_recover};
         if(compactor&&recover_context)dunlin_set_context_recovery(r,&context_recovery);
-        ah_step_input_v1 step={&l,step_prepare,step_finish};
-        if(needs_project||s->agent_delivery)dunlin_set_step_input(r,&step);
         ah_session_service store={
             &l,session_open,session_save,session_close}
         ;
@@ -3080,6 +3097,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
                 if(opened&&hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
             }
         }
+        l.agent_step_input=needs_project||s->agent_delivery;
+#ifdef __APPLE__
+        l.native_steering=host.live_permissions&&!dc_agents_job_input(s)&&!schedule&&!round_slicing;
+#endif
+        ah_step_input_v1 step={&l,step_prepare,step_finish};
+        if(l.agent_step_input||l.native_steering)dunlin_set_step_input(r,&step);
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
 #ifdef __APPLE__
