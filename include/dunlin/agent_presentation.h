@@ -9,6 +9,9 @@ extern "C" {
  * Unknown outcome must never be presented as completed. JSON is input/diagnostic,
  * never a substitute for the model's final answer. */
 char *dc_agent_action_summary(const char *tool,const char *arguments,const char *result,const char *outcome);
+/* Recognize a permission diagnostic reported by a failed command. This is
+ * presentation metadata and says nothing about other effects of the command. */
+int dc_agent_command_permission_reported(const char *tool,const char *result,const char *outcome);
 /* Compute the bounded Web Fetch model presentation from borrowed UTF-8 URL
  * and body strings. Set output to NULL to compute only the optional effective
  * truncation flag. Otherwise, success returns a malloc-owned UTF-8 string.

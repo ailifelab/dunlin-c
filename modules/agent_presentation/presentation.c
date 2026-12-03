@@ -155,6 +155,28 @@ static int macos_guest_missing(const char *detail){
 static int macos_local_signature_failed(const char *detail){
  return !strcmp(detail,"Local project command helper failed code signature validation");
 }
+int dc_agent_command_permission_reported(const char *tool,const char *result,const char *outcome){
+ if(!tool||!result||!outcome||(strcmp(tool,"exec")&&strcmp(tool,"shell"))||
+    (strcmp(outcome,"failed")&&strcmp(outcome,"execution_failed"))||
+    strncmp(result,"exit_code=",10)||strnlen(result,1048577)>1048576)return 0;
+ const char *p=result+10;
+ unsigned code=0;
+ while(*p>='0'&&*p<='9'){
+  code=code*10+(unsigned)(*p++-'0');
+  if(code>255)return 0;
+ }
+ if(!code||*p!='\n')return 0;
+ static const char *suffixes[]={": Permission denied",": Operation not permitted"};
+ for(++p;*p;){
+  size_t line=strcspn(p,"\r\n");
+  for(size_t i=0;i<sizeof suffixes/sizeof *suffixes;i++){
+   size_t size=strlen(suffixes[i]);
+   if(line>=size&&!memcmp(p+line-size,suffixes[i],size))return 1;
+  }
+  p+=line+strspn(p+line,"\r\n");
+ }
+ return 0;
+}
 char *dc_agent_action_summary(const char *tool,const char *arguments,const char *result,const char *outcome){
  if(!tool)tool="";if(!arguments)arguments="{}";if(!result)result="";if(!outcome)outcome="";
  if(strlen(tool)>1024||strlen(outcome)>64||strlen(arguments)>262144||strlen(result)>1048576||!ah_utf8_text(tool,strlen(tool))||!ah_utf8_text(arguments,strlen(arguments))||!ah_utf8_text(result,strlen(result))||!ah_utf8_text(outcome,strlen(outcome)))return NULL;
@@ -189,7 +211,9 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  if(!strcmp(tool,"inspect_environment")){short_text(bounded,sizeof bounded,"只读检查，不运行程序");struct json_object *programs=NULL;json_object_object_get_ex(value,"programs",&programs);if(!strcmp(outcome,"completed")&&json_object_is_type(programs,json_type_array)){size_t found=0;for(size_t i=0;i<json_object_array_length(programs);i++){struct json_object *available=NULL;json_object_object_get_ex(json_object_array_get_idx(programs,i),"available",&available);if(json_object_get_boolean(available))found++;}snprintf(extra,sizeof extra,"，在命令搜索路径中找到 %zu/%zu 个程序",found,json_object_array_length(programs));}}
  if(!strcmp(tool,"todo_write")){struct json_object *todos=NULL;json_object_object_get_ex(args,"todos",&todos);if(json_object_is_type(todos,json_type_array)){size_t done=0;for(size_t i=0;i<json_object_array_length(todos);i++)if(!strcmp(text(json_object_array_get_idx(todos,i),"status"),"completed"))done++;snprintf(bounded,sizeof bounded,"清单标记完成 %zu/%zu",done,json_object_array_length(todos));}}
  if(strstr(result,"no new privileges")||strstr(result,"NoNewPrivs:\t1"))snprintf(extra,sizeof extra,"；输出报告管理员提权被沙箱阻止");
- char reason[257]="";if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){const char *why=text(value,"error");if(mutation&&!strcmp(why,"file_version_conflict")){
+ char reason[257]="";if(dc_agent_command_permission_reported(tool,result,outcome)){
+  short_text(reason,sizeof reason,"系统权限阻止了这条命令的部分操作");
+ }else if(!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")){const char *why=text(value,"error");if(mutation&&!strcmp(why,"file_version_conflict")){
   const char *cause=text(value,"reason");
   why=!strcmp(cause,"digest_missing")?"写入缺少文件版本，本次未修改文件":!strcmp(cause,"target_exists")?"文件已存在，本次未覆盖":!strcmp(cause,"target_missing")?"文件已不存在，本次未写入":"写入引用了旧的文件版本，本次未覆盖";
  }if(!*why)why=text(value,"message");if(!*why&&!value)why=result;if(*why)short_text(reason,sizeof reason,why);}

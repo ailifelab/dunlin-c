@@ -18,6 +18,8 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let expandContext: Bool?
   let continuationKind: String?
   let interruptionKind: String?
+  let commandIssue: String?
+  let canSkipBlockedCommand: Bool?
 
   var isOutputLimit: Bool { budgetKind == "model_output" }
   var isFileConflict: Bool { continuationKind == "file_version_conflict" }
