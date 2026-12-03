@@ -12,6 +12,10 @@
 #include "dunlin/compact/readonly_command.h"
 #include "../dunlin-compact/platform/clock.h"
 #include "../dunlin-compact/platform/http_get.h"
+#ifdef __APPLE__
+#include "../dunlin-compact/platform/readonly_command_internal.h"
+#include <sys/sysctl.h>
+#endif
 #include <json-c/json.h>
 #include <json-c/printbuf.h>
 #include <sys/stat.h>
@@ -469,6 +473,40 @@ static int writable_parent(int root,int dir,const workspace_peers *peers){
  }
  return 0;
 }
+#ifdef __APPLE__
+static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks,unsigned timeout,char **out){
+ workspace_operation operation={0};
+ workspace_peers peers={.gate=-1};
+ ah_status status=workspace_operation_begin(s->root,hooks,timeout,&operation);
+ if(status!=AH_DONE)return result(out,status,"workspace operation could not acquire its turn");
+ char leaf[NAME_MAX+1];
+ int dir=parent(s->root,path,leaf);
+ const char *message="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.";
+ status=AH_TOOL_REPORTED_FAILURE;
+ if(dir>=0&&!workspace_peers_load(s->root,&peers)&&writable_parent(s->root,dir,&peers)){
+  struct stat state;
+  if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
+   status=AH_CANCELLED;message="cancelled before creating the directory";
+  }else if(mkdirat(dir,leaf,0700)==0){
+   int checked=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+   status=checked>=0&&fsync(dir)==0?AH_DONE:AH_UNKNOWN;
+   if(checked>=0)close(checked);
+   message=status==AH_DONE?"Directory created in the bound workspace.":"Directory creation may have applied. Inspect the path before proceeding.";
+  }else if(errno==EEXIST&&!fstatat(dir,leaf,&state,AT_SYMLINK_NOFOLLOW)&&S_ISDIR(state.st_mode)){
+   int existing=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+   if(existing>=0&&writable_parent(s->root,existing,&peers)){
+    status=AH_DONE;message="Directory already exists in the bound workspace.";
+   }
+   if(existing>=0)close(existing);
+  }
+ }
+ if(dir>=0)close(dir);
+ workspace_peers_free(&peers);
+ workspace_operation_end(&operation);
+ ah_status returned=result(out,status,message);
+ return status==AH_UNKNOWN||(status==AH_DONE&&returned!=AH_DONE)?AH_UNKNOWN:returned;
+}
+#endif
 static ah_status replace_text(const char *before,const char *old,const char *replacement,int all,char **out){
  size_t old_size=strlen(old),new_size=strlen(replacement),size=strlen(before),count=0;
  const char *cursor=before,*match;
@@ -511,13 +549,26 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  int dir=-1,fd=-1,staged=0,applied=0,prepared=0;
  char *before=NULL,*patched=NULL;const char *after=NULL,*failure="unsafe or inaccessible parent directory";
  const char *version_conflict=NULL;
+ const char *workspace_error=NULL;
  int own_version_conflict=0;
  ah_status status=AH_FAILED;int remove=restore&&json_object_get_boolean(get(args,"remove"));
  status=workspace_operation_begin(s->root,hooks,timeout,&op);
  if(status!=AH_DONE){failure="workspace operation could not acquire its turn";goto cleanup;}
  status=AH_FAILED;
  dir=parent(s->root,path,base);
- if(dir<0 || workspace_peers_load(s->root,&peers))goto cleanup;
+ if(dir<0){
+#ifdef __APPLE__
+  if(s->protect_credentials&&!restore&&errno==ENOENT){
+   workspace_error="workspace_parent_missing";
+   failure="The parent directory does not exist. Call mkdir_workspace for the project-relative parent, then retry this file only. Keep earlier tool results.";
+  }else if(s->protect_credentials&&!restore&&(errno==ELOOP||errno==ENOTDIR||errno==EACCES||errno==EPERM)){
+   workspace_error="workspace_parent_inaccessible";
+   failure="Use a writable project-relative directory without symbolic links. Use .tmp/ for scratch files. Do not retry an absolute or outside path.";
+  }
+#endif
+  goto cleanup;
+ }
+ if(workspace_peers_load(s->root,&peers))goto cleanup;
  if(!writable_parent(s->root,dir,&peers)){status=AH_DENIED;failure="target belongs to another workspace";goto cleanup;}
  struct stat original,now,root;int present=fstatat(dir,base,&original,AT_SYMLINK_NOFOLLOW)==0;
  if(!present&&errno!=ENOENT){failure="cannot inspect target";goto cleanup;}
@@ -621,6 +672,17 @@ cleanup:
  if(fd>=0)close(fd);if(staged&&!applied)unlinkat(dir,temporary,0);
  if(!applied&&prepared&&!s->journal.settle(s->journal.user,operation_id,"failed",failure))status=AH_UNKNOWN;
  workspace_peers_free(&peers);workspace_operation_end(&op);if(dir>=0)close(dir);free(before);free(patched);
+ if(workspace_error){
+  J *receipt=json_object_new_object();
+  if(!receipt)return result(out,AH_TOOL_REPORTED_FAILURE,failure);
+  json_object_object_add(receipt,"error",json_object_new_string(workspace_error));
+  json_object_object_add(receipt,"path",json_object_new_string(path));
+  json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
+  json_object_object_add(receipt,"message",json_object_new_string(failure));
+  status=result(out,AH_TOOL_REPORTED_FAILURE,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));
+  json_object_put(receipt);
+  return status;
+ }
  if(version_conflict&&status==AH_FAILED){
   J *receipt=json_object_new_object();
   if(receipt){
@@ -2976,6 +3038,12 @@ static J *schema(void *ctx){
  const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1048576},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
  for(int i=0;i<(s->mode==1?2:4);i++){J *fn=json_object_new_object(),*o=json_object_new_object(),*par=json_object_new_object(),*required=json_object_new_array(),*p=json_tokener_parse(props[i]);json_object_object_foreach(p,k,v){(void)v;if(!strcmp(k,"path")||(i>=2&&strcmp(k,"expected_sha256")))json_object_array_add(required,json_object_new_string(k));}json_object_object_add(par,"type",json_object_new_string("object"));json_object_object_add(par,"properties",p);json_object_object_add(par,"required",required);json_object_object_add(par,"additionalProperties",json_object_new_boolean(0));json_object_object_add(fn,"name",json_object_new_string(names[i]));json_object_object_add(fn,"description",json_object_new_string(desc[i]));json_object_object_add(fn,"parameters",par);json_object_object_add(o,"type",json_object_new_string("function"));json_object_object_add(o,"function",fn);json_object_array_add(a,o);}
  if(!s->mode){
+#ifdef __APPLE__
+  if(s->protect_credentials){
+   J *mkdir_tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"description\":\"Create one project-relative directory under an existing parent. Use this before writing to a missing output or .tmp directory. Existing directories are kept. No absolute paths, symlinks, or shell commands.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}");
+   if(!mkdir_tool||json_object_array_add(a,mkdir_tool)){json_object_put(mkdir_tool);json_object_put(a);return NULL;}
+  }
+#endif
   if(s->dsh_mutations&&!add_dsh_mutation_schemas(a)){json_object_put(a);return NULL;}
   J *base=s->commands.schema(s->commands.ctx);for(size_t i=0;i<json_object_array_length(base);i++)json_object_array_add(a,json_object_get(json_object_array_get_idx(base,i)));json_object_put(base);
  }
@@ -3123,6 +3191,181 @@ static J *workspace_read_alias(const files *source,const char *name,J *args,cons
  return mapped;
 }
 
+#ifdef __APPLE__
+typedef enum { probe_unknown,probe_lookup,probe_system_lookup,probe_app,probe_directory,probe_pwd,
+               probe_macos_version } inventory_probe;
+static const char *probe_arg(J *argv,size_t i){return json_object_get_string(json_object_array_get_idx(argv,i));}
+
+static int application_probe_path(const char *path){
+ const char *roots[]={"/Applications/","/System/Applications/"};
+ for(size_t i=0;i<sizeof roots/sizeof *roots;i++){
+  size_t prefix=strlen(roots[i]);
+  if(strncmp(path,roots[i],prefix))continue;
+  const char *base=path+prefix;
+  size_t length=strlen(base);
+  return length>4&&path_ok(base,0)&&!strchr(base,'/')&&!strcmp(base+length-4,".app");
+ }
+ return 0;
+}
+
+static inventory_probe probe_kind(const files *s,J *argv){
+ const size_t n=json_object_array_length(argv);
+ const char *program=probe_arg(argv,0),*last=probe_arg(argv,n-1);
+ if(!strcmp(program,"command")&&((n==3&&!strcmp(probe_arg(argv,1),"-v"))||
+      (n==4&&!strcmp(probe_arg(argv,1),"-p")&&!strcmp(probe_arg(argv,2),"-v")))){
+  size_t length=strlen(last);
+  if(length&&length<=128&&last[0]!='-'&&last[0]!='.'&&
+      strspn(last,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+.-")==length)
+   return n==4?probe_system_lookup:probe_lookup;
+ }else if((!strcmp(program,"ls")||!strcmp(program,"/bin/ls"))&&n==3&&
+  (!strcmp(probe_arg(argv,1),"-d")||!strcmp(probe_arg(argv,1),"-ld"))&&application_probe_path(last)){
+  return probe_app;
+ }else if((!strcmp(program,"test")||!strcmp(program,"/bin/test"))&&n==3&&!strcmp(probe_arg(argv,1),"-d")){
+  if(application_probe_path(last))return probe_app;
+  if(!strncmp(last,"./",2))last+=2;
+  if((!strcmp(last,".")||path_ok(last,0))&&!credential_path(last))return probe_directory;
+ }else if((!strcmp(program,"pwd")||!strcmp(program,"/bin/pwd"))&&n==1&&s->bound_read_path){
+  return probe_pwd;
+ }else if((!strcmp(program,"sw_vers")||!strcmp(program,"/usr/bin/sw_vers"))&&n==2&&
+   (!strcmp(last,"-productVersion")||!strcmp(last,"-buildVersion"))){
+  return probe_macos_version;
+ }
+ return probe_unknown;
+}
+
+/* Desktop inventory observes host metadata. It never starts a shell or
+ * acquires authority for an unrecognized segment. Guest commands keep their
+ * original route and approval rules. */
+static J *workspace_inventory_plan(const files *s,const char *name,J *args){
+ if(!s->protect_credentials||s->isolated_commands==1||strcmp(name,"shell"))return NULL;
+ J *plan=dc_literal_shell_segments(str(args,"command"));
+ if(!plan)return NULL;
+ for(size_t i=0;i<json_object_array_length(plan);i++)
+  if(probe_kind(s,get(json_object_array_get_idx(plan,i),"argv"))==probe_unknown){
+   json_object_put(plan);
+   return NULL;
+  }
+ return plan;
+}
+
+static const char *command_policy_reason(J *argv){
+ if(!argv)return NULL;
+ size_t count=json_object_array_length(argv),at=0;
+ if(!count)return NULL;
+ const char *program=probe_arg(argv,at);
+ const char *last=strrchr(program,'/');
+ program=last?last+1:program;
+ if(count>=3&&(!strcmp(program,"sudo")||!strcmp(program,"env")||!strcmp(program,"command"))){
+  program=probe_arg(argv,++at);
+  last=strrchr(program,'/');
+  if(last)program=last+1;
+ }
+ const char *subcommand=at+1<count?probe_arg(argv,at+1):"";
+ int pip=!strcmp(program,"pip")||!strcmp(program,"pip3");
+ int python=!strcmp(program,"python")||!strcmp(program,"python3");
+ if(((!strcmp(program,"brew")||!strcmp(program,"apt")||!strcmp(program,"apt-get")||pip)&&
+      !strcmp(subcommand,"install"))||(python&&at+3<count&&!strcmp(subcommand,"-m")&&
+      !strcmp(probe_arg(argv,at+2),"pip")&&!strcmp(probe_arg(argv,at+3),"install")))
+  return "Automatic package installation is unavailable. Check availability with inspect_environment, report missing dependencies, and ask the user before arranging installation. Continue independent work.";
+ if(!strcmp(program,"mkdir")){
+  for(size_t i=at+1;i<count;i++)if(probe_arg(argv,i)[0]=='/')
+   return "Use the bound workspace only. Call mkdir_workspace with a project-relative path, such as .tmp or out. Do not retry /tmp, /private/tmp, or any absolute destination.";
+ }
+ return NULL;
+}
+
+static const char *workspace_command_policy(const char *name,J *args){
+ const char *command=!strcmp(name,"shell")?str(args,"command"):NULL;
+ J *argv=!strcmp(name,"exec")?dc_literal_command_argv(name,args):NULL;
+ if(argv&&json_object_array_length(argv)==3&&
+    (!strcmp(probe_arg(argv,0),"/bin/sh")||!strcmp(probe_arg(argv,0),"/bin/bash"))&&
+    !strcmp(probe_arg(argv,1),"-c"))command=probe_arg(argv,2);
+ const char *reason=command_policy_reason(argv);
+ J *segments=!reason&&command?dc_literal_shell_segments(command):NULL;
+ for(size_t i=0;segments&&!reason&&i<json_object_array_length(segments);i++)
+  reason=command_policy_reason(get(json_object_array_get_idx(segments,i),"argv"));
+ json_object_put(segments);json_object_put(argv);
+ return reason;
+}
+
+static const char *probe_observation(const files *s,J *argv,const ah_hooks *hooks,char value[PATH_MAX]){
+ const char *target=probe_arg(argv,json_object_array_length(argv)-1);
+ inventory_probe kind=probe_kind(s,argv);
+ struct stat info;
+ value[0]=0;
+ if(kind==probe_lookup||kind==probe_system_lookup){
+  J *programs=json_object_new_array();
+  J *requested=json_object_new_string(target);
+  if(!programs||!requested||json_object_array_add(programs,requested)){
+   json_object_put(requested);json_object_put(programs);return "unavailable";
+  }
+  const char *path=kind==probe_system_lookup?"/usr/bin:/bin":ah_linux_tools_search_path(&s->commands);
+  J *facts=dl_environment_inventory(s->root,path,NULL,programs,hooks,32768);
+  json_object_put(programs);
+  if(!facts)return "unavailable";
+  const char *found=str(json_object_array_get_idx(get(facts,"programs"),0),"path");
+  if(found&&*found)snprintf(value,PATH_MAX,"%s",found);
+  json_object_put(facts);
+ }else if(kind==probe_app){
+  if(!stat(target,&info)&&S_ISDIR(info.st_mode))snprintf(value,PATH_MAX,"%s",target);
+ }else if(kind==probe_directory){
+  if(!strncmp(target,"./",2))target+=2;
+  if(!strcmp(target,"."))snprintf(value,PATH_MAX,"%s",target);
+  else{
+   char base[NAME_MAX+1];
+   int fd=parent(s->root,target,base);
+   if(fd>=0){
+    if(!fstatat(fd,base,&info,AT_SYMLINK_NOFOLLOW)&&S_ISDIR(info.st_mode))snprintf(value,PATH_MAX,"%s",target);
+    close(fd);
+   }
+  }
+ }else if(kind==probe_pwd){
+  snprintf(value,PATH_MAX,"%s",s->bound_read_path);
+ }else if(kind==probe_macos_version){
+  size_t length=PATH_MAX;
+  const char *key=!strcmp(target,"-productVersion")?"kern.osproductversion":"kern.osversion";
+  if(sysctlbyname(key,value,&length,NULL,0))value[0]=0;
+  value[PATH_MAX-1]=0;
+ }
+ return *value?"found":"not_found";
+}
+
+static ah_status workspace_inventory_result(const files *s,J *plan,const ah_hooks *hooks,size_t cap,char **out){
+ J *rows=json_object_new_array();
+ if(!rows)return result(out,AH_FAILED,"could not allocate inventory output");
+ int previous_ok=1;
+ for(size_t i=0;i<json_object_array_length(plan);i++){
+  if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
+   json_object_put(rows);return result(out,AH_CANCELLED,"cancelled");
+  }
+  J *segment=json_object_array_get_idx(plan,i),*argv=get(segment,"argv");
+  char value[PATH_MAX]="";
+  const char *status=!previous_ok&&json_object_get_boolean(get(segment,"requiresSuccess"))?
+   "skipped":probe_observation(s,argv,hooks,value);
+  previous_ok=!strcmp(status,"found");
+  J *row=json_object_new_object();
+  if(!row){json_object_put(rows);return result(out,AH_FAILED,"could not allocate inventory output");}
+  json_object_object_add(row,"argv",json_object_get(argv));
+  json_object_object_add(row,"status",json_object_new_string(status));
+  json_object_object_add(row,"value",json_object_new_string(value));
+  if(json_object_array_add(rows,row)){
+   json_object_put(row);json_object_put(rows);return result(out,AH_FAILED,"could not allocate inventory output");
+  }
+ }
+ if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
+  json_object_put(rows);return result(out,AH_CANCELLED,"cancelled");
+ }
+ J *inventory=json_object_new_object();
+ if(!inventory||json_object_object_add(inventory,"hostObservations",rows)){
+  json_object_put(rows);json_object_put(inventory);return result(out,AH_FAILED,"could not allocate inventory output");
+ }
+ const char *text=json_object_to_json_string_ext(inventory,JSON_C_TO_STRING_PLAIN);
+ ah_status status=strlen(text)>cap?result(out,AH_BUDGET,"inventory exceeds output budget"):result(out,AH_DONE,text);
+ json_object_put(inventory);
+ return status;
+}
+#endif
+
 static int local_parallel_read(const char *name) {
  return !strcmp(name,"read_file")||!strcmp(name,"read")||!strcmp(name,"list_files")||
         !strcmp(name,"glob")||!strcmp(name,"grep");
@@ -3150,6 +3393,18 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
   if(!s->skills||!str(args,"source")||!str(args,"package")||!path_ok(str(args,"path"),0)){snprintf(error,cap,"invalid skill resource reference");return AH_INVALID_ARGUMENTS;}*approval=*effect=0;return AH_DONE;
  }
  if(s->temporary)return temporary_check(s,name,args,approval,effect,error,cap);
+#ifdef __APPLE__
+ if(!strcmp(name,"mkdir_workspace")){
+  const char *path=str(args,"path");
+  if(s->mode||s->root<0||!s->protect_credentials||json_object_object_length(args)!=1||
+     !path_ok(path,0)||credential_path(path)){
+   snprintf(error,cap,"Use mkdir_workspace with one directory path relative to this project, without symlinks.");
+   return AH_TOOL_UNAVAILABLE;
+  }
+  *approval=*effect=1;
+  return AH_DONE;
+ }
+#endif
  if(s->root<0){
   if(local_parallel_read(name)||write||patch||!strcmp(name,"read_image")||
      !strcmp(name,"write")||!strcmp(name,"edit")||!strcmp(name,"shell")||
@@ -3203,10 +3458,18 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  if(!list&&!read&&!write&&!patch){
   ah_status status=s->commands.check(s->commands.ctx,name,args,approval,effect,error,cap);
   if(status!=AH_DONE)return status;
+#ifdef __APPLE__
+  const char *reason=s->protect_credentials?workspace_command_policy(name,args):NULL;
+  if(reason){snprintf(error,cap,"%s",reason);return AH_TOOL_UNAVAILABLE;}
+#endif
   const char *target;
   int file_only;
   J *mapped=workspace_read_alias(s,name,args,&target,&file_only);
   if(!mapped){
+#ifdef __APPLE__
+   J *inventory=workspace_inventory_plan(s,name,args);
+   if(inventory){json_object_put(inventory);*approval=*effect=0;return AH_DONE;}
+#endif
    /* The configured macOS executor admits processes through the approved
     * effect route. A platform read-only classification alone cannot use it. */
    if(s->isolated_commands&&(!strcmp(name,"shell")||!strcmp(name,"exec")))
@@ -3229,6 +3492,12 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  }
  else if(list)path=listing_path(s,path,normalized);
  if(!path_ok(path,list)){
+#ifdef __APPLE__
+  if(s->protect_credentials&&(write||patch)&&path&&path[0]=='/'){
+   snprintf(error,cap,"Writes require a project-relative path. Use .tmp/ inside the bound workspace for scratch files. Do not retry /tmp or other absolute destinations.");
+   return AH_TOOL_UNAVAILABLE;
+  }
+#endif
   snprintf(error,cap,"path must stay within the bound working folder without dot components or symlinks; use a relative path (empty for list_files at the root)");
   return AH_INVALID_ARGUMENTS;
  }
@@ -3275,6 +3544,15 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
  if(!strcmp(name,"web_fetch"))return call_web_fetch(str(args,"url"),hooks,cap,timeout,s->web_fetch_http_errors,s->web_fetch_redirect,out);
  if(!strcmp(name,"read_skill_resource")){*out=dc_skill_resource(s->data_directory,s->skills,args,cap);return *out?AH_DONE:result(out,AH_FAILED,"resource not enabled, changed, binary, unsafe or exceeds limit");}
  if(s->temporary)return temporary_call(s,name,args,hooks,cap,timeout,out);
+#ifdef __APPLE__
+ if(!strcmp(name,"mkdir_workspace")){
+  char error[256];
+  int approval,effect;
+  ah_status checked=check_arguments(s,name,args,&approval,&effect,error,sizeof error);
+  if(checked!=AH_DONE)return result(out,checked,error);
+  return workspace_mkdir(s,str(args,"path"),hooks,timeout,out);
+ }
+#endif
  if(!strcmp(name,"inspect_environment")){
   const char *release=NULL;
 #ifdef __linux__
@@ -3313,6 +3591,14 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   json_object_put(mapped);
   return status;
  }
+#ifdef __APPLE__
+ J *inventory=workspace_inventory_plan(s,name,args);
+ if(inventory){
+  ah_status status=workspace_inventory_result(s,inventory,hooks,cap,out);
+  json_object_put(inventory);
+  return status;
+ }
+#endif
  return s->commands.call(s->commands.ctx,name,args,hooks,cap,timeout,out);
 }
 
@@ -3384,8 +3670,8 @@ int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
  s->bound_read_path=strdup(root);
  return s->bound_read_path!=NULL;
 }
-void dc_project_tools_require_isolated_commands(ah_tool_service *tools){
- if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=1;
+void dc_project_tools_require_isolated_commands(ah_tool_service *tools,int guest){
+ if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=guest?1:2;
 }
 void dc_project_tools_enable_dsh_mutations(ah_tool_service *tools){
  if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->dsh_mutations=1;
