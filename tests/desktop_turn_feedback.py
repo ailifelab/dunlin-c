@@ -26,6 +26,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             names=[v['function']['name'] for v in request.get('tools',[])]
             if scenario=='failure' and stage==1:
                 assert 'inspect_environment' in names,names
+                system="\n".join(m['content'] for m in request['messages'] if m['role']=='system')
+                assert "reuse the existing program" in system, "Desktop did not send environment reuse guidance"
                 message=dict(role='assistant',content='I will check the available programs.',tool_calls=[dict(id='inventory',type='function',function=dict(name='inspect_environment',arguments='{"programs":["sh","dunlin-fixture-missing"]}'))])
             elif scenario=='failure':
                 results=[m for m in request['messages'] if m['role']=='tool'];assert results
