@@ -19,7 +19,9 @@ extension WorkspaceStore {
     guard !busy, !messagesLoading, !attachmentInteraction, outcome.canContinue,
       turnOutcomes.contains(outcome), draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return }
-    if outcome.isOutputLimit && outcome.hasToolResults != true {
+    if outcome.canSkipBlockedCommand == true {
+      draft = "请跳过刚才因系统权限受阻的命令，依据已保存的工具结果继续其他未完成事项。先核对这条命令是否已产生部分效果，不要重跑它或重复已完成的操作。"
+    } else if outcome.isOutputLimit && outcome.hasToolResults != true {
       draft = "请继续回答上一条请求。先给出最重要的结论，剩余内容分成简短的几部分，每次只回答一部分。"
     } else {
       draft = "请依据前面已经实际完成的工具结果，继续尚未完成的部分。不要重做已经完成的操作。如果当前工具缺少必要的宿主授权能力，请明确说明阻碍和可行下一步，不要绕过限制或声称已经完成。"
@@ -47,6 +49,23 @@ struct AgentTurnOutcomeView: View {
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+      if outcome.commandIssue == "permission" && outcome.requiresRecovery != true {
+        Text("可核对原命令及已有结果，调整目标位置后再继续。")
+          .font(.callout).foregroundStyle(.secondary)
+        HStack {
+          if !outcome.needsReceiptCheck {
+            Button("查看工具记录", action: store.openToolRecords)
+              .disabled(store.selectedChatBusy)
+              .accessibilityIdentifier("chat.outcome.command-records")
+          }
+          if outcome.canSkipBlockedCommand == true {
+            Button("跳过受阻步骤…") { store.prepareOutcomeContinuation(outcome) }
+              .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
+                || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              .accessibilityIdentifier("chat.outcome.skip-command")
+          }
+        }
+      }
       if let detail = outcome.detail, !detail.isEmpty {
         DisclosureGroup("技术详情") {
           ScrollView { Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)

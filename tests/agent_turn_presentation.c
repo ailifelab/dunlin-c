@@ -24,6 +24,14 @@ int main(void){
  assert(s&&strstr(s,"本机命令组件签名校验失败，命令未运行")&&!strstr(s,"虚拟机"));free(s);
  s=dc_agent_run_summary(AH_UNKNOWN,signature,NULL);
  assert(s&&strstr(s,"结果尚未确认")&&!strstr(s,"命令未运行"));free(s);
+ const char *permission="exit_code=1\nmkdir: /tmp/owned-fixture: Operation not permitted\n";
+ assert(dc_agent_command_permission_reported("shell",permission,"execution_failed"));
+ assert(!dc_agent_command_permission_reported("shell",permission,"unknown"));
+ assert(!dc_agent_command_permission_reported("read_file",permission,"failed"));
+ assert(!dc_agent_command_permission_reported("exec","exit_code=0\nexample: Permission denied","failed"));
+ assert(!dc_agent_command_permission_reported("exec","exit_code=1\nexample: Permission denied (publickey)","failed"));
+ s=dc_agent_action_summary("shell","{\"command\":\"mkdir owned-fixture\"}",permission,"execution_failed");
+ assert(s&&strstr(s,"系统权限阻止了这条命令的部分操作")&&!strstr(s,"exit_code="));free(s);
  dc_agent_run_observations receipts={.executed=8,.records_complete=1,.administrator_blocked=1,.last_action="apt-cache policy"};s=dc_agent_run_summary(AH_FAILED,"model connection or TLS transfer failed",&receipts);assert(s&&!strstr(s,"TLS transfer failed")&&strstr(s,"8")&&strstr(s,"apt-cache"));assert(!strstr(s,"already installed"));free(s);
  receipts.unknown=1;s=dc_agent_run_summary(AH_UNKNOWN,"unconfirmed",&receipts);assert(s);free(s);
  s=dc_agent_host_contract("zh-CN",1,0,0);assert(s&&strstr(s,"Simplified Chinese")&&strstr(s,"do not provide administrator")&&strstr(s,"does not establish"));free(s);assert(!dc_agent_host_contract("zh-CN",2,0,0));

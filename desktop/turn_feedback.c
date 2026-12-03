@@ -157,11 +157,12 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
  sqlite3_bind_int64(q,2,first);
  sqlite3_bind_int64(q,3,through);
- dc_agent_run_observations observed={0};char *last=NULL;int rc,last_file_conflict=0;
+ dc_agent_run_observations observed={0};char *last=NULL;int rc,last_file_conflict=0,command_permission=0;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
   if(same(stage,"committed")){
    observed.executed++;if(!same(outcome,"completed"))observed.failed++;
+   if(dc_agent_command_permission_reported(name,result,outcome))command_permission=1;
    last_file_conflict=(same(outcome,"failed")||same(outcome,"execution_failed"))&&
        (same(name,"write_file")||same(name,"patch_file")||same(name,"write")||same(name,"edit"))&&
        file_version_conflict(result);
@@ -221,6 +222,11 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   json_object_object_add(out,"hasToolResults",json_object_new_boolean(observed.executed!=0));
  }
  int continue_ok=terminal_foreground&&!receipts_blocked&&!observed.unknown;
+ if(command_permission){
+  json_object_object_add(out,"commandIssue",json_object_new_string("permission"));
+  if(continue_ok&&observed.records_complete)
+   json_object_object_add(out,"canSkipBlockedCommand",json_object_new_boolean(1));
+ }
  if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(s,chat,state)){
   json_object_object_add(out,"retryRun",json_object_new_string(run));
   json_object_object_add(out,"expandContext",json_object_new_boolean(json_object_get_boolean(get(state,"_dunlin_context_retry"))));
