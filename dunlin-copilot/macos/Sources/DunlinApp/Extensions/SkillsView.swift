@@ -553,7 +553,10 @@ struct SkillsView: View {
       .alert("切换 Skills 版本？",isPresented:Binding(get:{versionReview != nil},set:{if !$0 {versionReview=nil}}),presenting:versionReview) { review in
         Button("应用版本") {
           guard review.epoch == store.identityEpoch else { return }
-          bind(review.skill,mode:review.skill.enabled ? "enable":"disable",version:review.version)
+          // Admission can temporarily hide a requested Skill while its dependencies are disabled.
+          let keepEnabled = review.skill.enabled || review.skill.dependencyIssue != nil ||
+            review.skill.scopeMode == "enable"
+          bind(review.skill,mode:keepEnabled ? "enable":"disable",version:review.version)
           versionReview=nil
         }
         Button("取消",role:.cancel) { versionReview=nil }
