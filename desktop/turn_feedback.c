@@ -220,6 +220,86 @@ static int three_identical_failures(int status,const char *detail){
  static const char marker[]=" failed with identical arguments 3 consecutive times; review the cause before proposing another call. Last failure: ";
  return name&&name<=1024&&!strncmp(detail+5+name,marker,sizeof marker-1);
 }
+static int repeated_tool(int repeated,const char *detail,const char *name){
+ return repeated&&name&&strspn(detail+5,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")==strlen(name)&&
+     !strncmp(detail+5,name,strlen(name));
+}
+typedef struct {int64_t sequence;const char *arguments;} admission_key;
+static void remember_admission(admission_key keys[3],unsigned *count,int64_t sequence,const char *arguments){
+ for(unsigned i=0;i<*count;i++)if(keys[i].sequence==sequence)return;
+ unsigned slot;
+ if(*count<3)slot=(*count)++;
+ else {if(sequence<=keys[0].sequence)return;slot=0;}
+ keys[slot]=(admission_key){sequence,arguments};
+ for(unsigned i=0;i+1<*count;i++)for(unsigned j=i+1;j<*count;j++)if(keys[j].sequence<keys[i].sequence){
+  admission_key swap=keys[i];keys[i]=keys[j];keys[j]=swap;
+ }
+}
+static int admission_suffix(J *messages,int64_t first,int64_t through,const admission_key keys[3]){
+ if(first<0||through<first)return 0;
+ unsigned remaining=3;
+ for(int64_t i=through;i>=first&&remaining;i--){
+  J *m=json_object_array_get_idx(messages,(size_t)i);
+  if(same(str(m,"role"),"assistant"))continue;
+  if(!same(str(m,"role"),"tool"))return 0;
+  if(same(str(m,"_dunlin_observation"),"skipped"))continue;
+  if(i!=keys[remaining-1].sequence)return 0;
+  remaining--;
+ }
+ if(remaining)return 0;
+ J *arguments[3]={NULL,NULL,NULL};int ok=1;
+ for(unsigned i=0;i<3;i++){
+  const char *id=str(json_object_array_get_idx(messages,(size_t)keys[i].sequence),"tool_call_id");
+  for(unsigned j=0;j<i;j++)if(same(str(json_object_array_get_idx(messages,(size_t)keys[j].sequence),"tool_call_id"),id))ok=0;
+  arguments[i]=dunlin_json_parse(keys[i].arguments,strlen(keys[i].arguments));
+  if(!json_object_is_type(arguments[i],json_type_object))ok=0;
+ }
+ if(ok)ok=json_object_equal(arguments[0],arguments[1])&&json_object_equal(arguments[1],arguments[2]);
+ for(unsigned i=0;i<3;i++)json_object_put(arguments[i]);return ok;
+}
+/* This is a native admission receipt, not an executed failure or a skipped
+ * sibling. The terminal decision stays with Loop; every displayed rejection
+ * must also match its canonical proposal and paired tool message. */
+static char *offset_admission_failure(const char *detail,const char *name,const char *args,const char *result,
+    J *messages,int64_t first,int64_t through,int64_t proposal,int64_t sequence,const char *id,const char **canonical_arguments){
+ static const char prefix[]="Invalid arguments. ";
+ static const char suffix[]=". This tool did not run. Continue from the settled results; correct the arguments or choose another suitable tool.";
+ static const char last_failure[]=" Last failure: ";
+ if(!same(name,"read_file")||!repeated_tool(three_identical_failures(AH_FAILED,detail),detail,name)||!args||!result||!id||
+    proposal<first||sequence<=proposal||sequence>through)return NULL;
+ const char *last=strstr(detail,last_failure);
+ if(!last||strcmp(last+sizeof last_failure-1,result))return NULL;
+ size_t n=strnlen(result,1048577);
+ if(n>1048576||n<sizeof prefix-1+sizeof suffix-1||
+    strncmp(result,prefix,sizeof prefix-1)||strcmp(result+n-(sizeof suffix-1),suffix)||
+    strnlen(args,262145)>262144)return NULL;
+ J *receipt=json_object_array_get_idx(messages,(size_t)sequence),*proposed=json_object_array_get_idx(messages,(size_t)proposal);
+ if(!same(str(receipt,"role"),"tool")||!same(str(receipt,"tool_call_id"),id)||
+    !same(str(receipt,"content"),result)||same(str(receipt,"_dunlin_observation"),"skipped")||
+    !same(str(proposed,"role"),"assistant"))return NULL;
+ J *calls=get(proposed,"tool_calls");if(!json_object_is_type(calls,json_type_array))return NULL;const char *key=NULL;
+ for(size_t i=0;i<json_object_array_length(calls);i++){
+  J *call=json_object_array_get_idx(calls,i),*function=get(call,"function");
+  if(same(str(call,"id"),id)&&same(str(call,"type"),"function")&&
+     same(str(function,"name"),name)&&same(str(function,"arguments"),args)){key=str(function,"arguments");break;}
+ }
+ if(!key)return NULL;
+ J *value=dunlin_json_parse(result+sizeof prefix-1,n-(sizeof prefix-1)-(sizeof suffix-1));
+ int known=same(str(value,"error"),"invalid_offset")&&json_object_is_type(get(value,"nextOffset"),json_type_int)&&
+     json_object_get_int64(get(value,"nextOffset"))==0;
+ json_object_put(value);if(!known)return NULL;
+ J *arguments=dunlin_json_parse(args,strlen(args));if(!arguments)return NULL;
+ const char *path=str(arguments,"path");char target[257],offset[97];
+ feedback_text(target,sizeof target,path?path:"未记录文件路径");
+ J *requested=get(arguments,"offset");
+ const char *raw_offset=requested?json_object_to_json_string_ext(requested,JSON_C_TO_STRING_PLAIN):"null";
+ if(!raw_offset){json_object_put(arguments);return NULL;}
+ feedback_text(offset,sizeof offset,raw_offset);
+ json_object_put(arguments);
+ const char *format="参数校验未通过的工具：read_file\n读取文件：%s · 工具未执行。原因：offset=%s 无效，必须是 0 到 INT64_MAX 的整数字节位置。";
+ int length=snprintf(NULL,0,format,target,offset);if(length<0)return NULL;
+ char *out=malloc((size_t)length+1);if(out){snprintf(out,(size_t)length+1,format,target,offset);*canonical_arguments=key;}return out;
+}
 static char *failure_card(const char *body,const char *failure,const char *fix,J *messages,
     int64_t after,int64_t through,int must_check,int repeated){
  /* Only public assistant text AFTER the last associated receipt is evidence
@@ -249,16 +329,19 @@ static char *failure_card(const char *body,const char *failure,const char *fix,J
 }
 static J *project(dc_store *s,const char *chat,J *state,J *row){
  int64_t first=json_object_get_int64(get(row,"message")),through=json_object_get_int64(get(row,"through"));
+ int status=json_object_get_int(get(row,"status"));
+ int repeated=three_identical_failures(status,str(row,"detail"));
  const char *run=str(row,"run");sqlite3_stmt *q=NULL;
  /* A retry gets a new run ID but continues the same canonical question. */
- const char *sql="SELECT name,arguments,result,stage,outcome,call_id,result_sequence FROM tool_records "
+ const char *sql="SELECT name,arguments,result,stage,outcome,call_id,result_sequence,proposal FROM tool_records "
      "WHERE chat=?1 AND proposal>=?2 AND proposal<=?3 AND (result_sequence IS NULL OR result_sequence<=?3) ORDER BY id";
  if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
  sqlite3_bind_int64(q,2,first);
  sqlite3_bind_int64(q,3,through);
  J *messages=get(state,"messages");
- dc_agent_run_observations observed={0};char *last=NULL,*failure=NULL,fix[513]="";
+ dc_agent_run_observations observed={0};char *last=NULL,*failure=NULL,*admission=NULL,fix[513]="";
+ unsigned admissions=0;admission_key keys[3]={{0,NULL}};int64_t admission_after=-1;int failure_repeated=0;
  int rc,last_file_conflict=0,command_permission=0;int64_t failed_after=-1;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
@@ -272,18 +355,29 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   else if(same(stage,"denied"))observed.denied++;
   else if(same(stage,"not_executed"))observed.not_executed++;
   else if(same(stage,"unknown")||same(stage,"pending")||same(stage,"interrupted")||same(stage,"running")||same(stage,"returned"))observed.unknown++;
+  if(repeated&&same(stage,"not_executed")&&!outcome&&
+     sqlite3_column_type(q,6)==SQLITE_INTEGER&&sqlite3_column_type(q,7)==SQLITE_INTEGER){
+   const char *key=NULL;int64_t sequence=sqlite3_column_int64(q,6);
+   char *rejection=offset_admission_failure(str(row,"detail"),name,args,result,messages,first,through,
+       sqlite3_column_int64(q,7),sequence,(const char*)sqlite3_column_text(q,5),&key);
+   if(rejection){
+    remember_admission(keys,&admissions,sequence,key);
+    if(sequence>admission_after){free(admission);admission=rejection;admission_after=sequence;}else free(rejection);
+   }
+  }
   if(result&&(strstr(result,"no new privileges")||strstr(result,"NoNewPrivs:\t1")))observed.administrator_blocked=1;
   const char *action_status=same(stage,"denied")||same(stage,"not_executed")||same(stage,"unknown")?stage:
       same(stage,"committed")&&same(outcome,"denied")?"blocked":outcome;
   char *summary=dc_agent_action_summary(name,args,result,action_status);
   if(same(stage,"committed")&&(same(outcome,"failed")||same(outcome,"execution_failed"))){
-   free(failure);failure=NULL;failed_after=-1;
+   free(failure);failure=NULL;failed_after=-1;failure_repeated=0;
    if(summary){
     char tool[97];feedback_text(tool,sizeof tool,name?name:"未记录工具名");
     size_t n=strlen(tool)+strlen(summary)+sizeof "已记录的失败工具：\n";
     failure=malloc(n);
-    if(!failure){free(summary);free(last);sqlite3_finalize(q);return NULL;}
+    if(!failure){free(summary);free(last);free(admission);sqlite3_finalize(q);return NULL;}
     snprintf(failure,n,"已记录的失败工具：%s\n%s",tool,summary);
+    failure_repeated=repeated_tool(repeated,str(row,"detail"),name);
     failure_fix(result,fix);
     if(sqlite3_column_type(q,6)==SQLITE_INTEGER){
      int64_t seq=sqlite3_column_int64(q,6);
@@ -295,11 +389,10 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   }
   if(summary){free(last);last=summary;}
  }
- sqlite3_finalize(q);if(rc!=SQLITE_DONE){free(last);free(failure);return NULL;}
+ sqlite3_finalize(q);if(rc!=SQLITE_DONE){free(last);free(failure);free(admission);return NULL;}
  unsigned paired=0;
  for(int64_t i=first;i<=through;i++)if(same(str(json_object_array_get_idx(messages,(size_t)i),"role"),"tool"))paired++;
  observed.records_complete=paired==observed.executed+observed.denied+observed.not_executed+observed.unknown;observed.last_action=last;
- int status=json_object_get_int(get(row,"status"));
  int output_cap=dc_agent_output_token_limit(status,str(row,"detail"));
  int terminal_foreground=through==(int64_t)json_object_array_length(messages)-1&&
      !json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
@@ -309,6 +402,15 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  int cold=json_object_get_boolean(get(row,"coldModel"));
  int tool_batch=json_object_get_boolean(get(row,"coldToolBatch"));
  if(cold&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
+ if(admissions>=3&&observed.records_complete&&!observed.unknown&&!receipts_blocked&&
+    !get(state,"pending")&&!get(state,AH_PENDING_OPERATION_KEY)&&!get(state,"sealed")&&
+    admission_suffix(messages,first,through,keys)){
+  free(failure);failure=admission;admission=NULL;failed_after=admission_after;
+  failure_repeated=1;
+  observed.last_action=failure;
+  feedback_text(fix,sizeof fix,"将 read_file 的 offset 改为 0，重新读取该文件；若 truncated=true，再原样使用返回的 nextOffset 继续。保留已完成的结果。");
+ }
+ free(admission);
  char *body=tool_batch?strdup("工具批次中断。已保存的结果会保留，继续本轮可处理剩余操作。"):
      cold?
      strdup(receipts_blocked?"模型请求中断。工具回执需要先核对，已保存的操作保留。":
@@ -322,7 +424,7 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  if(body&&failure&&status!=AH_DONE){
   char *explained=failure_card(body,failure,fix,messages,failed_after,through,
       status==AH_UNKNOWN||observed.unknown||!observed.records_complete||receipts_blocked||failed_after<0,
-      three_identical_failures(status,str(row,"detail")));
+      failure_repeated);
   free(body);body=explained;
  }
  free(failure);if(!body)return NULL;

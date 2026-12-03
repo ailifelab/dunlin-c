@@ -917,6 +917,28 @@ static ah_result saved_failure_limit(turn *t,int deferred) {
     }
     return reply(AH_FAILED,"missing repeated failure receipt");
 }
+static void reset_observation_anchor(turn *t,const char *name,const char *id) {
+    J *repair=json_object_new_object();
+    set_text(t,repair,"name",name);set_text(t,repair,"id",id);
+    set_text(t,repair,"kind","observation");set_text(t,repair,"phase","used");
+    assign(t,t->state,"repair",repair);
+}
+static void observation_recovery_event(turn *t,const char *reason) {
+    if(reason) {
+        char diagnostic[256];
+        int length=snprintf(diagnostic,sizeof diagnostic,
+            "observation anchor lost; treating failure as settled: %s",reason);
+        if(length>0&&(size_t)length<sizeof diagnostic)
+            emit(t,"tool.observation_recovery",diagnostic,(size_t)length);
+    }
+}
+static ah_result settle_failure_observation(turn *t,const char *id,ah_status storage_status,
+                                            const char *storage_error,const char *event,const char *reason) {
+    if(!save(t))return reply(storage_status,storage_error);
+    observation_recovery_event(t,reason);
+    emit(t,event,id,strlen(id));
+    return (ah_result){AH_DONE,NULL};
+}
 static ah_result recoverable_failure(turn *t,const char *name,const char *id,const char *output,
                                      ah_status storage_status,const char *storage_error,const char *event,int close_batch) {
     J *calls; size_t done;
@@ -929,21 +951,57 @@ static ah_result recoverable_failure(turn *t,const char *name,const char *id,con
         if(!fits(t,m)) { json_object_put(m); return terminal(t,AH_BUDGET,"no budget to close failed batch"); }
         if(!append_message(t,m)) return reply(AH_FAILED,"cannot append skipped call");
     }
-    size_t current_proposal=0,anchor_proposal=0;
-    J *repair=get(t->state,"repair"),*current=observation_call(t,id,&current_proposal);
+    size_t anchor_proposal=0;
+    J *repair=get(t->state,"repair"),*current=observation_call(t,id,NULL);
     const char *anchor=observation_anchor(t)?str(repair,"id"):NULL;
     if(!current)return reply(AH_FAILED,"missing failed tool proposal");
     J *prior=anchor?observation_call(t,anchor,&anchor_proposal):NULL;
-    if(anchor&&!prior)return reply(AH_FAILED,"missing failure observation anchor");
+    if(anchor&&!prior) {
+        reset_observation_anchor(t,name,id);
+        return settle_failure_observation(t,id,storage_status,storage_error,event,"anchor proposal unavailable");
+    }
+    const char *recovery_reason=NULL;
+    if(prior) {
+        /* A comparison outage can retain A while settled B receipts accumulate.
+         * Normalize only that already-known failure interval, excluding the
+         * current receipt. Success clears the bound; skipped siblings add no
+         * failures. Do not publish a partially reconstructed anchor on OOM. */
+        J *latest=prior;const char *latest_id=anchor;
+        size_t latest_proposal=anchor_proposal;int found=0;
+        for(size_t i=anchor_proposal+1;i<count(t->journal);i++) {
+            J *row=json_object_array_get_idx(t->journal,i);
+            const char *pair=str(row,"tool_call_id");
+            if(!pair)continue;
+            if(!strcmp(pair,id))break;
+            if(!strcmp(pair,anchor))found=1;
+            if(!found)continue;
+            const char *observation=str(row,"_dunlin_observation");
+            if(observation&&!strcmp(observation,"skipped"))continue;
+            size_t proposal=0;J *observed=observation_call(t,pair,&proposal);
+            int same=same_observation_call(t,latest,observed);
+            if(same<0)return settle_failure_observation(t,id,storage_status,storage_error,event,"interval comparison unavailable");
+            if(!same) {
+                latest=observed;latest_id=pair;latest_proposal=proposal;
+                recovery_reason="inconsistent failure interval";
+            }
+        }
+        if(latest!=prior) {
+            reset_observation_anchor(t,str(latest,"name"),latest_id);
+            if(*t->allocation_failed)return reply(storage_status,storage_error);
+            repair=get(t->state,"repair");anchor=str(repair,"id");
+            prior=latest;anchor_proposal=latest_proposal;
+        }
+    }
     int same=anchor?same_observation_call(t,prior,current):0;
-    if(same<0)return reply(AH_FAILED,"cannot compare failure arguments; prior checkpoint retained");
+    if(same<0)
+        /* Comparison may recover on the next call. Retain the earlier anchor
+         * so a transient parser failure does not erase a proven failure streak. */
+        return settle_failure_observation(t,id,storage_status,storage_error,event,"argument comparison unavailable");
     if(!anchor||!same) {
-        repair=json_object_new_object();
-        set_text(t,repair,"name",name);set_text(t,repair,"id",id);
-        set_text(t,repair,"kind","observation");set_text(t,repair,"phase","used");
-        assign(t,t->state,"repair",repair);
-        anchor=id;
-        anchor_proposal=current_proposal;
+        reset_observation_anchor(t,name,id);
+        /* This already-paired failure starts a new streak. Its settlement must
+         * not depend on finding an older anchor in a different journal view. */
+        return settle_failure_observation(t,id,storage_status,storage_error,event,recovery_reason);
     }
     /* Every real success clears this anchor in its result transaction. Every
      * recoverable failure reaches here; different keys replace it. Thus the
@@ -959,12 +1017,18 @@ static ah_result recoverable_failure(turn *t,const char *name,const char *id,con
         const char *observation=str(row,"_dunlin_observation");
         if(observation&&!strcmp(observation,"skipped"))continue;
         int same=same_observation_call(t,observation_call(t,pair,NULL),current);
-        if(same<0)return reply(AH_FAILED,"cannot compare failure arguments; prior checkpoint retained");
-        if(!same)
-            return reply(AH_FAILED,"inconsistent failure observation interval");
+        if(same<0)
+            return settle_failure_observation(t,id,storage_status,storage_error,event,"interval comparison unavailable");
+        if(!same) {
+            reset_observation_anchor(t,name,id);
+            return settle_failure_observation(t,id,storage_status,storage_error,event,"inconsistent failure interval");
+        }
         if(failures<3)failures++;
     }
-    if(!found)return reply(AH_FAILED,"unpaired failure observation anchor");
+    if(!found) {
+        reset_observation_anchor(t,name,id);
+        return settle_failure_observation(t,id,storage_status,storage_error,event,"anchor receipt unavailable");
+    }
     if(failures>=3) {
         /* A parallel coordinator must drain every admitted read before closing
          * the batch. Retain its stop decision across a lost save acknowledgment. */
@@ -972,12 +1036,10 @@ static ah_result recoverable_failure(turn *t,const char *name,const char *id,con
             set_text(t,repair,"kind","observation_limit");set_text(t,repair,"id",id);
         }
         ah_result result=repeated_failure(t,name,output,close_batch<0);
-        if(t->checkpoint_saved)emit(t,event,id,strlen(id));
+        if(t->checkpoint_saved){observation_recovery_event(t,recovery_reason);emit(t,event,id,strlen(id));}
         return result;
     }
-    if(!save(t))return reply(storage_status,storage_error);
-    emit(t,event,id,strlen(id));
-    return (ah_result){AH_DONE,NULL};
+    return settle_failure_observation(t,id,storage_status,storage_error,event,recovery_reason);
 }
 static void retry_event(turn *t,const char *name,J *state) {
     const char *data=json_object_to_json_string_ext(state,JSON_C_TO_STRING_PLAIN);

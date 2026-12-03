@@ -72,6 +72,8 @@ struct fixture {
     char saved_operation[65];
     const char *current_session;
     void *parallel_test;
+    void *observation_host;
+    void *read_progress_test;
     record events[64], kernel_events[64], audit[192];
     size_t event_count, kernel_event_count, audit_count;
 };
@@ -1640,6 +1642,372 @@ static void parallel_failure_limit(void) {
 }
 /* Exercise admitted content and complete tool/result pairs with the actual
  * defaults, rather than asserting the numeric values of those defaults. */
+/* A host with the actual legacy pipeline + parallel audit capability. The
+ * initial real Loop read batch creates verified_observation and distinct
+ * journal/model result objects; no boolean or model history is fabricated. */
+typedef struct {
+    fixture *f;
+    pthread_t owner;
+    J *saved;
+    unsigned remaining, admitted, returned, finalized, projections;
+    const char *reanchor;
+    unsigned reanchor_call;
+    ah_parallel_tool_audit_v1 audit;
+    ah_parallel_tools_v1 parallel;
+    ah_tool_pipeline_v1 pipeline;
+    binding bindings[2];
+} observation_host;
+static int observation_save(void *user,J *state) {
+    lease *l=user;observation_host *h=l->owner->observation_host;
+    CHECK(pthread_equal(pthread_self(),h->owner));
+    int rc=save_session(user,state);
+    /* This is an assertion snapshot only after the real disk save succeeds.
+     * Cold-resume assertions always load the disk checkpoint independently. */
+    if(!rc){json_object_put(h->saved);h->saved=NULL;CHECK(!json_object_deep_copy(state,&h->saved,NULL));}
+    return rc;
+}
+static ah_status observation_check(void *user,const char *name,J *args,int *approval,int *effect,char *error,size_t size) {
+    observation_host *h=user;CHECK(pthread_equal(pthread_self(),h->owner));
+    if(equal(name,"get")&&json_object_is_type(field(args,"offset"),json_type_int)) {
+        *approval=*effect=0;return AH_DONE;
+    }
+    return check_tool(h->f,name,args,approval,effect,error,size);
+}
+static J *observation_schema(void *user) {
+    (void)user;
+    return json_tokener_parse("[{\"type\":\"function\",\"function\":{\"name\":\"get\",\"parameters\":{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\"}},\"required\":[\"offset\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"put\",\"parameters\":{\"type\":\"object\"}}}]");
+}
+static int observation_readonly(void *user,const ah_tool_service *tools,const char *name,const J *args) {
+    observation_host *h=user;(void)args;
+    CHECK(pthread_equal(pthread_self(),h->owner)&&tools==&h->f->tools);
+    return equal(name,"get");
+}
+static ah_status observation_worker(void *user,const char *name,J *args,const ah_hooks *hooks,
+                                    size_t cap,unsigned timeout,char **output) {
+    (void)user;CHECK(equal(name,"get")&&hooks&&cap&&timeout);
+    int offset=json_object_get_int(field(args,"offset"));CHECK(offset==101||offset==102);
+    *output=strdup("verified read");CHECK(*output);return AH_DONE;
+}
+static ah_status observation_call_fixture(void *user,const char *name,J *args,const ah_hooks *hooks,
+                                          size_t cap,unsigned timeout,char **output) {
+    observation_host *h=user;fixture *f=h->f;(void)args;
+    CHECK(pthread_equal(pthread_self(),h->owner)&&equal(name,"get")&&hooks&&cap&&timeout);
+    f->calls++;f->reads++;
+    int failed=h->remaining!=0;if(failed)h->remaining--;
+    *output=strdup(failed?"known offset failure":"known success");CHECK(*output);
+    return failed?AH_READ_FAILED:AH_DONE;
+}
+static ah_status observation_admit(void *user,const char *id,const char *name,const J *args,char *error,size_t size) {
+    observation_host *h=user;(void)args;(void)error;(void)size;
+    CHECK(pthread_equal(pthread_self(),h->owner)&&equal(name,"get"));
+    h->admitted++;audit(h->f,"host.admit",id);return AH_DONE;
+}
+static void observation_returned(void *user,const char *id,ah_status status,const char *output,const uint64_t *elapsed) {
+    observation_host *h=user;
+    CHECK(pthread_equal(pthread_self(),h->owner)&&status==AH_DONE&&equal(output,"verified read")&&elapsed);
+    h->returned++;audit(h->f,"host.returned",id);
+}
+static void observation_finalized(void *user,const char *id) {
+    observation_host *h=user;CHECK(pthread_equal(pthread_self(),h->owner));
+    CHECK(json_object_get_boolean(field(h->saved,"verified_observation")));
+    h->finalized++;audit(h->f,"host.finalized",id);
+}
+static ah_status observation_pre(void *user,const char *id,const char *name,const J *args,J **replacement,char *error,size_t size) {
+    observation_host *h=user;(void)args;(void)replacement;(void)error;(void)size;
+    CHECK(pthread_equal(pthread_self(),h->owner)&&equal(name,"get"));audit(h->f,"host.pre",id);return AH_DONE;
+}
+static J *observation_pair(J *messages,const char *id) {
+    for(size_t i=0;i<json_object_array_length(messages);i++) {
+        J *row=json_object_array_get_idx(messages,i);
+        if(equal(string(row,"tool_call_id"),id))return row;
+    }
+    return NULL;
+}
+static dunlin_model_status observation_model(const dunlin_model_config *config,J *messages,J *tools,
+        const dunlin_model_events *events,J **answer,char *error,size_t size) {
+    fixture *f=config->http->user;observation_host *h=f->observation_host;
+    if(f->requests) {
+        CHECK(json_object_is_type(field(h->saved,"verified_observation"),json_type_boolean)&&
+              json_object_get_boolean(field(h->saved,"verified_observation")));
+        J *canonical=observation_pair(field(h->saved,"messages"),"prime-2");
+        J *projected=observation_pair(messages,"prime-2");
+        CHECK(canonical&&projected&&canonical!=projected&&field(canonical,"_dunlin_execution_attempt"));
+        CHECK(!field(projected,"_dunlin_execution_attempt")&&equal(string(projected,"content"),"verified read"));
+        if(h->reanchor&&f->calls==h->reanchor_call)
+            CHECK(equal(string(field(h->saved,"repair"),"id"),h->reanchor));
+        h->projections++;
+    }
+    return model(config,messages,tools,events,answer,error,size);
+}
+static const ak_plugin observation_parallel_plugin=SERVICE("tools.parallel");
+static const ak_plugin observation_pipeline_plugin=SERVICE("tool.pipeline");
+static void observation_install(fixture *f,observation_host *h) {
+    f->observation_host=h;f->canonical_recovery=1;f->model.complete=observation_model;
+    f->sessions.service.save=observation_save;
+    f->tools=(ah_tool_service){h,observation_schema,observation_check,observation_call_fixture};
+    h->audit=(ah_parallel_tool_audit_v1){h,observation_admit,observation_returned,observation_finalized};
+    h->parallel=(ah_parallel_tools_v1){.user=h,.readonly=observation_readonly,.capacity=2,.execute=observation_worker,.audit=&h->audit};
+    h->pipeline=(ah_tool_pipeline_v1){.ctx=h,.pre_execute=observation_pre};
+    h->bindings[0]=(binding){"tools.parallel",&h->parallel};h->bindings[1]=(binding){"tool.pipeline",&h->pipeline};
+    CHECK(ak_install(f->kernel,&observation_parallel_plugin,&h->bindings[0],NULL)==AK_OK);
+    CHECK(ak_install(f->kernel,&observation_pipeline_plugin,&h->bindings[1],NULL)==AK_OK);
+}
+static const char *observation_prime="{\"role\":\"assistant\",\"tool_calls\":["
+    "{\"id\":\"prime-1\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"offset\\\":101}\"}},"
+    "{\"id\":\"prime-2\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"offset\\\":102}\"}}]}";
+static size_t observation_steps(step *steps,char **owned,char ids[][24],const char *const *arguments,size_t count,int complete) {
+    steps[0]=(step){.user="recover offsets",.users=1,.response=observation_prime};
+    for(size_t i=0;i<count;i++) {
+        snprintf(ids[i],24,"host-%zu",i+1);
+        J *proposal=json_tokener_parse(GET);CHECK(proposal);
+        J *call=json_object_array_get_idx(field(proposal,"tool_calls"),0),*fn=field(call,"function");
+        CHECK(!json_object_object_add(call,"id",json_object_new_string(ids[i])));
+        CHECK(!json_object_object_add(fn,"arguments",json_object_new_string(arguments[i])));
+        owned[i]=strdup(json_object_to_json_string_ext(proposal,JSON_C_TO_STRING_PLAIN));CHECK(owned[i]);json_object_put(proposal);
+        steps[i+1]=(step){.user="recover offsets",.users=1,.pair=i?ids[i-1]:"prime-2",
+            .result=i?"known offset failure":"verified read",.response=owned[i]};
+    }
+    if(complete)steps[count+1]=(step){.user="recover offsets",.users=1,.pair=ids[count-1],.result="known success",.response=FINAL};
+    return count+1+(size_t)complete;
+}
+static void host_observation_recovery(const char *only) {
+    for(int which=0;which<7;which++) {
+        const char *names[]={"changed","identical","cold","missing","interval","pairing","storage"};
+        if(only&&!equal(only,names[which]))continue;
+        const char *labels[]={"audited host changed arguments continue with distinct canonical/model results",
+            "audited host object-key-equivalent third failure stops without fourth dispatch",
+            "audited host third failure survives lost save acknowledgment and cold resume",
+            "missing statistical anchor degrades without changing canonical pairs",
+            "inconsistent statistical interval reanchors current observation and continues",
+            "audited host still rejects corrupt canonical call/result pairing",
+            "anchor degradation cannot continue or emit recovery after a failed result save"};
+        fixture f;begin_fixture(&f,labels[which]);
+        observation_host h={.f=&f,.owner=pthread_self(),.remaining=which==0?4:(which==3||which==6)?2:3};
+        observation_install(&f,&h);
+        const char *changed[]={"{\"offset\":-1}","{\"offset\":-1}","{\"offset\":-2}","{\"offset\":-2}","{\"offset\":0}"};
+        const char *identical[]={"{\"offset\":-1,\"tag\":\"same\"}","{\"tag\":\"same\",\"offset\":-1}","{ \"offset\":-1,\"tag\":\"same\"}"};
+        const char *missing[]={"{\"offset\":-1}","{\"offset\":-2}","{\"offset\":0}"};
+        const char *interval[]={"{\"offset\":-1}","{\"offset\":-2}","{\"offset\":-1}","{\"offset\":0}"};
+        const char *const *args=which==0?changed:(which==3||which==6)?missing:which==4?interval:identical;
+        size_t calls=which==0?5:which==4?4:3;int complete=which==0||which>=3;
+        step steps[8]={0};char *owned[6]={0};char ids[6][24];
+        J *prefix=NULL;
+        size_t count=observation_steps(steps,owned,ids,args,calls,complete);
+        if(which>=2) {
+            size_t stop=(which==3||which==6)?1:2;
+            f.fail_phase="result";f.fail_call_id=ids[stop-1];f.commit_before_failure=1;
+            script(&f,steps,stop+1);turn(&f,"host-observation","recover offsets",AH_FAILED,"cannot checkpoint tool result");
+            CHECK(f.calls==stop&&f.requests==stop+1);
+            J *state=checkpoint(&f,"host-observation");
+            CHECK(json_object_get_boolean(field(state,"verified_observation"))&&!field(state,"pending"));
+            CHECK(observation_pair(field(state,"messages"),ids[stop-1]));
+            CHECK(!json_object_deep_copy(field(state,"messages"),&prefix,NULL));json_object_put(state);
+            if(which>=3) {
+                void *lease=NULL;J *saved=NULL;
+                CHECK(f.disk.open(f.disk.ctx,"host-observation",&lease,&saved)==AH_DONE);
+                J *repair=field(saved,"repair"),*before=NULL;CHECK(repair&& !json_object_deep_copy(field(saved,"messages"),&before,NULL));
+                if(which==5) {
+                    J *row=observation_pair(field(saved,"messages"),ids[stop-1]);CHECK(row);
+                    CHECK(!json_object_object_add(row,"tool_call_id",json_object_new_string("corrupt-pair")));
+                } else {
+                    CHECK(!json_object_object_add(repair,"id",json_object_new_string(which==4?ids[0]:"lost-statistical-id")));
+                    CHECK(json_object_equal(before,field(saved,"messages")));
+                    h.reanchor=ids[stop];h.reanchor_call=(unsigned)stop+1;
+                }
+                CHECK(!f.disk.save(lease,saved));
+                json_object_put(before);json_object_put(saved);f.disk.close(lease);
+            }
+            restart_app(&f);observation_install(&f,&h);script(&f,steps+stop+1,count-stop-1);
+            if(which==5||which==6) {
+                if(which==6){f.fault_used=0;f.commit_before_failure=0;f.fail_call_id=ids[stop];}
+                turn(&f,"host-observation",NULL,AH_FAILED,which==5?"invalid session pairing":"cannot checkpoint tool result");
+                CHECK(f.calls==stop+(which==6)&&f.requests==stop+1+(which==6));
+                CHECK(!occurrences(&f,"tool.observation_recovery")&&!f.writes&&!f.approvals);
+                state=checkpoint(&f,"host-observation");CHECK(!field(state,"pending"));
+                if(which==6)CHECK(!observation_pair(field(state,"messages"),ids[stop]));
+                json_object_put(state);json_object_put(prefix);
+                for(size_t i=0;i<calls;i++)free(owned[i]);
+                end_fixture(&f);json_object_put(h.saved);continue;
+            }
+            turn(&f,"host-observation",NULL,complete?AH_DONE:AH_FAILED,complete?"observed 7":NULL);
+            if(which>=3) {
+                const char *reason=which==3?"observation anchor lost; treating failure as settled: anchor proposal unavailable":
+                    "observation anchor lost; treating failure as settled: inconsistent failure interval";
+                size_t diagnostic=locate(&f,"tool.observation_recovery",reason);
+                CHECK(occurrences(&f,"tool.observation_recovery")==1);
+                CHECK(locate(&f,"save.result",ids[stop])<diagnostic&&diagnostic<locate(&f,"tool.finalized",ids[stop]));
+            }
+        } else {
+            script(&f,steps,count);turn(&f,"host-observation","recover offsets",complete?AH_DONE:AH_FAILED,complete?"observed 7":NULL);
+        }
+        CHECK(f.calls==calls&&f.reads==calls&&!f.writes&&!f.approvals&&f.requests==count);
+        CHECK(h.admitted==2&&h.returned==2&&h.finalized==2&&h.projections>0);
+        J *state=checkpoint(&f,"host-observation"),*rows=field(state,"messages");
+        if(prefix) {
+            CHECK(json_object_array_length(rows)>=json_object_array_length(prefix));
+            for(size_t i=0;i<json_object_array_length(prefix);i++)
+                CHECK(json_object_equal(json_object_array_get_idx(prefix,i),json_object_array_get_idx(rows,i)));
+            json_object_put(prefix);
+        }
+        CHECK(!field(state,"pending")&&!field(state,"parallel_reads")&&!json_object_get_boolean(field(state,"active")));
+        for(size_t i=0;i<calls;i++)CHECK(observation_pair(rows,ids[i]));
+        if(complete)CHECK(!field(state,"repair"));
+        else {
+            CHECK(strstr(string(state,"detail"),"3 consecutive times"));
+            unsigned previous_calls=f.calls,previous_requests=f.requests;
+            restart_app(&f);observation_install(&f,&h);script(&f,NULL,0);
+            turn(&f,"host-observation",NULL,AH_FAILED,NULL);
+            CHECK(f.calls==previous_calls&&f.requests==previous_requests);
+        }
+        json_object_put(state);for(size_t i=0;i<calls;i++)free(owned[i]);
+        end_fixture(&f);json_object_put(h.saved);
+    }
+}
+/* Model-request assertions exercise the production read-progress projection,
+ * not a replacement implementation or a weakened native integrity guard. */
+typedef struct { fixture *f;int mode;const char *first;char tail[76]; } progress_fixture;
+static J *progress_function(J *messages,const char *id) {
+    for(size_t i=0;i<json_object_array_length(messages);i++) {
+        J *calls=field(json_object_array_get_idx(messages,i),"tool_calls");
+        if(!json_object_is_type(calls,json_type_array))continue;
+        for(size_t j=0;j<json_object_array_length(calls);j++) {
+            J *call=json_object_array_get_idx(calls,j);
+            if(equal(string(call,"id"),id))return field(call,"function");
+        }
+    }
+    return NULL;
+}
+static J *progress_note(J *messages) {
+    J *note=NULL;
+    for(size_t i=0;i<json_object_array_length(messages);i++) {
+        J *row=json_object_array_get_idx(messages,i);
+        if(equal(string(row,"role"),"user")&&json_object_get_boolean(field(row,AH_STEP_INPUT_MESSAGE_KEY))) {
+            CHECK(!note);note=row;
+        }
+    }
+    return note;
+}
+static void progress_pending(J *messages,int offset) {
+    const char *text=string(progress_note(messages),"content");CHECK(text);
+    const char *json=strstr(text,"Pending batch: ");CHECK(json);
+    J *rows=json_tokener_parse(json+strlen("Pending batch: "));CHECK(rows&&json_object_array_length(rows)==1);
+    J *row=json_object_array_get_idx(rows,0);
+    fprintf(stderr,"confirmed next read offset=%d expected=%d\n",json_object_get_int(field(row,"offset")),offset);
+    CHECK(equal(string(row,"path"),"AI_MEMORY.md")&&json_object_is_type(field(row,"offset"),json_type_int));
+    CHECK(json_object_get_int(field(row,"offset"))==offset);json_object_put(rows);
+}
+static J *progress_proposal(const char *id,const char *name,const char *arguments) {
+    J *message=json_tokener_parse(GET);CHECK(message);
+    J *call=json_object_array_get_idx(field(message,"tool_calls"),0),*function=field(call,"function");
+    CHECK(!json_object_object_add(call,"id",json_object_new_string(id)));
+    CHECK(!json_object_object_add(function,"name",json_object_new_string(name)));
+    CHECK(!json_object_object_add(function,"arguments",json_object_new_string(arguments)));
+    CHECK(!json_object_object_add(message,"provider_metadata",json_object_new_string("owned-read-prefix")));
+    return message;
+}
+static dunlin_model_status progress_model(const dunlin_model_config *config,J *messages,J *tools,
+        const dunlin_model_events *events,J **answer,char *error,size_t size) {
+    fixture *f=config->http->user;progress_fixture *p=f->read_progress_test;
+    (void)events;(void)error;(void)size;unsigned at=f->requests++;int short_flow=p->mode>=2;
+    CHECK(json_object_array_length(tools)==2&&equal(string(json_object_array_get_idx(messages,0),"content"),"read_file entire AI_MEMORY.md"));
+    unsigned projected=short_flow?2:4;
+    if(at>=projected) {
+        if(p->mode==1&&at==4)progress_pending(messages,0);
+        const char *first=string(progress_function(messages,"page-first"),"arguments");CHECK(first);
+        if(p->mode==3) {
+            J *normalized=json_tokener_parse(first);CHECK(normalized);
+            CHECK(equal(string(normalized,"path"),"AI_MEMORY.md")&&json_object_get_int(field(normalized,"offset"))==0);
+            json_object_put(normalized);
+        } else {
+            fprintf(stderr,"first literal arguments: %s\n",first);CHECK(equal(first,p->first));
+        }
+        if(!short_flow) {
+            const char *stale=string(progress_function(messages,"page-stale"),"arguments");CHECK(stale);
+            fprintf(stderr,"stale literal arguments: %s\n",stale);
+            CHECK(equal(stale,"{\"max_bytes\":1048576,\"offset\":22,\"path\":\"AI_MEMORY.md\"}"));
+            if(at==4)progress_pending(messages,0);
+        } else if(at==2)progress_pending(messages,22);
+        for(size_t i=0;i<json_object_array_length(messages);i++) {
+            J *row=json_object_array_get_idx(messages,i);
+            if(field(row,"tool_calls"))CHECK(equal(string(row,"provider_metadata"),"owned-read-prefix"));
+        }
+    }
+    if(at==0)*answer=progress_proposal("page-first","read_file",p->first);
+    else if((short_flow&&at==1)||(!short_flow&&at==3))
+        *answer=json_tokener_parse("{\"role\":\"assistant\",\"content\":\"premature answer must not finish whole-read\"}");
+    else if(!short_flow&&at==1)*answer=progress_proposal("shrink","put","{\"value\":7}");
+    else if(!short_flow&&at==2)*answer=progress_proposal("page-stale","read_file","{\"max_bytes\":1048576,\"offset\":22,\"path\":\"AI_MEMORY.md\"}");
+    else if((short_flow&&at==2)||(!short_flow&&at==4))
+        *answer=progress_proposal("page-finish","read_file",short_flow?"{\"path\":\"AI_MEMORY.md\",\"offset\":22}":"{\"path\":\"AI_MEMORY.md\",\"offset\":0}");
+    else {
+        CHECK(at==(unsigned)(short_flow?3:5));
+        const char *note=string(progress_note(messages),"content");CHECK(note&&strstr(note,"The full read task is complete."));
+        *answer=json_tokener_parse(FINAL);
+    }
+    CHECK(*answer);return DUNLIN_MODEL_OK;
+}
+static J *progress_schema(void *user) {
+    (void)user;
+    return json_tokener_parse("[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"put\",\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}},\"required\":[\"value\"]}}}]");
+}
+static ah_status progress_check(void *user,const char *name,J *args,int *approval,int *effect,char *error,size_t size) {
+    fixture *f=user;progress_fixture *p=f->read_progress_test;
+    const char *path=string(args,"path");
+    if(equal(name,"read_file")&&(equal(path,"AI_MEMORY.md")||(p->mode==3&&equal(path,"\"AI_MEMORY.md\"")))&&
+       json_object_is_type(field(args,"offset"),json_type_int)) {*approval=*effect=0;return AH_DONE;}
+    return check_tool(f,name,args,approval,effect,error,size);
+}
+static ah_status progress_call(void *user,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
+    fixture *f=user;progress_fixture *p=f->read_progress_test;
+    if(equal(name,"put"))return call_tool(user,name,args,hooks,cap,timeout,out);
+    CHECK(equal(name,"read_file")&&hooks&&cap&&timeout);f->calls++;f->reads++;
+    int at=json_object_get_int(field(args,"offset")),start,next,total;const char *text;int newer=0,adjusted=0;
+    if(f->reads==1){CHECK(at==0);start=0;next=22;total=97;text="中文偏移验收\n这";CHECK(strlen(text)==22);}
+    else if(p->mode>=2){CHECK(f->reads==2&&at==22&&!f->writes);start=22;next=total=97;text=p->tail;}
+    else if(f->reads==2){CHECK(at==22&&f->writes==1);start=next=total=4;text="";newer=adjusted=1;}
+    else{CHECK(f->reads==3&&at==0&&f->writes==1);start=0;next=total=4;text="new\n";newer=1;}
+    char hash[65];memset(hash,newer?'b':'a',64);hash[64]=0;
+    J *page=json_object_new_object();CHECK(page);
+    CHECK(!json_object_object_add(page,"path",json_object_new_string("AI_MEMORY.md")));
+    CHECK(!json_object_object_add(page,"sha256",json_object_new_string(hash)));
+    CHECK(!json_object_object_add(page,"text",json_object_new_string(text)));
+    CHECK(!json_object_object_add(page,"offset",json_object_new_int(start)));
+    CHECK(!json_object_object_add(page,"nextOffset",json_object_new_int(next)));
+    CHECK(!json_object_object_add(page,"totalBytes",json_object_new_int(total)));
+    CHECK(!json_object_object_add(page,"truncated",json_object_new_boolean(next<total)));
+    CHECK(!json_object_object_add(page,"lineCount",json_object_new_int(newer?1:3)));
+    if(adjusted){CHECK(!json_object_object_add(page,"offsetAdjusted",json_object_new_int(4)));CHECK(!json_object_object_add(page,"requested",json_object_new_int(22)));CHECK(!json_object_object_add(page,"used",json_object_new_int(4)));}
+    *out=strdup(json_object_to_json_string_ext(page,JSON_C_TO_STRING_PLAIN));CHECK(*out);json_object_put(page);return AH_DONE;
+}
+static void read_progress_contracts(const char *only) {
+    const char *names[]={"prefix","coverage","literal","recovered"};
+    for(int mode=0;mode<4;mode++) {
+        if(only&&!equal(only,names[mode]))continue;
+        fixture f;begin_fixture(&f,names[mode]);progress_fixture p={.f=&f,.mode=mode};
+        p.first=mode==2?"{ \"max_bytes\" : 24, \"path\" : \"AI_MEMORY.md\", \"offset\" : 0 }":
+            mode==3?"{\"path\":\"\\\"AI_MEMORY.md\\\"\",\"offset\":0,\"max_bytes\":24}":
+            "{\"path\":\"AI_MEMORY.md\",\"offset\":0,\"max_bytes\":24}";
+        memset(p.tail,'z',75);p.tail[0]='\n';p.tail[75]=0;
+        f.read_progress_test=&p;f.model.complete=progress_model;f.tools=(ah_tool_service){&f,progress_schema,progress_check,progress_call};
+        turn(&f,"read-progress","read_file entire AI_MEMORY.md",AH_DONE,"observed 7");
+        CHECK(f.reads==(mode>=2?2u:3u)&&f.calls==(mode>=2?2u:4u)&&f.requests==(mode>=2?4u:6u));
+        CHECK(f.writes==(unsigned)(mode<2)&&f.approvals==(unsigned)(mode<2));
+        J *state=checkpoint(&f,"read-progress"),*rows=field(state,"messages");
+        CHECK(!field(state,"pending")&&!json_object_get_boolean(field(state,"active")));
+        CHECK(equal(string(progress_function(rows,"page-first"),"arguments"),p.first));
+        if(mode<2) {
+            CHECK(equal(string(progress_function(rows,"page-stale"),"arguments"),"{\"max_bytes\":1048576,\"offset\":22,\"path\":\"AI_MEMORY.md\"}"));
+            J *receipt=observation_pair(rows,"page-finish");CHECK(receipt);
+            J *page=json_tokener_parse(string(receipt,"content"));CHECK(page);
+            CHECK(json_object_get_int(field(page,"offset"))==0&&json_object_get_int(field(page,"nextOffset"))==4);
+            CHECK(equal(string(page,"text"),"new\n")&&!json_object_get_boolean(field(page,"truncated")));json_object_put(page);
+        }
+        for(size_t i=0;i<json_object_array_length(rows);i++)CHECK(!field(json_object_array_get_idx(rows,i),AH_STEP_INPUT_MESSAGE_KEY));
+        json_object_put(state);end_fixture(&f);
+    }
+}
 static ah_status default_budget_call(void *user,const char *name,J *args,const ah_hooks *hooks,
                                     size_t cap,unsigned timeout,char **output) {
     fixture *f=user;
@@ -1695,6 +2063,19 @@ static void default_budget_behavior(int context) {
     json_object_put(state);free(result);end_fixture(&f);
 }
 int main(void) {
+    const char *read_case=getenv("DUNLIN_READ_PROGRESS_CASE");
+    if(read_case&&!equal(read_case,"prefix")&&!equal(read_case,"coverage")&&!equal(read_case,"literal")&&!equal(read_case,"recovered")) {
+        fprintf(stderr,"unknown DUNLIN_READ_PROGRESS_CASE: %s\n",read_case);return EXIT_FAILURE;
+    }
+    read_progress_contracts(read_case);
+    if(read_case)return EXIT_SUCCESS;
+    const char *host_case=getenv("DUNLIN_HOST_OBSERVATION_CASE");
+    if(host_case&&!equal(host_case,"changed")&&!equal(host_case,"identical")&&!equal(host_case,"cold")&&
+       !equal(host_case,"missing")&&!equal(host_case,"interval")&&!equal(host_case,"pairing")&&!equal(host_case,"storage")) {
+        fprintf(stderr,"unknown DUNLIN_HOST_OBSERVATION_CASE: %s\n",host_case);return EXIT_FAILURE;
+    }
+    host_observation_recovery(host_case);
+    if(host_case)return EXIT_SUCCESS;
     const char *budget_case=getenv("DUNLIN_DEFAULT_BUDGET_CASE");
     if(budget_case && !equal(budget_case,"output") && !equal(budget_case,"context")) {
         fprintf(stderr,"unknown DUNLIN_DEFAULT_BUDGET_CASE: %s\n",budget_case);return EXIT_FAILURE;

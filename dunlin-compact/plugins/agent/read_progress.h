@@ -113,8 +113,10 @@ static J *read_progress(J *journal,int *manifest)
             /* A first suffix proves the prefix is still missing. A snapshot
              * change never merges ranges or crosses a previously covered gap. */
             if((*manifest?prior!=NULL:prior||json_object_object_length(paths)<128)&&
-               (!prior_hash||(offset==0&&strcmp(hash,prior_hash))||contiguous)){
-                if(!prior_hash&&offset!=0) {
+               (!prior_hash||strcmp(hash,prior_hash)||contiguous)){
+                /* A new snapshot observed only at its suffix proves nothing
+                 * about that snapshot's prefix, even if an old hash covered it. */
+                if((!prior_hash||strcmp(hash,prior_hash))&&offset!=0) {
                     json_object_object_del(page,"sha256");
                     json_object_object_del(page,"nextOffset");
                     json_object_object_del(page,"truncated");
@@ -273,15 +275,25 @@ static J *project_read_calls(turn *t,size_t index)
         if(!name||strcmp(name,"read_file")||!id||!pair||strcmp(id,pair)||!raw)continue;
         J *page=dunlin_json_parse(raw,strlen(raw));
         if(is_byte_page(page)){
+            const char *original=str(fn,"arguments");
+            J *old=original?dunlin_json_parse(original,strlen(original)):NULL;
+            /* A missing parse may be allocation failure, not evidence of a
+             * recovered path. Never rewrite that already-admitted call. */
+            if(!old){json_object_put(page);continue;}
+            const char *literal_path=str(old,"path");
+            /* A successful literal call is already canonical, including its
+             * original spacing/order and a deliberately adjusted offset.
+             * Normalization is only for recovered malformed/quoted paths. */
+            if(literal_path&&!strcmp(literal_path,str(page,"path"))){
+                json_object_put(old);json_object_put(page);continue;
+            }
             if(!copy&&json_object_deep_copy(item,&copy,NULL)){
-                json_object_put(copy);json_object_put(page);*t->allocation_failed=1;return NULL;
+                json_object_put(copy);json_object_put(old);json_object_put(page);*t->allocation_failed=1;return NULL;
             }
             J *target=get(json_object_array_get_idx(get(copy,"tool_calls"),i),"function");
             J *args=json_object_new_object();
             set_text(t,args,"path",str(page,"path"));
             assign(t,args,"offset",json_object_get(get(page,"offset")));
-            const char *original=str(fn,"arguments");
-            J *old=original?dunlin_json_parse(original,strlen(original)):NULL;
             J *maximum=get(old,"max_bytes");
             if(json_object_is_type(maximum,json_type_int))
                 assign(t,args,"max_bytes",json_object_get(maximum));
