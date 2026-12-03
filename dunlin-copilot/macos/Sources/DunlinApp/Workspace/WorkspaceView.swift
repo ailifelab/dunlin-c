@@ -1056,7 +1056,10 @@ struct MainView: View {
         Button("完成") { grantsVisible = false }
       }
       Text("授权仅对当次工具调用有效，调用结束即失效。").foregroundStyle(.secondary)
-      if store.busy { Button("停止当前调用", role: .destructive) { store.stop() } }
+      if let chat = store.selected, store.isChatRunning(chat) {
+        Button("停止当前调用", role: .destructive) { store.stopChatRun(chat) }
+          .accessibilityIdentifier("grant.stop-current-chat")
+      }
       ScrollView {
         VStack(alignment:.leading,spacing:14) {
           PlatformGrantList(chat:store.selected ?? "")
