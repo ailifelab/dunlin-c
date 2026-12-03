@@ -213,6 +213,14 @@ func modelCredential(
   allowAccountRefresh: Bool = true
 ) -> Result<String, ModelCredentialError> {
   let auth = profile.authentication ?? "auto"
+  if auth == "auto", (profile.credentialRevision ?? 0) > 0 {
+    // A saved credential may still need migration. Require it before the
+    // resolver can interpret an empty vault result as anonymous access.
+    return readCredential(profile.keychainID, allowInteraction: allowInteraction).flatMap { value in
+      guard let value, !value.isEmpty else { return .failure(.missing) }
+      return .success(value)
+    }
+  }
   let legacyPlan = modelCredentialAccessGroup() == nil && ["chatgpt-account", "kimi-account"].contains(auth)
   let refresh = allowAccountRefresh && (!legacyPlan || allowInteraction)
   let context = CredentialReadContext(allowInteraction: allowInteraction)
