@@ -1158,6 +1158,7 @@ static int native_resume_valid(const lease *l,J *checkpoint,const char *context_
     char view_digest[65]="";
     for(size_t i=message_count(checkpoint);i>0;i--){
         J *row=json_object_array_get_idx(messages,i-1);
+        if(get(row,AH_TRANSIENT_INPUT_MESSAGE_KEY))return 0;
         const char *role=json_object_get_string(get(row,"role"));
         if(role&&!strcmp(role,"user")&&!get(row,AH_STEP_INPUT_MESSAGE_KEY)&&
            !get(row,AH_TOOL_CONTEXT_MESSAGE_KEY)&&!get(row,DC_QUEUED_ATTACHMENT_PARENT))break;
@@ -1849,6 +1850,7 @@ static int session_save(void *ctx,J *value){
     }
     for(size_t i=0;i<n;i++){
         J *m=json_object_array_get_idx(messages,i);
+        if(get(m,AH_TRANSIENT_INPUT_MESSAGE_KEY)){json_object_put(saved);return -1;}
         json_object_object_del(m,"_dunlin_source_seq");
         if(i<before){
             J *a=json_object_array_get_idx(old,i),*x=clone_json(a),*y=clone_json(m);
@@ -3151,6 +3153,15 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         J *identity=json_object_new_object();
         json_object_object_add(identity,"public_settings",json_tokener_parse(settings));
         json_object_object_add(identity,"effective",clone_json(cfg));
+        /* Media projection adds an implicit message count after this identity
+         * is captured. Cold loading restores that same runtime count earlier.
+         * Keep the original implicit identity while retaining the frozen limit
+         * in cfg; explicit public limits continue to participate in the hash. */
+        J *identity_messages=get(get(identity,"effective"),"max_messages");
+        if(desktop_defaults&&!get(get(identity,"public_settings"),"max_messages")&&
+           identity_messages&&json_object_is_type(identity_messages,json_type_int)&&
+           json_object_get_int64(identity_messages)==4096)
+            json_object_object_del(get(identity,"effective"),"max_messages");
         profile_config=copyjson(identity);json_object_put(identity);
     }
     J *context_settings=get(cfg,"desktop_context");

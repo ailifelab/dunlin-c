@@ -250,7 +250,10 @@ static J *read_next_context(turn *t)
     J *note=NULL;
     if(buf){
         snprintf(buf,n,"%s%s",prefix,raw);note=message(t,"user",buf);free(buf);
-        if(note)assign(t,note,AH_STEP_INPUT_MESSAGE_KEY,json_object_new_boolean(1));
+        if(note){
+            assign(t,note,AH_STEP_INPUT_MESSAGE_KEY,json_object_new_boolean(1));
+            assign(t,note,AH_TRANSIENT_INPUT_MESSAGE_KEY,json_object_new_boolean(1));
+        }
     }
     else *t->allocation_failed=1;
     json_object_put(rows);json_object_put(paths);

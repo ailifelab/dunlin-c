@@ -180,6 +180,8 @@ def scenario(library, root, mode, baseline=False):
                 for item in capsule["output"]:
                     if "encrypted_content" in item:
                         item["encrypted_content"] = "owned-altered-capsule"
+            elif mode == "transient-stored":
+                next(row for row in saved["messages"] if row.get("role") == "tool")["_dunlin_transient_input"] = True
             elif mode == "incompatible":
                 proposal["_dunlin_provider"]["protocol"] = "anthropic"
             elif mode == "legacy":
@@ -211,7 +213,7 @@ def scenario(library, root, mode, baseline=False):
             elif baseline:
                 assert result["status"] == "completed" and len(peer.requests) == 3
                 assert OPAQUE not in json.dumps(peer.requests[-1])
-            elif mode in ("missing", "changed", "incompatible", "retry", "legacy-retry-route",
+            elif mode in ("missing", "changed", "transient-stored", "incompatible", "retry", "legacy-retry-route",
                           "projection-missing", "projection-corrupt"):
                 assert result["status"] == "failed" and DETAIL in result["text"], result
                 assert len(peer.requests) == 2 and current == saved and len(peer.auxiliary) == initial_auxiliary
@@ -250,7 +252,7 @@ def main():
     elif args.projection_only:
         cases = projection_cases
     else:
-        cases = ("missing", "changed", "incompatible", "legacy", "intact", "intact-anthropic", "intact-gemini",
+        cases = ("missing", "changed", "transient-stored", "incompatible", "legacy", "intact", "intact-anthropic", "intact-gemini",
                  "retry", "legacy-retry-route", *projection_cases)
     with tempfile.TemporaryDirectory(prefix="dunlin-native-resume-") as root:
         for mode in cases:

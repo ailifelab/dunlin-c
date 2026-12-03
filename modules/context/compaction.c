@@ -1622,7 +1622,7 @@ static dunlin_model_status retain_admitted_view(dc_compactor *c,J *history,J *to
  *out=view;
  return DUNLIN_MODEL_OK;
 }
-static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,
+static dunlin_model_status project_native(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,
     J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
  dc_compactor *c=ctx;
  *out=NULL;
@@ -1659,6 +1659,48 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,cons
  json_object_put(c->admitted_view);
  c->admitted_view=snapshot;
  c->admitted_rows=rows;
+ return DUNLIN_MODEL_OK;
+}
+/* A request-only next-read hint is recomputed after every settled page. It is
+ * not part of the durable continuation prefix. Actual delivered step inputs
+ * retain their native binding, even after knowledge/media transforms. This
+ * explicit runtime marker is forbidden in persisted Desktop checkpoints. */
+static int transient_step_tail(J *history){
+ size_t count=json_object_array_length(history);
+ J *tail=count?json_object_array_get_idx(history,count-1):NULL;
+ J *marker=get(tail,AH_STEP_INPUT_MESSAGE_KEY);
+ J *origin=get(tail,AH_TRANSIENT_INPUT_MESSAGE_KEY);
+ return role(tail,"user")&&str(tail,"content")&&
+    json_object_is_type(marker,json_type_boolean)&&json_object_get_boolean(marker)&&
+    json_object_is_type(origin,json_type_boolean)&&json_object_get_boolean(origin);
+}
+static dunlin_model_status project(void *ctx,const dunlin_model_config *cfg,const dunlin_protocol_options *options,
+    J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
+ dc_compactor *c=ctx;
+ if(!native_continuation_protocol(options->protocol)||!transient_step_tail(history))
+  return project_native(ctx,cfg,options,history,tools,events,out,err,size);
+ size_t count=json_object_array_length(history);
+ J *stable=json_object_new_array();
+ *out=NULL;
+ if(!stable||!append_range(stable,history,0,count-1)){
+  json_object_put(stable);return error(err,size,"无法准备分页续接的原始历史。");
+ }
+ dunlin_model_status status=project_native(ctx,cfg,options,stable,tools,events,out,err,size);
+ json_object_put(stable);
+ if(status!=DUNLIN_MODEL_OK)return status;
+ if(!append_ref(*out,json_object_array_get_idx(history,count-1))){
+  json_object_put(*out);*out=NULL;return error(err,size,"无法附加本次分页续接提示。");
+ }
+ /* The transient note grants no tool authority and still consumes input room. */
+ if(c->budget){
+  int supported=text_cost_supported(*out);
+  size_t cost=supported?dc_context_text_tokens(*out)+dc_context_tool_tokens(tools):0;
+  if(!supported||cost>=c->budget){
+   c->can_expand=supported&&cost<c->maximum_input;
+   json_object_put(*out);*out=NULL;
+   return error(err,size,"分页续接提示超过当前可用预算，已保留原始记录。");
+  }
+ }
  return DUNLIN_MODEL_OK;
 }
 dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int recover,

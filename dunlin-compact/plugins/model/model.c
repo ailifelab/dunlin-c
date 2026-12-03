@@ -546,7 +546,8 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
                 goto done;
             }
         }
-        if(field(original,AH_TOOL_CONTEXT_MESSAGE_KEY)||field(original,AH_STEP_INPUT_MESSAGE_KEY)) {
+        if(field(original,AH_TOOL_CONTEXT_MESSAGE_KEY)||field(original,AH_STEP_INPUT_MESSAGE_KEY)||
+           field(original,AH_TRANSIENT_INPUT_MESSAGE_KEY)) {
             if(json_object_deep_copy(original,&message,NULL)) {
                 json_object_put(message);
                 fail(&r,DUNLIN_MODEL_INVALID,"cannot copy tool context");
@@ -554,6 +555,7 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
             }
             json_object_object_del(message,AH_TOOL_CONTEXT_MESSAGE_KEY);
             json_object_object_del(message,AH_STEP_INPUT_MESSAGE_KEY);
+            json_object_object_del(message,AH_TRANSIENT_INPUT_MESSAGE_KEY);
         } else message=json_object_get(original);
         if(json_object_array_add(wire_messages,message)) {
             json_object_put(message);
