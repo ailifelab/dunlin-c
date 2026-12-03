@@ -59,6 +59,16 @@ private struct ChatSchedule: Identifiable, Decodable {
   }
 }
 
+private struct ScheduleCatalogPage: Decodable {
+  struct Cursor: Decodable {
+    let targetMs: Int64
+    let id: String
+  }
+
+  let items: [ChatSchedule]
+  let next: Cursor?
+}
+
 private struct ScheduleDraft {
   let original: ChatSchedule?
   var title = ""
@@ -149,6 +159,8 @@ private struct ChatSchedulePanel: View {
   let chat: String
   let epoch: Int64
   @State private var records: [ChatSchedule] = []
+  @State private var pagePath: [ScheduleCatalogPage.Cursor] = []
+  @State private var nextPage: ScheduleCatalogPage.Cursor?
   @State private var draft = ScheduleDraft()
   @State private var editing = false
   @State private var cancellation: ChatSchedule?
@@ -192,12 +204,22 @@ private struct ChatSchedulePanel: View {
         if !editing {
           Button("新建…") { beginEditing() }
             .accessibilityIdentifier("schedule.new").disabled(!loaded || loading || !available)
-          Button("刷新") { load() }.disabled(loading || !available)
+          Button("刷新") { load([]) }.disabled(loading || !available)
           Spacer()
+          if !pagePath.isEmpty || nextPage != nil {
+            Button("上一页") { load(Array(pagePath.dropLast())) }
+              .accessibilityIdentifier("schedule.previousPage")
+              .disabled(pagePath.isEmpty || loading || !available)
+            Button("下一页") {
+              if let nextPage { load(pagePath + [nextPage]) }
+            }
+            .accessibilityIdentifier("schedule.nextPage")
+            .disabled(nextPage == nil || loading || !available)
+          }
           if loading { ProgressView().controlSize(.small) }
           Button("关闭") { dismiss() }.accessibilityIdentifier("schedule.close")
         } else {
-          Button("返回") { editing = false; load() }.disabled(loading)
+          Button("返回") { editing = false; load(pagePath) }.disabled(loading)
             .accessibilityIdentifier("schedule.back")
           Spacer()
           if loading { ProgressView().controlSize(.small) }
@@ -208,7 +230,7 @@ private struct ChatSchedulePanel: View {
     }
     .padding(20)
     .frame(width: 540, height: 430)
-    .task { load() }
+    .task { load([]) }
     .onChange(of: store.identityEpoch) { _, _ in dismiss() }
     .onChange(of: store.selected) { _, _ in dismiss() }
     .confirmationDialog("取消定时任务？", isPresented: Binding(
@@ -219,14 +241,24 @@ private struct ChatSchedulePanel: View {
     } message: { row in Text(row.title) }
   }
 
-  private func load() {
+  private func load(_ path: [ScheduleCatalogPage.Cursor]) {
     guard available, !loading else { return }
     error = nil
     loading = true
-    store.workspaceRequest(["op": "schedule.list", "chat": chat], as: [ChatSchedule].self) { reply in
+    var request: [String: Any] = ["op": "schedule.listPage", "chat": chat]
+    if let after = path.last {
+      request["after"] = ["targetMs": after.targetMs, "id": after.id]
+    }
+    store.workspaceRequest(request, as: ScheduleCatalogPage.self) { reply in
       loading = false
-      guard reply.ok, let rows = reply.data else { error = scheduleError(reply.error); return }
-      records = rows
+      guard reply.ok, let page = reply.data else { error = scheduleError(reply.error); return }
+      if page.items.isEmpty && !path.isEmpty {
+        load([])
+        return
+      }
+      records = page.items
+      pagePath = path
+      nextPage = page.next
       loaded = true
     }
   }
@@ -268,7 +300,7 @@ private struct ChatSchedulePanel: View {
       loading = false
       guard reply.ok else { error = scheduleError(reply.error); return }
       editing = false
-      load()
+      load(request["op"] as? String == "schedule.create" ? [] : pagePath)
     }
   }
 

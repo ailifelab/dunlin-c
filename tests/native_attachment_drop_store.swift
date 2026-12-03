@@ -10,16 +10,19 @@ private struct Failure:Error,CustomStringConvertible {let description:String}
 }
 @main private struct DropStoreChecks {
  @MainActor static func main()async {
-  do{try await run();print("PASS Swift controller/C store: text and binary file drops, preserved draft and owner, original byte export, stale selection refusal, per-file removal and screenshot state.")}
+  do{try await run();print("PASS Swift controller/C store: text and binary file drops, durable dropped paths, preserved draft and owner, original byte export, stale selection refusal, per-file removal and screenshot state.")}
   catch{print("FAIL \(error)");exit(1)}
  }
  @MainActor static func run()async throws {
   let args=ProcessInfo.processInfo.arguments
   guard let index=args.firstIndex(of:"--data-dir"),index+1<args.count else{throw Failure(description:"owned data root required")}
   let directory=URL(fileURLWithPath:args[index+1],isDirectory:true)
+  let cold=args.contains("--verify-cold-draft")
   try check((directory.path.contains("/build/account-model-refinement-20261115/") ||
-    directory.path.contains("/build/b02-native-file-20261123/")) &&
-    !FileManager.default.fileExists(atPath:directory.path),"refuse reused/non-owned data root")
+    directory.path.contains("/build/b02-native-file-20261123/") ||
+    directory.path.contains("/build/desktop/dropped-path-draft.")) &&
+    FileManager.default.fileExists(atPath:directory.path)==cold,"refuse reused/non-owned data root")
+  _ = NSApplication.shared
   let store=WorkspaceStore()
   try check(store.rootDirectory.standardizedFileURL==directory.standardizedFileURL,"wrong root")
   try await wait("bootstrap"){store.handle != nil && store.configurationReady && store.chatCatalogLoaded}
@@ -29,23 +32,41 @@ private struct Failure:Error,CustomStringConvertible {let description:String}
    let raw=String(data:try! JSONSerialization.data(withJSONObject:body),encoding:.utf8)!
    return await withCheckedContinuation{next in writer.async{next.resume(returning:store.decode(dc_workspace_request(handle.raw,raw),as:WorkspaceReply<T>.self))}}
   }
+  let files=directory.deletingLastPathComponent().appendingPathComponent("files",isDirectory:true)
+  let urls=[files.appendingPathComponent("alpha file.txt"),files.appendingPathComponent("beta.txt")]
+  let expected="keep existing draft\n"+urls.map(\.path).joined(separator:"\n")
+  if cold {
+   store.selected="a";store.selectChat(from:nil,to:"a");store.route="chat"
+   try await wait("cold restore of dropped paths"){!store.messagesLoading && store.attachmentsLoaded && store.draft==expected}
+   try check(store.queuedAttachments.count==2,"cold reopen lost pending files")
+   return
+  }
+  func waitForSavedDraft(_ expected:String) async throws {
+   var saved:String?
+   let deadline=Date().addingTimeInterval(3)
+   repeat {
+    saved=await request(["op":"chats.metadata","id":"a"],as:ChatMetadata.self)?.data?.draft
+    if saved==expected{return}
+    try await Task.sleep(nanoseconds:25_000_000)
+   }while Date()<deadline
+   throw Failure(description:"draft never persisted. Saved: \(saved ?? "<unavailable>")")
+  }
   var model=ModelProfile();model.id="drop-owned";model.name="Owned drop controller";model.endpoint="http://127.0.0.1:9/v1";model.authentication="none";model.maxOutput=256;model.inputModalities=["text"]
   let encoded=try JSONSerialization.jsonObject(with:JSONEncoder().encode([model]))
   let config=await request(["op":"config.save","revision":store.configRevision,"models":encoded,"providers":[]],as:ConfigRegistry.self)
   try check(config?.ok==true && config?.data != nil,"config fixture");store.acceptConfiguration(config!.data!);store.defaultProfileID=model.id;store.profileID=model.id
-  let files=directory.deletingLastPathComponent().appendingPathComponent("files",isDirectory:true)
   try FileManager.default.createDirectory(at:files,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
-  let urls=[files.appendingPathComponent("alpha file.txt"),files.appendingPathComponent("beta.txt")]
   try "owned alpha".write(to:urls[0],atomically:true,encoding:.utf8);try "owned beta".write(to:urls[1],atomically:true,encoding:.utf8)
   let created:Bool=await withCheckedContinuation{next in writer.async{next.resume(returning:dc_add_chat(handle.raw,"a","A",files.path) != 0 && dc_add_chat(handle.raw,"b","B",files.path) != 0)}}
   try check(created,"chats")
   for id in ["a","b"]{let r=await request(["op":"chats.update","id":id,"field":"model","value":model.id],as:NoData.self);try check(r?.ok==true,"model binding")}
   store.reload();try await wait("chat catalog"){store.chats.count==2};store.selected="a";store.selectChat(from:nil,to:"a");store.route="chat"
   try await wait("A selected"){!store.messagesLoading && store.attachmentsLoaded && store.canEditAttachment}
-  store.draft="keep existing draft"
+  store.editDraft("keep existing draft")
+  try await waitForSavedDraft("keep existing draft")
   try check(store.receiveFileDrop(urls.map{NSItemProvider(object:$0 as NSURL)},asPaths:true),"input rejected file providers")
-  let expected="keep existing draft\n"+urls.map(\.path).joined(separator:"\n")
   try await wait("absolute paths"){store.draft==expected}
+  try await waitForSavedDraft(expected)
   try check(store.queuedAttachments.isEmpty,"input drop staged attachments")
   try check(store.receiveFileDrop(urls.map{NSItemProvider(object:$0 as NSURL)},asPaths:false) && store.attachmentBusy,"attachment drop did not begin")
   try await wait("two pending files"){store.queuedAttachments.count==2 && !store.attachmentBusy && store.attachmentsLoaded}
@@ -89,6 +110,6 @@ private struct Failure:Error,CustomStringConvertible {let description:String}
   let stale=files.appendingPathComponent("stale.bin")
   store.exportAttachment(selection,to:stale)
   try check(!FileManager.default.fileExists(atPath:stale.path),"closed attachment details wrote a file")
-  _=await request(["op":"chats.update","id":"a","field":"draft","value":""],as:NoData.self)
+  try await waitForSavedDraft(expected)
  }
 }

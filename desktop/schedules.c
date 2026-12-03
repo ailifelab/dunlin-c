@@ -13,6 +13,7 @@
 
 #define SCHEDULE_ZONE_ROOT "/usr/share/zoneinfo"
 #define SCHEDULE_PROMPT_MAX 65536
+#define SCHEDULE_CATALOG_PAGE_SIZE 64
 
 typedef struct json_object J;
 
@@ -67,6 +68,8 @@ int dc_schedules_initialize(dc_store *s)
             "AFTER DELETE ON chats BEGIN "
             "DELETE FROM session_schedule_receipts WHERE identity='local' AND session=OLD.id;"
             "DELETE FROM session_schedules WHERE identity='local' AND session=OLD.id;END;"
+            "CREATE INDEX IF NOT EXISTS session_schedule_catalog"
+            " ON session_schedules(session,target_ms,id) WHERE identity='local' AND state=1;"
             "UPDATE session_schedules SET recurring=0 WHERE identity='local' AND recurring=1"
             " AND CASE WHEN json_valid(rule) THEN json_extract(rule,'$.kind') END='at';",
             NULL,NULL,NULL)==SQLITE_OK&&
@@ -187,19 +190,52 @@ static J *read_schedule(dc_store *s,const char *chat,const char *id)
     return reply(data?NULL:"schedule_storage_error",data);
 }
 
-static J *list_schedules(dc_store *s,const char *chat)
+/* A cursor is the last returned sort key. It remains usable after that row is
+ * edited or cancelled, and the query always stays within the requested chat. */
+static J *schedule_page(J *items,int more)
 {
+    J *data=json_object_new_object(),*next=more?json_object_new_object():NULL;
+    if(!data||(more&&!next)){
+        json_object_put(data);
+        json_object_put(next);
+        json_object_put(items);
+        return reply("schedule_storage_error",NULL);
+    }
+    if(next){
+        J *last=json_object_array_get_idx(items,json_object_array_length(items)-1);
+        json_object_object_add(next,"targetMs",json_object_get(get(last,"targetMs")));
+        json_object_object_add(next,"id",json_object_get(get(last,"id")));
+        json_object_object_add(data,"next",next);
+    }
+    json_object_object_add(data,"items",items);
+    return reply(NULL,data);
+}
+
+static J *list_schedules(dc_store *s,const char *chat,J *page_request)
+{
+    int64_t target=INT64_MIN;
+    const char *after_id="";
+    J *after=NULL;
+    if(page_request&&json_object_object_get_ex(page_request,"after",&after)){
+        after_id=string(after,"id");
+        if(!json_object_is_type(after,json_type_object)||json_object_object_length(after)!=2||
+           !valid(after_id)||!integer(after,"targetMs",&target)||
+           target<DL_SCHEDULE_MIN_MS||target>DL_SCHEDULE_MAX_MS)
+            return reply("schedule_invalid_request",NULL);
+    }
+    const size_t limit=page_request?SCHEDULE_CATALOG_PAGE_SIZE:DL_SCHEDULE_SCAN_MAX;
     sqlite3_stmt *q=NULL;
     const char *sql="SELECT id FROM session_schedules WHERE identity='local' AND session=?"
-        " AND state=1 ORDER BY target_ms,id";
+        " AND state=1 AND (target_ms,id)>(?2,?3) ORDER BY target_ms,id LIMIT ?4";
     J *array=json_object_new_array();
     if(!array||sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK||
-       sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)!=SQLITE_OK)goto failed;
+       sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
+       sqlite3_bind_int64(q,2,target)!=SQLITE_OK||
+       sqlite3_bind_text(q,3,after_id,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
+       sqlite3_bind_int(q,4,(int)limit+1)!=SQLITE_OK)goto failed;
     int rc;
     while((rc=sqlite3_step(q))==SQLITE_ROW){
-        /* A bounded result may fail, but never claim to be a complete list
-         * after truncating a large schedule catalog. */
-        if(json_object_array_length(array)>=DL_SCHEDULE_SCAN_MAX)goto failed;
+        if(json_object_array_length(array)==limit)break;
         const char *id=(const char *)sqlite3_column_text(q,0);
         dl_schedule_record record={0};
         if(dl_schedule_store_get(s->db,scope(chat),id,&record)!=DL_SCHEDULE_STORE_OK)goto failed;
@@ -207,9 +243,10 @@ static J *list_schedules(dc_store *s,const char *chat)
         dl_schedule_record_clear(&record);
         if(!row||json_object_array_add(array,row)){json_object_put(row);goto failed;}
     }
-    if(rc!=SQLITE_DONE)goto failed;
+    /* Only the paged operation can represent a partial result. */
+    if(rc!=SQLITE_DONE&&!(page_request&&rc==SQLITE_ROW))goto failed;
     sqlite3_finalize(q);
-    return reply(NULL,array);
+    return page_request?schedule_page(array,rc==SQLITE_ROW):reply(NULL,array);
 failed:
     sqlite3_finalize(q);
     json_object_put(array);
@@ -299,7 +336,8 @@ static J *request_schedule(dc_store *s,J *request,const char *op,const char *cha
     if(!controlled_chat(s,chat))return reply("schedule_root_chat_required",NULL);
     const char *id=string(request,"id");
     if(!strcmp(op,"schedule.create"))return edit_schedule(s,chat,NULL,request);
-    if(!strcmp(op,"schedule.list"))return list_schedules(s,chat);
+    if(!strcmp(op,"schedule.list"))return list_schedules(s,chat,NULL);
+    if(!strcmp(op,"schedule.listPage"))return list_schedules(s,chat,request);
     if(!valid(id))return reply("schedule_invalid_request",NULL);
     if(!strcmp(op,"schedule.get"))return read_schedule(s,chat,id);
     if(!strcmp(op,"schedule.update"))return edit_schedule(s,chat,id,request);

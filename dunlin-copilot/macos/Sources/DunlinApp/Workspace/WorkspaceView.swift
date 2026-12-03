@@ -1291,6 +1291,11 @@ private struct HistorySearchView: View {
   @State private var loadingSource = false
   @State private var sourceRequest = UUID()
 
+  private var previewChatAvailable: Bool {
+    guard let preview else { return false }
+    return store.chats.contains { $0.id == preview.chat }
+  }
+
   private struct SourceLine: Decodable {
     let sequence: Int
     let role: String
@@ -1300,11 +1305,22 @@ private struct HistorySearchView: View {
 
   var body: some View {
     Group {
-      if let hit = preview { sourcePage(hit) } else { results }
+      if let hit = preview, previewChatAvailable { sourcePage(hit) } else { results }
     }
     .padding(.horizontal, workspaceContentInset).padding(.vertical, 24)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(store.themeBackground)
+    .onChange(of: previewChatAvailable) { _, available in
+      if !available { closeSource() }
+    }
+  }
+
+  private func closeSource() {
+    sourceRequest = UUID()
+    preview = nil
+    excerpt = []
+    previewError = ""
+    loadingSource = false
   }
 
   private func scope(_ hit: SearchHit) -> String {
@@ -1337,7 +1353,8 @@ private struct HistorySearchView: View {
     if !store.searchProject.isEmpty { args["project"] = store.searchProject }
     if let time = hit.time { args["time"] = time }
     store.workspaceRequest(args, as: [SourceLine].self) { reply in
-      guard store.historySearchGeneration == generation, preview?.id == hit.id, sourceRequest == request else { return }
+      guard store.historySearchGeneration == generation, preview?.id == hit.id,
+        previewChatAvailable, sourceRequest == request else { return }
       loadingSource = false
       guard reply.ok, let lines = reply.data, lines.contains(where: { $0.sequence == hit.sequence }) else {
         excerpt = []
@@ -1352,10 +1369,7 @@ private struct HistorySearchView: View {
   private func sourcePage(_ hit: SearchHit) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        Button {
-          sourceRequest = UUID()
-          preview = nil
-        } label: { Label("返回搜索结果", systemImage: "chevron.left") }
+        Button(action: closeSource) { Label("返回搜索结果", systemImage: "chevron.left") }
           .buttonStyle(.borderless).accessibilityIdentifier("search.return")
         Text("命中的原话").font(.title2.bold())
         Text([store.chats.first { $0.id == hit.chat }?.title, scope(hit), store.currentIdentity?.name]
