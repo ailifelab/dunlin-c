@@ -43,6 +43,12 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
  def run(chat='chat',settings=None,**action):
   cfg=json.dumps({**config,**(settings or {})}).encode()
   return val(lib.dc_run(db,chat.encode(),cfg,('FILE '+json.dumps(action,ensure_ascii=False)).encode(),C.byref(hooks)))
+ def recoverable(reply,error):
+  # The mock is allowed to finish after observing a rejection. The safety
+  # contract is the actual paired failure and unchanged bytes, not turn failure.
+  assert reply['status']=='completed',reply
+  receipt=json.loads(next(m['content'] for m in reversed(requests[-1]['messages']) if m['role']=='tool'))
+  assert receipt['error']==error and receipt['effectApplied'] is False,receipt
  def entries(chat='chat'):return req('receipts.list',chat=chat)['data']['items']
  def detail(id,chat='chat'):return req('receipts.detail',chat=chat,id=id)
  def preview(id,chat='chat',**kw):
@@ -64,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
  assert restore(preview(removed['id']))['ok'] and (work/'new.txt').read_text()=='new file'
  big='HEAD'+'a'*100000+'TAIL';(work/'large.txt').write_text(big);r=run(tool='patch_file',path='large.txt',old_text='HEAD',new_text='BEGIN',expected_sha256=sha(big));assert r['status']=='completed',r;large=entries()[0];view=detail(large['id'])['data'];assert view['before']==big and view['canRestore'];assert restore(preview(large['id']))['ok'] and (work/'large.txt').read_text()==big
  r=req('chats.update',id='chat',field='project',value='other');assert r['ok'],r;assert not detail(second['id'])['data']['canRestore'];assert req('chats.update',id='chat',field='project',value='project')['ok']
- os.link(work/'note.txt',work/'note-hardlink.txt');assert not detail(second['id'])['data']['canRestore'];(work/'note-hardlink.txt').unlink();(work/'link').symlink_to(other,target_is_directory=True);r=run(path='link/escape.txt',text='must not escape',expected_sha256='new');assert r['status']=='failed' and not (other/'escape.txt').exists(),r
+ os.link(work/'note.txt',work/'note-hardlink.txt');assert not detail(second['id'])['data']['canRestore'];(work/'note-hardlink.txt').unlink();(work/'link').symlink_to(other,target_is_directory=True);r=run(path='link/escape.txt',text='must not escape',expected_sha256='new');recoverable(r,'parent_unsafe');assert not (other/'escape.txt').exists(),r
  print('PASS new-file removal/redo, large controlled text patch/restore, project reassociation guards, hardlink/symlink rejection')
  assert lib.dc_add_chat(db,b'dsh',b'DSH scoped files',str(work).encode())
  profile=dict(desktop_file_profile='dsh-rc3')
@@ -82,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
  receipt=entries('dsh')[0]
  assert receipt['operation']=='write' and receipt['grant']>0
  edit=dict(file_path=target.name,old_string='旧',new_string='新',expected_sha256=sha(initial))
- assert scoped('edit',**edit)['status']=='failed' and target.read_text()==initial
+ recoverable(scoped('edit',**edit),'invalid_arguments');assert target.read_text()==initial
  reply=scoped('edit',**edit,replace_all=True)
  updated='新 one 新\n'
  assert reply['status']=='completed' and target.read_text()==updated,reply
@@ -94,12 +100,13 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
  reply=scoped('edit',file_path=target.name,old_string=' one ',new_string='',expected_sha256=sha(initial))
  assert reply['status']=='completed' and target.read_text()=='旧旧\n',reply
  reply=scoped('edit',file_path=target.name,old_string='missing',new_string='no',expected_sha256=sha('旧旧\n'))
- assert reply['status']=='failed' and target.read_text()=='旧旧\n',reply
+ recoverable(reply,'invalid_arguments');assert target.read_text()=='旧旧\n',reply
  before_approval=lambda:target.write_text('concurrent edit')
  reply=scoped('write',file_path=target.name,content='',expected_sha256=sha('旧旧\n'))
  before_approval=None
- assert reply['status']=='failed' and target.read_text()=='concurrent edit',reply
- assert scoped('write',file_path=target.name,content='',expected_sha256='new')['status']=='failed'
+ recoverable(reply,'file_version_conflict');assert target.read_text()=='concurrent edit',reply
+ recoverable(scoped('write',file_path=target.name,content='',expected_sha256='new'),'file_version_conflict')
+ assert target.read_text()=='concurrent edit'
  allowed=False;reply=scoped('write',file_path=target.name,content='',expected_sha256=sha('concurrent edit'));allowed=True
  assert reply['status']=='denied' and target.read_text()=='concurrent edit',reply
  assert scoped('write',file_path=target.name,content='',expected_sha256=sha('concurrent edit'))['status']=='completed'
@@ -109,7 +116,10 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
  assert len(requests)==sent
  for mode in ('readOnly','noTools'):
   reply=run(chat='dsh',settings={**profile,'desktop_tools':mode},tool='write',**create)
-  assert reply['status']!='completed' and target.read_bytes()==b'',reply
+  # An unavailable tool is now an ordinary observation. This mock may answer
+  # after it; authorization is established by no approval/effect and the pair.
+  assert target.read_bytes()==b'' and len(reviews)==reviewed,reply
+  assert any(m.get('role')=='tool' and m.get('tool_call_id')=='file-call' for m in requests[-1]['messages'])
   assert {'write','edit'}.isdisjoint(t['function']['name'] for t in requests[-1].get('tools',[]))
  scoped('edit',file_path='../outside.txt',old_string='a',new_string='b',expected_sha256=sha('a'))
  scoped('write',file_path=target.name,content='must not write')
@@ -220,7 +230,7 @@ else:
    assert target.read_bytes()==b'owned external file created after prepare\n'
    print('Observed late file race',scenario,result,receipt,flush=True)
    if scenario=='late-settled':
-    assert result=='failed',result
+    assert result=='recoverable',result
     structured=json.loads(receipt)
     assert structured['error']=='file_version_conflict' and structured['reason']=='target_changed',structured
     assert structured['path']=='crash.txt' and structured['effectApplied'] is False,structured

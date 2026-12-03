@@ -17,7 +17,11 @@ static int active_resume_candidate(dc_store *s,const char *chat,J *state){
 }
 #ifdef __APPLE__
 static int ordinary_model_request(dc_store *s,const char *chat,J *state){
- return active_resume_candidate(s,chat,state)&&!get(state,"repair")&&!get(state,"required_retry")&&
+ J *repair=get(state,"repair");
+ /* A settled observation only anchors the failure streak. It does not turn
+  * the next ordinary request into legacy execution repair or terminal help. */
+ int observation=same(str(repair,"kind"),"observation")&&same(str(repair,"phase"),"used");
+ return active_resume_candidate(s,chat,state)&&(!repair||observation)&&!get(state,"required_retry")&&
      !get(state,"proposal_retry")&&!get(state,"model_retry");
 }
 static int checkpoint_digest(J *state,char hash[65]){
@@ -181,17 +185,81 @@ static int file_version_conflict(const char *result){
      json_object_is_type(applied,json_type_boolean)&&!json_object_get_boolean(applied);
  json_object_put(receipt);return conflict;
 }
+static void feedback_text(char *out,size_t capacity,const char *value){
+ size_t n=strlen(value);
+ if(n>=capacity)n=capacity-1;
+ while(n&&((unsigned char)value[n]&0xc0)==0x80)n--;
+ memcpy(out,value,n);out[n]=0;
+ for(size_t i=0;i<n;i++)if((unsigned char)out[i]<32&&out[i]!='\n'&&out[i]!='\t')out[i]=' ';
+}
+static void failure_fix(const char *result,char out[513]){
+ J *receipt=result&&strnlen(result,1048577)<=1048576?dunlin_json_parse(result,strlen(result)):NULL;
+ const char *code=str(receipt,"error"),*fix=str(receipt,"fix");
+ if(!fix||!*fix){
+  if(same(code,"parent_missing")||same(code,"workspace_parent_missing"))
+   fix="先用 mkdir_workspace 创建项目内父目录，再仅重试这个文件；保留已完成的结果。";
+  else if(same(code,"parent_unsafe"))
+   fix="改用工作区内的相对路径，确认父目录是真实目录且不含符号链接；不要使用越界路径。";
+  else if(same(code,"permission_denied")||same(code,"workspace_parent_inaccessible"))
+   fix="核对目标位置和访问权限，改用已授权的可写项目路径；不要绕过访问限制。";
+  else if(same(code,"workspace_registry_unavailable"))
+   fix="先恢复工作区登记服务，再核对已保存的工具结果，确认可继续的操作。";
+  else if(same(code,"file_version_conflict"))
+   fix="先读取文件的当前版本，再依据实际内容和最新版本准备修改；不要直接覆盖旧版本。";
+  else if(same(code,"invalid_arguments"))
+   fix="先核对实际文件的内容、版本和大小，再重新准备参数；修改片段需能唯一匹配，并提供完整的文件内容。";
+  else fix="查看这次工具调用的原始诊断，核对目标和已有结果后再决定如何处理。";
+ }
+ feedback_text(out,513,fix);json_object_put(receipt);
+}
+static int three_identical_failures(int status,const char *detail){
+ /* Exact terminal contract from Loop, never a classification of tool output
+  * or an inference from the total number of failed receipts. */
+ if(status!=AH_FAILED||!detail||strncmp(detail,"Tool ",5))return 0;
+ size_t name=strspn(detail+5,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-");
+ static const char marker[]=" failed with identical arguments 3 consecutive times; review the cause before proposing another call. Last failure: ";
+ return name&&name<=1024&&!strncmp(detail+5+name,marker,sizeof marker-1);
+}
+static char *failure_card(const char *body,const char *failure,const char *fix,J *messages,
+    int64_t after,int64_t through,int must_check,int repeated){
+ /* Only public assistant text AFTER the last associated receipt is evidence
+  * of a follow-up. Earlier plans, private reasoning and an already dispatched
+  * tool-call caption cannot establish the model's next step. */
+ const char *note=NULL;
+ for(int64_t i=after>=0?after+1:through+1;i<=through;i++){
+  J *m=json_object_array_get_idx(messages,(size_t)i);
+  if(!same(str(m,"role"),"assistant")||get(m,"tool_calls"))note=NULL;
+  else if(same(str(m,"role"),"assistant")){
+   const char *content=str(m,"content");
+   if(content&&content[strspn(content," \r\n\t")])note=content;
+  }
+ }
+ char bounded[1025]="";
+ if(note)feedback_text(bounded,sizeof bounded,note);
+ const char *label=note?(strlen(note)>=sizeof bounded?"模型在失败后的公开说明（原文节选）：":"模型在失败后的公开说明（原文）："):
+     after<0?"模型未提供可核对的失败后下一步。":"模型未提供失败后的下一步。";
+ const char *advice=must_check?"先核对未决操作和工具回执，不要重新发送相同执行；确认结果后再处理失败原因。":fix;
+ const char *help=repeated?"\n同一工具和相同参数已连续失败3次，需要协助。":"";
+ const char *format="%s%s\n%s\n%s%s\n宿主建议：%s";
+ int n=snprintf(NULL,0,format,body,help,failure,label,bounded,advice);
+ if(n<0)return NULL;
+ char *out=malloc((size_t)n+1);
+ if(out)snprintf(out,(size_t)n+1,format,body,help,failure,label,bounded,advice);
+ return out;
+}
 static J *project(dc_store *s,const char *chat,J *state,J *row){
  int64_t first=json_object_get_int64(get(row,"message")),through=json_object_get_int64(get(row,"through"));
  const char *run=str(row,"run");sqlite3_stmt *q=NULL;
  /* A retry gets a new run ID but continues the same canonical question. */
- const char *sql="SELECT name,arguments,result,stage,outcome FROM tool_records "
+ const char *sql="SELECT name,arguments,result,stage,outcome,call_id,result_sequence FROM tool_records "
      "WHERE chat=?1 AND proposal>=?2 AND proposal<=?3 AND (result_sequence IS NULL OR result_sequence<=?3) ORDER BY id";
  if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
  sqlite3_bind_int64(q,2,first);
  sqlite3_bind_int64(q,3,through);
- dc_agent_run_observations observed={0};char *last=NULL;int rc,last_file_conflict=0,command_permission=0;
+ J *messages=get(state,"messages");
+ dc_agent_run_observations observed={0};char *last=NULL,*failure=NULL,fix[513]="";
+ int rc,last_file_conflict=0,command_permission=0;int64_t failed_after=-1;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
   if(same(stage,"committed")){
@@ -208,10 +276,27 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   const char *action_status=same(stage,"denied")||same(stage,"not_executed")||same(stage,"unknown")?stage:
       same(stage,"committed")&&same(outcome,"denied")?"blocked":outcome;
   char *summary=dc_agent_action_summary(name,args,result,action_status);
+  if(same(stage,"committed")&&(same(outcome,"failed")||same(outcome,"execution_failed"))){
+   free(failure);failure=NULL;failed_after=-1;
+   if(summary){
+    char tool[97];feedback_text(tool,sizeof tool,name?name:"未记录工具名");
+    size_t n=strlen(tool)+strlen(summary)+sizeof "已记录的失败工具：\n";
+    failure=malloc(n);
+    if(!failure){free(summary);free(last);sqlite3_finalize(q);return NULL;}
+    snprintf(failure,n,"已记录的失败工具：%s\n%s",tool,summary);
+    failure_fix(result,fix);
+    if(sqlite3_column_type(q,6)==SQLITE_INTEGER){
+     int64_t seq=sqlite3_column_int64(q,6);
+     J *receipt=seq>=first&&seq<=through?json_object_array_get_idx(messages,(size_t)seq):NULL;
+     const char *id=(const char*)sqlite3_column_text(q,5);
+     if(id&&same(str(receipt,"role"),"tool")&&same(str(receipt,"tool_call_id"),id))failed_after=seq;
+    }
+   }
+  }
   if(summary){free(last);last=summary;}
  }
- sqlite3_finalize(q);if(rc!=SQLITE_DONE){free(last);return NULL;}
- J *messages=get(state,"messages");unsigned paired=0;
+ sqlite3_finalize(q);if(rc!=SQLITE_DONE){free(last);free(failure);return NULL;}
+ unsigned paired=0;
  for(int64_t i=first;i<=through;i++)if(same(str(json_object_array_get_idx(messages,(size_t)i),"role"),"tool"))paired++;
  observed.records_complete=paired==observed.executed+observed.denied+observed.not_executed+observed.unknown;observed.last_action=last;
  int status=json_object_get_int(get(row,"status"));
@@ -233,7 +318,14 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
      strdup(output_cap?"模型达到本次输出上限。工具回执需要先核对，已保存的聊天和文件操作仍保留。请打开工具记录。":
         "这轮工具纠错需要先核对回执。已保存的聊天和文件操作仍保留。请打开工具记录，确认哪些操作已完成。"):
      dc_agent_run_summary(status,str(row,"detail"),&observed);
- free(last);if(!body)return NULL;
+ free(last);
+ if(body&&failure&&status!=AH_DONE){
+  char *explained=failure_card(body,failure,fix,messages,failed_after,through,
+      status==AH_UNKNOWN||observed.unknown||!observed.records_complete||receipts_blocked||failed_after<0,
+      three_identical_failures(status,str(row,"detail")));
+  free(body);body=explained;
+ }
+ free(failure);if(!body)return NULL;
  J *out=json_object_new_object();if(!out){free(body);return NULL;}
  char id[144];snprintf(id,sizeof id,"%s:%lld:%lld",run?run:"legacy",(long long)first,(long long)through);
  json_object_object_add(out,"id",json_object_new_string(id));json_object_object_add(out,"message",json_object_new_int64(first));json_object_object_add(out,"through",json_object_new_int64(through));

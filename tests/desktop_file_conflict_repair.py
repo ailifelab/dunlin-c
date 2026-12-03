@@ -29,6 +29,8 @@ before = "/* 颜色 */\r\nbody { color: black; }\r\n"
 first = before.replace("black", "green")
 final = first + "button { margin: 4px; }\r\n"
 external = first + "/* separate local editor */\r\n"
+if case == "external":
+    final = external + "button { margin: 4px; }\r\n"
 target.write_bytes(before.encode())
 prompt = "Update the text color and then add button spacing."
 P, S = C.c_void_p, C.c_char_p
@@ -84,7 +86,7 @@ def replies(request):
     if n == 2:
         assert json.loads(receipts["edit-1"])["sha256"] == sha(first)
         conflict = json.loads(receipts["old-hash"])
-        assert target.read_bytes() == first.encode()
+        assert target.read_bytes() == (external if case == "external" else first).encode()
         if case == "identical":
             assert conflict["status"] == "unchanged" and conflict["effectApplied"] is False
             assert conflict["sha256"] == sha(first)
@@ -95,9 +97,14 @@ def replies(request):
         return [call("read-current", "read_file", path=relative)]
     if n == 3:
         read = json.loads(receipts["read-current"])
-        assert read["text"] == first and read["sha256"] == sha(first)
+        current = external if case == "external" else first
+        assert read["text"] == current and read["sha256"] == sha(current)
         return [call("repair", "write_file", path=relative, text=final,
                      expected_sha256=sha(before) if case in {"stale", "cold"} else read["sha256"])]
+    if case == "stale" and n in {4, 5}:
+        assert json.loads(receipts["repair" if n == 4 else "repair-2"])["effectApplied"] is False
+        return [call("repair-2" if n == 4 else "repair-3", "write_file", path=relative,
+                     text=final, expected_sha256=sha(before))]
     if case == "cold":
         if n == 4:
             assert all(json.loads(receipts[key])["effectApplied"] is False for key in ("old-hash", "repair"))
@@ -108,7 +115,7 @@ def replies(request):
             return [call("cold-edit", "write_file", path=relative, text=final, expected_sha256=read["sha256"])]
         assert n == 6 and json.loads(receipts["cold-edit"])["sha256"] == sha(final)
         return []
-    assert n == 4 and case in {"fresh", "native"}
+    assert n == 4 and case in {"fresh", "native", "external"}
     assert json.loads(receipts["repair"])["sha256"] == sha(final)
     return []
 
@@ -232,7 +239,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
             assert not errors, errors
             rows = sdk.get(store, "receipts.list", chat="chat")["items"]
             assert all(row["state"] == "applied" for row in rows), rows
-            expected = 2 if phase == "after" and case == "fresh" else 1
+            expected = 2 if phase == "after" and case in {"fresh", "external", "cold"} else 1
             assert len(rows) == expected
             expected_bytes = final if expected == 2 else external if case == "external" else first
             assert target.read_bytes() == expected_bytes.encode()
@@ -240,16 +247,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
                 assert result["status"] == "failed" and result.get("retryRun") and len(requests) == 1
                 print("BASELINE stale hash stopped the whole turn before a read", flush=True)
                 sys.exit(1)
-            if case in {"fresh", "identical"}:
+            if case in {"fresh", "identical", "external", "cold"}:
                 assert result["status"] == "completed" and result["text"] == "OWNED_CSS_SETTLED"
-                assert len(requests) == (4 if case == "fresh" else 2)
-            elif case == "external":
-                assert result["status"] == "failed" and len(requests) == 1 and result["retryRun"]
+                assert len(requests) == (6 if case == "cold" else 2 if case == "identical" else 4)
             else:
-                assert result["status"] == ("denied" if case == "decline" else "failed") and len(requests) == 3
+                assert result["status"] == ("denied" if case == "decline" else "failed") and len(requests) == (5 if case == "stale" else 3)
             expected_hashes = [sha(before), sha(before)]
-            if case not in {"identical", "external"}:
-                expected_hashes.append(sha(before) if case in {"stale", "cold"} else sha(first))
+            if case != "identical":
+                expected_hashes.append(sha(before) if case in {"stale", "cold"} else sha(external) if case == "external" else sha(first))
+            if case == "stale":
+                expected_hashes += [sha(before), sha(before)]
+            if case == "cold":
+                expected_hashes.append(sha(first))
             assert [p["expected_sha256"] for p in approvals] == expected_hashes
             if case == "identical":
                 stat = target.stat()
@@ -260,24 +269,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
             store = lib.dc_open(os.fsencode(data))
             assert store
             try:
-                outcome = sdk.get(store, "chat.outcomes", chat="chat")[-1]
-                assert outcome["continuationKind"] == "file_version_conflict" and outcome["retryRun"], outcome
-                assert len(requests) == 3
-                if case == "cold":
+                outcomes = sdk.get(store, "chat.outcomes", chat="chat")
+                if case == "stale":
+                    outcome = outcomes[-1]
+                    assert outcome["continuationKind"] == "file_version_conflict" and outcome["retryRun"], outcome
+                    assert "3 consecutive times" in outcome["detail"] and len(requests) == 5
+                else:
+                    # This case now recovers in its original turn. Cold-open
+                    # the settled result and prove an old run cannot replay it.
+                    assert not outcomes, outcomes  # Completed replies need no terminal card.
+                    with closing(sqlite3.connect((data/"conversations.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
+                        completed_run, = db.execute("SELECT id FROM run_records").fetchone()
+                        state = json.loads(db.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0])
+                        assert state["status"] == 0 and not state["active"] and not state.get("pending"), state
                     lib.dc_retry_chat_turn.argtypes, lib.dc_retry_chat_turn.restype = [P, S, S, S, P, S], P
-                    result = sdk.take(lib.dc_retry_chat_turn(store, b"chat", wire(profile),
-                        outcome["retryRun"].encode(), C.byref(hooks), b""))
-                    assert result["status"] == "completed" and len(requests) == 6 and not errors, (result, errors)
+                    stale_retry = sdk.take(lib.dc_retry_chat_turn(store, b"chat", wire(profile),
+                        completed_run.encode(), C.byref(hooks), b""))
+                    assert stale_retry["status"] == "busy" and len(requests) == 6
                     assert target.read_bytes() == final.encode()
                     assert len(sdk.get(store, "receipts.list", chat="chat")["items"]) == 2
-                    stale_retry = sdk.take(lib.dc_retry_chat_turn(store, b"chat", wire(profile),
-                        outcome["retryRun"].encode(), C.byref(hooks), b""))
-                    assert stale_retry["status"] == "busy" and len(requests) == 6
             finally:
                 lib.dc_close(store)
         with closing(sqlite3.connect((data/"conversations.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
             committed = db.execute("SELECT count(*) FROM run_records").fetchone()
-            assert committed == (2 if case == "cold" else 1,), committed
+            assert committed == (1,), committed
         print("PASS", case, "exact workspace bytes, no duplicate user input or unauthorized effect", flush=True)
     finally:
         peer.shutdown()
