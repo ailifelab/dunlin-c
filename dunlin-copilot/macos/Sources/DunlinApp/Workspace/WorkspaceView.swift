@@ -229,6 +229,9 @@ struct MainView: View {
           if !store.error.isEmpty && !showsCompactionIssue && !showsFailedReply && !showsInlineRunIssue { errorBanner }
         }.frame(maxWidth: .infinity,maxHeight:.infinity)
           .onDrop(of: [FileDropReader.type], isTargeted: nil) { store.receiveFileDrop($0, asPaths: false) }
+          .onChange(of: store.livePlanCheckpoint) { _, run in
+            if run != nil { store.reloadPendingAttachment() }
+          }
         if store.inspectorVisible && store.isProject && store.route == "chat"
           && store.conversationPage == "chat"
         {
@@ -666,7 +669,7 @@ struct MainView: View {
       }
       HStack(spacing: 8) {
         Menu {
-          Button("添加文件…", action: store.chooseAttachment).disabled(!store.canEditAttachment)
+          Button("添加文件…", action: store.chooseAttachment).disabled(!store.canOrganizeDraftAttachments)
             .accessibilityIdentifier("attachment.choose")
           Button("截图…", action: store.captureScreenshot).disabled(!store.canEditAttachment)
             .accessibilityIdentifier("attachment.screenshot")
@@ -735,7 +738,8 @@ struct MainView: View {
         sendKey: store.generalPreferences.sendKey,
         textSize: store.generalPreferences.textSize.points,
         enabled: store.selected != nil && !store.creatingChat,
-        canSubmit: store.canSendMessage, submit: store.send, pastePNG: store.pasteAttachment,
+        canSubmit: store.canSendMessage && (store.selectedChatBusy || store.selectedChatChanges == nil),
+        submit: store.send, pastePNG: store.pasteAttachment,
         unsupportedImage: { store.attachmentError = "此版本支持粘贴 PNG。请先保存为 PNG，或使用截图按钮。" },
         dropFiles: { store.receiveFileDrop($0, asPaths: true) }
       )
@@ -749,9 +753,13 @@ struct MainView: View {
           }.simultaneousGesture(
             TapGesture().onEnded { store.settingsSection = "模型" })
         } else {
-          ChatModelPicker().disabled(
-            store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
-              || store.configSaving || store.selectedChat?.active == true)
+          if store.selectedChatBusy, let chat = store.selected, store.isChatRunning(chat) {
+            DeferredChatModelPicker()
+          } else {
+            ChatModelPicker().disabled(
+              store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
+                || store.configSaving || store.selectedChat?.active == true || store.selectedChatChanges != nil)
+          }
           if store.messages.contains(where: { $0.committedAttachments.contains { $0.format == "png" } }) || store.pendingAttachment?.format == "png" {
             Button("图片传递…") { store.previewModelSwitch(to: store.profileID, allowSame: true) }
               .buttonStyle(.plain).font(.caption).disabled(store.busy || store.switchingModel || store.attachmentInteraction)
@@ -781,9 +789,31 @@ struct MainView: View {
           }
           Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
             .buttonStyle(.borderedProminent)
-            .disabled(!store.canSendMessage).accessibilityIdentifier("chat.send")
+            .disabled(!store.canSendMessage || (!store.selectedChatBusy && store.selectedChatChanges != nil))
+            .accessibilityIdentifier("chat.send")
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
+      if let chat = store.selected, let changes = store.selectedChatChanges {
+        HStack {
+          if let model = changes.model {
+            Text("待核对模型：\(store.profiles.first { $0.id == model.id }?.name ?? model.id)")
+          }
+          if !changes.schedules.isEmpty { Text("待处理的定时变更 \(changes.schedules.count) 项") }
+          if !store.selectedChatBusy {
+            Button("处理待办变更") {
+              let epoch = store.identityEpoch
+              store.applyDeferredChatChanges(chat: chat, epoch: epoch) { ready in
+                if ready { store.deferredChatChangesDidResolve?(chat, epoch) }
+              }
+            }
+            .disabled(store.busy || changes.applying || changes.reviewID != nil || store.switchingModel)
+            .accessibilityIdentifier("chat.deferred.apply")
+          }
+          Button("撤回变更") { store.discardDeferredChatChanges(chat) }
+            .disabled(changes.applying || changes.reviewID != nil || store.switchingModel)
+            .accessibilityIdentifier("chat.deferred.discard")
+        }.font(.caption).accessibilityIdentifier("chat.deferred")
+      }
       if store.selectedChatBusy && (store.pendingAttachment != nil || !store.queuedAttachments.isEmpty) {
         Text("运行期间发送文字。待发附件保留在输入框。")
           .font(.caption).foregroundStyle(.secondary)
@@ -795,7 +825,7 @@ struct MainView: View {
             .font(.caption).foregroundStyle(.secondary)
           if !store.selectedChatBusy && !store.selectedFollowupsChecking {
             Button("继续发送队列", action: store.continueQueuedFollowups)
-              .disabled(!store.canContinueFollowups)
+              .disabled(!store.canContinueFollowups || store.selectedChatChanges != nil)
               .accessibilityIdentifier("chat.followups.continue")
             if store.pendingAttachment != nil || !store.queuedAttachments.isEmpty {
               Text("待发附件会保留在输入框。").font(.caption).foregroundStyle(.secondary)

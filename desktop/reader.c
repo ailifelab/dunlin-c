@@ -5,6 +5,7 @@
 #include "permissions.h"
 #include "plan_review.h"
 #include "goal.h"
+#include "schedules.h"
 #include "model_helpers.h"
 #include "media_records.h"
 #include "agents.h"
@@ -35,6 +36,7 @@ char *dc_read_view(const char *directory,const char *raw){
  else if(op&&(!strcmp(op,"media.recording")||!strcmp(op,"media.list")||!strcmp(op,"media.items")||!strcmp(op,"media.frames")||!strcmp(op,"media.frame.read")))result=dc_media_request(&s,request);
  else if(op&&(!strcmp(op,"plan.status")||!strcmp(op,"plan.reviews")||!strcmp(op,"plan.draft.get")))result=dc_plan_review_request(&s,request);
  else if(op&&(!strcmp(op,"goal.get")||!strcmp(op,"goal.rounds")))result=dc_goal_request(&s,request,1);
+ else if(op&&!strcmp(op,"schedule.listPage"))result=dc_schedule_request(&s,request);
  else if(op&&(!strcmp(op,"permissions.get")||!strcmp(op,"permissions.shell.get")))result=dc_permissions_request(&s,request);
  else if(op&&!strcmp(op,"chats.metadata"))result=dc_chat_metadata(&s,request);
  else if(op&&!strcmp(op,"projects.list"))result=dc_workspace_projects(&s);

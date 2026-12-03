@@ -1,4 +1,5 @@
 """Exercise schedule catalog paging through the Desktop owner API."""
+from contextlib import closing
 import ctypes as C
 import os
 from pathlib import Path
@@ -6,7 +7,8 @@ import sys
 import tempfile
 import time
 
-from desktop_skill_draft_management import SDK
+from desktop_skill_draft_management import SDK, wire
+from desktop_fixture_sqlite import connect
 
 
 def exercise(sdk, root, baseline):
@@ -71,6 +73,15 @@ def exercise(sdk, root, baseline):
             result = sdk.request(owner, 'schedule.listPage', chat=chat, after=bad)
             assert result == {'ok': False, 'error': 'schedule_invalid_request'}, (bad, result)
         assert page() == first and page(after=cursor) == second
+        sdk.lib.dc_read_view.argtypes = [C.c_char_p, C.c_char_p]
+        sdk.lib.dc_read_view.restype = C.c_void_p
+        with closing(connect(state / 'conversations.sqlite')) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            try:
+                assert sdk.take(sdk.lib.dc_read_view(os.fsencode(state), wire(dict(
+                    op='schedule.listPage', chat=chat, after=cursor)))) == {'ok': True, 'data': second}
+            finally:
+                writer.rollback()
         other, = sdk.get(owner, 'schedule.listPage', chat='other')['items']
         assert other['chat'] == 'other'
         print('PASS cold catalog reaches 65 tied rows exactly once with bounded pages and scoped cursors')

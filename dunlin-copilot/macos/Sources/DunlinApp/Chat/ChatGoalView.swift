@@ -90,7 +90,7 @@ struct ChatGoalButton: View {
     }
       .buttonStyle(.plain)
       .font(.caption)
-      .disabled(store.selected == nil || store.busy || store.workspaceTransitioning)
+      .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
       .accessibilityIdentifier("goal.open")
       .sheet(item: $presented, onDismiss: continueIfReady) { target in
         if store.identityEpoch == target.epoch {
@@ -109,8 +109,8 @@ struct ChatGoalButton: View {
 
   private func present(_ target: GoalComposerRequest) {
     guard store.selected == target.chat, store.identityEpoch == target.epoch else { return }
-    lastTarget = target
-    store.cancelGoalWake()
+    lastTarget = store.busy ? nil : target
+    if !store.busy { store.cancelGoalWake() }
     presented = target
   }
 
@@ -253,6 +253,10 @@ private struct ChatGoalPanel: View {
         .disabled(!canSubmit)
         .accessibilityIdentifier("goal.create")
     }
+    if store.isChatRunning(chat) {
+      Button(store.selectedChatStopping ? "正在停止…" : "停止当前回合") { store.stopChatRun(chat) }
+        .disabled(store.selectedChatStopping).accessibilityIdentifier("goal.stop")
+    }
     Button("关闭") { dismiss() }
       .accessibilityIdentifier("goal.close")
   }
@@ -297,11 +301,13 @@ private struct ChatGoalPanel: View {
   }
 
   private func refresh() {
-    store.workspaceRequest(["op": "goal.get", "chat": chat], as: ChatGoal.self) { reply in
+    store.readLocalView(["op": "goal.get", "chat": chat], as: ChatGoal.self) { reply in
+      guard store.selected == chat else { return }
       goal = reply.data
       if !reply.ok { message = "无法读取当前聊天的目标。" }
       loading = false
-      store.workspaceRequest(["op": "goal.rounds", "chat": chat], as: [ChatGoalRound].self) { history in
+      store.readLocalView(["op": "goal.rounds", "chat": chat], as: [ChatGoalRound].self) { history in
+        guard store.selected == chat else { return }
         latest = history.data?.first { $0.goalId == goal?.id }
       }
     }

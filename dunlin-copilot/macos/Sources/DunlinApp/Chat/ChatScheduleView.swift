@@ -145,7 +145,7 @@ struct ChatScheduleButton: View {
     }
     .buttonStyle(.plain)
     .font(.caption)
-    .disabled(store.selected == nil || store.busy || store.workspaceTransitioning)
+    .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
     .accessibilityIdentifier("schedule.open")
     .sheet(item: $presented) { target in
       ChatSchedulePanel(chat: target.id, epoch: target.epoch).environmentObject(store)
@@ -169,7 +169,12 @@ private struct ChatSchedulePanel: View {
   @State private var error: String?
 
   private var available: Bool {
-    store.identityEpoch == epoch && store.selected == chat && !store.busy && !store.workspaceTransitioning
+    store.identityEpoch == epoch && store.selected == chat && !store.workspaceTransitioning
+      && store.pendingIdentitySwitch == nil
+  }
+
+  private var editable: Bool {
+    available && (!store.busy || store.isChatRunning(chat))
   }
 
   var body: some View {
@@ -177,7 +182,7 @@ private struct ChatSchedulePanel: View {
       Text(editing ? (draft.original == nil ? "新建定时任务" : "修改定时任务") : "定时任务")
         .font(.headline)
       if editing {
-        ScheduleForm(draft: $draft).disabled(loading || !available)
+        ScheduleForm(draft: $draft).disabled(loading || !editable)
       } else {
         if loaded && records.isEmpty {
           Text("此聊天暂无定时任务。").foregroundStyle(.secondary).frame(maxHeight: .infinity)
@@ -191,19 +196,28 @@ private struct ChatSchedulePanel: View {
               }
               Spacer()
               Button("修改…") { beginEditing(row) }
+                .disabled(!editable)
                 .accessibilityIdentifier("schedule.edit")
               Button("取消任务…") { cancellation = row }
+                .disabled(!editable)
                 .accessibilityIdentifier("schedule.cancel")
             }.buttonStyle(.borderless)
           }.disabled(loading || !available)
         }
       }
       if let error { Text(error).foregroundStyle(.red).accessibilityIdentifier("schedule.error") }
-      if !available { Text("聊天当前不可编辑。").foregroundStyle(.secondary) }
+      if let changes = store.pendingChatChanges(for: chat), !changes.schedules.isEmpty {
+        Text("待处理的定时变更 \(changes.schedules.count) 项").foregroundStyle(.secondary)
+          .accessibilityIdentifier("schedule.deferred")
+      }
       HStack {
+        if store.isChatRunning(chat) {
+          Button(store.selectedChatStopping ? "正在停止…" : "停止当前回合") { store.stopChatRun(chat) }
+            .disabled(store.selectedChatStopping).accessibilityIdentifier("schedule.stop")
+        }
         if !editing {
           Button("新建…") { beginEditing() }
-            .accessibilityIdentifier("schedule.new").disabled(!loaded || loading || !available)
+            .accessibilityIdentifier("schedule.new").disabled(!loaded || loading || !editable)
           Button("刷新") { load([]) }.disabled(loading || !available)
           Spacer()
           if !pagePath.isEmpty || nextPage != nil {
@@ -223,8 +237,8 @@ private struct ChatSchedulePanel: View {
             .accessibilityIdentifier("schedule.back")
           Spacer()
           if loading { ProgressView().controlSize(.small) }
-          Button("保存", action: save).buttonStyle(.borderedProminent)
-            .accessibilityIdentifier("schedule.save").disabled(loading || !available)
+          Button(store.isChatRunning(chat) ? "排队保存" : "保存", action: save).buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("schedule.save").disabled(loading || !editable)
         }
       }
     }
@@ -233,6 +247,9 @@ private struct ChatSchedulePanel: View {
     .task { load([]) }
     .onChange(of: store.identityEpoch) { _, _ in dismiss() }
     .onChange(of: store.selected) { _, _ in dismiss() }
+    .onChange(of: store.pendingChatChanges(for: chat)?.schedules.count) { _, count in
+      if count == nil || count == 0 { if !editing { load(pagePath) } }
+    }
     .confirmationDialog("取消定时任务？", isPresented: Binding(
       get: { cancellation != nil }, set: { if !$0 { cancellation = nil } }), presenting: cancellation
     ) { row in
@@ -249,7 +266,8 @@ private struct ChatSchedulePanel: View {
     if let after = path.last {
       request["after"] = ["targetMs": after.targetMs, "id": after.id]
     }
-    store.workspaceRequest(request, as: ScheduleCatalogPage.self) { reply in
+    store.readLocalView(request, as: ScheduleCatalogPage.self) { reply in
+      guard available else { loading = false; return }
       loading = false
       guard reply.ok, let page = reply.data else { error = scheduleError(reply.error); return }
       if page.items.isEmpty && !path.isEmpty {
@@ -293,7 +311,16 @@ private struct ChatSchedulePanel: View {
   }
 
   private func change(_ request: [String: Any]) {
-    guard available, !loading else { return }
+    guard editable, !loading else { return }
+    if store.isChatRunning(chat) {
+      if store.deferChatSchedule(request, chat: chat, epoch: epoch) {
+        editing = false
+        error = nil
+      } else {
+        error = "未能排队保存这项定时变更。"
+      }
+      return
+    }
     error = nil
     loading = true
     store.workspaceRequest(request, as: ChatSchedule.self) { reply in

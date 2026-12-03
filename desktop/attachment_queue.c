@@ -59,21 +59,44 @@ static J *pending_list(dc_store *s,const char *chat){
  field(out,"revision",hash);
  return reply(out,NULL);
 }
-J *dc_attachment_queue_stage(dc_store *s,const char *chat,const char *name,dl_attachment_format format,const void *bytes,size_t size){
+J *dc_attachment_queue_stage(dc_store *s,J *request,const char *chat,const char *name,dl_attachment_format format,const void *bytes,size_t size){
  dl_attachment_info info;dl_attachment_status check=dl_attachment_inspect(format,bytes,size,&info);
  if(check!=DL_ATTACHMENT_OK)return reply(NULL,check==DL_ATTACHMENT_LIMIT?"attachment_size_or_quota_limit":"attachment_invalid_format_or_name");
  if(!dc_attachment_prepare_write(s,info.format)||!sql(s,"CREATE TABLE IF NOT EXISTS chat_attachment_queue(position INTEGER PRIMARY KEY AUTOINCREMENT,chat TEXT NOT NULL,owner TEXT NOT NULL UNIQUE,id TEXT NOT NULL UNIQUE);CREATE INDEX IF NOT EXISTS chat_attachment_queue_chat ON chat_attachment_queue(chat,position);"))return reply(NULL,"attachment_storage_error");
- J *before=items(s,chat,0);if(!before)return reply(NULL,"attachment_storage_error");size_t n=json_object_array_length(before);json_object_put(before);if(n>=64)return reply(NULL,"attachment_queue_limit");
  unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);char owner[40]="queued-";for(unsigned i=0;i<16;i++)snprintf(owner+7+i*2,3,"%02x",nonce[i]);dl_attachment_draft a;
  dl_attachment_status st=dl_attachments_stage(s->attachments,DL_ATTACHMENT_CHAT,owner,NULL,name,"file",format,bytes,size,&a);if(st!=DL_ATTACHMENT_OK)return reply(NULL,st==DL_ATTACHMENT_LIMIT?"attachment_size_or_quota_limit":"attachment_invalid_format_or_name");
- sqlite3_stmt *q=prep(s,"INSERT INTO chat_attachment_queue(chat,owner,id) VALUES(?,?,?)");bind(q,1,chat);bind(q,2,owner);bind(q,3,a.id);if(!done(q)){dl_attachments_remove(s->attachments,DL_ATTACHMENT_CHAT,owner,a.id);return reply(NULL,"attachment_storage_error");}return reply(dc_attachment_view(&a),NULL);
+ /* The module stages under a private owner in its own transaction. Publish
+  * that draft to the chat only while holding the same writer lock as settlement. */
+ const char *error="attachment_storage_error";
+ if(sql(s,"BEGIN IMMEDIATE")){
+  error=dc_attachment_draft_check(s,request,chat);
+  if(!error){
+   J *before=items(s,chat,0);
+   if(!before)error="attachment_storage_error";
+   else if(json_object_array_length(before)>=64)error="attachment_queue_limit";
+   json_object_put(before);
+  }
+  if(!error){
+   sqlite3_stmt *q=prep(s,"INSERT INTO chat_attachment_queue(chat,owner,id) VALUES(?,?,?)");
+   bind(q,1,chat);bind(q,2,owner);bind(q,3,a.id);
+   if(done(q)&&sql(s,"COMMIT"))return reply(dc_attachment_view(&a),NULL);
+   error="attachment_storage_error";
+  }
+  sql(s,"ROLLBACK");
+ }
+ if(dl_attachments_remove(s->attachments,DL_ATTACHMENT_CHAT,owner,a.id)!=DL_ATTACHMENT_OK)
+  error="attachment_storage_error";
+ return reply(NULL,error);
 }
 J *dc_attachment_queue_request(dc_store *s,J *r){
  const char *op=str(r,"op"),*chat=str(r,"chat"),*id=str(r,"id");
  if(eq(op,"attachments.pendingList"))return pending_list(s,chat);
  if(!exists(s)||!id)return reply(NULL,"attachment_not_found");sqlite3_stmt *q=prep(s,"SELECT owner FROM chat_attachment_queue WHERE chat=? AND id=?");bind(q,1,chat);bind(q,2,id);char *owner=q&&sqlite3_step(q)==SQLITE_ROW?strdup((const char*)sqlite3_column_text(q,0)):NULL;sqlite3_finalize(q);if(!owner)return reply(NULL,"attachment_not_found");
  if(eq(op,"attachments.removeQueued")){
-  if(!sql(s,"BEGIN IMMEDIATE")){free(owner);return reply(NULL,"attachment_storage_error");}int ok=revision(s,chat,str(r,"revision"));if(ok){q=prep(s,"DELETE FROM attachment_drafts WHERE scope=1 AND owner=? AND id=?");bind(q,1,owner);bind(q,2,id);ok=done(q)&&sqlite3_changes(s->db)==1;}
+  if(!sql(s,"BEGIN IMMEDIATE")){free(owner);return reply(NULL,"attachment_storage_error");}
+  const char *error=dc_attachment_draft_check(s,r,chat);
+  if(error){sql(s,"ROLLBACK");free(owner);return reply(NULL,error);}
+  int ok=revision(s,chat,str(r,"revision"));if(ok){q=prep(s,"DELETE FROM attachment_drafts WHERE scope=1 AND owner=? AND id=?");bind(q,1,owner);bind(q,2,id);ok=done(q)&&sqlite3_changes(s->db)==1;}
   if(ok){q=prep(s,"DELETE FROM chat_attachment_queue WHERE chat=? AND id=?");bind(q,1,chat);bind(q,2,id);ok=done(q)&&sqlite3_changes(s->db)==1;}
   if(ok)ok=sql(s,"DELETE FROM attachment_resources WHERE NOT EXISTS(SELECT 1 FROM attachment_drafts d WHERE d.sha=attachment_resources.sha) AND NOT EXISTS(SELECT 1 FROM attachment_messages m WHERE m.sha=attachment_resources.sha)");
   if(!ok||!sql(s,"COMMIT")){sql(s,"ROLLBACK");free(owner);return reply(NULL,"attachment_selection_changed");}free(owner);return reply(NULL,NULL);

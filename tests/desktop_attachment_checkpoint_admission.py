@@ -56,8 +56,8 @@ with tempfile.TemporaryDirectory(prefix="dunlin-attachment-checkpoint-") as tmp:
         def request(op, **args):
             return decode(lib.dc_workspace_request(store, encode(dict(op=op, chat=CHAT, **args))))
 
-        def queue(path=source):
-            return request("attachments.queueFile", path=str(path), format="text")
+        def queue(path=source, **fields):
+            return request("attachments.queueFile", path=str(path), format="text", **fields)
 
         def pending(chat=CHAT):
             single = read("attachments.pending", chat)
@@ -102,8 +102,8 @@ with tempfile.TemporaryDirectory(prefix="dunlin-attachment-checkpoint-") as tmp:
                                       "attachment_resources", "attachment_messages")]
                 return hashlib.sha256(state.encode()).hexdigest(), rows
 
-            def remove(revision=listed["revision"]):
-                return request("attachments.removeQueued", id=attachment["id"], revision=revision)
+            def remove(revision=listed["revision"], **fields):
+                return request("attachments.removeQueued", id=attachment["id"], revision=revision, **fields)
 
             boundary = raw.ljust(CHECKPOINT_LIMIT)
             replace_state(boundary)
@@ -141,8 +141,58 @@ with tempfile.TemporaryDirectory(prefix="dunlin-attachment-checkpoint-") as tmp:
                 assert stored_effects() == before, label
                 print(f"PASS {label}: reads respect checkpoint validity, mutations leave storage intact")
 
+            run_id = "a" * 64
+            checkpoint = json.loads(raw)
+            checkpoint["active"] = True
+            checkpoint["_dunlin_run"] = run_id
+            checkpoint["messages"].append({"role": "user", "content": "Committed input"})
+            committed = encode(checkpoint).decode()
+            replace_state(committed)
+            stale = {"ok": False, "error": "attachment_selection_changed"}
+            assert queue(extra, draftRun=run_id) == stale, "checkpoint without run record"
+            with db:
+                db.execute("INSERT INTO run_records(id,chat,profile,snapshot) VALUES(?,?,?,?)",
+                           (run_id, CHAT, "fixture", "{}"))
+            assert queue(extra, draftRun="b" * 64) == stale
+            assert remove(draftRun="b" * 64) == stale
+            assert queue(extra) == {"ok": False, "error": blocked}
+            assert remove() == {"ok": False, "error": blocked}
+            before = stored_effects()
+            # Settle the fixture run as the module stages the private draft.
+            # The earlier check saw "running"; publishing must see "completed".
+            with db:
+                db.execute(f"""CREATE TRIGGER fixture_settle_after_stage AFTER INSERT ON attachment_drafts
+                    WHEN NEW.owner LIKE 'queued-%' BEGIN
+                    UPDATE run_records SET status='completed' WHERE id='{run_id}';
+                    END""")
+            assert queue(extra, draftRun=run_id) == stale
+            assert stored_effects() == before, "rejected stage leaked a private draft or changed the queue"
+            assert remove(draftRun=run_id) == stale
+            with db:
+                db.execute("DROP TRIGGER fixture_settle_after_stage")
+                db.execute("UPDATE run_records SET status='running' WHERE id=?", (run_id,))
+            assert request("attachments.remove", expectedID=attachment["id"], draftRun=run_id) == {
+                "ok": False, "error": blocked,
+            }
+            next_attachment = queue(extra, draftRun=run_id)
+            assert next_attachment["ok"], next_attachment
+            after_add = pending()
+            assert after_add["items"] == [attachment, next_attachment["data"]]
+            assert remove(draftRun=run_id) == stale, "stale draft revision"
+            assert remove(after_add["revision"], draftRun=run_id)["ok"]
+            assert pending()["items"] == [next_attachment["data"]]
+            after_remove = stored_effects()
+            assert after_remove[0] == before[0] and after_remove[1][-1] == before[1][-1]
+            with db:
+                db.execute("UPDATE run_records SET status='completed' WHERE id=?", (run_id,))
+            assert queue(extra, draftRun=run_id) == stale, "closed run cannot edit via live route"
+            print("PASS only the matching committed run can edit next-message drafts; input and bound rows unchanged")
+
             replace_state(raw)
-            assert pending() == listed and remove()["ok"]
+            latest = pending()
+            assert latest["items"] == [next_attachment["data"]]
+            assert request("attachments.removeQueued", id=next_attachment["data"]["id"],
+                           revision=latest["revision"])["ok"]
             assert pending() == empty
     finally:
         lib.dc_close(store)

@@ -440,8 +440,13 @@ private struct ChatRunIssue {
   @Published var followupQueues: [String: (epoch: Int64, queue: ChatFollowupQueue)] = [:]
   @Published var followupSubmissions: [String: ChatFollowupSubmission] = [:]
   var followupRetrySubmissions: [String: ChatFollowupSubmission] = [:]
-  @Published var followupChecks: [String: UUID] = [:]
+  @Published var followupChecks: [String: UUID] = [:] {
+    didSet { deferredFollowupResumes = deferredFollowupResumes.filter { followupChecks[$0.key] == $0.value.attempt } }
+  }
+  private var deferredFollowupResumes: [String: (epoch: Int64, attempt: UUID, resume: () -> Void)] = [:]
   @Published var futureChatPermissions: [String: FutureChatPermission] = [:]
+  @Published var deferredChatChanges: [String: DeferredChatChanges] = [:]
+  var deferredChatChangesDidResolve: ((String, Int64) -> Void)?
   var draftSave: DispatchWorkItem?
   var currentGrants: [GrantRecord] { grants.filter { $0.chat == selected } }
   var workspaceTransitioning: Bool { deletingChats || workspacePlanning || workspaceSaving || workspaceReview != nil }
@@ -488,7 +493,7 @@ private struct ChatRunIssue {
 
   var canContinueFollowups: Bool {
     composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
-      && selectedFollowupQueue?.head != nil && attachmentsLoaded && !attachmentInteraction
+      && selectedFollowupQueue?.head != nil && selectedChatChanges == nil && attachmentsLoaded && !attachmentInteraction
   }
 
   func continueQueuedFollowups() {
@@ -590,6 +595,17 @@ private struct ChatRunIssue {
       ].appendingPathComponent("Dunlin C", isDirectory: true)
     }
     rootDirectory = directory
+    deferredChatChangesDidResolve = { [weak self] chat, epoch in
+      guard let self, self.identityEpoch == epoch,
+            let pending = self.deferredFollowupResumes[chat], pending.epoch == epoch,
+            self.followupChecks[chat] == pending.attempt else { return }
+      self.deferredFollowupResumes.removeValue(forKey: chat)
+      self.reload(refreshMessages: false) { [weak self] loaded in
+        guard let self, self.identityEpoch == epoch, self.followupChecks[chat] == pending.attempt else { return }
+        if loaded && self.selected == chat { pending.resume() }
+        else { self.followupChecks.removeValue(forKey: chat) }
+      }
+    }
     openDesktop()
   }
 
@@ -1023,6 +1039,7 @@ private struct ChatRunIssue {
       !configSaving, configurationReady, !workspaceTransitioning, pendingIdentitySwitch == nil,
       !terminating, !creatingChat, let owner = handle,
       let id = scheduled?.chat ?? followup?.chat ?? selected, chatRuns[id] == nil, followupChecks[id] == nil,
+      followup == nil || pendingChatChanges(for: id) == nil,
       let p = profiles.first(where: {
         $0.id == (scheduled?.model ?? (followup == nil ? profileID : chats.first { $0.id == id }?.model))
       })
@@ -1436,8 +1453,8 @@ private struct ChatRunIssue {
         self.reload(refreshMessages: false)
         self.reloadProjects()
         self.prepareIndex()
-        let finish: (Bool) -> Void = { followed in
-          if followed { return }
+        let finish: (Bool) -> Void = { [weak self] followed in
+          guard let self, !followed else { return }
           if checkGoal && self.followupQueue(for: id)?.count == 0 {
             self.continueGoalAfterRun(owner: owner, worker: h, chat: id, epoch: runEpoch, finishedRun: uiRun)
           } else if !((goal != nil || scheduled != nil) && result["status"] == "busy") {
@@ -1509,9 +1526,28 @@ private struct ChatRunIssue {
 
   private func finishAndCheckFollowups(_ chat: String, epoch: Int64, attempt: UUID,
                                        owner: NativeStoreReference, worker: NativeStoreReference,
-                                       handoffGoal: Bool, completion: @escaping (Bool) -> Void) {
+                                       handoffGoal: Bool, requiresSelection: Bool = false,
+                                       completion: @escaping (Bool) -> Void) {
+    guard identityEpoch == epoch, followupChecks[chat] == attempt else { return }
+    if pendingChatChanges(for: chat) != nil {
+      deferredFollowupResumes[chat] = (epoch, attempt, { [weak self] in
+        self?.finishAndCheckFollowups(chat, epoch: epoch, attempt: attempt, owner: owner,
+                                      worker: worker, handoffGoal: handoffGoal, requiresSelection: true,
+                                      completion: completion)
+      })
+      applyDeferredChatChanges(chat: chat, epoch: epoch, shouldContinue: { [weak self] in
+        self?.followupChecks[chat] == attempt
+      }) { [weak self] ready in
+        if ready { self?.deferredChatChangesDidResolve?(chat, epoch) }
+      }
+      return
+    }
     readFollowups(chat) { queue in
       guard self.identityEpoch == epoch, self.followupChecks[chat] == attempt else { return }
+      if requiresSelection && self.selected != chat {
+        self.followupChecks.removeValue(forKey: chat)
+        return
+      }
       guard let head = queue?.head else {
         self.followupChecks.removeValue(forKey: chat)
         completion(false)
@@ -1520,6 +1556,7 @@ private struct ChatRunIssue {
       let start: (Bool) -> Void = { allowed in
         guard self.identityEpoch == epoch, self.followupChecks[chat] == attempt else { return }
         self.followupChecks.removeValue(forKey: chat)
+        if requiresSelection && self.selected != chat { return }
         if allowed {
           self.run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
         }
