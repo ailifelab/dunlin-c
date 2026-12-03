@@ -32,6 +32,23 @@ static J *source(dc_attachment_projection *p,J *m,int64_t *seq){
     *seq=json_object_get_int64(v);if((uint64_t)*seq>=json_object_array_length(messages))return NULL;
     return json_object_array_get_idx(messages,(size_t)*seq);
 }
+/* Compact copies audited parallel receipts before Desktop stamps the journal.
+ * Reattach provenance only for the next exact receipt after a tagged row. */
+static int restore_parallel_source(J *message,J *receipt,int64_t sequence){
+    const char *role=json_object_get_string(get(message,"role"));
+    const char *saved_role=json_object_get_string(get(receipt,"role"));
+    J *call=get(message,"tool_call_id"),*content=get(message,"content");
+    if(get(message,"_dunlin_source_seq")||!role||strcmp(role,"tool")||
+       !saved_role||strcmp(saved_role,"tool")||!get(receipt,"_dunlin_execution_attempt")||
+       !json_object_is_type(call,json_type_string)||!json_object_is_type(content,json_type_string)||
+       !json_object_equal(call,get(receipt,"tool_call_id"))||
+       !json_object_equal(content,get(receipt,"content")))return 0;
+    J *tag=json_object_new_int64(sequence);
+    if(!tag||json_object_object_add(message,"_dunlin_source_seq",tag)){
+        json_object_put(tag);return -1;
+    }
+    return 1;
+}
 static int64_t queued_parent(dc_attachment_projection *p,J *m,int64_t seq){
     J *parent=get(m,DC_QUEUED_ATTACHMENT_PARENT),*rows=get(p->canonical?*p->canonical:NULL,"messages");
     if(!json_object_is_type(parent,json_type_int)||!json_object_is_type(rows,json_type_array))return -1;
@@ -333,8 +350,17 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *model,co
     size_t receipts_first=0,receipts_end=0;
     size_t quote_bytes=p->limits->max_context_bytes;
     int groups=0;
+    J *journal=get(p->canonical?*p->canonical:NULL,"messages");
+    int64_t next_source=-1;
     for(size_t i=0;i<json_object_array_length(text_view);i++){
         J *m=json_object_array_get_idx(text_view,i);int64_t seq=0;J *canonical=source(p,m,&seq);
+        if(!canonical&&next_source>=0&&(uint64_t)next_source<json_object_array_length(journal)){
+            J *receipt=json_object_array_get_idx(journal,(size_t)next_source);
+            int restored=restore_parallel_source(m,receipt,next_source);
+            if(restored<0){json_object_put(text_view);return DUNLIN_MODEL_INVALID;}
+            if(restored){canonical=receipt;seq=next_source;}
+        }
+        next_source=canonical?seq+1:-1;
         if(get(canonical,DC_TOOL_ATTACHMENTS)||get(canonical,DC_TOOL_ATTACHMENT_CHILDREN))groups=1;
         const char *role=json_object_get_string(get(m,"role"));
         if(role&&!strcmp(role,"tool")){

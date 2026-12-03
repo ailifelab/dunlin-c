@@ -9,6 +9,11 @@ func agentActivityLabel(for event: String, payload: String) -> String? {
   case "tool.start": return "正在执行工具操作…"
   case "tool.result": return "已收到工具结果，正在整理并继续…"
   case "exec.result": return "命令已返回，正在核对执行结果…"
+  case "turn.auto_continue":
+    struct Continuation: Decodable { let segment: Int }
+    guard let continuation = try? JSONDecoder().decode(Continuation.self, from: Data(payload.utf8)),
+          continuation.segment > 1 else { return nil }
+    return "正在继续第 \(continuation.segment) 段"
   case "model.progress":
     let field = "elapsed_ms="
     guard payload.hasPrefix(field), let milliseconds = UInt64(payload.dropFirst(field.count))

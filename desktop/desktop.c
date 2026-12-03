@@ -155,6 +155,13 @@ typedef struct {
     int native_steering, agent_step_input;
     int synthesize_output;
     int native_resume_invalid;
+    int slice_resume, cap_resume, cap_reset_rounds;
+    int cap_primary_post, cap_post_used, cap_visible, cap_provisional;
+    size_t cap_frontier;
+    size_t cap_visible_frontier;
+    int64_t cap_visible_round;
+    unsigned slice_notice;
+    J *slice_workspace;
     int media,input_committed,preserve_draft,live_permission_recovery;
 }
 lease;
@@ -1047,9 +1054,9 @@ int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
 }
 /* This recovery belongs to the fresh owner that just settled the cap.
  * A durable receipt and its tool record must both exist before it can start. */
-static int settled_output_cap(lease *l)
+static int settled_output_cap(lease *l,J *state)
 {
-    J *state=l->original,*messages=get(state,"messages");
+    J *messages=get(state,"messages");
     const char *run=json_object_get_string(get(state,"_dunlin_run"));
     size_t n=message_count(state);
     if(!n||!l->input_committed||!run||strcmp(run,l->run)||
@@ -1076,6 +1083,19 @@ static int settled_output_cap(lease *l)
         sqlite3_column_int64(q,1)==(sqlite3_int64)receipts;
     sqlite3_finalize(q);
     return settled;
+}
+
+static int provisional_output_cap(lease *l,J *saved,size_t before,size_t after)
+{
+    if(!l->slice_workspace||l->cap_visible||before!=after||
+       !json_object_get_boolean(get(l->original,"active"))||
+       json_object_get_boolean(get(saved,"active"))||
+       !dc_agent_output_token_limit(json_object_get_int(get(saved,"status")),
+                                   json_object_get_string(get(saved,"detail"))))return 0;
+    J *used=get(saved,"_dunlin_output_cap_frontier");
+    int64_t rounds=json_object_get_int64(get(saved,"rounds"));
+    return rounds>=0&&(!l->model_round_limit||rounds<l->model_round_limit)&&
+        (!used||json_object_get_int64(used)!=(int64_t)after)&&settled_output_cap(l,saved);
 }
 static int set_host_deferred_tool_context(J *runtime,J *messages){
     json_object_object_del(runtime,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
@@ -1165,10 +1185,26 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
     lease *l=ctx;
     (void)id;
     J *j=state(l->store,l->id);
-    if(l->synthesize_output){
+    if(l->slice_resume){
+        J *workspace=dc_chat_workspace_view(l->store,l->id);
+        const char *run=json_object_get_string(get(j,"_dunlin_run"));
+        int same=j&&l->original&&json_object_equal(j,l->original)&&run&&!strcmp(run,l->run)&&
+            (l->cap_resume?l->cap_provisional&&settled_output_cap(l,j):json_object_get_boolean(get(j,"active")))&&
+            !get(j,"pending")&&!get(j,"sealed")&&
+            !get(j,AH_PENDING_OPERATION_KEY)&&!get(j,"parallel_reads")&&!get(j,"model_retry")&&!get(j,"step_tail")&&
+            json_object_get_boolean(get(workspace,"available"))&&!dc_compactor_source_changed(l->compactor);
+        const char *fields[]={"path","device","inode","revision"};
+        for(size_t i=0;same&&i<sizeof fields/sizeof *fields;i++)
+            same=get(l->slice_workspace,fields[i])&&
+                json_object_equal(get(workspace,fields[i]),get(l->slice_workspace,fields[i]));
+        json_object_put(workspace);
+        json_object_put(j);
+        if(!same)return AH_BUSY;
+        j=l->original;
+    }else if(l->synthesize_output){
         int same=j&&json_object_equal(j,l->original);
         json_object_put(j);
-        if(!same||!settled_output_cap(l))return AH_BUSY;
+        if(!same||!settled_output_cap(l,l->original))return AH_BUSY;
         j=l->original;
     }else l->original=j;
     if(!j){
@@ -1180,7 +1216,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         sqlite3_finalize(q);
         if(bad)return AH_FAILED;
     }
-    if(l->input&&!l->synthesize_output){
+    if(l->input&&!l->slice_resume&&!l->synthesize_output){
         const char *revision=NULL;
         size_t count=0;
         const char *scope=dc_chat_followup_scope(l->store,&revision,&count);
@@ -1208,7 +1244,7 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         if(active&&(!p||strcmp(p,l->profile)))return AH_BUSY;
         const char *origin=json_object_get_string(get(j,"_dunlin_context_origin"));
         if(l->retry_run&&context_retry(j))origin=p;
-        if((active||l->retry_run)&&!native_resume_valid(l,j,origin)){
+        if((active||l->retry_run||l->cap_resume)&&!native_resume_valid(l,j,origin)){
             l->native_resume_invalid=1;
             return AH_FAILED;
         }
@@ -1238,7 +1274,23 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         json_object_object_del(*value,DC_NATIVE_PROJECTION_CHECKPOINT);
         /* Reuse the committed question in the private request copy. A new run
          * records its own outcome. A stale selection never reopens history. */
-        if(l->retry_run||l->synthesize_output)json_object_object_add(*value,"active",json_object_new_boolean(1));
+        if(l->retry_run||l->synthesize_output||l->cap_resume)
+            json_object_object_add(*value,"active",json_object_new_boolean(1));
+        if(l->cap_resume){
+            J *frontier=json_object_new_int64((int64_t)l->cap_frontier);
+            J *rounds=l->cap_reset_rounds?json_object_new_int(0):NULL;
+            if(!frontier||(l->cap_reset_rounds&&!rounds)){
+                json_object_put(frontier);json_object_put(rounds);
+                json_object_put(*value);*value=NULL;return AH_FAILED;
+            }
+            if(json_object_object_add(*value,"_dunlin_output_cap_frontier",frontier)){
+                json_object_put(frontier);json_object_put(rounds);
+                json_object_put(*value);*value=NULL;return AH_FAILED;
+            }
+            if(rounds&&json_object_object_add(*value,"rounds",rounds)){
+                json_object_put(rounds);json_object_put(*value);*value=NULL;return AH_FAILED;
+            }
+        }
         J *m=get(*value,"messages");
         if(json_object_is_type(m,json_type_array)&&!set_host_deferred_tool_context(*value,m)){
             json_object_put(*value);*value=NULL;
@@ -1273,7 +1325,16 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         }
     }
     else *value=NULL;
-    if(l->synthesize_output){
+    if(l->synthesize_output||l->slice_resume){
+        if(l->slice_notice&&(!l->hooks||!l->hooks->cancelled||!l->hooks->cancelled(l->hooks->user))){
+            char detail[80];
+            int n=snprintf(detail,sizeof detail,"{\"segment\":%u,\"reason\":\"%s\"}",
+                l->slice_notice,l->cap_resume?"model_output":"round_slice");
+            if(n>0&&(size_t)n<sizeof detail){
+                dl_trajectory_event(l->trace,"turn.auto_continue",detail,(size_t)n);
+                if(l->hooks&&l->hooks->event)l->hooks->event(l->hooks->user,"turn.auto_continue",detail);
+            }
+        }
         if(!l->media)dc_compactor_journal(l->compactor,get(*value,"messages"));
         *out=l;
         return AH_DONE;
@@ -1673,6 +1734,7 @@ static ah_status step_prepare(void *ctx,const char **text)
 {
     lease *l=ctx;
     *text=NULL;
+    if(l->cap_resume&&message_count(l->original)==l->cap_frontier)return AH_DONE;
     if(l->native_steering){
         ah_status status=dc_chat_steer_prepare(l->store,l->id,l->run,text,&l->steer_delivery);
         if(status!=AH_DONE||*text)return status;
@@ -1963,23 +2025,18 @@ static int session_save(void *ctx,J *value){
        &&json_object_get_int(get(saved,"status"))==AH_BUDGET)
         json_object_object_add(saved,"_dunlin_context_retry",json_object_new_boolean(1));
     if(!dc_outcomes_save(saved,l->original,l->run)){json_object_put(saved);return -1;}
-    if(l->synthesize_output){
-        J *rows=get(saved,"_dunlin_turn_outcomes");
-        size_t count=json_object_array_length(rows);
-        J *row=count?json_object_array_get_idx(rows,count-1):NULL;
-        const char *run=json_object_get_string(get(row,"run"));
-        if(run&&!strcmp(run,l->run)&&json_object_get_int64(get(row,"through"))==(int64_t)before-1&&
-           dc_agent_output_token_limit(json_object_get_int(get(row,"status")),
-                                       json_object_get_string(get(row,"detail")))){
-            json_object_array_del_idx(rows,count-1,1);
-            if(count==1)json_object_object_del(saved,"_dunlin_turn_outcomes");
-        }
+    int provisional=provisional_output_cap(l,saved,before,n);
+    int accepted_cap=l->cap_resume&&l->cap_provisional&&before==l->cap_frontier&&
+        (json_object_get_boolean(get(saved,"active"))||json_object_get_int(get(saved,"status"))==AH_DONE);
+    if((l->synthesize_output||accepted_cap)&&!dc_outcomes_drop_output_cap(saved,l->run,(int64_t)before-1,
+        json_object_get_string(get(l->original,"detail")))){
+        json_object_put(saved);return -1;
     }
     int ok=exec(s,"BEGIN IMMEDIATE");
     int began=ok;
     if(ok&&l->synthesize_output){
         J *current=state(s,l->id);
-        ok=current&&json_object_equal(current,l->original)&&settled_output_cap(l);
+        ok=current&&json_object_equal(current,l->original)&&settled_output_cap(l,l->original);
         json_object_put(current);
     }
     int title_changed=0;
@@ -2070,11 +2127,17 @@ static int session_save(void *ctx,J *value){
         sqlite3_finalize(q);
     }
     if(ok)ok=dc_tool_records_append(s,l->id,l->run,saved,before,l->tool_records);
+#ifdef __APPLE__
+    if(ok&&provisional)ok=dc_turn_feedback_mark_output_cap(s,l->id,l->run,(int64_t)n-1,
+        json_object_get_string(get(saved,"detail")));
+    else if(ok&&l->cap_provisional)ok=dc_turn_feedback_clear_output_cap(s,l->id,l->run);
+#endif
     if(began&&!exec(s,ok?"COMMIT":"ROLLBACK")){
         exec(s,"ROLLBACK");
         ok=0;
     }
     if(ok){
+        l->cap_provisional=provisional;
         if(tool_image_sequence>=0){free(l->tool_image_bytes);l->tool_image_bytes=NULL;}
         if(tool_search_sequence>=0){free(l->tool_search_bytes);l->tool_search_bytes=NULL;}
         if(extension_attachment_settled)clear_extension_attachments(&l->extension_batch);
@@ -2125,12 +2188,31 @@ static void session_close(void *ctx){
     (void)ctx;
 }
 typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
+#ifdef __APPLE__
+typedef struct {
+    dc_observer *observer;
+    uint64_t started;
+    int first_sample;
+} dc_slice_clock;
+#endif
 static int saved_write_matches(void *context,const char *path,const char *digest,const char *device,const char *inode)
 {
     dc_observer *observer=context;
     return dc_file_history_saved_write(observer->history,observer->session->original,path,digest,device,inode);
 }
 static uint64_t desktop_now(void *ctx){dc_observer *o=ctx;uint64_t now=ah_linux_now_ms(NULL);return now>=o->approval_ms?now-o->approval_ms:0;}
+#ifdef __APPLE__
+/* Compact samples the clock once before opening its session. Each joined
+ * slice must see the same turn start and the ordinary clock thereafter. */
+static uint64_t desktop_slice_now(void *ctx){
+    dc_slice_clock *clock=ctx;
+    if(clock->first_sample){
+        clock->first_sample=0;
+        return clock->started;
+    }
+    return desktop_now(clock->observer);
+}
+#endif
 static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
     (void)unused;(void)args;
     return !strcmp(name,"write_file")||!strcmp(name,"patch_file")||
@@ -2187,14 +2269,31 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
     if(o->session){
         const char *run=o->session->run;
         if(!strcmp(name,"model.request")){
+            lease *l=o->session;
+            size_t frontier=message_count(l->original);
+            int64_t round=json_object_get_int64(get(l->original,"rounds"));
+            l->cap_primary_post=1;
+            /* A visible draft still counts if Runtime attempts a silent
+             * continuation within this same request round. */
+            if(frontier!=l->cap_visible_frontier||round!=l->cap_visible_round){
+                l->cap_visible=0;
+                l->cap_visible_frontier=frontier;
+                l->cap_visible_round=round;
+            }
 #ifdef __APPLE__
             if(!o->session->goal_round&&!o->session->schedule&&!o->session->synthesize_output)
                 dc_turn_feedback_begin_model_request(o->store,o->chat,run,o->session->original,o->session->model_round_limit);
 #endif
             dl_live_stream_begin(o->store->live_stream,o->chat,run,(long long)message_count(o->session->original));
         }
-        else if(!strcmp(name,"delta"))dl_live_stream_append(o->store->live_stream,o->chat,run,text,n);
-        else if(!strcmp(name,"model.request.end"))dl_live_stream_end(o->store->live_stream,o->chat,run);
+        else if(!strcmp(name,"delta")){
+            if(n&&o->session->cap_primary_post)o->session->cap_visible=1;
+            dl_live_stream_append(o->store->live_stream,o->chat,run,text,n);
+        }
+        else if(!strcmp(name,"model.request.end")){
+            o->session->cap_primary_post=0;
+            dl_live_stream_end(o->store->live_stream,o->chat,run);
+        }
     }
     if(o->last_grant&&(!strcmp(name,"tool.post_execute")||!strcmp(name,"tool.outcome_unknown"))){
         if(!dc_grant_end(o->store,o->last_grant))o->grant_error=2;
@@ -2316,11 +2415,19 @@ static ah_status synthesis_call(void *unused,const char *name,J *args,
     *result=NULL;
     return AH_DENIED;
 }
-static dunlin_model_status synthesis_project(void *ctx,const dunlin_model_config *model,
+typedef struct {
+    const dunlin_context_projector_v1 *next;
+    const char *instruction;
+} dc_output_guidance;
+
+static dunlin_model_status output_guidance_project(void *ctx,const dunlin_model_config *model,
     const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
     J **out,char *error,size_t size)
 {
-    const dunlin_context_projector_v1 *next=ctx;
+    const dc_output_guidance *guidance=ctx;
+    const dunlin_context_projector_v1 *next=guidance->next;
+    const char *instruction=guidance->instruction;
+    size_t instruction_size=strlen(instruction)+1;
     J *view=json_object_new_array();
     J *first=json_object_array_get_idx(history,0);
     const char *first_role=json_object_get_string(get(first,"role"));
@@ -2330,16 +2437,16 @@ static dunlin_model_status synthesis_project(void *ctx,const dunlin_model_config
     const char *original=json_object_is_type(first_content,json_type_string)?
         json_object_get_string(first_content):NULL;
     J *content=NULL;
-    if(!existing_system)content=json_object_new_string(synthesis_instruction);
+    if(!existing_system)content=json_object_new_string(instruction);
     else if(original){
         size_t length=(size_t)json_object_get_string_len(first_content);
-        if(strlen(original)==length&&length<=(size_t)INT_MAX-sizeof synthesis_instruction-2){
-            char *joined=malloc(length+2+sizeof synthesis_instruction);
+        if(strlen(original)==length&&length<=(size_t)INT_MAX-instruction_size-2){
+            char *joined=malloc(length+2+instruction_size);
             if(joined){
                 memcpy(joined,original,length);
                 memcpy(joined+length,"\n\n",2);
-                memcpy(joined+length+2,synthesis_instruction,sizeof synthesis_instruction);
-                content=json_object_new_string_len(joined,(int)(length+1+sizeof synthesis_instruction));
+                memcpy(joined+length+2,instruction,instruction_size);
+                content=json_object_new_string_len(joined,(int)(length+1+instruction_size));
                 free(joined);
             }
         }
@@ -2373,7 +2480,7 @@ static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_sec
 {
     lease *l=host->session;
     if(cancelled(host)||!dc_agent_output_token_limit(result->status,result->text)||
-       !settled_output_cap(l))return;
+       !settled_output_cap(l,l->original))return;
     if(limits.task_timeout_ms){
         uint64_t elapsed=desktop_now(host)-started;
         if(elapsed>=limits.task_timeout_ms)return;
@@ -2382,7 +2489,8 @@ static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_sec
     /* Do not give the retry a new round allowance. Compact still enforces the
      * saved counter. A separate wire guard covers internal proposal retries. */
     const ah_tool_service tools={NULL,synthesis_schema,synthesis_check,synthesis_call};
-    const dunlin_context_projector_v1 projector={(void *)projection,synthesis_project};
+    dc_output_guidance guidance={projection,synthesis_instruction};
+    const dunlin_context_projector_v1 projector={&guidance,output_guidance_project};
     dunlin_set_context_projector(r,&projector);
     dunlin_set_context_recovery(r,NULL);
     dunlin_set_step_input(r,NULL);
@@ -2403,6 +2511,98 @@ static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_sec
         free(result->text);
         *result=recovery;
     }else free(recovery.text);
+}
+#endif
+#ifdef __APPLE__
+typedef struct {
+    lease *session;
+    dc_secret_transport *transport;
+} dc_cap_transport;
+
+static int cap_frontier_active(lease *l){
+    return l->cap_resume&&message_count(l->original)==l->cap_frontier;
+}
+
+typedef struct {
+    lease *session;
+    const ah_model_retry_v1 *policy;
+} dc_cap_retry;
+
+static void cap_retry_before(void *ctx){
+    const ah_model_retry_v1 *policy=((dc_cap_retry *)ctx)->policy;
+    if(policy->before_request)policy->before_request(policy->user);
+}
+
+static int cap_retry_delay(void *ctx,dunlin_model_status status,unsigned index,unsigned *delay){
+    dc_cap_retry *retry=ctx;
+    return !cap_frontier_active(retry->session)&&retry->policy->delay(retry->policy->user,status,index,delay);
+}
+
+static void cap_retry_wait(void *ctx,unsigned ms){
+    const ah_model_retry_v1 *policy=((dc_cap_retry *)ctx)->policy;
+    policy->wait_ms(policy->user,ms);
+}
+
+static int cap_post_available(dc_cap_transport *gate,long *status){
+    lease *l=gate->session;
+    if(!l->cap_primary_post||!cap_frontier_active(l))return 1;
+    if(!l->cap_post_used){l->cap_post_used=1;return 1;}
+    *status=0;
+    return 0;
+}
+
+static dunlin_http_result cap_post(void *ctx,const dunlin_http_request *request,long *status){
+    dc_cap_transport *gate=ctx;
+    const dunlin_http_v1 *inner=&gate->transport->v1;
+    return cap_post_available(gate,status)?inner->post(inner->user,request,status):DUNLIN_HTTP_FAILED;
+}
+
+static dunlin_http_result cap_post2(void *ctx,const dunlin_http_request_v2 *request,long *status){
+    dc_cap_transport *gate=ctx;
+    const dunlin_http_v2 *inner=&gate->transport->v2;
+    return cap_post_available(gate,status)?inner->post(inner->user,request,status):DUNLIN_HTTP_FAILED;
+}
+
+static const char cap_instruction[]=
+    "The preceding proposal reached the model output limit. Continue using the committed tool receipts. "
+    "Do not repeat completed operations or regenerate a whole document in a single proposal. "
+    "If a new HTML deliverable is still absent and incremental edits are allowed, the next call "
+    "should write only a valid skeleton under 1 KiB with a unique insertion anchor and no cards or sections. "
+    "After its receipt, use patch_file for one small section at a time, preserving the insertion anchor "
+    "and using the newest expected_sha256 from the verified receipt or a fresh read. If the file already "
+    "exists, make one small edit without overwriting it. For other work, issue one short, complete tool call. "
+    "Keep existing approval and file checks. If complete, answer briefly.";
+
+typedef struct {
+    const dunlin_context_projector_v1 *next;
+    lease *session;
+    const ah_limits *limits;
+} dc_cap_projection;
+
+static dunlin_model_status cap_project(void *ctx,const dunlin_model_config *model,
+    const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
+    J **out,char *error,size_t size)
+{
+    dc_cap_projection *p=ctx;
+    dunlin_model_status status=p->next->project(p->next->user,model,options,history,tools,events,out,error,size);
+    if(status!=DUNLIN_MODEL_OK||message_count(p->session->original)!=p->session->cap_frontier)
+        return status;
+    J *projected=*out;*out=NULL;
+    dc_output_guidance guidance={NULL,cap_instruction};
+    status=output_guidance_project(&guidance,model,options,projected,tools,events,out,error,size);
+    json_object_put(projected);
+    if(status!=DUNLIN_MODEL_OK)return status;
+    size_t bytes=strlen(json_object_to_json_string_ext(*out,JSON_C_TO_STRING_PLAIN));
+    size_t schemas=tools?strlen(json_object_to_json_string_ext(tools,JSON_C_TO_STRING_PLAIN)):0;
+    J *system=json_object_array_get_idx(*out,0);
+    size_t system_bytes=strlen(json_object_to_json_string_ext(system,JSON_C_TO_STRING_PLAIN));
+    if(bytes>=p->limits->max_context_bytes||schemas>=p->limits->max_context_bytes-bytes||
+       system_bytes>p->limits->max_message_bytes||json_object_array_length(*out)>p->limits->max_messages){
+        json_object_put(*out);*out=NULL;
+        snprintf(error,size,"model output recovery guidance exceeds request byte budget");
+        return DUNLIN_MODEL_LIMIT;
+    }
+    return DUNLIN_MODEL_OK;
 }
 #endif
 static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions,dc_live_permissions *inbox_permissions){
@@ -2573,6 +2773,39 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         }
     }
     json_object_put(prior_checkpoint);
+    int desktop_defaults=0, desktop_output_explicit=0, desktop_messages_explicit=0;
+#ifdef __APPLE__
+    int desktop_slices=host_secret&&goal_human_input&&s->goal_owner&&!strcmp(s->goal_chat,id)&&
+        !prior_active&&!no_work_root&&project&&!ptc_only&&!ptc_pipeline;
+    if(prior_active&&frozen&&json_object_get_boolean(get(frozen,"_desktop_turn_defaults"))){
+        const char *limits[]={"task_timeout_ms","max_output_bytes","max_context_bytes",
+            "max_message_bytes","max_messages","max_response_bytes"};
+        desktop_defaults=1;
+        for(size_t i=0;i<sizeof limits/sizeof *limits;i++){
+            J *value=get(frozen,limits[i]);
+            if(value)json_object_object_add(cfg,limits[i],json_object_get(value));
+        }
+        desktop_output_explicit=1;
+        desktop_messages_explicit=1;
+    }else if(desktop_slices){
+        desktop_defaults=1;
+        desktop_output_explicit=json_object_object_get_ex(cfg,"max_output_bytes",NULL);
+        desktop_messages_explicit=json_object_object_get_ex(cfg,"max_messages",NULL);
+        if(!json_object_object_get_ex(cfg,"task_timeout_ms",NULL))
+            json_object_object_add(cfg,"task_timeout_ms",json_object_new_int(20*60*1000));
+        if(!desktop_output_explicit)
+            json_object_object_add(cfg,"max_output_bytes",json_object_new_int(128*1024));
+        if(!json_object_object_get_ex(cfg,"max_context_bytes",NULL))
+            json_object_object_add(cfg,"max_context_bytes",json_object_new_int(2*1024*1024));
+        /* A JSON-escaped 128 KiB receipt can use six bytes per input byte. */
+        if(!json_object_object_get_ex(cfg,"max_message_bytes",NULL))
+            json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1024*1024));
+        const char *protocol=json_object_get_string(get(cfg,"protocol"));
+        if(protocol&&!strcmp(protocol,"anthropic")&&!json_object_object_get_ex(cfg,"max_response_bytes",NULL))
+            json_object_object_add(cfg,"max_response_bytes",json_object_new_int(2*1024*1024));
+    }
+    if(desktop_defaults)json_object_object_add(cfg,"_desktop_turn_defaults",json_object_new_boolean(1));
+#endif
     int vision=dc_attachment_model_images(cfg);
     const char *declared_tool_mode=json_object_get_string(get(cfg,"desktop_tools"));
     const char *possible_image_policy=dc_agent_tool_policy(json_object_get_string(get(project,"policy")),declared_tool_mode);
@@ -2788,7 +3021,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     }
     if(core_input!=input&&!expanded){expanded=strdup(core_input);if(!expanded){dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}}
     json_object_object_del(cfg,"desktop_project_context");
-    if(expanded||(project&&json_object_array_length(get(project,"context")))){
+    if(!desktop_defaults&&(expanded||(project&&json_object_array_length(get(project,"context"))))){
         json_object_object_add(cfg,"max_message_bytes",json_object_new_int(131072));
         json_object_object_add(cfg,"max_context_bytes",json_object_new_int(1048576));
     }
@@ -2848,12 +3081,14 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         if(prior||json_object_array_length(snapshot))json_object_object_add(cfg,"_mcp_catalog",snapshot);else json_object_put(snapshot);
         size_t base=get(cfg,"_mcp_base_output_bytes")?(size_t)json_object_get_int64(get(cfg,"_mcp_base_output_bytes")):get(cfg,"max_output_bytes")?(size_t)json_object_get_int64(get(cfg,"max_output_bytes")):ah_default_limits().max_output_bytes;
         size_t output=dc_mcp_session_output_limit(mcp_session,base);
-        if(output>base){
+        if(prior_active&&desktop_defaults&&get(frozen,"_mcp_base_output_bytes"))
+            json_object_object_add(cfg,"_mcp_base_output_bytes",json_object_get(get(frozen,"_mcp_base_output_bytes")));
+        if(output>base&&!desktop_output_explicit){
             json_object_object_add(cfg,"_mcp_base_output_bytes",json_object_new_int64((int64_t)base));
             json_object_object_add(cfg,"max_output_bytes",json_object_new_int64((int64_t)output));
             size_t message=output*2+4096;
-            if((size_t)json_object_get_int64(get(cfg,"max_message_bytes"))<message)json_object_object_add(cfg,"max_message_bytes",json_object_new_int64((int64_t)message));
-            if(json_object_get_int64(get(cfg,"max_context_bytes"))<4194304)json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
+            if(!desktop_defaults&&(size_t)json_object_get_int64(get(cfg,"max_message_bytes"))<message)json_object_object_add(cfg,"max_message_bytes",json_object_new_int64((int64_t)message));
+            if(!desktop_defaults&&json_object_get_int64(get(cfg,"max_context_bytes"))<4194304)json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
         }
     }
     int mcp_attachments=!ptc_only&&dc_mcp_session_has_resource_reads(mcp_session)&&
@@ -2892,12 +3127,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         dc_mcp_session_close(mcp_session);free(profile_config);free(expanded);free(workspace);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);
         J *out=json_object_new_object();json_object_object_add(out,"status",json_object_new_string("failed"));json_object_object_add(out,"text",json_object_new_string(*context_error?context_error:"无法打开上下文整理模块"));char *raw=copyjson(out);json_object_put(out);return raw;
     }
-    if(context_settings&&compactor){
-        json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
-        json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1048576));
-        json_object_object_add(cfg,"max_messages",json_object_new_int(4096));
+    if((context_settings&&compactor)||media){
+        if(!desktop_defaults){
+            json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));
+            json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1048576));
+        }
+        if(!desktop_messages_explicit)json_object_object_add(cfg,"max_messages",json_object_new_int(4096));
     }
-    if(media){json_object_object_add(cfg,"max_context_bytes",json_object_new_int(4194304));json_object_object_add(cfg,"max_message_bytes",json_object_new_int(1048576));json_object_object_add(cfg,"max_messages",json_object_new_int(4096));}
     J *context_audit=context_settings?clone_json(context_settings):NULL;
     json_object_object_del(cfg,"desktop_context");
     json_object_object_del(cfg,"desktop_context_recovery");
@@ -2960,6 +3196,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     json_object_object_del(cfg,"desktop_followup_basis");
     json_object_object_del(cfg,"desktop_terminal_review");
     json_object_object_del(cfg,"desktop_native_round_budget");
+    json_object_object_del(cfg,"_desktop_turn_defaults");
     json_object_object_del(cfg,"desktop_ptc_only");
     json_object_object_del(cfg,"desktop_retry_policy");
     json_object_object_del(cfg,"desktop_attachment_queue");
@@ -3038,7 +3275,15 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     transport.observe=model_transport;
     transport.renewal=model_renewal;
     transport.observe_user=&l;
-    dunlin_runtime *r=dunlin_open_with_transports(tmp,&observer,host_secret?&transport.v1:NULL,host_secret?&transport.v2:NULL,error,sizeof error);
+    const dunlin_http_v1 *http=host_secret?&transport.v1:NULL;
+    const dunlin_http_v2 *http2=host_secret?&transport.v2:NULL;
+#ifdef __APPLE__
+    dc_cap_transport gate={&l,&transport};
+    const dunlin_http_v1 guarded_http={cap_post,&gate};
+    const dunlin_http_v2 guarded_http2={cap_post2,&gate};
+    if(desktop_slices){http=&guarded_http;http2=&guarded_http2;}
+#endif
+    dunlin_runtime *r=dunlin_open_with_transports(tmp,&observer,http,http2,error,sizeof error);
     unlink(tmp);
     ah_result result={
         AH_FAILED,NULL}
@@ -3197,6 +3442,61 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         turn_started=desktop_now(&host);
         turn_timeout_ms=limits->task_timeout_ms;
 #endif
+#ifdef __APPLE__
+        if(desktop_slices){
+            enum { DESKTOP_SLICE_ROUNDS=8 };
+            int soft=!limits->max_rounds;
+            ah_limits slice_limits=*limits;
+            if(soft)slice_limits.max_rounds=DESKTOP_SLICE_ROUNDS;
+            dc_slice_clock slice_clock={.observer=&host,.started=turn_started};
+            const dunlin_clock_v1 anchored_clock={desktop_slice_now,&slice_clock};
+            dc_cap_projection cap_projection={&plan_projector,&l,limits};
+            const dunlin_context_projector_v1 cap_projector={&cap_projection,cap_project};
+            dc_cap_retry cap_retry={&l,policy};
+            const ah_model_retry_v1 sliced_retry={&cap_retry,cap_retry_before,cap_retry_delay,
+                cap_retry_wait,policy?policy->max_retries:0};
+            size_t previous=0;
+            unsigned segment=1,stalls=0;
+            l.slice_workspace=get(audit,"_workspace_binding");
+            for(;;){
+                slice_clock.first_sample=1;
+                result=dunlin_turn_with_coordinator(dunlin_scope(r),&slice_limits,&observer,id,
+                    segment==1?turn_input:NULL,run_tools,&store,&anchored_clock,policy?&sliced_retry:NULL,soft);
+                if(!l.input_committed)break;
+                uint64_t elapsed=desktop_now(&host)-turn_started;
+                int stopping=cancelled(&host)||(turn_timeout_ms&&elapsed>=turn_timeout_ms);
+                size_t position=message_count(l.original);
+                int cap=dc_agent_output_token_limit(result.status,result.text);
+                if(cap){
+                    if(stopping||!l.cap_provisional)break;
+                    int64_t rounds=json_object_get_int64(get(l.original,"rounds"));
+                    l.cap_resume=1;
+                    l.cap_reset_rounds=soft&&rounds>=slice_limits.max_rounds;
+                    l.cap_frontier=position;
+                    l.cap_post_used=0;
+                    l.cap_primary_post=0;
+                    dunlin_set_context_projector(r,&cap_projector);
+                    stalls=0;
+                }else if(result.status==AH_ROUND_PAUSED){
+                    l.cap_resume=0;
+                    dunlin_set_context_projector(r,&plan_projector);
+                    stalls=position==previous?stalls+1:0;
+                    if(!stopping&&stalls>=2)break;
+                }else break;
+                previous=position;
+                l.slice_resume=1;
+                ++segment;
+                l.slice_notice=stopping?0:segment;
+                free(result.text);
+            }
+            l.slice_resume=0;
+            l.slice_notice=0;
+            l.cap_resume=0;
+            l.slice_workspace=NULL;
+            if(l.cap_provisional)dc_turn_feedback_clear_output_cap(s,id,l.run);
+            dunlin_set_context_projector(r,&plan_projector);
+        }else
+#endif
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
         if(l.native_resume_invalid){
@@ -3208,7 +3508,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
         }
 #ifdef __APPLE__
-        if(host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
+        if(!desktop_slices&&host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
            l.trace_protocol&&!strcmp(l.trace_protocol,"chat"))
             synthesize_settled_output(r,&host,&transport,&observer,&store,&clock,
                 plan.next,*limits,turn_started,&result);

@@ -38,7 +38,13 @@ int dc_turn_feedback_recover_interruptions(dc_store *s){
      "CREATE TABLE IF NOT EXISTS desktop_interrupted_tool_runs(run TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);"
      "CREATE TRIGGER IF NOT EXISTS desktop_interrupted_tool_run_deleted AFTER DELETE ON run_records "
      "BEGIN DELETE FROM desktop_interrupted_tool_runs WHERE run=OLD.id; END;"
-     "DELETE FROM desktop_interrupted_tool_runs;",NULL,NULL,NULL)==SQLITE_OK;
+     "DELETE FROM desktop_interrupted_tool_runs;"
+     "CREATE TABLE IF NOT EXISTS desktop_provisional_output_caps("
+     "chat TEXT NOT NULL PRIMARY KEY,run TEXT NOT NULL UNIQUE,"
+     "through INTEGER NOT NULL CHECK(through>=0),detail TEXT NOT NULL);"
+     "CREATE TRIGGER IF NOT EXISTS desktop_provisional_output_cap_run_deleted AFTER DELETE ON run_records "
+     "BEGIN DELETE FROM desktop_provisional_output_caps WHERE run=OLD.id; END;"
+     "DELETE FROM desktop_provisional_output_caps;",NULL,NULL,NULL)==SQLITE_OK;
  sqlite3_stmt *read=NULL,*write=NULL;
  if(ok)ok=sqlite3_prepare_v2(s->db,"SELECT r.id,c.state FROM run_records r JOIN chats c ON c.id=r.chat "
      "WHERE r.status='running' AND r.finished IS NULL AND c.state IS NOT NULL",-1,&read,NULL)==SQLITE_OK&&
@@ -59,6 +65,34 @@ int dc_turn_feedback_recover_interruptions(dc_store *s){
  if(ok&&rc==SQLITE_DONE&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return 1;
  sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
  return 0;
+}
+int dc_turn_feedback_mark_output_cap(dc_store *s,const char *chat,const char *run,
+    int64_t through,const char *detail)
+{
+ if(!s||!chat||!*chat||strlen(chat)>64||!run||strlen(run)!=64||
+    strspn(run,"0123456789abcdef")!=64||through<0||
+    !dc_agent_output_token_limit(AH_BUDGET,detail)||sqlite3_txn_state(s->db,"main")!=SQLITE_TXN_WRITE)return 0;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"INSERT INTO desktop_provisional_output_caps(chat,run,through,detail)"
+     " VALUES(?,?,?,?) ON CONFLICT(chat) DO UPDATE SET run=excluded.run,through=excluded.through,detail=excluded.detail",
+     -1,&q,NULL)!=SQLITE_OK)return 0;
+ int ok=sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+     sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+     sqlite3_bind_int64(q,3,through)==SQLITE_OK&&
+     sqlite3_bind_text(q,4,detail,-1,SQLITE_TRANSIENT)==SQLITE_OK&&sqlite3_step(q)==SQLITE_DONE;
+ sqlite3_finalize(q);
+ return ok;
+}
+int dc_turn_feedback_clear_output_cap(dc_store *s,const char *chat,const char *run)
+{
+ if(!s||!chat||!run)return 0;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"DELETE FROM desktop_provisional_output_caps WHERE chat=? AND run=?",
+    -1,&q,NULL)!=SQLITE_OK)return 0;
+ int ok=sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+     sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT)==SQLITE_OK&&sqlite3_step(q)==SQLITE_DONE;
+ sqlite3_finalize(q);
+ return ok;
 }
 int dc_turn_feedback_claim_tool_batch(dc_store *s,const char *run){
  sqlite3_stmt *q=NULL;
@@ -233,13 +267,46 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  }
  json_object_object_add(out,"canContinue",json_object_new_boolean(continue_ok));return out;
 }
-J *dc_turn_feedback_request(dc_store *s,J *request){
+static int prepare_outcome_read(dc_store *s,sqlite3_stmt **q)
+{
+ const char *sql="SELECT state,NULL,NULL,NULL FROM chats WHERE id=?";
+#ifdef __APPLE__
+ /* Old read-only databases have no provisional table. Read the checkpoint,
+  * marker and live run status in one statement once that table exists. */
+ sqlite3_stmt *schema=NULL;
+ if(sqlite3_prepare_v2(s->db,"SELECT 1 FROM sqlite_master WHERE type='table'"
+    " AND name='desktop_provisional_output_caps'",-1,&schema,NULL)!=SQLITE_OK)return 0;
+ int present=sqlite3_step(schema);
+ sqlite3_finalize(schema);
+ if(present==SQLITE_ROW)sql="SELECT c.state,r.id,p.through,p.detail FROM chats c"
+     " LEFT JOIN desktop_provisional_output_caps p ON p.chat=c.id"
+     " LEFT JOIN run_records r ON r.id=p.run AND r.chat=c.id AND r.status='running' AND r.finished IS NULL"
+     " WHERE c.id=?";
+ else if(present!=SQLITE_DONE)return 0;
+#endif
+ return sqlite3_prepare_v2(s->db,sql,-1,q,NULL)==SQLITE_OK;
+}
+static J *request_in_snapshot(dc_store *s,J *request){
  const char *chat=str(request,"chat");J *cursor=NULL;int has_cursor=json_object_object_get_ex(request,"through",&cursor);
  if(!s||!chat||!*chat||strlen(chat)>64||(has_cursor&&(!json_object_is_type(cursor,json_type_int)||json_object_get_int64(cursor)<0||json_object_get_uint64(cursor)>INT64_MAX)))return NULL;
- sqlite3_stmt *q=NULL;if(sqlite3_prepare_v2(s->db,"SELECT state FROM chats WHERE id=?",-1,&q,NULL)!=SQLITE_OK)return NULL;sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
- int exists=sqlite3_step(q)==SQLITE_ROW;const char *raw=exists?(const char*)sqlite3_column_text(q,0):NULL;int had_state=raw!=NULL;J *state=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(q,0)):NULL;sqlite3_finalize(q);if(!exists||(had_state&&!state))return NULL;
- J *messages=get(state,"messages"),*rows=NULL,*data=json_object_new_array();
- if(state){if(!json_object_is_type(messages,json_type_array)){json_object_put(state);json_object_put(data);return NULL;}rows=dc_outcomes_copy(state,json_object_array_length(messages));if(!rows){json_object_put(state);json_object_put(data);return NULL;}}
+ sqlite3_stmt *q=NULL;if(!prepare_outcome_read(s,&q))return NULL;sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
+ int exists=sqlite3_step(q)==SQLITE_ROW;
+ const char *raw=exists?(const char*)sqlite3_column_text(q,0):NULL;
+ J *state=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(q,0)):NULL;
+ J *messages=get(state,"messages"),*rows=NULL;
+ int ok=exists&&(!raw||state);
+ if(ok&&state){
+  rows=json_object_is_type(messages,json_type_array)?dc_outcomes_copy(state,json_object_array_length(messages)):NULL;
+  ok=rows!=NULL;
+  const char *provisional_run=(const char*)sqlite3_column_text(q,1);
+  if(ok&&provisional_run&&same(str(state,"_dunlin_run"),provisional_run))
+   ok=dc_outcomes_drop_output_cap_rows(rows,provisional_run,sqlite3_column_int64(q,2),
+       (const char*)sqlite3_column_text(q,3));
+ }
+ sqlite3_finalize(q);
+ if(!ok){json_object_put(rows);json_object_put(state);return NULL;}
+ J *data=json_object_new_array();
+ if(!data){json_object_put(rows);json_object_put(state);return NULL;}
  /* Active-checkpoint feedback is host evidence and never rewrites the journal. */
  const char *run=str(state,"_dunlin_run");
  if(rows&&run&&json_object_array_length(messages)){
@@ -304,4 +371,17 @@ J *dc_turn_feedback_request(dc_store *s,J *request){
   J *view=project(s,chat,state,row);if(!view){json_object_put(data);data=NULL;break;}json_object_array_add(data,view);
  }
  json_object_put(rows);json_object_put(state);if(!data)return NULL;J *out=json_object_new_object();if(!out){json_object_put(data);return NULL;}json_object_object_add(out,"ok",json_object_new_boolean(1));json_object_object_add(out,"data",data);return out;
+}
+
+J *dc_turn_feedback_request(dc_store *s,J *request)
+{
+ if(!s||!s->db)return NULL;
+ if(!sqlite3_get_autocommit(s->db))return request_in_snapshot(s,request);
+ /* Keep later run-status and tool-receipt reads on the checkpoint's snapshot. */
+ if(sqlite3_exec(s->db,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK)return NULL;
+ J *out=request_in_snapshot(s,request);
+ if(out&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return out;
+ sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
+ json_object_put(out);
+ return NULL;
 }
