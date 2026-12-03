@@ -152,6 +152,9 @@ static int macos_guest_missing(const char *detail){
  return !strcmp(detail,"macOS workspace execution requires a configured Dunlin guest")||
         !strcmp(detail,"macOS background commands require a configured Dunlin workspace guest");
 }
+static int macos_local_signature_failed(const char *detail){
+ return !strcmp(detail,"Local project command helper failed code signature validation");
+}
 char *dc_agent_action_summary(const char *tool,const char *arguments,const char *result,const char *outcome){
  if(!tool)tool="";if(!arguments)arguments="{}";if(!result)result="";if(!outcome)outcome="";
  if(strlen(tool)>1024||strlen(outcome)>64||strlen(arguments)>262144||strlen(result)>1048576||!ah_utf8_text(tool,strlen(tool))||!ah_utf8_text(arguments,strlen(arguments))||!ah_utf8_text(result,strlen(result))||!ah_utf8_text(outcome,strlen(outcome)))return NULL;
@@ -161,7 +164,10 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  const char *action=!strcmp(tool,"inspect_environment")?"查看系统与可用程序":!strcmp(tool,"read_file")?"读取文件":!strcmp(tool,"list_files")?"查看目录":mutation?"更新文件":!strcmp(tool,"shell")||!strcmp(tool,"exec")?"执行命令":!strcmp(tool,"delegate_agent")?"委派任务":!strcmp(tool,"todo_write")?"更新任务进度":"调用工具";
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
  if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
- if(!strcmp(outcome,"blocked"))state=macos_guest_missing(result)?"命令未运行，尚未配置独立的 macOS 虚拟机":"工具调用受阻";
+ if(!strcmp(outcome,"blocked")){
+  if(macos_local_signature_failed(result))state="本机命令组件签名校验失败，命令未运行";
+  else state=macos_guest_missing(result)?"命令未运行，尚未配置独立的 macOS 虚拟机":"工具调用受阻";
+ }
  char bounded[257];
  if(!strcmp(outcome,"running")&&(!strcmp(tool,"exec")||!strcmp(tool,"shell")))
   running_command_target(bounded,sizeof bounded,tool,args);
@@ -207,10 +213,12 @@ int dc_agent_output_token_limit(int status,const char *detail){
 char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_observations *o){
  if(!detail)detail="";if(strlen(detail)>1048576||!ah_utf8_text(detail,strlen(detail)))return NULL;
  int guest_missing=status==AH_DENIED&&macos_guest_missing(detail);
+ int signature_failed=status==AH_DENIED&&macos_local_signature_failed(detail);
  int permission_denied=status==AH_DENIED&&!guest_missing&&
      (o?o->denied!=0:!strcmp(detail,"permission denied"));
  const char *reason=status==AH_UNKNOWN?"有操作可能已经发生，但结果尚未确认。请先核对，避免重复执行。":status==AH_DENIED?"工具调用受阻，本轮未完成。":status==AH_CANCELLED?"本轮已停止，未继续执行剩余事项。":status==AH_TIMEOUT?"等待模型或工具超时，本轮未完成。":status==AH_BUDGET?"本轮达到执行预算，剩余事项尚未完成。":status==AH_BUSY?"当前回合尚未结束，需要先处理已有状态。":status==AH_DONE?"本轮已结束，以下仅为系统收据摘要。":"本轮未完成，请结合已保存的执行结果继续处理。";
  if(guest_missing)reason="命令未运行，尚未配置独立的 macOS 虚拟机，本轮未完成。";
+ else if(signature_failed)reason="本机命令组件签名校验失败，命令未运行。";
  else if(permission_denied)reason="需要授权的操作没有获得批准，本轮未完成。";
  else if(dc_agent_output_token_limit(status,detail))reason="模型达到本次输出上限，本轮回复未完成。";
  else if(!strcmp(detail,"tool correction interrupted; retry already consumed"))reason="模型修正请求中断，本轮尚有剩余事项。";
@@ -230,7 +238,7 @@ char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_obse
   if(o->last_action&&ah_utf8_text(o->last_action,strlen(o->last_action))){char bounded[257];short_text(bounded,sizeof bounded,o->last_action);snprintf(last,sizeof last,"\n最近一步：%s",bounded);}
  }
  const char *blocked=o&&o->administrator_blocked?"\n工具输出报告：管理员提权被命令沙箱阻止。系统安装部分需要单独的宿主授权入口，尚不能据此认定已经安装。":"";
- const char *next=status==AH_UNKNOWN||(o&&o->unknown)?"\n下一步：先检查可能已发生的操作，不要重新发送相同执行。":permission_denied?"\n下一步：核对未获授权的具体操作，再决定是否重新发起。":guest_missing?"\n下一步：查看目录可直接使用工作区文件工具。任意命令的配置入口是设置中的「命令运行环境」。":"\n下一步：依据已有结果继续尚未完成的部分；已执行结果不需要丢弃或从头重做。";
+ const char *next=status==AH_UNKNOWN||(o&&o->unknown)?"\n下一步：先检查可能已发生的操作，不要重新发送相同执行。":signature_failed?"\n请重新构建或安装完整的 Dunlin Copilot，再发起所需命令。":permission_denied?"\n下一步：核对未获授权的具体操作，再决定是否重新发起。":guest_missing?"\n下一步：查看目录可直接使用工作区文件工具。独立环境的配置入口是设置中的「命令运行环境」。":"\n下一步：依据已有结果继续尚未完成的部分；已执行结果不需要丢弃或从头重做。";
  size_t n=strlen(reason)+strlen(counts)+strlen(last)+strlen(blocked)+strlen(next)+1;char *out=malloc(n);if(out)snprintf(out,n,"%s%s%s%s%s",reason,counts,last,blocked,next);return out;
 }
 const char *dc_agent_feedback_prompt(void){return "Use the host's preferred reply language unless the user explicitly requests another language. Keep simple answers brief and avoid rigid status templates. For substantial work, maintain todo_write when available and explain concrete actions before meaningful tool groups. If a command fails, inspect its actual error and check available alternatives. Complete independent parts of the request even when another part is blocked. Respect the advertised host capabilities: do not repeatedly probe a privilege or desktop adapter that is explicitly unavailable. "

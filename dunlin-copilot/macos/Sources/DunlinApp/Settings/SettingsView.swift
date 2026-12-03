@@ -148,12 +148,20 @@ struct SettingsView: View {
   }
   private var commandEnvironmentSettings: some View {
     VStack(alignment: .leading, spacing: 14) {
+      if store.commandEnvironmentLoaded {
+        Text("已关联的项目使用已加载的虚拟机模板运行命令。")
+      } else {
+        Text("已关联的项目可以在本机运行 Shell 和程序，无需填写虚拟机目录。")
+      }
+      Text("命令仍按当前聊天的权限执行。").foregroundStyle(.secondary)
+      Divider()
+      Text("独立虚拟机").font(.headline)
       if store.commandTemplateNeedsRestart {
         Text("目录已登记。重新打开 Dunlin 后会检查并加载。")
       } else if store.commandEnvironmentLoaded {
         Text("虚拟机模板已加载。运行命令前须在虚拟机中完成首次设置并安装 Dunlin 工作区服务。")
       } else {
-        Text("没有可用的 macOS 虚拟机模板。")
+        Text("虚拟机仅用于显式配置的独立环境。")
       }
       if let template = store.commandTemplate {
         Text(template.path).font(.callout.monospaced()).textSelection(.enabled)
@@ -163,8 +171,6 @@ struct SettingsView: View {
       if !store.commandTemplateError.isEmpty {
         Text(store.commandTemplateError).foregroundStyle(.secondary)
       }
-      Text("本机用户用于保存聊天和授权。需要运行任意 Shell 命令时，Dunlin 会在独立的 macOS 虚拟机中运行。")
-      Text("查看已关联工作区、读取普通文件和搜索无需配置虚拟机或单次授权。")
       Text("首次配置由应用维护者使用 Dunlin 安装器准备模板。在虚拟机中完成 macOS 首次设置、安装 Dunlin 工作区服务并关机后，再选择目录。")
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
