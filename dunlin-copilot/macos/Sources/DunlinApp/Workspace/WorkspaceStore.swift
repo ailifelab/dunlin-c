@@ -1901,7 +1901,7 @@ private struct ChatRunIssue {
     stack.frame = NSRect(x: 0, y: 0, width: 540, height: fileChange ? 295 : 350)
     func label(_ value: String, heading: Bool = false) {
       let field = NSTextField(wrappingLabelWithString: value)
-      field.font = heading ? .boldSystemFont(ofSize: 13) : .systemFont(ofSize: 13)
+      field.font = heading ? .boldSystemFont(ofSize: 14) : .systemFont(ofSize: 14)
       field.isSelectable = true
       field.preferredMaxLayoutWidth = 535
       stack.addArrangedSubview(field)
@@ -1914,10 +1914,10 @@ private struct ChatRunIssue {
     }
     label(fileChange ? "文件操作参数" : (externalTool || delegation) ? "调用参数" : "命令", heading: true)
     if externalTool && values?.isEmpty == true { label("无参数（空 JSON 对象）") }
-    let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 180)
+    let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 230)
     stack.addArrangedSubview(scroll)
     scroll.widthAnchor.constraint(equalToConstant: 535).isActive = true
-    scroll.heightAnchor.constraint(equalToConstant: 180).isActive = true
+    scroll.heightAnchor.constraint(equalToConstant: 230).isActive = true
     label("授权仅用于本次调用及当前参数。")
     if !fileChange && !delegation { label("停止进程后，已写入的文件会保留。") }
     label("等待审批 · 未开始执行", heading: true)

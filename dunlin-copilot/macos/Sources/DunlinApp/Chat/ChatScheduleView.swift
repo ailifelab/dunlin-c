@@ -144,7 +144,7 @@ struct ChatScheduleButton: View {
       if let chat = store.selected { presented = Target(id: chat, epoch: store.identityEpoch) }
     }
     .buttonStyle(.plain)
-    .font(.caption)
+    .font(.system(size:14)).fixedSize()
     .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
     .accessibilityIdentifier("schedule.open")
     .sheet(item: $presented) { target in

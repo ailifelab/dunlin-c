@@ -367,6 +367,7 @@ struct MainView: View {
       refreshSkillSuggestion(source)
     }
     .frame(minWidth: 1000, minHeight: 620)
+    .font(.system(size:14))
     .environment(\.chatBodySize, CGFloat(store.generalPreferences.textSize.points))
     .environment(\.chatHTMLPalette,store.themeHTMLPalette).preferredColorScheme(store.themeScheme).tint(store.themeTint).background {PluginAppearanceBackdrop(conversation:false)}.foregroundStyle(store.themeText)
     .sheet(isPresented: $store.mediaVisible) { MediaCallSetup() }
@@ -746,7 +747,8 @@ struct MainView: View {
         } label: {
           Label {
             Text(chat.workspace.isEmpty ? "设置工作区" : URL(fileURLWithPath: chat.workspace).lastPathComponent)
-              .lineLimit(1).truncationMode(.middle).frame(maxWidth: 128, alignment: .leading)
+              .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+              .frame(maxWidth:220,alignment:.leading)
           } icon: {
             NavigationSymbol(name: chat.workspace.isEmpty || chat.workspaceAvailable == true ?
               "folder" : "folder.badge.questionmark", slot: 16)
@@ -765,11 +767,13 @@ struct MainView: View {
       .help("通话")
       .disabled(store.selected == nil || (store.busy && store.mediaCallID == nil))
       .accessibilityIdentifier("media.open")
-      if store.selectedChatBusy && !isCompacting {
-        Text("正在处理…").foregroundStyle(.secondary)
-      }
+      Text("正在处理…").foregroundStyle(.secondary)
+        .frame(width:98,alignment:.leading)
+        .opacity(store.selectedChatBusy && !isCompacting ? 1 : 0)
+        .accessibilityHidden(!store.selectedChatBusy || isCompacting)
     }
-    .font(.caption).controlSize(.small).buttonStyle(.borderless).menuStyle(.borderlessButton)
+    .font(.system(size:14)).controlSize(.regular).buttonStyle(.borderless).menuStyle(.borderlessButton)
+    .transaction { $0.animation=nil }
   }
 
   @ViewBuilder private var composerAttachments: some View {
@@ -834,20 +838,22 @@ struct MainView: View {
         }.simultaneousGesture(
           TapGesture().onEnded { store.settingsSection = "模型" })
       } else {
-        if store.selectedChatBusy, let chat = store.selected, store.isChatRunning(chat) {
-          DeferredChatModelPicker()
-        } else {
-          ChatModelPicker().disabled(
-            store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
-              || store.configSaving || store.selectedChat?.active == true || store.selectedChatChanges != nil)
-        }
+        Group {
+          if store.selectedChatBusy, let chat = store.selected, store.isChatRunning(chat) {
+            DeferredChatModelPicker()
+          } else {
+            ChatModelPicker().disabled(
+              store.busy || store.creatingChat || store.switchingModel || store.checkingConnection
+                || store.configSaving || store.selectedChat?.active == true || store.selectedChatChanges != nil)
+          }
+        }.frame(width:240,height:38,alignment:.leading)
         if store.messages.contains(where: { $0.committedAttachments.contains { $0.format == "png" } }) || store.pendingAttachment?.format == "png" {
           Button("图片传递…") { store.previewModelSwitch(to: store.profileID, allowSame: true) }
             .buttonStyle(.plain).font(.caption).disabled(store.busy || store.switchingModel || store.attachmentInteraction)
             .accessibilityIdentifier("model.imagePolicy")
         }
       }
-      PermissionModePicker()
+      PermissionModePicker().frame(width:240,height:38,alignment:.leading)
       if let chat = store.selectedChat, chat.workspace.isEmpty, chat.project.isEmpty {
         Button("撤销临时路径授权", action: store.revokeTemporaryPaths)
           .accessibilityIdentifier("permissions.paths.revoke")
@@ -871,9 +877,10 @@ struct MainView: View {
           .disabled(!store.canSendMessage || (!store.selectedChatBusy && store.selectedChatChanges != nil))
           .help(store.generalPreferences.sendKey.hint)
           .accessibilityIdentifier("chat.send")
-      }
+      }.frame(width:260,height:38,alignment:.trailing)
     }
-    .font(.caption).controlSize(.small).buttonStyle(.borderless).menuStyle(.borderlessButton)
+    .font(.system(size:14)).controlSize(.regular).buttonStyle(.borderless).menuStyle(.borderlessButton)
+    .transaction { $0.animation=nil }
   }
   private var isCompacting: Bool {
     store.compactingChat != nil && store.compactingChat == store.selected
@@ -1223,7 +1230,7 @@ struct MainView: View {
 private struct ComposerControlsLayout: Layout {
   var alignLastTrailing = false
   private let columnSpacing: CGFloat = 8
-  private let rowSpacing: CGFloat = 6
+  private let rowSpacing: CGFloat = 10
 
   private struct Item {
     let index: Int
@@ -1233,9 +1240,9 @@ private struct ComposerControlsLayout: Layout {
   private func items(_ subviews: Subviews, maxWidth: CGFloat = .infinity) -> [Item] {
     subviews.enumerated().map { index, subview in
       let ideal = subview.sizeThatFits(.unspecified)
-      guard ideal.width > maxWidth else { return Item(index: index, size: ideal) }
+      guard ideal.width > maxWidth else { return Item(index:index,size:CGSize(width:ideal.width,height:max(32,ideal.height))) }
       let fitted = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-      return Item(index: index, size: CGSize(width: maxWidth, height: fitted.height))
+      return Item(index:index,size:CGSize(width:maxWidth,height:max(32,fitted.height)))
     }
   }
 
@@ -1332,7 +1339,7 @@ private struct SidebarNavigationLabel: View {
   var body: some View {
     HStack(spacing: 8) {
       NavigationSymbol(name: symbol).accessibilityHidden(true)
-      Text(title).font(.system(size: 13, weight: emphasized ? .semibold : .regular))
+      Text(title).font(.system(size: 14, weight: emphasized ? .semibold : .regular))
         .lineLimit(1)
     }.frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
       .contentShape(Rectangle())

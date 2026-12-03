@@ -212,8 +212,8 @@ struct ChatModelPicker: View {
         Text(store.requiresModelSelection ? "选择模型" : store.profiles.first(where: {
           $0.id == store.profileID
         })?.name ?? "选择模型")
-          .lineLimit(1).truncationMode(.middle)
-          .frame(maxWidth: 150, alignment: .leading)
+          .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+          .frame(maxWidth:210,alignment:.leading)
           .layoutPriority(1)
         Image(systemName: "chevron.down").font(.caption2)
       }

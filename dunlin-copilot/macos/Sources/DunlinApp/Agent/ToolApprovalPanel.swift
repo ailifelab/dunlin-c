@@ -11,9 +11,82 @@ import QuartzCore
   }
 }
 
+@MainActor private final class ApprovalDocumentView:NSView {
+  override var isFlipped:Bool { true }
+}
+
+// Scroll the explanation, not the decision buttons. Long paths and task
+// descriptions may need more room than the current screen can provide.
+@MainActor private final class ApprovalContentView:NSView {
+  private let scroll=NSScrollView()
+  private let document=ApprovalDocumentView()
+  private let title:NSTextField
+  private let explanation:NSTextField
+  private let accessory:NSView?
+  private let actions=NSStackView()
+
+  init(title:String, explanation:String, accessory:NSView?, buttons:[NSButton]) {
+    self.title=NSTextField(wrappingLabelWithString:title)
+    self.explanation=NSTextField(wrappingLabelWithString:explanation)
+    self.accessory=accessory
+    super.init(frame:NSRect(x:0,y:0,width:700,height:640))
+    self.title.font = .boldSystemFont(ofSize:19)
+    self.explanation.font = .systemFont(ofSize:14)
+    self.explanation.isSelectable=true
+    document.addSubview(self.title);document.addSubview(self.explanation)
+    if let accessory {document.addSubview(accessory)}
+    scroll.documentView=document
+    scroll.hasVerticalScroller=true
+    scroll.drawsBackground=false
+    scroll.setAccessibilityIdentifier("approval.content.scroll")
+    addSubview(scroll)
+    actions.spacing=12
+    for button in buttons.reversed() {
+      button.font = .systemFont(ofSize:14)
+      button.heightAnchor.constraint(greaterThanOrEqualToConstant:34).isActive=true
+      actions.addArrangedSubview(button)
+    }
+    addSubview(actions)
+  }
+  required init?(coder:NSCoder) {nil}
+
+  private func height(_ label:NSTextField, width:CGFloat)->CGFloat {
+    label.preferredMaxLayoutWidth=width
+    let measured=(label.stringValue as NSString).boundingRect(
+      with:NSSize(width:width,height:.greatestFiniteMagnitude),
+      options:[.usesLineFragmentOrigin,.usesFontLeading],
+      attributes:[.font:label.font ?? NSFont.systemFont(ofSize:14)])
+    return max(24,ceil(measured.height)+4)
+  }
+  override func layout() {
+    super.layout()
+    let inset:CGFloat=24,width=max(1,bounds.width-2*inset)
+    let actionSize=actions.fittingSize
+    let actionHeight=max(34,actionSize.height)
+    actions.frame=NSRect(x:bounds.width-inset-min(width,actionSize.width),y:inset,
+      width:min(width,actionSize.width),height:actionHeight)
+    scroll.frame=NSRect(x:inset,y:inset+actionHeight+16,width:width,
+      height:max(1,bounds.height-2*inset-actionHeight-16))
+    let available=max(1,scroll.contentSize.width)
+    let titleHeight=height(title,width:available)
+    let explanationHeight=height(explanation,width:available)
+    title.frame=NSRect(x:0,y:0,width:available,height:titleHeight)
+    explanation.frame=NSRect(x:0,y:titleHeight+12,width:available,height:explanationHeight)
+    var end=titleHeight+12+explanationHeight
+    if let accessory {
+      accessory.setFrameSize(NSSize(width:available,height:accessory.frame.height))
+      accessory.layoutSubtreeIfNeeded()
+      let size=max(accessory.frame.height,accessory.fittingSize.height)
+      accessory.frame=NSRect(x:0,y:end+18,width:available,height:size)
+      end+=18+size
+    }
+    document.setFrameSize(NSSize(width:available,height:end+8))
+  }
+}
+
 // A native per-call approval window. Closing or aborting never grants permission.
 @MainActor final class ToolApprovalPanel: NSObject, NSWindowDelegate {
-  let window:NSPanel = ApprovalWindow(contentRect:NSRect(x:0,y:0,width:590,height:600),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+  let window:NSPanel = ApprovalWindow(contentRect:NSRect(x:0,y:0,width:700,height:640),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
   var messageText = ""
   var informativeText = ""
   var accessoryView:NSView?
@@ -21,7 +94,13 @@ import QuartzCore
   var closeResponse:NSApplication.ModalResponse = .alertSecondButtonReturn
   private(set) var buttons:[NSButton] = []
   private var completion:((NSApplication.ModalResponse)->Void)?
-  override init() { super.init(); window.delegate=self; window.isReleasedWhenClosed=false; window.title="操作授权" }
+  private var foregroundObservers:[NSObjectProtocol] = []
+  override init() {
+    super.init();window.delegate=self;window.isReleasedWhenClosed=false;window.title="操作授权"
+    window.minSize=NSSize(width:640,height:420)
+    window.level = .modalPanel
+    window.hidesOnDeactivate=true
+  }
   func addButton(withTitle title:String) {
     let button=NSButton(title:title,target:self,action:#selector(decide(_:)))
     button.tag=buttons.count;button.bezelStyle = .rounded;button.keyEquivalent=buttons.count == 1 ? "\u{1b}" : ""
@@ -40,6 +119,8 @@ import QuartzCore
   private func finish(_ result:NSApplication.ModalResponse) {
     guard let callback=completion else {return}
     completion=nil
+    for observer in foregroundObservers {NotificationCenter.default.removeObserver(observer)}
+    foregroundObservers.removeAll()
     if let parent=window.sheetParent {parent.endSheet(window,returnCode:result)}
     window.orderOut(nil)
     callback(result)
@@ -47,25 +128,34 @@ import QuartzCore
   func present(for parent:NSWindow?, completion:@escaping (NSApplication.ModalResponse)->Void) {
     precondition(self.completion == nil)
     self.completion=completion
-    let body=NSStackView();body.orientation = .vertical;body.alignment = .leading;body.spacing=14
-    let title=NSTextField(wrappingLabelWithString:messageText);title.font = .boldSystemFont(ofSize:17)
-    let description=NSTextField(wrappingLabelWithString:informativeText);description.preferredMaxLayoutWidth=540
-    body.addArrangedSubview(title);body.addArrangedSubview(description)
-    if let accessoryView {body.addArrangedSubview(accessoryView)}
-    let actions=NSStackView();actions.spacing=12
-    for button in buttons.reversed(){actions.addArrangedSubview(button)}
-    body.addArrangedSubview(actions)
-    let content=NSView(frame:NSRect(x:0,y:0,width:590,height:600));window.contentView=content
-    content.addSubview(body);body.translatesAutoresizingMaskIntoConstraints=false
-    NSLayoutConstraint.activate([body.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:24),body.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-24),body.topAnchor.constraint(equalTo:content.topAnchor,constant:24),body.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-24)])
-    window.defaultButtonCell=nil
+    prepareContent()
+    for name in [NSApplication.didBecomeActiveNotification,NSWindow.didBecomeKeyNotification] {
+      let observer=NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main) { [weak self] notification in
+        MainActor.assumeIsolated {
+          guard let self,self.completion != nil,NSApplication.shared.isActive,
+                !(notification.object is ApprovalWindow) else {return}
+          // Defer until SwiftUI has finished opening/raising its other window.
+          DispatchQueue.main.async { [weak self] in
+            guard let self,self.completion != nil,NSApplication.shared.isActive else {return}
+            self.window.makeKeyAndOrderFront(nil)
+          }
+        }
+      }
+      foregroundObservers.append(observer)
+    }
     if let parent {parent.beginSheet(window) { [weak self] result in self?.finish(result) }}
     else {window.center();window.makeKeyAndOrderFront(nil)}
     window.orderFrontRegardless()
     NSApplication.shared.activate()
-    content.layoutSubtreeIfNeeded()
-    content.needsDisplay=true
+    window.contentView?.layoutSubtreeIfNeeded()
+    window.contentView?.needsDisplay=true
     window.display()
     CATransaction.flush()
+  }
+  // Construct without ordering the window, also used by native layout checks.
+  func prepareContent() {
+    window.contentView=ApprovalContentView(title:messageText,explanation:informativeText,
+      accessory:accessoryView,buttons:buttons)
+    window.defaultButtonCell=nil
   }
 }
