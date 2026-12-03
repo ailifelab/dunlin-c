@@ -9,6 +9,11 @@ func agentActivityLabel(for event: String, payload: String) -> String? {
   case "tool.start": return "正在执行工具操作…"
   case "tool.result": return "已收到工具结果，正在整理并继续…"
   case "exec.result": return "命令已返回，正在核对执行结果…"
+  case "model.progress":
+    let field = "elapsed_ms="
+    guard payload.hasPrefix(field), let milliseconds = UInt64(payload.dropFirst(field.count))
+    else { return "正在等待模型响应…" }
+    return "正在等待模型响应（\(milliseconds / 1000) 秒）"
   case "tool.outcome_unknown": return "工具效果尚未确认，请勿重复执行。"
   case "context.trimmed": return "已整理上下文，正在继续…"
   case "context.compacting": return "正在压缩上下文…"
