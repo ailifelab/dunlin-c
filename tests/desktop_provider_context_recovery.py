@@ -177,6 +177,16 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 peer.release.wait(4)
             return 200, "summary", output(dict(content="Observed facts: " + ", ".join(facts)), index)
 
+        if peer.mode == "reduced-output-limit" and peer.requests[-2].get("phase") == peer.mode:
+            assert not request.get("tools") and not request.get("tool_choice")
+            assert messages[:-2] == peer.reduced_output_messages
+            assert messages[-2] == dict(role="assistant", content=UNFINISHED)
+            assert messages[-1]["role"] == "user"
+            assert messages[-1]["content"].startswith("Continue the preceding assistant answer")
+            # Echoing the prefix provides no new text. The bounded continuation
+            # must stop without publishing the draft or running the tools again.
+            return 200, "output-continuation", output(dict(content=UNFINISHED), index, "length")
+
         assert request.get("tools"), "main continuation lost tool catalog"
         assert sum(row["role"] == "user" and row["content"] == PROMPT for row in messages) == 1
         assert [row for row in messages if row["role"] == "system"] == peer.original_system
@@ -212,6 +222,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
         if peer.mode == "reduced-empty":
             return 200, peer.mode, output(dict(content=""), index)
         if peer.mode == "reduced-output-limit":
+            peer.reduced_output_messages = messages
             return 200, peer.mode, output(dict(content=UNFINISHED), index, "length")
         return 200, "final", output(dict(content=ANSWER), index)
 
@@ -396,8 +407,8 @@ def fixture(sdk, root, mode):
                 assert result["status"] == expected_status and result["text"] == detail, result
                 verify_trace(sdk, state, peer.requests, expected_status, no_retry=True)
             elif mode == "reduced-output-limit":
-                assert phases[-1] == mode and phases.count(mode) == 1, phases
-                assert phases[5:-1] and all(phase == "summary" for phase in phases[5:-1]), phases
+                assert phases[-2:] == [mode, "output-continuation"] and phases.count(mode) == 1, phases
+                assert phases[5:-2] and all(phase == "summary" for phase in phases[5:-2]), phases
                 assert UNFINISHED not in evidence[0]
                 verify_trace(sdk, state, peer.requests, "budget")
                 response = sdk.take(sdk.lib.dc_read_view(
