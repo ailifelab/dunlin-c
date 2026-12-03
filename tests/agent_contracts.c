@@ -33,7 +33,7 @@ typedef struct { const char *key; const void *table; } binding;
 typedef struct fixture fixture;
 typedef struct { fixture *owner; void *inner; } lease;
 struct fixture {
-    char directory[64], sessions_path[80];
+    char directory[1024], sessions_path[1050];
     ak_context *kernel;
     ak_scope *model_scope, *loop_scope;
     size_t allocations;
@@ -54,6 +54,11 @@ struct fixture {
     unsigned observer_approvals, observer_clocks;
     int readonly_failure, tool_failure, timeout_before_dispatch;
     int first_read_reports_failure;
+    unsigned recoverable_failures;
+    unsigned recoverable_mask;
+    ah_status recoverable_status;
+    int canonical_recovery;
+    ah_status recovery_admission;
     ah_status put_result;
     int stop_after_put;
     int rich_contexts;
@@ -237,6 +242,13 @@ static dunlin_model_status model(const dunlin_model_config *config,J *messages,J
     const dunlin_model_events *events,J **answer,char *error,size_t size) {
     (void)error; (void)size;
     fixture *f=config->http->user;
+    if(f->canonical_recovery) {
+        CHECK(equal(string(json_object_array_get_idx(messages,0),"role"),"user"));
+        for(size_t i=0;i<json_object_array_length(messages);i++) {
+            J *row=json_object_array_get_idx(messages,i);
+            if(field(row,"tool_calls"))CHECK(equal(string(row,"provider_metadata"),"canonical"));
+        }
+    }
     CHECK(f->position<f->script_count);
     const step *s=&f->script[f->position++]; f->requests++;
     CHECK(json_object_array_length(tools)==2 && config->timeout_ms>0);
@@ -315,6 +327,8 @@ static dunlin_model_status model(const dunlin_model_config *config,J *messages,J
     if((f->limits.task_timeout_ms && s->advance_ms>=f->limits.task_timeout_ms) || s->cancel)
         CHECK(events && events->cancelled && events->cancelled(events->user));
     *answer=json_tokener_parse(s->response); CHECK(*answer);
+    if(f->canonical_recovery&&field(*answer,"tool_calls"))
+        CHECK(!json_object_object_add(*answer,"provider_metadata",json_object_new_string("canonical")));
     return DUNLIN_MODEL_OK;
 }
 
@@ -369,7 +383,9 @@ static void mount_app(fixture *f) {
 }
 static void begin_fixture(fixture *f,const char *name) {
     case_name=name; memset(f,0,sizeof(*f));
-    strcpy(f->directory,"/tmp/dunlin-contracts-XXXXXX"); CHECK(mkdtemp(f->directory));
+    const char *temporary=getenv("TMPDIR");
+    CHECK(snprintf(f->directory,sizeof f->directory,"%s/dunlin-contracts-XXXXXX",temporary?temporary:"/tmp")<(int)sizeof f->directory);
+    CHECK(mkdtemp(f->directory));
     snprintf(f->sessions_path,sizeof(f->sessions_path),"%s/sessions",f->directory);
     CHECK(!ah_linux_sessions(&f->disk,f->sessions_path));
     f->allow=1; f->limits=ah_default_limits(); f->limits.task_timeout_ms=1000;
@@ -426,6 +442,126 @@ static J *checkpoint(fixture *f,const char *id) {
     void *l=NULL;J *state=NULL;
     CHECK(f->disk.open(f->disk.ctx,id,&l,&state)==AH_DONE && state);
     f->disk.close(l); return state;
+}
+
+/* Known tool observations must retain the ordinary, provider-owned history.
+ * No desktop app, guessed error-string classification or external service. */
+static ah_status recovery_check(void *user,const char *name,J *args,int *approval,int *effect,
+                               char *error,size_t size) {
+    fixture *f=user;
+    if(f->recovery_admission){snprintf(error,size,"use a project-relative path");return f->recovery_admission;}
+    if(equal(name,"get")){*approval=*effect=0;return AH_DONE;}
+    if(equal(name,"put")&&json_object_get_int(field(args,"value"))==7){*approval=*effect=1;return AH_DONE;}
+    (void)user;snprintf(error,size,"fixture invalid arguments");return AH_INVALID_ARGUMENTS;
+}
+static ah_status recovery_call(void *user,const char *name,J *args,const ah_hooks *hooks,
+                              size_t cap,unsigned timeout,char **output) {
+    fixture *f=user;
+    ah_status status=call_tool(user,name,args,hooks,cap,timeout,output);
+    if(f->recoverable_mask?(f->recoverable_mask&(1u<<(f->calls-1))):f->calls<=f->recoverable_failures) {
+        free(*output);*output=strdup("fixture known failure");CHECK(*output);
+        return f->recoverable_status;
+    }
+    return status;
+}
+#define RECOVERY_CALL(id,name,args) "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"" id "\",\"type\":\"function\",\"function\":{\"name\":\"" name "\",\"arguments\":\"" args "\"}}]}"
+static void recoverable_observations(void) {
+    fixture f;
+    const step steps[]={
+        {.user="recover",.users=1,.response=RECOVERY_CALL("one","put","{\\\"value\\\":7}")},
+        {.user="recover",.users=1,.pair="one",.result="fixture known failure",.response=RECOVERY_CALL("two","put","{\\\"value\\\":7}")},
+        {.user="recover",.users=1,.pair="two",.result="fixture known failure",.response=RECOVERY_CALL("three","put","{\\\"value\\\":7}")},
+        {.user="recover",.users=1,.pair="three",.result="7",.response="{\"role\":\"assistant\",\"content\":\"recovered\"}"}
+    };
+    begin_fixture(&f,"two known failures continue with canonical provider history before success");
+    f.tools.check=recovery_check;f.tools.call=recovery_call;
+    f.recoverable_failures=2;f.recoverable_status=AH_TOOL_REPORTED_FAILURE;f.canonical_recovery=1;
+    script(&f,steps,4);turn(&f,"recover","recover",AH_DONE,"recovered");
+    CHECK(f.requests==4&&f.calls==3&&f.writes==3&&f.approvals==3);
+    J *state=checkpoint(&f,"recover");CHECK(!field(state,"repair")&&!field(state,"pending"));json_object_put(state);
+    step next_turn[4];
+    for(size_t i=0;i<4;i++){next_turn[i]=steps[i];next_turn[i].users=2;}
+    f.recoverable_failures=0;f.recoverable_mask=(1u<<3)|(1u<<4);
+    script(&f,next_turn,4);turn(&f,"recover","recover",AH_DONE,"recovered");
+    CHECK(f.requests==8&&f.calls==6&&f.approvals==6);
+    end_fixture(&f);
+
+    begin_fixture(&f,"third identical known failure settles before terminal without fourth dispatch");
+    f.tools.check=recovery_check;f.tools.call=recovery_call;
+    f.recoverable_failures=3;f.recoverable_status=AH_EXEC_FAILED;f.canonical_recovery=1;
+    script(&f,steps,3);turn(&f,"three","recover",AH_FAILED,NULL);
+    CHECK(f.requests==3&&f.calls==3&&f.approvals==3&&occurrences(&f,"tool.finalized")==3);
+    state=checkpoint(&f,"three");CHECK(!field(state,"pending")&&json_object_array_length(field(state,"messages"))==7);json_object_put(state);
+    unsigned calls=f.calls,requests=f.requests;restart_app(&f);script(&f,NULL,0);
+    turn(&f,"three",NULL,AH_FAILED,NULL);CHECK(calls==f.calls&&requests==f.requests);
+    end_fixture(&f);
+
+    const struct {const char *label,*names[5],*args[5];unsigned failures,mask;int terminal;} cases[]={
+        {"object key order does not reset three failures",{"get","get","get"},
+            {"{\"a\":1,\"b\":[1,2]}","{\"b\":[1,2],\"a\":1}","{ \"a\":1,\"b\":[1,2]}"},3,0,1},
+        {"array order resets identical-failure anchor",{"get","get","get","get","get"},
+            {"{\"a\":[1,2]}","{\"a\":[1,2]}","{\"a\":[2,1]}","{\"a\":[2,1]}","{}"},4,0,0},
+        {"different tool resets identical-failure anchor",{"put","put","get","get","get"},
+            {"{\"value\":7}","{\"value\":7}","{}","{}","{}"},4,0,0},
+        {"real success clears failure anchor before another failure",{"put","get","put","put","put"},
+            {"{\"value\":7}","{}","{\"value\":7}","{\"value\":7}","{\"value\":7}"},0,13,0},
+        {"invalid JSON counts only identical raw bytes",{"get","get","get"},
+            {"{\"a\":1,\"a\":2}","{\"a\":1,\"a\":2}","{\"a\":1,\"a\":2}"},0,0,1},
+        {"changed invalid JSON resets byte identity",{"get","get","get","get","get"},
+            {"{bad","{bad","{ bad","{ bad","{}"},0,0,0},
+        {"sandbox denial is a settled observation",{"get","get","get"},
+            {"{}","{}","{}"},2,0,0},
+        {"readonly failure is not a successful reset",{"get","get","get"},
+            {"{}","{}","{}"},3,0,1}
+    };
+    for(size_t c=0;c<sizeof cases/sizeof *cases;c++) {
+        begin_fixture(&f,cases[c].label);f.tools.check=recovery_check;f.tools.call=recovery_call;
+        f.recoverable_failures=cases[c].failures;f.recoverable_mask=cases[c].mask;
+        f.recoverable_status=c==6?AH_DENIED:c==7?AH_READ_FAILED:AH_EXEC_FAILED;f.canonical_recovery=1;
+        step sequence[6]={0};char proposals[5][512];unsigned n=0;
+        for(;n<5&&cases[c].names[n];n++) {
+            J *call=json_object_new_object(),*fn=json_object_new_object(),*batch=json_object_new_array(),*proposal=json_object_new_object();
+            char id[16];snprintf(id,sizeof id,"case-%u",n);
+            json_object_object_add(call,"id",json_object_new_string(id));json_object_object_add(call,"type",json_object_new_string("function"));
+            json_object_object_add(fn,"name",json_object_new_string(cases[c].names[n]));json_object_object_add(fn,"arguments",json_object_new_string(cases[c].args[n]));
+            json_object_object_add(call,"function",fn);json_object_array_add(batch,call);
+            json_object_object_add(proposal,"role",json_object_new_string("assistant"));json_object_object_add(proposal,"tool_calls",batch);
+            snprintf(proposals[n],sizeof proposals[n],"%s",json_object_to_json_string_ext(proposal,JSON_C_TO_STRING_PLAIN));json_object_put(proposal);
+            sequence[n]=(step){.user="recover",.users=1,.response=proposals[n]};
+        }
+        sequence[n]=(step){.user="recover",.users=1,.response="{\"role\":\"assistant\",\"content\":\"recovered\"}"};
+        script(&f,sequence,n+!cases[c].terminal);
+        turn(&f,"keys","recover",cases[c].terminal?AH_FAILED:AH_DONE,cases[c].terminal?NULL:"recovered");
+        CHECK(f.requests==n+!cases[c].terminal);
+        if(c==4||c==5)CHECK(f.calls==(c==4?0u:1u));else CHECK(f.calls==n);
+        state=checkpoint(&f,"keys");CHECK(!field(state,"pending"));json_object_put(state);end_fixture(&f);
+    }
+
+    begin_fixture(&f,"skipped same-key sibling is not a failure or another effect");
+    f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=3;f.recoverable_status=AH_EXEC_FAILED;
+    step siblings[3]={steps[0],steps[1],steps[2]};
+    siblings[0].response="{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"one\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}},{\"id\":\"skipped\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}}]}";
+    script(&f,siblings,3);turn(&f,"siblings","recover",AH_FAILED,NULL);
+    CHECK(f.calls==3&&f.writes==3&&f.approvals==3&&f.requests==3);
+    state=checkpoint(&f,"siblings");CHECK(json_object_array_length(field(state,"messages"))==8);json_object_put(state);end_fixture(&f);
+
+    begin_fixture(&f,"durable failure anchor resumes after lost save acknowledgment without replay");
+    f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=3;f.recoverable_status=AH_EXEC_FAILED;
+    f.fail_phase="result";f.fail_call_id="two";f.commit_before_failure=1;
+    script(&f,steps,3);turn(&f,"resume-anchor","recover",AH_UNKNOWN,"cannot checkpoint failed command observation");
+    CHECK(f.calls==2&&f.requests==2);
+    restart_app(&f);f.tools.check=recovery_check;f.tools.call=recovery_call;script(&f,steps+2,1);
+    turn(&f,"resume-anchor",NULL,AH_FAILED,NULL);CHECK(f.calls==3&&f.requests==3);end_fixture(&f);
+
+    for(int unavailable=0;unavailable<2;unavailable++) {
+        begin_fixture(&f,unavailable?"check unavailable is paired three times without dispatch":"check sandbox denial is paired three times without approval");
+        f.tools.check=recovery_check;f.recovery_admission=unavailable?AH_TOOL_UNAVAILABLE:AH_DENIED;f.canonical_recovery=1;
+        step refused[3]={steps[0],steps[1],steps[2]};refused[1].pair=refused[2].pair=NULL;
+        script(&f,refused,3);turn(&f,"admission","recover",AH_FAILED,NULL);
+        CHECK(f.requests==3&&!f.calls&&!f.approvals);
+        state=checkpoint(&f,"admission");CHECK(!field(state,"pending")&&json_object_array_length(field(state,"messages"))==7);json_object_put(state);
+        end_fixture(&f);
+    }
 }
 
 #define PUT "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"put-1\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}}]}"
@@ -1450,7 +1586,60 @@ static void parallel_integration(void) {
     }
 }
 
+static ah_status failing_parallel_read(void *user,const char *name,J *args,const ah_hooks *hooks,
+                                      size_t cap,unsigned timeout,char **output) {
+    parallel_fixture *p=user;(void)hooks;(void)cap;(void)timeout;
+    CHECK(equal(name,"get")&&!pthread_mutex_lock(&p->lock));
+    p->reads++;CHECK(!pthread_cond_broadcast(&p->changed));
+    struct timespec until;CHECK(timespec_get(&until,TIME_UTC)==TIME_UTC);until.tv_sec+=2;
+    while(p->reads<4)CHECK(!pthread_cond_timedwait(&p->changed,&p->lock,&until));
+    p->finished++;CHECK(!pthread_mutex_unlock(&p->lock));
+    const char *cause="目录不可访问：请检查项目内的相对路径，再修正这一笔调用。";
+    *output=malloc(strlen(cause)*12+1);CHECK(*output);(*output)[0]=0;
+    for(int i=0;i<12;i++)strcat(*output,cause);
+    return json_object_get_int(field(args,"value"))==1?AH_READ_FAILED:AH_DONE;
+}
+static void parallel_failure_limit(void) {
+    const ak_plugin plugin=SERVICE("tools.parallel");
+    const step proposal={.user="parallel failures",.users=1,.response=
+        "{\"role\":\"assistant\",\"tool_calls\":["
+        "{\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"value\\\":1}\"}},"
+        "{\"id\":\"r2\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"value\\\":1}\"}},"
+        "{\"id\":\"r3\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"value\\\":1}\"}},"
+        "{\"id\":\"r4\",\"type\":\"function\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"value\\\":2}\"}},"
+        "{\"id\":\"put-1\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}}]}"};
+    for(int lost_ack=0;lost_ack<2;lost_ack++) {
+        fixture f;begin_fixture(&f,lost_ack?"parallel third-failure stop survives cold resume and drains only admitted reads":"parallel third read failure drains all started siblings before terminal");
+        parallel_fixture p={.fixture=&f,.owner=pthread_self(),.allow_parallel=1};
+        CHECK(!pthread_mutex_init(&p.lock,NULL)&&!pthread_cond_init(&p.changed,NULL));
+        ah_parallel_tools_v1 options;binding adapter;install_parallel(&f,&p,&options,&plugin,&adapter);
+        options.capacity=4;options.execute=failing_parallel_read;
+        if(lost_ack){f.fail_phase="result";f.fail_call_id="r3";f.commit_before_failure=1;}
+        script(&f,&proposal,1);turn(&f,"parallel-limit","parallel failures",AH_FAILED,NULL);
+        CHECK(p.reads==4&&p.finished==4&&f.requests==1&&!f.writes&&!f.approvals);
+        if(lost_ack) {
+            J *saved=checkpoint(&f,"parallel-limit");
+            CHECK(equal(string(field(saved,"repair"),"kind"),"observation_limit")&&field(saved,"parallel_reads"));json_object_put(saved);
+            restart_app(&f);install_parallel(&f,&p,&options,&plugin,&adapter);
+            options.capacity=4;options.execute=failing_parallel_read;script(&f,NULL,0);
+            turn(&f,"parallel-limit",NULL,AH_FAILED,NULL);CHECK(p.reads==5&&f.requests==1);
+        }
+        J *state=checkpoint(&f,"parallel-limit"),*rows=field(state,"messages");
+        CHECK(!field(state,"parallel_reads")&&!field(state,"pending")&&json_object_array_length(rows)==7);
+        const char *detail=string(state,"detail");CHECK(ah_utf8_text(detail,strlen(detail))&&strstr(detail,"目录不可访问"));
+        CHECK(strlen(detail)>384&&strstr(detail,"3 consecutive times"));
+        for(size_t i=0;i<4;i++) {
+            char id[8];snprintf(id,sizeof id,"r%zu",i+1);
+            CHECK(equal(string(json_object_array_get_idx(rows,i+2),"tool_call_id"),id));
+        }
+        CHECK(equal(string(json_object_array_get_idx(rows,6),"tool_call_id"),"put-1"));
+        json_object_put(state);end_fixture(&f);
+        CHECK(!pthread_cond_destroy(&p.changed)&&!pthread_mutex_destroy(&p.lock));
+    }
+}
 int main(void) {
+    recoverable_observations();
+    parallel_failure_limit();
     pipeline_trace=getenv("DUNLIN_RESULT_PIPELINE_TRACE")!=NULL;
     shared_argument_admission();
     approved_effect_dispatch();

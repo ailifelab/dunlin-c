@@ -168,7 +168,7 @@ def command_repair(c):
     # An observed missing program can be an answer to an inventory question.
     # Completion of that assistant response does not relabel the failed tool.
     for mode,status,approvals in [('ok','completed',2),('prose','completed',1),
-                                  ('twice','failed',2),('deny','denied',2),('extra','denied',3)]:
+                                  ('twice','failed',3),('recover','completed',3),('deny','denied',2),('extra','denied',3)]:
         prompt='command-fix-'+mode
         c.configure(enabled_tools=['echo','calc','shell'])
         assert c.run('multiple',session=prompt)['text']=='results=你好|42'
@@ -191,7 +191,7 @@ def command_repair(c):
             rows=[json.loads(line) for line in out.splitlines()]
             assert rows[-1]['status']==status,rows
             c.server.assert_healthy()
-            assert sum(r.get('event')=='tool.start' for r in rows)==(1 if mode in ('prose','deny') else 2),rows
+            assert sum(r.get('event')=='tool.start' for r in rows)==(1 if mode in ('prose','deny') else 3 if mode in ('twice','recover') else 2),rows
             state=json.loads((c.root/'sessions'/(prompt+'.json')).read_text())
             assert state['messages'][:len(saved)]==saved
             assert 'exit_code=127' in state['messages'][len(saved)+2]['content'], state
@@ -200,10 +200,11 @@ def command_repair(c):
                 assert state['messages'][-1]['role']=='assistant'
                 assert state['messages'][-1]['content']=='not installed'
             if mode=='twice':
-                assert 'Initial command failure:' in rows[-1]['text'], rows
+                assert '3 consecutive times' in rows[-1]['text'], rows
                 assert 'exit_code=127' in rows[-1]['text'], rows
-                assert 'Correction command failure:' in rows[-1]['text'], rows
-            if mode=='ok':
+                assert c.server.prompts.count(prompt)==3
+                assert [m['tool_call_id'] for m in state['messages'][len(saved):] if m['role']=='tool']==['id-broken','id-fixed','id-third']
+            if mode in ('ok','recover'):
                 assert rows[-1]['text']=='observed'
                 assert (c.work/'command-repair-output').read_text()=='observed'
             if mode=='extra': assert not (c.work/'command-repair-unwanted').exists()
@@ -212,7 +213,7 @@ def command_repair(c):
             if proc.poll() is None: proc.kill();proc.wait()
             os.close(master)
     c.configure()
-    print('PASS command correction, exact failed observation retained, evidence-based prose final persisted, second exit failure and correction denied')
+    print('PASS ordinary command recovery, paired failures, two failures then success, third identical failure stop and independent approval denial')
 
 
 def command_recovery(c):
@@ -397,14 +398,14 @@ def quoted_command_followup(c):
             starts=[r['data'] for r in rows if r.get('event')=='tool.start']
             expected=['id-script']+(['id-quoted-command'] if name.startswith('quote-result-missing') else [])+(['id-fixed-command'] if status=='completed' else [])
             assert starts==expected,rows
-            assert sum(r.get('event')=='tool.invalid_arguments' for r in rows)==(0 if name.startswith('quote-result-missing') else 1)
+            assert sum(r.get('event')=='tool.invalid_arguments' for r in rows)==(0 if name.startswith('quote-result-missing') else 3 if name=='quote-result-twice' else 1)
             assert sum(r.get('event')=='tool.execution_failed' for r in rows)==(1 if name.startswith('quote-result-missing') else 0)
             if status=='completed':assert rows[-1]['text']=='11'
         finally:
             if proc.poll() is None:proc.kill();proc.wait()
             os.close(master)
     candidate.unlink();c.permission_mode='strict';c.configure()
-    print('PASS saved script -> natural follow-up, one generic quoted-command repair with observed version candidate, fresh ID, exact approval, denial and repeated malformed no-execution')
+    print('PASS saved script -> ordinary quoted-command recovery, fresh IDs, exact approvals, denial and third malformed no-execution stop')
 
 
 def proposal_retry(c):
@@ -468,7 +469,7 @@ def proposal_retry(c):
 
 def execution_file_recovery(c):
     c.configure(enabled_tools=['shell','write_file'],max_rounds=6)
-    for name,status,approvals in [('ok','completed',4),('deny-fix','denied',2),('deny-run','denied',3),('twice','failed',2)]:
+    for name,status,approvals in [('ok','completed',4),('deny-fix','denied',2),('deny-run','denied',3),('twice','completed',5)]:
         (c.work/'repaired.sh').write_text('exit 17')
         prompt='exec-file-repair-'+name
         master,slave=pty.openpty();proc=subprocess.Popen(c.cmd(['chat'],prompt,True),stdin=slave,stderr=slave,stdout=subprocess.PIPE,env=c.env);os.close(slave)
@@ -482,7 +483,7 @@ def execution_file_recovery(c):
             read_until(master,b'> ');os.write(master,b'/q\n');out,_=finish_terminal(proc,master)
             rows=[json.loads(line) for line in out.splitlines()]
             assert rows[-1]['status']==status,rows
-            expected=4 if name=='ok' else 1 if name=='deny-fix' else 2
+            expected=5 if name=='twice' else 4 if name=='ok' else 1 if name=='deny-fix' else 2
             c.server.assert_healthy()
             if name == 'twice':
                 assert 'transport' not in rows[-1]['text'].lower(), rows
@@ -492,13 +493,15 @@ def execution_file_recovery(c):
             if proc.poll() is None:proc.kill();proc.wait()
             os.close(master)
     state=json.loads((c.root/'sessions/exec-file-repair-ok.json').read_text())
-    state.update(active=True,rounds=2,messages=state['messages'][:5]);state['repair']['phase']='preparing'
+    state.update(active=True,rounds=2,messages=state['messages'][:5])
+    # Legacy preparation checkpoint; new observations have no forced preparation phase.
+    state['repair']=dict(name='shell',id='id-broken',kind='execution',phase='preparing',prepared=True)
     path=c.root/'sessions/exec-prepared-resume.json';path.write_text(json.dumps(state));path.chmod(0o600)
     inode=(c.work/'repaired.sh').stat().st_ino
     assert c.execute(['resume'],3,session='exec-prepared-resume')['status']=='denied'
     assert (c.work/'repaired.sh').stat().st_ino==inode
     c.configure()
-    print('PASS one file repair before original execution retry, remaining task continuation, every approval, repeated preparation rejected and prepared resume without rewrite')
+    print('PASS multiple ordinary preparation steps, remaining task continuation, every approval and legacy prepared resume without rewrite')
 
 
 def history_window(c):
@@ -549,17 +552,17 @@ def argument_repair(c):
     limits = dict(max_rounds=3, max_tokens=96, enable_thinking=False, max_context_bytes=8192)
     for stream in (False, True):
         c.configure(stream=stream, **limits)
-        cases = [('ok',0,3), ('json',0,3), ('batch',0,3), ('twice',1,2),
-                 ('text',1,2), ('switch',1,2), ('reuse-id',1,2), ('approval',3,2)]
+        cases = [('ok',0,3), ('json',0,3), ('batch',0,3), ('twice',1,3),
+                 ('text',0,2), ('switch',0,3), ('reuse-id',1,2), ('approval',3,2)]
         for variant, code, n in cases:
             prompt = 'repair-' + variant
             old = c.server.prompts.count(prompt)
             rows = c.run(prompt, code, events=True)
             assert c.server.prompts.count(prompt) == old+n
-            assert [r['data'] for r in rows if r.get('event') == 'tool.invalid_arguments'] == ['id-bad']
+            assert [r['data'] for r in rows if r.get('event') == 'tool.invalid_arguments'] == (['id-bad','id-new','id-third'] if variant=='twice' else ['id-bad'])
             starts = [r['data'] for r in rows if r.get('event') == 'tool.start']
-            assert starts == (['id-first','id-new'] if variant == 'batch' else ['id-new'] if not code else [])
-            if not code: assert rows[-1]['text'] == '16353'
+            assert starts == (['id-first','id-new'] if variant == 'batch' else ['id-other'] if variant=='switch' else ['id-new'] if not code and variant!='text' else [])
+            if not code: assert rows[-1]['text'] == ('Arguments rejected; no calculation executed.' if variant=='text' else '16353')
             if variant == 'twice': assert 'calc.op contains extra quotes' in rows[-1]['text']
             saved = c.execute(['resume'], code, session=rows[-1]['session'])
             assert saved == rows[-1] and c.server.prompts.count(prompt) == old+n
@@ -568,15 +571,18 @@ def argument_repair(c):
     session = 'repair-reset'
     assert c.run('multiple',session=session)['text']=='results=你好|42'
     for _ in range(2):
+        before=json.loads((c.root/'sessions'/(session+'.json')).read_text())['messages']
         assert c.run('repair-ok',session=session)['text'] == '16353'
+        after=json.loads((c.root/'sessions'/(session+'.json')).read_text())['messages']
+        assert after[:len(before)]==before
     c.configure(max_rounds=1, max_tokens=96, enable_thinking=False)
     assert 'round limit' in c.run('repair-ok',4)['text']
     c.configure(max_output_bytes=32, max_tokens=96, enable_thinking=False)
     assert 'feedback exceeds budget' in c.run('repair-ok',4)['text']
     c.configure(max_messages=3, max_tokens=96, enable_thinking=False)
     old = c.server.prompts.count('repair-ok')
-    assert 'correction request exceeds context budget' in c.run('repair-ok',4)['text']
-    assert c.server.prompts.count('repair-ok') == old + 1
+    assert 'max_messages' in c.run('repair-ok',4)['text']
+    assert c.server.prompts.count('repair-ok') == old + 2
     c.configure(**limits)
     prompt = 'repair-crash'
     proc = subprocess.Popen(c.cmd(['run',prompt],prompt), env=c.env, stdout=subprocess.PIPE)
@@ -585,11 +591,17 @@ def argument_repair(c):
             assert c.server.received.wait_for(lambda: c.server.prompts.count(prompt)==2, timeout=5)
         proc.kill()
         proc.wait(timeout=5)
+        # Exercise the old sent checkpoint contract explicitly. New recoverable
+        # observations use ordinary requests and never manufacture this phase.
+        path=c.root/'sessions'/(prompt+'.json')
+        legacy=json.loads(path.read_text())
+        legacy['repair']=dict(name='calc',id='id-bad',phase='sent')
+        path.write_text(json.dumps(legacy))
         assert 'already consumed' in c.execute(['resume'],1,session=prompt)['text']
         assert c.server.prompts.count(prompt) == 2
     finally:
         if proc.poll() is None: proc.kill(); proc.wait()
-    print('PASS one paired argument repair, concrete errors, batch ordering, fresh ID, same-tool enforcement, denial, budgets and crash without extra retry')
+    print('PASS ordinary paired argument recovery, third identical failure stop, full prior history, tool changes, prose, fresh IDs, denial, budgets and legacy sent recovery')
 
 
 def local_tasks(c):
@@ -974,6 +986,19 @@ if __name__ == '__main__':
             case = Case(sys.argv[1], tmp, srv)
             if '--compact-parallel-only' in sys.argv[2:]:
                 compact_parallel(case,crash='--crash' in sys.argv[2:])
+                sys.exit(0)
+            if '--tool-recovery-only' in sys.argv[2:]:
+                quoted_command_followup(case)
+                proposal_retry(case)
+                execution_file_recovery(case)
+                command_repair(case)
+                command_recovery(case)
+                argument_repair(case)
+                local_tasks(case)
+                recovery(case)
+                sys.exit(0)
+            if '--argument-recovery-only' in sys.argv[2:]:
+                argument_repair(case)
                 sys.exit(0)
             basics(case)
             fresh_sessions(case)

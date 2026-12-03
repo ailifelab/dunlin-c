@@ -1,8 +1,47 @@
 /* Fault the real Loop JSON constructors/attachments, not the fixture services. */
 #define main dunlin_existing_contracts_main
 #include "agent_contracts.c"
+#include "dunlin/compact/json.h"
 #undef main
 static size_t attempt,fail_at;static int triggered;
+#ifdef DUNLIN_LOOP_COMPARE_FAULTS
+static fixture *comparison_fixture;
+static int comparison_fail,comparison_triggered,reply_fail;
+J *dunlin_loop_test_parse(const char *text,size_t size){
+ if(comparison_fail&&comparison_fixture&&comparison_fixture->calls==2&&!--comparison_fail){comparison_triggered=1;return NULL;}
+ return dunlin_json_parse(text,size);
+}
+void *dunlin_loop_test_malloc(size_t size){if(reply_fail){reply_fail=0;return NULL;}return malloc(size);}
+static ah_status unknown_with_reply_oom(void *user,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+ (void)call_tool(user,name,args,hooks,cap,timeout,out);reply_fail=1;return AH_UNKNOWN;
+}
+static void compare_allocation_case(int position){
+ fixture f;begin_fixture(&f,"comparison parser allocation failure cannot reset failure streak");
+ f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=4;f.recoverable_status=AH_EXEC_FAILED;
+ const step steps[]={
+  {.user="recover",.users=1,.response=RECOVERY_CALL("one","get","{\\\"a\\\":1,\\\"b\\\":2}")},
+  {.user="recover",.users=1,.response=RECOVERY_CALL("two","get","{\\\"b\\\":2,\\\"a\\\":1}")},
+  {.user="recover",.users=1,.response=RECOVERY_CALL("three","get","{\\\"b\\\":2,\\\"a\\\":1}")}
+ };
+ script(&f,steps,3);f.current_session="compare-oom";comparison_fixture=&f;comparison_fail=position;comparison_triggered=0;
+ ah_result r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"compare-oom","recover");
+ CHECK(comparison_triggered&&r.status==AH_FAILED&&f.calls==2&&f.requests==2);free(r.text);
+ J *state=checkpoint(&f,"compare-oom");CHECK(equal(string(field(state,"repair"),"id"),"one")&&!field(state,"pending"));json_object_put(state);
+ comparison_fixture=NULL;end_fixture(&f);
+}
+static void compare_allocation_regression(void){for(int i=1;i<=4;i++)compare_allocation_case(i);}
+static void unknown_reply_allocation_regression(void){
+ fixture f;begin_fixture(&f,"reply text allocation failure preserves unknown and pending without replay");
+ f.tools.call=unknown_with_reply_oom;script(&f,write_steps,1);f.current_session="unknown-oom";
+ ah_result r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"unknown-oom","store seven");
+ CHECK(r.status==AH_UNKNOWN&&!r.text&&f.writes==1&&f.requests==1);
+ J *state=checkpoint(&f,"unknown-oom");CHECK(equal(string(state,"pending"),"put-1"));json_object_put(state);
+ unsigned calls=f.calls,requests=f.requests;reply_fail=1;
+ r=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"unknown-oom",NULL);
+ CHECK(r.status==AH_UNKNOWN&&!r.text&&calls==f.calls&&requests==f.requests);
+ end_fixture(&f);
+}
+#endif
 static int fail(void){if(++attempt==fail_at){triggered=1;return 1;}return 0;}
 J *dunlin_loop_test_object(void){return fail()?NULL:json_object_new_object();}
 J *dunlin_loop_test_array(void){return fail()?NULL:json_object_new_array();}
@@ -13,7 +52,8 @@ int dunlin_loop_test_add(J *o,const char *k,J *v){return fail()?-1:json_object_o
 int dunlin_loop_test_push(J *o,J *v){return fail()?-1:json_object_array_add(o,v);}
 static ah_status fail_first_execution(void *user,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  ah_status status=call_tool(user,name,args,hooks,cap,timeout,out);
- if(((fixture *)user)->calls==1){free(*out);*out=strdup("fixture execution error");CHECK(*out);return AH_EXEC_FAILED;}
+ fixture *f=user;
+ if(f->calls<=(f->recoverable_failures?f->recoverable_failures:1)){free(*out);*out=strdup("fixture execution error");CHECK(*out);return AH_EXEC_FAILED;}
  return status;
 }
 static size_t once(size_t failure,int write){
@@ -24,14 +64,26 @@ static size_t once(size_t failure,int write){
   {.user="store seven",.users=1,.pair="put-1",.result="fixture execution error",.response="{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"put-2\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}}]}"},
   {.user="store seven",.users=1,.pair="put-2",.result="7",.response=FINAL}
  };
- if(write==2){f.tools.call=fail_first_execution;script(&f,repair_steps,3);}
+ const step repeated[]={
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("one","put","{\\\"value\\\":7}")},
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("two","put","{\\\"value\\\":7}")},
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("three","put","{\\\"value\\\":7}")},
+  {.user="store seven",.users=1,.response=FINAL}
+ };
+ const step invalid[]={
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("one","get","{bad")},
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("two","get","{bad")},
+  {.user="store seven",.users=1,.response=RECOVERY_CALL("three","get","{bad")}
+ };
+ if(write>=3){f.tools.call=fail_first_execution;f.recoverable_failures=write==3?2:3;script(&f,write==5?invalid:repeated,write==3?4:3);}
+ else if(write==2){f.tools.call=fail_first_execution;script(&f,repair_steps,3);}
  else script(&f,write?write_steps:hello,write?2:1);
  f.current_session="fault";
  attempt=triggered=0;fail_at=failure;
  ah_result result=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"fault",write?"store seven":"hello");
  size_t total=attempt;fail_at=0;
- if(triggered){CHECK(result.status==AH_FAILED || result.status==AH_UNKNOWN);CHECK(f.writes<=(unsigned)(write==2?2:1));}
- else CHECK(result.status==AH_DONE);
+ if(triggered){CHECK(result.status==AH_FAILED || result.status==AH_UNKNOWN);CHECK(f.writes<=(unsigned)(write>=3?3:write==2?2:1));}
+ else CHECK(result.status==(write>=4?AH_FAILED:AH_DONE));
  ah_status outcome=result.status;
  free(result.text);
  CHECK(!f.active_leases && f.opens==f.closes);
@@ -42,9 +94,19 @@ static size_t once(size_t failure,int write){
  script(&f,hello,1);turn(&f,"recovery","hello",AH_DONE,"observed 7");end_fixture(&f);return total;
 }
 int main(void){
+#ifdef DUNLIN_LOOP_COMPARE_FAULTS
+ const char *which=getenv("DUNLIN_LOOP_HEAP_CASE");
+ if(!which||!strcmp(which,"comparison"))compare_allocation_regression();
+ if(!which||!strcmp(which,"unknown"))unknown_reply_allocation_regression();
+ return 0;
+#endif
  size_t hello=once(0,0),write=once(0,1),repair=once(0,2);
  for(size_t i=1;i<=hello;i++)once(i,0);
  for(size_t i=1;i<=write;i++)once(i,1);
  for(size_t i=1;i<=repair;i++)once(i,2);
- printf("PASS Loop JSON fault injection: %zu greeting + %zu effect + %zu execution-repair positions; no crash, closed leases, tracked kernel frees, recovery and durable unknown non-replay\n",hello,write,repair);return 0;
+ size_t continued=once(0,3),stopped=once(0,4),invalid=once(0,5);
+ for(size_t i=1;i<=continued;i++)once(i,3);
+ for(size_t i=1;i<=stopped;i++)once(i,4);
+ for(size_t i=1;i<=invalid;i++)once(i,5);
+ printf("PASS Loop JSON fault injection: %zu greeting + %zu effect + %zu repair + %zu continued + %zu repeated-stop + %zu invalid positions; no crash, closed leases, tracked kernel frees, recovery and durable unknown non-replay\n",hello,write,repair,continued,stopped,invalid);return 0;
 }

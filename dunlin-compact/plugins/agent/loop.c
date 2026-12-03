@@ -105,7 +105,7 @@ static ah_result reply(ah_status status,const char *message) {
     if (!message) message="operation failed";
     size_t len=strlen(message)+1;
     r.text=malloc(len);
-    if (r.text) memcpy(r.text,message,len); else r.status=AH_FAILED;
+    if (r.text) memcpy(r.text,message,len); else if(status!=AH_UNKNOWN)r.status=AH_FAILED;
     return r;
 }
 const char *ah_status_name(ah_status st) {
@@ -518,6 +518,61 @@ static int recover_observations(turn *t) {
     return t->pipeline&&t->parallel&&t->parallel->audit&&
         json_object_get_boolean(get(t->state,"verified_observation"));
 }
+/* This existing repair shape anchors settled observations, not a forced model
+ * request. A distinct kind keeps legacy execution/used checkpoints unambiguous. */
+static int observation_anchor(turn *t) {
+    const char *kind=str(get(t->state,"repair"),"kind");
+    return kind&&(!strcmp(kind,"observation")||!strcmp(kind,"observation_limit"));
+}
+static int observation_limit(turn *t) {
+    const char *kind=str(get(t->state,"repair"),"kind");
+    return kind&&!strcmp(kind,"observation_limit");
+}
+/* -1 means comparison unavailable, never evidence of a different key. */
+static int same_arguments(const char *left,const char *right,int malformed) {
+    if(!left||!right)return -1;
+    if(!strcmp(left,right))return 1;
+    if(malformed)return 0; /* A paired JSON rejection has raw byte identity. */
+    J *a=dunlin_json_parse(left,strlen(left)),*b=dunlin_json_parse(right,strlen(right));
+    int same=a&&b?json_object_equal(a,b):-1;
+    json_object_put(a);json_object_put(b);
+    return same;
+}
+static J *observation_call(turn *t,const char *id,size_t *proposal) {
+    for(size_t i=count(t->journal);i>0;i--) {
+        J *row=json_object_array_get_idx(t->journal,i-1);
+        if(dunlin_user_boundary(row))break;
+        J *calls=get(row,"tool_calls");
+        if(!json_object_is_type(calls,json_type_array))continue;
+        for(size_t j=0;j<count(calls);j++) {
+            J *call=json_object_array_get_idx(calls,j);
+            const char *candidate=str(call,"id");
+            if(candidate&&!strcmp(candidate,id)) {
+                if(proposal)*proposal=i-1;
+                return get(call,"function");
+            }
+        }
+    }
+    return NULL;
+}
+static int malformed_observation(turn *t,J *function) {
+    for(size_t i=count(t->journal);i>0;i--) {
+        J *row=json_object_array_get_idx(t->journal,i-1);
+        if(dunlin_user_boundary(row))break;
+        const char *kind=str(row,"_dunlin_observation"),*id=str(row,"tool_call_id");
+        size_t proposal=0;
+        if(kind&&!strcmp(kind,"invalid_json")&&id&&
+           observation_call(t,id,&proposal)==function&&proposal<i-1)return 1;
+    }
+    return 0;
+}
+static int same_observation_call(turn *t,J *a,J *b) {
+    const char *left=str(a,"name"),*right=str(b,"name");
+    if(!left||!right)return -1;
+    if(strcmp(left,right))return 0;
+    return same_arguments(str(a,"arguments"),str(b,"arguments"),
+        malformed_observation(t,a)||malformed_observation(t,b));
+}
 static int workspace_read(turn *t,const char *name,J *args) {
     return t->parallel&&t->parallel->readonly(t->parallel->user,t->agent->tools,name,args);
 }
@@ -703,8 +758,8 @@ static dunlin_model_status complete_with_contexts(turn *t,const dunlin_model_con
 static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
         const dunlin_model_events *events,const char *required,int omitted,J **answer,char *error,size_t size) {
     J *repair=get(t->state,"repair");
-    int finalizing=!required && str(repair,"kind") && !strcmp(str(repair,"phase"),"used");
-    int recovery=required && str(repair,"kind");
+    int finalizing=!required && str(repair,"kind") && !observation_anchor(t) && !strcmp(str(repair,"phase"),"used");
+    int recovery=required && str(repair,"kind") && !observation_anchor(t);
     int prepared=json_object_get_boolean(get(repair,"prepared"));
     int regenerating=str(get(t->state,"proposal_retry"),"phase") && !strcmp(str(get(t->state,"proposal_retry"),"phase"),"sent");
     int use_observations=required&&repair&&!recovery&&!omitted&&recover_observations(t);
@@ -737,7 +792,7 @@ static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
     }
     /* Model-visible instructions apply only to this request, including providers
      * that accept a named tool_choice but do not enforce tool generation. */
-    int executed=str(get(t->state,"repair"),"kind")!=NULL;
+    int executed=str(get(t->state,"repair"),"kind")!=NULL&&!observation_anchor(t);
     J *instruction=message(t,"system",finalizing?
         "纠正执行已成功。继续完成当前用户尚未完成的事项；不要重复已完成的调用。"
         "逐项对照用户要求与真实输出，尚未运行的必须继续调用工具，不能推算结果。全部完成后才简答。":
@@ -821,42 +876,90 @@ static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
 }
 /* A nonzero exit is a known observation, not proof that no effects occurred.
  * Close the rest of this batch before requesting one new approved proposal. */
-static ah_result execution_failed(turn *t,const char *name,const char *id,const char *output) {
-    J *previous=get(t->state,"repair");
-    if(previous) {
-        const char *prior_id=str(previous,"id");
-        for(size_t i=0;prior_id && i<count(t->history);i++) {
-            J *m=json_object_array_get_idx(t->history,i);
-            const char *paired=str(m,"tool_call_id"),*content=str(m,"content");
-            if(paired && content && !strcmp(paired,prior_id)) {
-                size_t size=strlen(content)+strlen(output)+80;
-                char *detail=malloc(size);
-                if(!detail) return terminal(t,AH_FAILED,output);
-                snprintf(detail,size,"Initial command failure:\n%s\nCorrection command failure:\n%s",content,output);
-                ah_result result=terminal(t,AH_FAILED,detail);
-                free(detail);
-                return result;
-            }
-        }
-        return terminal(t,AH_FAILED,output);
+static ah_result repeated_failure(turn *t,const char *name,const char *output,int deferred) {
+    const char *guide=" failed with identical arguments 3 consecutive times; review the cause before proposing another call. Last failure: ";
+    size_t name_bytes=strlen(name),output_bytes=strlen(output),guide_bytes=strlen(guide);
+    if(name_bytes>SIZE_MAX-guide_bytes-6||output_bytes>SIZE_MAX-name_bytes-guide_bytes-6)
+        return reply(AH_FAILED,"cannot allocate repeated failure diagnostic");
+    size_t size=name_bytes+guide_bytes+output_bytes+6;
+    char *detail=malloc(size);
+    if(!detail)return reply(AH_FAILED,"cannot allocate repeated failure diagnostic");
+    snprintf(detail,size,"Tool %s%s%s",name,guide,output);
+    ah_result result=deferred==2?reply(AH_FAILED,detail):deferred?(save(t)?reply(AH_FAILED,detail):reply(AH_FAILED,"cannot checkpoint repeated read failure")):
+        terminal(t,AH_FAILED,detail);
+    free(detail);
+    return result;
+}
+static ah_result saved_failure_limit(turn *t,int deferred) {
+    J *repair=get(t->state,"repair");
+    const char *id=str(repair,"id");
+    for(size_t i=count(t->journal);i>0;i--) {
+        J *row=json_object_array_get_idx(t->journal,i-1);
+        const char *pair=str(row,"tool_call_id"),*output=str(row,"content");
+        if(pair&&output&&!strcmp(pair,id))return repeated_failure(t,str(repair,"name"),output,deferred);
     }
+    return reply(AH_FAILED,"missing repeated failure receipt");
+}
+static ah_result recoverable_failure(turn *t,const char *name,const char *id,const char *output,
+                                     ah_status storage_status,const char *storage_error,const char *event,int close_batch) {
     J *calls; size_t done;
     if(outstanding(t,&calls,&done,NULL)) return reply(AH_FAILED,"invalid failed command pairing");
-    while(calls && done<count(calls)) {
+    while(close_batch>0 && calls && done<count(calls)) {
         J *m=message(t,"tool","not executed: preceding command failed; awaiting correction");
         if(!m)return terminal_with_partial_save(t,AH_FAILED,"cannot allocate skipped tool result");
         set_text(t,m,"tool_call_id",str(json_object_array_get_idx(calls,done++),"id"));
+        set_text(t,m,"_dunlin_observation","skipped");
         if(!fits(t,m)) { json_object_put(m); return terminal(t,AH_BUDGET,"no budget to close failed batch"); }
         if(!append_message(t,m)) return reply(AH_FAILED,"cannot append skipped call");
     }
-    J *repair=json_object_new_object();
-    set_text(t,repair,"name",name);
-    set_text(t,repair,"id",id);
-    set_text(t,repair,"kind","execution");
-    set_text(t,repair,"phase","ready");
-    assign(t,t->state,"repair",repair);
-    if(!save(t)) return reply(AH_UNKNOWN,"cannot checkpoint failed command observation");
-    emit(t,"tool.execution_failed",id,strlen(id));
+    size_t current_proposal=0,anchor_proposal=0;
+    J *repair=get(t->state,"repair"),*current=observation_call(t,id,&current_proposal);
+    const char *anchor=observation_anchor(t)?str(repair,"id"):NULL;
+    if(!current)return reply(AH_FAILED,"missing failed tool proposal");
+    J *prior=anchor?observation_call(t,anchor,&anchor_proposal):NULL;
+    if(anchor&&!prior)return reply(AH_FAILED,"missing failure observation anchor");
+    int same=anchor?same_observation_call(t,prior,current):0;
+    if(same<0)return reply(AH_FAILED,"cannot compare failure arguments; prior checkpoint retained");
+    if(!anchor||!same) {
+        repair=json_object_new_object();
+        set_text(t,repair,"name",name);set_text(t,repair,"id",id);
+        set_text(t,repair,"kind","observation");set_text(t,repair,"phase","used");
+        assign(t,t->state,"repair",repair);
+        anchor=id;
+        anchor_proposal=current_proposal;
+    }
+    /* Every real success clears this anchor in its result transaction. Every
+     * recoverable failure reaches here; different keys replace it. Thus the
+     * paired interval contains only known failures and explicitly skipped IDs,
+     * without interpreting arbitrary tool content as an error/status. */
+    unsigned failures=0;int found=0;
+    for(size_t i=anchor_proposal+1;i<count(t->journal);i++) {
+        J *row=json_object_array_get_idx(t->journal,i);
+        const char *pair=str(row,"tool_call_id");
+        if(!pair)continue;
+        if(!strcmp(pair,anchor))found=1;
+        if(!found)continue;
+        const char *observation=str(row,"_dunlin_observation");
+        if(observation&&!strcmp(observation,"skipped"))continue;
+        int same=same_observation_call(t,observation_call(t,pair,NULL),current);
+        if(same<0)return reply(AH_FAILED,"cannot compare failure arguments; prior checkpoint retained");
+        if(!same)
+            return reply(AH_FAILED,"inconsistent failure observation interval");
+        if(failures<3)failures++;
+    }
+    if(!found)return reply(AH_FAILED,"unpaired failure observation anchor");
+    if(failures>=3) {
+        /* A parallel coordinator must drain every admitted read before closing
+         * the batch. Retain its stop decision across a lost save acknowledgment. */
+        if(close_batch<0) {
+            set_text(t,repair,"kind","observation_limit");set_text(t,repair,"id",id);
+        }
+        ah_result result=repeated_failure(t,name,output,close_batch<0);
+        if(t->checkpoint_saved)emit(t,event,id,strlen(id));
+        return result;
+    }
+    if(!save(t))return reply(storage_status,storage_error);
+    emit(t,event,id,strlen(id));
     return (ah_result){AH_DONE,NULL};
 }
 static void retry_event(turn *t,const char *name,J *state) {
@@ -1109,6 +1212,11 @@ static ah_result ask_model(turn *t) {
             count(t->history)>=a->limits.max_messages?"assistant exceeds max_messages":"assistant exceeds max_context_bytes";
     } else if ((batch && (!count(batch) || !valid_batch(batch))) || (!batch && !content)) {
         failure=AH_FAILED; why="incomplete or duplicate model call";
+    } else if(batch && observation_anchor(t) && !correcting) {
+        for(size_t i=0;i<count(batch);i++)
+            if(!fresh_repair_id(t,str(json_object_array_get_idx(batch,i),"id"))) {
+                failure=AH_FAILED;why="continuation requires fresh tool call IDs";break;
+            }
     } else if(correcting && str(repair,"kind") && !omitted && !batch && content && *content) {
         /* A failed command is not automatically a failed answer. Its paired
          * output may already answer the question (for example a valid version
@@ -1192,37 +1300,26 @@ static ah_result ask_model(turn *t) {
     if(!save(t)) return reply(AH_FAILED,"cannot checkpoint assistant tool batch");
     return (ah_result){AH_DONE,NULL}; /* continue */
 }
-/* Only a known, unexecuted call is eligible. Save the paired error and the
- * retry allowance together so a restarted process cannot grant a second try. */
-static ah_result invalid_arguments(turn *t,const char *name,const char *id,const char *reason) {
+/* Validation is a known unexecuted observation. Pair it before another normal
+ * model step; the durable anchor counts identical failures across resumes. */
+static ah_result invalid_arguments(turn *t,const char *name,const char *id,const char *reason,int malformed) {
     ah_status stop=interrupted(t);
     if(stop!=AH_DONE) return terminal(t,stop,ah_status_name(stop));
     char feedback[384];
-    if(get(t->state,"repair")) {
-        snprintf(feedback,sizeof feedback,"Argument correction unavailable for another invalid call: %s",reason);
-        return terminal(t,AH_FAILED,feedback);
-    }
     snprintf(feedback,sizeof feedback,"Invalid arguments. %s. %s",reason,
-        recover_observations(t)?"This tool did not run. Continue from the settled results. Correct the call or use one read-only workspace alternative.":
-        "Correct the arguments and call the same tool once.");
+        "This tool did not run. Continue from the settled results; correct the arguments or choose another suitable tool.");
     J *m=message(t,"tool",feedback);
     if(!m)return terminal_with_partial_save(t,AH_FAILED,"cannot allocate validation feedback");
     set_text(t,m,"tool_call_id",id);
+    if(malformed)set_text(t,m,"_dunlin_observation","invalid_json");
     if(strlen(feedback)>t->agent->limits.max_output_bytes || !fits(t,m)) {
         json_object_put(m);
         return terminal(t,AH_BUDGET,"tool validation feedback exceeds budget");
     }
-    J *repair=json_object_new_object();
-    set_text(t,repair,"name",name);
-    set_text(t,repair,"id",id);
-    set_text(t,repair,"phase","ready");
-    assign(t,t->state,"repair",repair);
     if(!append_message(t,m)) return reply(AH_FAILED,"cannot append validation feedback");
-    if(!save(t)) return reply(AH_FAILED,"cannot checkpoint validation feedback");
-    emit(t,"tool.invalid_arguments",id,strlen(id));
-    return (ah_result){AH_DONE,NULL};
+    return recoverable_failure(t,name,id,feedback,AH_FAILED,"cannot checkpoint validation feedback","tool.invalid_arguments",1);
 }
-static ah_result unavailable_tool(turn *t,const char *id,const char *reason){
+static ah_result unavailable_tool(turn *t,const char *name,const char *id,const char *reason,const char *event){
     ah_status stop=interrupted(t);
     if(stop!=AH_DONE)return terminal(t,stop,ah_status_name(stop));
     char feedback[384];
@@ -1235,9 +1332,8 @@ static ah_result unavailable_tool(turn *t,const char *id,const char *reason){
         json_object_put(m);
         return terminal(t,AH_BUDGET,"unavailable tool feedback exceeds budget");
     }
-    if(!append_message(t,m)||!save(t))return reply(AH_FAILED,"cannot checkpoint unavailable tool feedback");
-    emit(t,"tool.unavailable",id,strlen(id));
-    return (ah_result){AH_DONE,NULL};
+    if(!append_message(t,m))return reply(AH_FAILED,"cannot append unavailable tool feedback");
+    return recoverable_failure(t,name,id,feedback,AH_FAILED,"cannot checkpoint unavailable tool feedback",event,1);
 }
 static void projection_error(const ah_hooks *hooks,const char *id) {
     if(hooks&&hooks->event)hooks->event(hooks->user,"tool.pipeline_error",id,strlen(id));
@@ -1417,6 +1513,8 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
     json_object_object_del(t->state,"pending");
     json_object_object_del(t->state,"pending_arguments");
     json_object_object_del(t->state,AH_PENDING_OPERATION_KEY);
+    if(returned&&rc==AH_DONE&&output&&observation_anchor(t)&&!observation_limit(t))
+        json_object_object_del(t->state,"repair");
     if(reads) {
         json_object_object_del(reads,id);
         if(!json_object_object_length(reads))clear_parallel_reads(t);
@@ -1426,7 +1524,9 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
     ah_result r={AH_DONE,NULL};
     t->checkpoint_saved=0;
     if(batched) {
-        if(!save(t))r=reply(AH_FAILED,"cannot checkpoint parallel tool result");
+        if(rc==AH_READ_FAILED&&!view.failure_stage&&!observation_limit(t))
+            r=recoverable_failure(t,name,id,value,AH_FAILED,"cannot checkpoint parallel tool result","tool.read_failed",-1);
+        else if(!save(t))r=reply(AH_FAILED,"cannot checkpoint parallel tool result");
         else if(rc!=AH_DONE&&rc!=AH_READ_FAILED)r=reply(rc,value);
     } else if(stop_after_post&&rc==AH_CANCELLED) r=terminal_cancelled_tools(t);
     else if(rc==AH_TOOL_CONCLUDE) r=terminal_result(t,view.failure_stage?AH_FAILED:AH_DONE,value,
@@ -1435,9 +1535,14 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
         J *calls; size_t done; int concludes=0;
         if(reported_failure&&outstanding(t,&calls,&done,&concludes))
             r=reply(AH_FAILED,"invalid reported tool pairing");
-        else if(!concludes)r=execution_failed(t,name,id,value);
+        else if(view.failure_stage)r=terminal(t,AH_FAILED,value);
+        else if(!concludes)r=recoverable_failure(t,name,id,value,AH_UNKNOWN,"cannot checkpoint failed command observation","tool.execution_failed",1);
         else if(!save(t))r=reply(effect?AH_UNKNOWN:AH_FAILED,"cannot checkpoint reported tool failure");
     }
+    else if(rc==AH_DENIED&&returned&&!view.failure_stage)
+        r=recoverable_failure(t,name,id,value,AH_FAILED,"cannot checkpoint rejected tool observation","tool.execution_failed",1);
+    else if(rc==AH_READ_FAILED&&!view.failure_stage)
+        r=recoverable_failure(t,name,id,value,AH_FAILED,"cannot checkpoint tool result","tool.read_failed",0);
     else if(rc!=AH_DONE&&rc!=AH_READ_FAILED) r=terminal(t,rc,value);
     else if(!save(t)) r=reply(effect?AH_UNKNOWN:AH_FAILED,"cannot checkpoint tool result");
     if(effect&&!t->checkpoint_saved)r.status=AH_UNKNOWN;
@@ -1463,9 +1568,10 @@ static ah_result invoke(turn *t,J *call) {
     const char *name=str(f,"name"), *arguments=str(f,"arguments");
     J *args=arguments?dunlin_json_parse(arguments,strlen(arguments)):NULL;
     if (!json_object_is_type(args,json_type_object)) {
+        int malformed=args==NULL;
         const char *why=args?"arguments must be a JSON object":"arguments must be valid JSON with unique keys";
         json_object_put(args);
-        if(tool_schema(t,name)) return invalid_arguments(t,name,id,why);
+        if(tool_schema(t,name)) return invalid_arguments(t,name,id,why,malformed);
         return terminal(t,AH_FAILED,"unknown or disabled tool");
     }
     char error[256]="invalid tool";
@@ -1473,11 +1579,15 @@ static ah_result invoke(turn *t,J *call) {
     ah_status rc=ah_tool_admit(a->tools,t->pipeline,id,name,&args,&admission,error,sizeof error);
     if(admission.initial_status==AH_INVALID_ARGUMENTS) {
         json_object_put(args);
-        return invalid_arguments(t,name,id,error);
+        return invalid_arguments(t,name,id,error,0);
     }
     if(admission.initial_status==AH_TOOL_UNAVAILABLE) {
         json_object_put(args);
-        return unavailable_tool(t,id,error);
+        return unavailable_tool(t,name,id,error,"tool.unavailable");
+    }
+    if(admission.initial_status==AH_DENIED) {
+        json_object_put(args);
+        return unavailable_tool(t,name,id,error,"tool.rejected");
     }
     if(rc!=AH_DONE&&admission.initial_status==AH_DONE){
         json_object_put(args);
@@ -1634,6 +1744,8 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
 {
     parallel_batch *b=user;
     turn *t=b->turn;
+    const char *requested=str(json_object_array_get_idx(b->calls,index),"id");
+    if(observation_limit(t)&&!get(get(t->state,"parallel_reads"),requested))return 0;
     if(mode==DL_TOOL_BATCH_EXCLUSIVE) {
         b->barrier=1;
         return 0; /* All earlier results have committed. Invoke the barrier serially. */
@@ -1763,12 +1875,14 @@ static ah_result invoke_batch(turn *t,J *calls,size_t first)
     size_t n=count(calls)-first;
     b.jobs=calloc(n,sizeof(*b.jobs));
     if(!b.jobs)return reply(AH_FAILED,"cannot allocate parallel tool slots");
+    if(observation_limit(t))b.terminal=saved_failure_limit(t,2);
     if(t->parallel->begin_group) {
         unsigned remaining=task_remaining(t);
         unsigned timeout=t->agent->limits.tool_timeout_ms;
         ah_status status=remaining?t->parallel->begin_group(t->parallel->user,&t->agent->hooks,
             remaining<timeout?remaining:timeout):AH_TIMEOUT;
         if(status!=AH_DONE) {
+            free(b.terminal.text);
             free(b.jobs);
             return terminal(t,status,"parallel workspace could not acquire its turn");
         }
@@ -1880,6 +1994,7 @@ static ah_result run(turn *t,const char *input,const ah_png *image) {
         J *calls=NULL; size_t done=0; int concludes=0;
         if(outstanding(t,&calls,&done,&concludes)) return reply(AH_FAILED,"invalid session pairing");
         J *reads=get(t->state,"parallel_reads");
+        if(observation_limit(t)&&!reads)return saved_failure_limit(t,0);
         if(reads) {
             size_t admitted=(size_t)json_object_object_length(reads);
             if(!calls||admitted>count(calls)-done)return reply(AH_FAILED,"invalid read admission checkpoint");
