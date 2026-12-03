@@ -234,7 +234,7 @@ static void model_wait_progress(turn *t,uint64_t now) {
             (unsigned long long)(now-t->model_started));
         emit(t,"model.progress",progress,(size_t)length);
         t->model_progress=now;
-        if(now-t->model_checkpoint>=10000) {
+        if(!t->async&&now-t->model_checkpoint>=10000) {
             t->model_checkpoint=now;
             checkpoint_progress(t,now);
         }
@@ -243,7 +243,9 @@ static void model_wait_progress(turn *t,uint64_t now) {
 static int model_cancel(void *ctx) {
     turn *t=ctx;
     if(interrupted(t)!=AH_DONE) return 1;
-    model_wait_progress(t,t->agent->hooks.now_ms(t->agent->hooks.user));
+    /* The async coordinator owns the lease and mutable checkpoint. A provider
+     * callback must not save or update it concurrently with the polling loop. */
+    if(!t->async)model_wait_progress(t,t->agent->hooks.now_ms(t->agent->hooks.user));
     return 0;
 }
 static void model_delta(void *ctx,const char *s,size_t n) {
@@ -677,14 +679,29 @@ static dunlin_model_status complete_attempt(turn *t,const dunlin_model_config *c
             snprintf(error,size,"cannot start asynchronous model request");
             return DUNLIN_MODEL_INVALID;
         }
+        ah_status stopped=AH_DONE;
         for(;;) {
             async_model_state phase=async_model_poll(request);
             if(phase!=ASYNC_MODEL_PENDING&&phase!=ASYNC_MODEL_STREAMING)break;
-            if(interrupted(t)!=AH_DONE)async_model_cancel(request);
+            stopped=interrupted(t);
+            if(stopped!=AH_DONE){async_model_cancel(request);break;}
+            if(t->agent->limits.task_timeout_ms&&elapsed(t)>=t->agent->limits.task_timeout_ms){
+                stopped=AH_TIMEOUT;async_model_cancel(request);break;
+            }
+            uint64_t now=t->agent->hooks.now_ms(t->agent->hooks.user);
+            model_wait_progress(t,now);
+            if(now-t->model_checkpoint>=10000){
+                t->model_checkpoint=now;checkpoint_progress(t,now);
+            }
             const struct timespec delay={.tv_nsec=10000000L};
             nanosleep(&delay,NULL);
         }
-        dunlin_model_status status=async_model_complete(request,answer,error,size);
+        dunlin_model_status status;
+        if(stopped!=AH_DONE){
+            *answer=NULL;
+            snprintf(error,size,"%s",ah_status_name(stopped));
+            status=stopped==AH_TIMEOUT?DUNLIN_MODEL_TIMEOUT:DUNLIN_MODEL_CANCELLED;
+        }else status=async_model_complete(request,answer,error,size);
         async_model_free(request);
         return status;
     }
