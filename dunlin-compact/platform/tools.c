@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "destructive_guard.h"
+#include "installation_guard.h"
 #include "dunlin/compact/readonly_command.h"
 #include "dunlin/compact/tools.h"
 #include "http_get.h"
@@ -180,6 +181,21 @@ static ah_status check(void *ctx,const char *name,J *a,int *approval,int *effect
             }
         }
         return AH_INVALID_ARGUMENTS;
+    }
+    int install=0;
+    if(id==SHELL)install=installation_shell(field(a,"command"),0);
+    else if(id==EXEC){
+        J *values=get(a,"argv");const char *argv[65];
+        size_t count=json_object_array_length(values);
+        argv[0]=field(a,"executable");
+        for(size_t i=0;i<count;i++)argv[i+1]=string(json_object_array_get_idx(values,i));
+        install=installation_argv(argv,count+1,0);
+    }
+    if(install){
+        snprintf(err,len,"%s",install>0?
+            "Automatic package installation is unavailable. Report missing dependencies and ask the user before arranging installation. Continue independent work.":
+            "Cannot inspect package-installation arguments; simplify the command and ask the user before arranging installation.");
+        return install>0?AH_DENIED:AH_INVALID_ARGUMENTS;
     }
     if((id==SHELL && destructive_request(field(a,"command"),NULL)) ||
        (id==EXEC && destructive_request(field(a,"executable"),get(a,"argv")))) {

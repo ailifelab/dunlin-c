@@ -230,6 +230,12 @@ test-agent-contracts: test-person-session-purge
 $(BUILD)/protocol-test: $(BUILD)/tests/protocol_unit.o $(BUILD)/tests/protocol_responses_unit.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
 .PHONY: test-agent-contracts test-runtime-profiles test-protocol test-shell-profiles test-agent-suite
+$(BUILD)/installation-policy-test: $(BUILD)/tests/installation_policy.o $(ARCHIVES)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
+.PHONY: test-installation-policy
+test-installation-policy: $(BUILD)/installation-policy-test
+	$(BUILD)/installation-policy-test
+test-agent-contracts: test-installation-policy
 test-agent-contracts: $(BUILD)/agent-contracts-test
 	$(BUILD)/agent-contracts-test
 test-runtime-profiles: $(BUILD)/runtime-profiles-test $(BUILD)/runtime-profiles-faults-test
