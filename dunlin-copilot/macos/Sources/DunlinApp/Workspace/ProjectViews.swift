@@ -481,27 +481,6 @@ struct ProjectEditor: View {
     draft.bookmark = (try? url.bookmarkData(options: .minimalBookmark).base64EncodedString()) ?? ""
   }
 }
-struct ArchivedChatsView: View {
-  @EnvironmentObject var store: WorkspaceStore
-  var body: some View {
-    VStack(alignment: .leading, spacing: 24) {
-      Text("已归档").font(.title.weight(.semibold))
-      Text("归档保留完整聊天记录。可以恢复，也可以永久删除并清理缓存。").foregroundStyle(.secondary)
-      List(store.chats.filter { $0.archived }) { chat in
-        HStack {
-          Text(chat.title)
-          Spacer()
-          Button("恢复") { store.updateChat(chat, field: "archived", value: false) }
-          Button("永久删除…", role: .destructive) { store.removeChat(chat) }
-        }.padding(.vertical, 10)
-      }.overlay {
-        if !store.chats.contains(where: { $0.archived }) {
-          ContentUnavailableView("没有已归档聊天", systemImage: "archivebox")
-        }
-      }
-    }.padding(32)
-  }
-}
 struct ProjectDocumentView: View {
   let document: ProjectDocument
   @Environment(\.dismiss) private var dismiss
