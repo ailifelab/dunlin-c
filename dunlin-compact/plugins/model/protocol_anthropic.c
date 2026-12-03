@@ -14,7 +14,7 @@ typedef struct {
     ahp_json *output, *block;
     ahp_buffer fragment, signature;
     size_t index;
-    int started, stopped, done, expects_tools, input_delta, keep_partial;
+    int started, stopped, done, expects_tools, input_delta, invalid_tool_input, keep_partial;
     uint64_t uncached, cached, created, output_tokens, reasoning;
     unsigned usage_present;
 } an_response;
@@ -126,7 +126,7 @@ enum { AN_STOP_TOOL = 1, AN_STOP_END, AN_STOP_SEQUENCE, AN_STOP_CONTEXT, AN_STOP
 static int an_finish(an_response *r, const char *reason)
 {
     if (!reason) return an_bad(&r->ctx, "missing Messages stop_reason");
-    if (ahp_is(reason, "max_tokens") && !r->keep_partial)
+    if (ahp_is(reason, "max_tokens") && !r->keep_partial && !r->invalid_tool_input)
         return ahp_fail(&r->ctx, DUNLIN_MODEL_LIMIT, AHP_MESSAGES_OUTPUT_TOKEN_LIMIT);
     int kind = ahp_is(reason, "tool_use") ? AN_STOP_TOOL : ahp_is(reason, "end_turn") ? AN_STOP_END :
                ahp_is(reason, "stop_sequence") ? AN_STOP_SEQUENCE :
@@ -315,10 +315,14 @@ static int an_event(void *opaque, ahp_json *event, const char *event_name)
         } else if (ahp_is(kind, "tool_use") && r->input_delta) {
             ahp_json *input = dunlin_json_parse(r->fragment.s, r->fragment.n);
             if (!json_object_is_type(input, json_type_object)) {
-                if (input) json_object_put(input);
-                return an_bad(&r->ctx, "incomplete or invalid Messages tool input JSON");
+                json_object_put(input);
+                /* A token-limited stream can close a truncated argument.
+                 * Classify it only after validating the final stop. */
+                r->invalid_tool_input = 1;
+            } else if (json_object_object_add(r->block, "input", input)) {
+                json_object_put(input);
+                return ahp_fail(&r->ctx, DUNLIN_MODEL_LIMIT, "model response allocation failed");
             }
-            json_object_object_add(r->block, "input", input);
         }
         ahp_buffer_free(&r->fragment);
         ahp_buffer_free(&r->signature);
@@ -678,6 +682,20 @@ dunlin_model_status ahp_anthropic(const dunlin_model_config *cfg, const dunlin_p
         }
         json_object_put(r.output);
         r.output = json_object_get(content);
+    }
+    if (r.invalid_tool_input) {
+        /* Validate the whole envelope using the empty tool input placeholder.
+         * Never attach this proposal to an assistant or a provider capsule. */
+        int expects_tools = r.expects_tools || r.stopped == AN_STOP_TOKENS || r.stopped == AN_STOP_CONTEXT;
+        result = an_normalize(&r.ctx, r.output, expects_tools);
+        if (!result) goto done;
+        if (r.stopped == AN_STOP_TOKENS)
+            ahp_fail(&r.ctx, DUNLIN_MODEL_LIMIT, AHP_MESSAGES_OUTPUT_TOKEN_LIMIT);
+        else if (r.stopped == AN_STOP_CONTEXT)
+            ahp_fail(&r.ctx, DUNLIN_MODEL_CONTEXT_LIMIT, "model context window exceeded");
+        else
+            ahp_fail(&r.ctx, DUNLIN_MODEL_TOOL_FORMAT, "incomplete or invalid Messages tool input JSON");
+        goto done;
     }
     if (r.stopped == AN_STOP_CONTEXT) {
         ahp_fail(&r.ctx, DUNLIN_MODEL_CONTEXT_LIMIT, "model context window exceeded");

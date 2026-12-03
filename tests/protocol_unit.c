@@ -507,6 +507,114 @@ static const char anthropic_stream_tools[] = AN_START
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n"
     "data: {\"type\":\"message_stop\"}\n\n";
 
+#define AN_BAD_TOOL_ARGS_WITH(id, metadata) AN_START \
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_ok\",\"name\":\"echo\",\"input\":{\"text\":\"owned\"}}}\n\n" \
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" \
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" id "\",\"name\":\"echo\",\"input\":{}" metadata "}}\n\n" \
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n" \
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+#define AN_BAD_TOOL_ARGS AN_BAD_TOOL_ARGS_WITH("call_bad", "")
+#define AN_TOOL_ARGS_END(reason) \
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" reason "\"}}\n\n" \
+    "data: {\"type\":\"message_stop\"}\n\n"
+
+typedef struct {
+    fixture protocol;
+    J *state;
+    unsigned retries;
+    int reject_again;
+} an_retry_fixture;
+
+static void an_assert_no_rejected_calls(J *value)
+{
+    const char *wire = json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN);
+    assert(wire && !strstr(wire, "call_ok") && !strstr(wire, "call_bad"));
+}
+
+static dunlin_model_status an_retry_model(const dunlin_model_config *cfg, J *history, J *defs,
+    const dunlin_model_events *events, J **assistant, char *error, size_t size)
+{
+    an_retry_fixture *a = cfg->http->user;
+    fixture *f = &a->protocol;
+    an_assert_no_rejected_calls(history);
+    clear(f);
+    f->wire = !f->posts || a->reject_again ? AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("tool_use") : AN_START AN_TEXT AN_END;
+    return dunlin_protocol_proposal(cfg, &f->options, history, defs, events, assistant, error, size);
+}
+
+static ah_status an_retry_open(void *ctx, const char *id, void **lease, J **state)
+{
+    an_retry_fixture *a = ctx;
+    assert(!strcmp(id, "anthropic-retry"));
+    *lease = a;
+    *state = a->state ? snapshot(a->state) : NULL;
+    return AH_DONE;
+}
+
+static int an_retry_save(void *ctx, J *state)
+{
+    an_retry_fixture *a = ctx;
+    an_assert_no_rejected_calls(state);
+    json_object_put(a->state);
+    a->state = snapshot(state);
+    return 0;
+}
+
+static void an_retry_close(void *lease) { (void)lease; }
+static J *an_retry_tools(void *ctx) { (void)ctx; return tools(); }
+
+static ah_status an_no_tool_check(void *ctx, const char *name, J *args, int *approval,
+    int *effect, char *error, size_t size)
+{
+    (void)ctx; (void)name; (void)args; (void)approval; (void)effect; (void)error; (void)size;
+    assert(!"rejected Anthropic batch reached tool admission");
+    return AH_FAILED;
+}
+
+static ah_status an_no_tool_call(void *ctx, const char *name, J *args, const ah_hooks *hooks,
+    size_t cap, unsigned timeout, char **out)
+{
+    (void)ctx; (void)name; (void)args; (void)hooks; (void)cap; (void)timeout; (void)out;
+    assert(!"rejected Anthropic batch dispatched a tool");
+    return AH_FAILED;
+}
+
+static void an_retry_event(void *ctx, const char *type, const char *text, size_t size)
+{
+    (void)text; (void)size;
+    an_retry_fixture *a = ctx;
+    if (!strcmp(type, "model.proposal_retry")) ++a->retries;
+}
+
+static uint64_t an_retry_now(void *ctx) { (void)ctx; return 1; }
+
+static void anthropic_agent_retry_tests(void)
+{
+    for (int reject_again = 0; reject_again <= 1; ++reject_again) {
+        an_retry_fixture a = {.reject_again = reject_again};
+        fixture *f = &a.protocol;
+        init(f, DUNLIN_PROTOCOL_ANTHROPIC, 1);
+        /* The synchronous core passes its model config back to the adapter. */
+        dunlin_http_v1 context = {.user = &a};
+        f->cfg.http = &context;
+        ah_tool_service tool_service = {NULL, an_retry_tools, an_no_tool_check, an_no_tool_call};
+        ah_session_service sessions = {&a, an_retry_open, an_retry_save, an_retry_close};
+        ah_agent agent = {an_retry_model, &f->cfg, &tool_service, &sessions,
+                          {.user = &a, .event = an_retry_event, .now_ms = an_retry_now}, ah_default_limits()};
+        ah_result answer = ah_agent_run(&agent, "anthropic-retry", "probe once");
+        assert(answer.status == (reject_again ? AH_FAILED : AH_DONE));
+        assert(f->posts == 2 && a.retries == 1);
+        an_assert_no_rejected_calls(f->request);
+        J *saved = field(a.state, "messages");
+        assert(json_object_array_length(saved) == (reject_again ? 1 : 2));
+        assert(!strcmp(string(at(saved, 0), "content"), "probe once"));
+        if (!reject_again) assert(!strcmp(answer.text, "你好"));
+        free(answer.text);
+        json_object_put(a.state);
+        clear(f);
+    }
+}
+
 static void anthropic_tests(void)
 {
     fixture f;
@@ -571,6 +679,36 @@ static void anthropic_tests(void)
         "data: {\"type\":\"message_stop\"}\n\n",
         DUNLIN_MODEL_CONTEXT_LIMIT);
     assert(!strcmp(f.error, "model context window exceeded"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("tool_use"), DUNLIN_MODEL_TOOL_FORMAT);
+    assert(!strcmp(f.error, "incomplete or invalid Messages tool input JSON"));
+    assert(f.sent == strlen(AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("tool_use")));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("max_tokens"), DUNLIN_MODEL_LIMIT);
+    assert(!strcmp(f.error, "Messages response was truncated"));
+    assert(f.sent == strlen(AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("max_tokens")));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+        DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "incomplete Messages stream (message_stop required)"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS, DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "incomplete Messages stream (message_stop required)"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("end_turn"), DUNLIN_MODEL_PROTOCOL);
+    run(&f, history, defs, AN_BAD_TOOL_ARGS
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" AN_TOOL_ARGS_END("tool_use"), DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "invalid Messages content_block_stop"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("max_tokens")
+        "data: {\"type\":\"ping\"}\n\n", DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "Messages event after message_stop"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS_WITH("call_ok", "") AN_TOOL_ARGS_END("tool_use"), DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "duplicate model tool call id"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS_WITH("call_bad", ",\"caller\":{\"type\":\"server\"}")
+        AN_TOOL_ARGS_END("max_tokens"), DUNLIN_MODEL_PROTOCOL);
+    assert(!strcmp(f.error, "unsupported or malformed Messages client tool"));
+    run(&f, history, defs, AN_BAD_TOOL_ARGS
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":-1}}\n\n"
+        "data: {\"type\":\"message_stop\"}\n\n", DUNLIN_MODEL_PROTOCOL);
+    f.cancel_after = strlen(AN_BAD_TOOL_ARGS);
+    run(&f, history, defs, AN_BAD_TOOL_ARGS AN_TOOL_ARGS_END("tool_use"), DUNLIN_MODEL_CANCELLED);
+    f.cancel_after = 0;
     f.cfg.stream = 0;
     run(&f, history, defs, "{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}],\"stop_reason\":\"max_tokens\",\"usage\":{\"output_tokens\":17}}", DUNLIN_MODEL_LIMIT);
     assert((f.metrics.present & DUNLIN_USAGE_OUTPUT) && f.metrics.output_tokens == 17);
@@ -613,6 +751,7 @@ static void anthropic_tests(void)
     clear(&f);
     json_object_put(history);
     json_object_put(defs);
+    anthropic_agent_retry_tests();
 }
 
 #define CHAT_LENGTH "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n"

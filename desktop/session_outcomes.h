@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include "dunlin/compact/agent.h"
+#include "dunlin/agent_presentation.h"
 /* Canonical desktop metadata only. Model messages and compact runtime are
  * unchanged. Non-success turn outcomes survive the next turn's status field. */
 static inline json_object *dc_outcome_get(json_object *o,const char *key){json_object *v=NULL;json_object_object_get_ex(o,key,&v);return v;}
@@ -40,5 +42,34 @@ static inline int dc_outcomes_save(json_object *next,json_object *original,const
  if(row){int64_t start=json_object_get_int64(dc_outcome_get(row,"message"));size_t n=json_object_array_length(rows);if(n&&json_object_get_int64(dc_outcome_get(json_object_array_get_idx(rows,n-1),"message"))==start)json_object_array_put_idx(rows,n-1,row);else json_object_array_add(rows,row);}
  // Never accept runtime/plugin-supplied outcome metadata in place of C source.
  json_object_object_del(next,"_dunlin_turn_outcomes");if(json_object_array_length(rows))json_object_object_add(next,"_dunlin_turn_outcomes",rows);else json_object_put(rows);return 1;
+}
+
+/* Match the exact intermediate model-output cap, not a generic budget or
+ * another run's outcome at a shared message boundary. */
+static inline int dc_outcomes_drop_output_cap_rows(json_object *rows,const char *run,
+    int64_t through,const char *detail)
+{
+ if(!rows)return 1;
+ if(!json_object_is_type(rows,json_type_array)||!run||through<0||
+    !dc_agent_output_token_limit(AH_BUDGET,detail))return 0;
+ for(size_t i=0;i<json_object_array_length(rows);i++){
+  json_object *row=json_object_array_get_idx(rows,i),*end=dc_outcome_get(row,"through");
+  const char *row_run=json_object_get_string(dc_outcome_get(row,"run"));
+  const char *row_detail=json_object_get_string(dc_outcome_get(row,"detail"));
+  if(row_run&&!strcmp(row_run,run)&&row_detail&&!strcmp(row_detail,detail)&&
+     json_object_is_type(end,json_type_int)&&json_object_get_int64(end)==through&&
+     json_object_get_int(dc_outcome_get(row,"status"))==AH_BUDGET)
+   return json_object_array_del_idx(rows,i,1)==0;
+ }
+ return 1;
+}
+
+static inline int dc_outcomes_drop_output_cap(json_object *state,const char *run,
+    int64_t through,const char *detail)
+{
+ json_object *rows=dc_outcome_get(state,"_dunlin_turn_outcomes");
+ if(!dc_outcomes_drop_output_cap_rows(rows,run,through,detail))return 0;
+ if(rows&&!json_object_array_length(rows))json_object_object_del(state,"_dunlin_turn_outcomes");
+ return 1;
 }
 #endif
