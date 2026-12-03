@@ -70,7 +70,7 @@ import AppKit
     let result = NSMutableAttributedString()
     for row in content.header + visible + content.footer {
       var attributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+        .font: NSFont.monospacedSystemFont(ofSize: 14, weight: .regular),
         .foregroundColor: NSColor.labelColor
       ]
       if let color = row.color { attributes[.backgroundColor] = color }

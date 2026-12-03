@@ -89,7 +89,7 @@ struct ChatGoalButton: View {
       present(GoalComposerRequest(chat: chat, epoch: store.identityEpoch, objective: ""))
     }
       .buttonStyle(.plain)
-      .font(.caption)
+      .font(.system(size:14)).fixedSize()
       .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
       .accessibilityIdentifier("goal.open")
       .sheet(item: $presented, onDismiss: continueIfReady) { target in

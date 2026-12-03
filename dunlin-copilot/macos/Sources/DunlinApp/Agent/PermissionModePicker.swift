@@ -37,6 +37,7 @@ struct PermissionModePicker: View {
       Label {
         let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
         Text(live != nil ? "\(title) · 本次运行" : futureOnly ? "\(title) · 下一次新回合" : title)
+          .lineLimit(2).fixedSize(horizontal:false,vertical:true)
       } icon: {
         NavigationSymbol(name: "lock.shield", slot: 16)
       }
