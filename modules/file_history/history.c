@@ -77,6 +77,64 @@ static int settle(void *user,const char *id,const char *state,const char *detail
  if(!ok||!sql(s,"COMMIT")){sql(s,"ROLLBACK");return 0;}return 1;
 }
 dc_file_journal_v1 dc_file_history_journal(dc_file_history_run *run){return (dc_file_journal_v1){run,prepare,settle};}
+
+static int stored_text_matches(sqlite3_stmt *q,int column,const char *value){
+ if(!value||sqlite3_column_type(q,column)!=SQLITE_TEXT)return 0;
+ const char *stored=(const char*)sqlite3_column_text(q,column);
+ size_t size=(size_t)sqlite3_column_bytes(q,column);
+ return stored&&strlen(value)==size&&!memcmp(stored,value,size);
+}
+
+/* Only the latest operation for this path in the still-open proposal can
+ * explain its current version. A missing or ambiguous receipt leaves the
+ * normal file-version conflict in control. */
+int dc_file_history_saved_write(const dc_file_history_run *r,J *checkpoint,
+    const char *path,const char *digest,const char *device,const char *inode){
+ if(!r||!r->store||r->proposal<0||!r->call[0]||
+    !eq(r->run,str(checkpoint,"_dunlin_run")))return 0;
+ J *messages=get(checkpoint,"messages");
+ if(!json_object_is_type(messages,json_type_array))return 0;
+ size_t count=json_object_array_length(messages);
+ if((uint64_t)r->proposal>=count)return 0;
+ J *proposal=json_object_array_get_idx(messages,(size_t)r->proposal);
+ J *calls=get(proposal,"tool_calls");
+ if(!eq(str(proposal,"role"),"assistant")||!json_object_is_type(calls,json_type_array))return 0;
+
+ sqlite3_stmt *q=prep(r->store,
+    "SELECT f.id,t.call_id,t.name,t.arguments,t.result,t.result_sequence,f.args_hash "
+    "FROM (SELECT * FROM file_operations WHERE chat=?1 AND run=?2 AND proposal=?3 "
+    "AND path=?4 AND device=?5 AND inode=?6 ORDER BY rowid DESC LIMIT 1) f "
+    "JOIN tool_records t ON t.chat=f.chat AND t.run=f.run AND t.proposal=f.proposal "
+    "AND t.call_id=f.call_id AND t.name=f.operation AND t.grant_id=f.grant_id "
+    "WHERE f.state='applied' AND f.parent='' AND f.after_exists=1 AND f.after_hash=?7 "
+    "AND f.call_id<>?8 AND t.stage='committed' AND t.outcome='completed' AND t.historical=0");
+ if(!q)return 0;
+ bind(q,1,r->chat);bind(q,2,r->run);sqlite3_bind_int64(q,3,r->proposal);
+ bind(q,4,path);bind(q,5,device);bind(q,6,inode);bind(q,7,digest);bind(q,8,r->call);
+ int matches=0;
+ if(sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_type(q,5)==SQLITE_INTEGER){
+  int64_t sequence=sqlite3_column_int64(q,5);
+  if(sequence<=r->proposal||(uint64_t)sequence>=count)goto done;
+  size_t offset=(size_t)(sequence-r->proposal-1);
+  J *call=json_object_array_get_idx(calls,offset);
+  J *function=get(call,"function"),*message=json_object_array_get_idx(messages,(size_t)sequence);
+  const char *id=str(call,"id");
+  const char *arguments=str(function,"arguments"),*result=str(message,"content");
+  if(!stored_text_matches(q,1,id)||!eq(id,str(message,"tool_call_id"))||!eq(str(message,"role"),"tool")||
+     !stored_text_matches(q,2,str(function,"name"))||
+     !stored_text_matches(q,3,arguments)||!stored_text_matches(q,4,result))goto done;
+  char args_hash[65];dc_sha256(arguments,strlen(arguments),args_hash);
+  if(!stored_text_matches(q,6,args_hash))goto done;
+  J *receipt=dunlin_json_parse(result,strlen(result));
+  matches=stored_text_matches(q,0,str(receipt,"operation_id"))&&
+      eq(str(receipt,"status"),"written")&&eq(str(receipt,"path"),path)&&eq(str(receipt,"sha256"),digest);
+  json_object_put(receipt);
+ }
+done:
+ sqlite3_finalize(q);
+ return matches;
+}
+
 int dc_file_history_drop_chat(dc_store *s,const char *chat){
  const char *queries[]={"DELETE FROM file_restore_plans WHERE chat=?","DELETE FROM file_operations WHERE chat=?"};for(size_t i=0;i<2;i++){sqlite3_stmt *q=prep(s,queries[i]);if(q)bind(q,1,chat);if(!step(q))return 0;}
  return sql(s,"DELETE FROM file_history_blobs WHERE NOT EXISTS(SELECT 1 FROM file_operations WHERE before_hash=file_history_blobs.hash OR after_hash=file_history_blobs.hash) AND NOT EXISTS(SELECT 1 FROM file_stage_cleanup WHERE after_hash=file_history_blobs.hash)");

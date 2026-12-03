@@ -67,6 +67,10 @@ ah_status dc_project_tools_approved_process(const ah_tool_service *,const char *
 void dc_project_tools_close(ah_tool_service *);
 void dc_project_tools_skills(ah_tool_service *,const char *data_directory,struct json_object *resolved);
 void dc_project_tools_journal(ah_tool_service *,const dc_file_journal_v1 *);
+/* Optional, borrowed lookup for already settled writes in an open saved batch.
+ * Called only to classify a proven no-effect version mismatch. */
+void dc_project_tools_saved_writes(ah_tool_service *,void *,
+    int (*matches)(void *,const char *path,const char *digest,const char *device,const char *inode));
 /* One coordinator-held workspace lease for a group of native local reads.
  * The outer route remains authoritative for check, dispatch and output limits. */
 typedef struct {
