@@ -161,6 +161,8 @@ struct AgentCollaborationView:View {
   @State private var forkHistory=false
   @State private var taskForm:TaskForm?
   @State private var sharedMessages:[AgentSharedMessage]=[]
+  @State private var olderMessageCursor:Int64?
+  @State private var messageRequestID:UUID?
   @State private var members:[AgentMember]=[]
   @State private var inviting=false
   @State private var invitedChat=""
@@ -193,12 +195,25 @@ struct AgentCollaborationView:View {
     }
   }
   private func reloadMessages(before:Int64=0) {
-    guard !project.isEmpty else { sharedMessages=[];return }
+    guard !project.isEmpty else {
+      sharedMessages=[]
+      olderMessageCursor=nil
+      messageRequestID=nil
+      return
+    }
+    if before != 0 {
+      guard messageRequestID==nil, olderMessageCursor==before else{return}
+    }
     let requested=project
+    let requestID=UUID()
+    messageRequestID=requestID
     store.readLocalView(["op":"agents.messages","project":project,"before":before],as:[AgentSharedMessage].self) { result in
-      guard project==requested else{return}
+      guard project==requested, messageRequestID==requestID else{return}
+      messageRequestID=nil
       if result.ok,let messages=result.data {
         if before==0 {sharedMessages=messages}else{sharedMessages.append(contentsOf:messages)}
+        // The Desktop reader returns up to 100 rows and has no next-page flag.
+        olderMessageCursor=messages.count==100 ? messages.last?.id : nil
       } else {deliveryStatus=result.error ?? "无法读取协作消息"}
     }
   }
@@ -376,8 +391,9 @@ struct AgentCollaborationView:View {
               }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,8)
               Divider()
             }
-            if sharedMessages.count>=100,let last=sharedMessages.last {
-              Button("更早的协作消息"){reloadMessages(before:last.id)}
+            if let cursor=olderMessageCursor {
+              Button("更早的协作消息"){reloadMessages(before:cursor)}
+                .disabled(messageRequestID != nil)
             }
             HStack {
               Picker("来自",selection:$sender){Text("选择任务").tag("");ForEach(participants){Text($0.title).tag($0.id)}}
@@ -493,7 +509,7 @@ struct AgentCollaborationView:View {
       if model.isEmpty {model=store.profileID}
       reloadMessages();reloadMembers()
     }
-      .onChange(of:project){_,_ in sender="";receiver="";deliveryStatus="";sharedMessages=[];members=[];invitedChat="";reloadMessages();reloadMembers();if !store.chats.contains(where:{$0.id==followupChat && $0.project==project}) {followupChat=""}}
+      .onChange(of:project){_,_ in sender="";receiver="";deliveryStatus="";sharedMessages=[];olderMessageCursor=nil;members=[];invitedChat="";reloadMessages();reloadMembers();if !store.chats.contains(where:{$0.id==followupChat && $0.project==project}) {followupChat=""}}
   }
 }
 
