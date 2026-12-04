@@ -40,11 +40,14 @@ int dl_grant_valid(dl_grant_broker *b,const char *id,const char *chat,const char
  if(expiry){text(expiry,1,id);text(expiry,2,b->principal);sqlite3_bind_int64(expiry,3,now);}if(!done(expiry))return 0;
  sqlite3_stmt *q=prep(b,"SELECT 1 FROM capability_leases WHERE id=? AND principal=? AND chat=? AND scope=? AND state='active' AND started<=? AND expires>?");if(q){text(q,1,id);text(q,2,b->principal);text(q,3,chat);text(q,4,scope);sqlite3_bind_int64(q,5,now);sqlite3_bind_int64(q,6,now);}int ok=q&&sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);return ok;
 }
-int dl_grant_revoke(dl_grant_broker *b,const char *id,int64_t now){
+static int revoke_grant(dl_grant_broker *b,const char *id,int64_t now,int guarded,int64_t expected_generation){
  if(!b||!valid(id,128)||now<0||!sqlite3_get_autocommit(b->db))return 0;
  if(sqlite3_exec(b->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)return 0;
  sqlite3_stmt *q=prep(b,"SELECT protocol,resource,state,generation FROM capability_leases WHERE id=? AND principal=?");if(q){text(q,1,id);text(q,2,b->principal);}int found=q&&sqlite3_step(q)==SQLITE_ROW;
  const char *state=found?(const char*)sqlite3_column_text(q,2):NULL;int revoked=state&&!strcmp(state,"revoked"),busy=state&&!strcmp(state,"revoking");
+ if(guarded&&(!found||sqlite3_column_int64(q,3)!=expected_generation||busy||(state&&!strcmp(state,"unknown")))){
+  sqlite3_finalize(q);sqlite3_exec(b->db,"ROLLBACK",NULL,NULL,NULL);return 0;
+ }
  char *protocol=found?strdup((const char*)sqlite3_column_text(q,0)):NULL,*resource=found?strdup((const char*)sqlite3_column_text(q,1)):NULL;int64_t generation=found?sqlite3_column_int64(q,3):0;if(generation==INT64_MAX)busy=1;else generation++;sqlite3_finalize(q);
  if(!protocol||!resource||busy||revoked){free(protocol);free(resource);sqlite3_exec(b->db,"ROLLBACK",NULL,NULL,NULL);return revoked;}
  q=prep(b,"UPDATE capability_leases SET state='revoking',generation=?,revoke_started=? WHERE id=? AND principal=?");if(q){sqlite3_bind_int64(q,1,generation);sqlite3_bind_int64(q,2,now);text(q,3,id);text(q,4,b->principal);}int ok=done(q)&&sqlite3_changes(b->db)==1;
@@ -53,10 +56,59 @@ int dl_grant_revoke(dl_grant_broker *b,const char *id,int64_t now){
  free(protocol);free(resource);const char *next=result==DL_GRANT_REVOKED?"revoked":result==DL_GRANT_NEEDS_USER?"needs_user":result==DL_GRANT_RETRY?"retry":"unknown";
  q=prep(b,"UPDATE capability_leases SET state=?,revoked=CASE WHEN ?='revoked' THEN ? ELSE NULL END WHERE id=? AND principal=? AND state='revoking' AND generation=?");if(q){text(q,1,next);text(q,2,next);sqlite3_bind_int64(q,3,now);text(q,4,id);text(q,5,b->principal);sqlite3_bind_int64(q,6,generation);}return done(q)&&sqlite3_changes(b->db)==1;
 }
+int dl_grant_revoke(dl_grant_broker *b,const char *id,int64_t now){return revoke_grant(b,id,now,0,0);}
+int dl_grant_revoke_generation(dl_grant_broker *b,const char *id,int64_t expected_generation,int64_t now){
+ return expected_generation>=0?revoke_grant(b,id,now,1,expected_generation):0;
+}
 char *dl_grant_list(dl_grant_broker *b,const char *chat){
  if(!b||!chat||strlen(chat)>128)return NULL;sqlite3_stmt *q=prep(b,"SELECT id,chat,protocol,scope,state,started,expires,generation,COALESCE(revoke_started,0),COALESCE(revoked,0) FROM capability_leases WHERE principal=? AND (?='' OR chat=?) ORDER BY started DESC,rowid DESC LIMIT 200");if(!q)return NULL;text(q,1,b->principal);text(q,2,chat);text(q,3,chat);
  struct json_object *rows=json_object_new_array();const char *keys[]={"id","chat","protocol","scope","state","started","expires","generation","revokeStarted","revoked"};int rc;
  while((rc=sqlite3_step(q))==SQLITE_ROW){struct json_object *r=json_object_new_object();for(int i=0;i<10;i++)json_object_object_add(r,keys[i],i<5?json_object_new_string((const char*)sqlite3_column_text(q,i)):json_object_new_int64(sqlite3_column_int64(q,i)));json_object_array_add(rows,r);}sqlite3_finalize(q);char *out=rc==SQLITE_DONE?strdup(json_object_to_json_string_ext(rows,JSON_C_TO_STRING_PLAIN)):NULL;json_object_put(rows);return out;
+}
+
+static int page_add(struct json_object *o,const char *key,struct json_object *value){
+ if(!value)return 0;
+ if(json_object_object_add(o,key,value)==0)return 1;
+ json_object_put(value);return 0;
+}
+char *dl_grant_page(dl_grant_broker *b,const dl_grant_page_query *query){
+ if(!b||!query||query->before<0||query->limit<1||query->limit>200||
+    (query->chat&&strlen(query->chat)>128)||(query->id&&strlen(query->id)>128))return NULL;
+ const char *chat=query->chat?query->chat:"",*id=query->id?query->id:"";
+ sqlite3_stmt *q=prep(b,"SELECT id,chat,protocol,scope,state,started,expires,generation,"
+    "COALESCE(revoke_started,0),COALESCE(revoked,0),rowid FROM capability_leases "
+    "WHERE principal=?1 AND (?2='' OR chat=?2) AND (?3='' OR id=?3) "
+    "AND (?4=0 OR rowid<?4) ORDER BY rowid DESC LIMIT ?5");
+ if(!q)return NULL;
+ int ok=sqlite3_bind_text(q,1,b->principal,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+    sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+    sqlite3_bind_text(q,3,id,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+    sqlite3_bind_int64(q,4,query->before)==SQLITE_OK&&
+    sqlite3_bind_int(q,5,(int)query->limit+1)==SQLITE_OK;
+ struct json_object *out=json_object_new_object(),*rows=json_object_new_array();
+ const char *keys[]={"id","chat","protocol","scope","state","started","expires","generation","revokeStarted","revoked","sequence"};
+ unsigned count=0;int more=0,rc=SQLITE_ERROR;int64_t last=0;
+ if(!out||!rows)ok=0;
+ while(ok&&(rc=sqlite3_step(q))==SQLITE_ROW){
+  if(count==query->limit){more=1;break;}
+  struct json_object *row=json_object_new_object();if(!row){ok=0;break;}
+  for(int i=0;i<11&&ok;i++){
+   struct json_object *value;
+   if(i<5){const char *s=(const char*)sqlite3_column_text(q,i);value=s?json_object_new_string(s):NULL;}
+   else value=json_object_new_int64(sqlite3_column_int64(q,i));
+   ok=page_add(row,keys[i],value);
+  }
+  if(!ok||json_object_array_add(rows,row)!=0){json_object_put(row);ok=0;break;}
+  last=sqlite3_column_int64(q,10);++count;
+ }
+ if(rc!=SQLITE_DONE&&!more)ok=0;
+ if(sqlite3_finalize(q)!=SQLITE_OK)ok=0;
+ if(ok){ok=page_add(out,"items",rows);rows=NULL;}
+ if(ok)ok=more?page_add(out,"nextCursor",json_object_new_int64(last)):
+    json_object_object_add(out,"nextCursor",NULL)==0;
+ const char *encoded=ok?json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN):NULL;
+ char *result=encoded?strdup(encoded):NULL;
+ json_object_put(rows);json_object_put(out);return result;
 }
 
 char *dl_grant_attempts(dl_grant_broker *b,const char *id){

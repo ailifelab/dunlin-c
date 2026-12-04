@@ -93,6 +93,7 @@ struct GrantSettings: View {
   @State private var sourceInput = ""
   @State private var packageInput = ""
   @State private var capabilityInput = ""
+  @State private var applicationBatch: ApplicationGrantBatch?
 
   private var filterKey: [String] {
     [history ? "history" : "active", filterChat, filterStatus, filterTool,
@@ -136,6 +137,14 @@ struct GrantSettings: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
+      HStack {
+        Text("应用授权").font(.headline)
+        Spacer()
+        Button("撤销全部应用授权…", role: .destructive) {
+          applicationBatch = store.makeApplicationGrantBatch()
+        }.disabled(store.handle == nil || store.pendingIdentitySwitch != nil || store.terminating)
+          .accessibilityIdentifier("grant.batch.all")
+      }
       Picker("授权状态", selection: $history) {
         Text("生效中").tag(false)
         Text("历史记录").tag(true)
@@ -225,15 +234,19 @@ struct GrantSettings: View {
     }.onAppear { load() }
       .onChange(of: filterKey) { _, _ in rows = []; more = false; load() }
       .onChange(of: store.identityEpoch) { _, _ in
+        applicationBatch?.invalidate(); applicationBatch = nil
         rows = []; more = false; result = nil
         clearFilters()
         load()
       }
-      .onDisappear { readID = UUID(); loading = false }
+      .onDisappear { readID = UUID(); loading = false; applicationBatch?.invalidate() }
       .onChange(of: store.busy) { _, _ in load() }
       .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
         if store.busy && !history && !loading && !more { load() }
       }.grantResult($result)
+      .sheet(item: $applicationBatch, onDismiss: { load() }) { batch in
+        ApplicationGrantBatchView(batch: batch)
+      }
   }
   private var observationFilters: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -364,7 +377,8 @@ struct PlatformGrant:Decodable,Identifiable {
   let id:String,chat:String,protocolName:String,scope:String,state:String
   let started:Int64,expires:Int64,revoked:Int64
   let generation:Int64?
-  enum CodingKeys:String,CodingKey {case id,chat,scope,state,started,expires,revoked,generation;case protocolName="protocol"}
+  let sequence:Int64?
+  enum CodingKeys:String,CodingKey {case id,chat,scope,state,started,expires,revoked,generation,sequence;case protocolName="protocol"}
 
   static func listRequest(chat: String?) -> [String: String] {
     var request = ["op": "grants.platform.list"]
@@ -445,9 +459,12 @@ extension WorkspaceStore {
       DispatchQueue.main.async { if self.identityEpoch == epoch { completion(ok) } }
     }
   }
-  func revokePlatformGrant(_ row: PlatformGrant, completion: @escaping (WorkspaceReply<[PlatformGrant]>) -> Void) {
+  func revokePlatformGrant(_ row: PlatformGrant, expectedGeneration: Int64? = nil,
+                           completion: @escaping (WorkspaceReply<[PlatformGrant]>) -> Void) {
     guard row.protocolName == "oauth-revocation" else {
-      workspaceRequest(["op":"grants.platform.revoke","id":row.id],as:[PlatformGrant].self,completion:completion)
+      var query: [String: Any] = ["op":"grants.platform.revoke","id":row.id]
+      if let expectedGeneration { query["expectedGeneration"] = expectedGeneration }
+      workspaceRequest(query,as:[PlatformGrant].self,completion:completion)
       return
     }
     guard let handle else {completion(WorkspaceReply(ok:false,error:"permission_store_unavailable",data:nil));return}
@@ -455,15 +472,19 @@ extension WorkspaceStore {
     queue.async {
       let saved = (try? readCredential(key, allowInteraction: true).get()).flatMap { $0.data(using:.utf8) }
         .flatMap { try? JSONDecoder().decode(RemoteAccountSecret.self,from:$0) }
-      let result = self.decode(dc_remote_account_revoke(handle.raw,row.id,saved?.endpoint,saved?.token),as:[PlatformGrant].self)
+      let raw: UnsafeMutablePointer<CChar>?
+      if let expectedGeneration {
+        raw = dc_remote_account_revoke_generation(handle.raw,row.id,saved?.endpoint,saved?.token,expectedGeneration)
+      } else { raw = dc_remote_account_revoke(handle.raw,row.id,saved?.endpoint,saved?.token) }
+      let result = self.decode(raw,as:[PlatformGrant].self)
       if saved != nil, let result {
         var confirmed = result.first { $0.id == row.id }
         // The global reply may omit an older grant exposed by the chat list.
-        if confirmed == nil, !row.chat.isEmpty,
-          let request = try? JSONEncoder().encode(PlatformGrant.listRequest(chat: row.chat)) {
+        if confirmed == nil,
+          let request = try? JSONSerialization.data(withJSONObject: ["op":"grants.platform.page","id":row.id,"limit":1]) {
           let raw = dc_workspace_request(handle.raw, String(decoding: request, as: UTF8.self))
-          let scoped = self.decode(raw, as: WorkspaceReply<[PlatformGrant]>.self)
-          if scoped?.ok == true { confirmed = scoped?.data?.first { $0.id == row.id } }
+          let scoped = self.decode(raw, as: WorkspaceReply<PlatformGrantPage>.self)
+          if scoped?.ok == true { confirmed = scoped?.data?.items.first { $0.id == row.id } }
         }
         if confirmed?.state == "revoked" { _ = saveCredential(key, "") }
       }

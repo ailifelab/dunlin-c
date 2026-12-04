@@ -45,7 +45,7 @@ char *dc_read_view(const char *directory,const char *raw){
   result=dc_native_followup_basis(&s,json_object_is_type(chat,json_type_string)&&
      strlen(json_object_get_string(chat))==(size_t)json_object_get_string_len(chat)?json_object_get_string(chat):NULL);
  }
- else if(op&&(!strcmp(op,"grants.list")||!strcmp(op,"grants.platform.list")||!strcmp(op,"grants.platform.attempts")))result=dc_grants_request(&s,request);
+ else if(op&&(!strcmp(op,"grants.list")||!strcmp(op,"grants.platform.list")||!strcmp(op,"grants.platform.page")||!strcmp(op,"grants.platform.attempts")))result=dc_grants_request(&s,request);
  else if(op&&(!strcmp(op,"agents.list")||!strcmp(op,"agents.tree")||!strcmp(op,"agents.next")||!strcmp(op,"agents.pending")||!strcmp(op,"agents.nativePending")||!strcmp(op,"agents.messages")||!strcmp(op,"agents.members")))result=dc_agents_request(&s,request);
  else if(op&&!strcmp(op,"helpers.pending"))result=dc_helpers_pending(&s);
  else if(op&&(!strcmp(op,"config.list")||!strcmp(op,"config.model")||!strcmp(op,"config.resolve")))result=dc_config_request(&s,request);
