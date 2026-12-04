@@ -312,7 +312,7 @@ try:
   original=(work/'greeting.txt').read_bytes();assert original==b'Actual switch fixture effect';rows=value(lib.dc_messages(db,b'chat'));assert all(m.get('modelName')=='fixture-a' for m in rows if m['role']=='assistant')
   with fixture_sqlite.connect(state/'conversations.sqlite') as sql:source=sql.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0]
   before_requests=len(requests);plan=preview()['data'];assert plan['messageCount']==6 and plan['toolResults']==2 and plan['fileReceipts']==1 and plan['contextKnown'] and plan['contextSelected']>0 and plan['canSwitch'] and plan['imageCount']==0,plan
-  assert plan['currentID']=='a' and plan['targetID']=='b' and plan['historyHash']==hashlib.sha256(source.encode()).hexdigest() and plan['contextFit']=='within_history_estimate' and 0<plan['historyEstimateBytes']<plan['inputBudget'] and plan['estimateKind']=='portable-history-utf8-bytes'
+  assert plan['currentID']=='a' and plan['targetID']=='b' and plan['historyHash']==hashlib.sha256(source.encode()).hexdigest() and plan['contextFit']=='within_history_estimate' and 0<plan['historyEstimateTokens']<plan['inputBudget'] and plan['estimateKind']=='portable-history-heuristic-tokens'
   assert read('chats.model.preview',chat='chat',target='b',revision=registry['revision'])['data']==plan
   assert not read('chats.model.apply',chat='chat',target='b',revision=registry['revision'],currentID='a',historyHash=plan['historyHash'])['ok']
   assert len(requests)==before_requests and ok('chats.metadata',id='chat')['model']=='a' # preview/cancel is inert
@@ -336,6 +336,18 @@ try:
   ok('chats.update',id='chat',field='model',value='legacy route alias')
   legacy=preview(target='a')['data'];assert legacy['currentID']=='legacy route alias' and apply(legacy)['ok'];ok('chats.update',id='chat',field='model',value='b')
   print('PASS stale registry revision, canonical settlement and another preferred selection reject without changing source or executing anything')
+  # Native adapters put encrypted/signed continuation data inside this capsule,
+  # not in the top-level text fields. It is not a zero-cost text-only history.
+  with fixture_sqlite.connect(state/'conversations.sqlite') as sql:
+   capsule=json.loads(saved);capsule['messages'][1]['_dunlin_provider']={'version':1,'protocol':'responses','reasoning':{'encrypted_content':'owned-opaque-fixture'}}
+   opaque=json.dumps(capsule);sql.execute("UPDATE chats SET state=? WHERE id='chat'",(opaque,))
+  seen=len(requests);opaque_plan=preview(target='a')['data']
+  assert opaque_plan['estimateKind']=='unmeasured' and opaque_plan['contextFit']=='unmeasured' and 'historyEstimateTokens' not in opaque_plan
+  with fixture_sqlite.connect(state/'conversations.sqlite') as sql:
+   assert sql.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0]==opaque
+   sql.execute("UPDATE chats SET state=? WHERE id='chat'",(saved,))
+  assert len(requests)==seen
+  print('PASS nested provider-private capsule stays unmeasured without changing canonical state or dispatching')
   for altered,expected in [(dict(json.loads(saved),active=True),'model_switch_active_checkpoint'),(dict(json.loads(saved),pending={}), 'model_switch_active_checkpoint'),(dict(json.loads(saved),messages={}), 'model_switch_history_invalid'),(dict(json.loads(saved),active=None),'model_switch_history_invalid'),(dict(json.loads(saved),version=999),'model_switch_history_invalid')]:
    with fixture_sqlite.connect(state/'conversations.sqlite') as sql:sql.execute("UPDATE chats SET state=? WHERE id='chat'",(json.dumps(altered),))
    assert preview(target='a')['error']==expected
@@ -354,6 +366,7 @@ try:
   plan=preview(target='a',chat='image')['data'];assert not plan['canSwitch'] and plan['reason']=='model_switch_image_capability_unconfirmed' and plan['imageCount']==1;assert apply(plan)['error']==plan['reason']
   model=dict(model,inputModalities=['text','image']);registry=ok('config.save',revision=registry['revision'],models=[model,second],providers=[])
   plan=preview(target='a',chat='image')['data'];assert plan['canSwitch'] and apply(plan)['ok']
+  assert plan['estimateKind']=='unmeasured' and plan['contextFit']=='unmeasured' and 'historyEstimateTokens' not in plan
   for protocol in ['responses','anthropic','ollama','gemini']:
    vision=dict(second,id=protocol,protocolName=protocol,inputModalities=['text','image'])
    registry=ok('config.save',revision=registry['revision'],models=[model,second,vision],providers=[])
@@ -366,10 +379,14 @@ try:
   assert value(lib.dc_run_with_secret(db,b'long',enc(long_cfg),('已确认原文'*300).encode(),None,b''))['status']=='completed'
   seen=len(requests);before=value(lib.dc_messages(db,b'long'))
   small_plan=preview(target='small',chat='long')['data']
-  assert small_plan['contextFit']=='requires_compaction' and small_plan['historyEstimateBytes']>=len(('已确认原文'*300).encode())>small_plan['inputBudget']==768
+  # Byte storage exceeds the token budget, but this Responses history contains
+  # a native capsule. It must stay unmeasured, not imply a zero capsule cost.
+  # The plain-text Chinese/ASCII comparison is in desktop_model_switch_meter.py.
+  assert small_plan['historyBytes']>=len(('已确认原文'*300).encode())>small_plan['inputBudget']==768
+  assert small_plan['contextFit']=='unmeasured' and small_plan['estimateKind']=='unmeasured' and 'historyEstimateTokens' not in small_plan
   assert preview(target='unmeasured',chat='long')['data']['contextFit']=='unmeasured'
   assert len(requests)==seen and value(lib.dc_messages(db,b'long'))==before
-  print('PASS portable UTF-8 history estimate exceeds known small input budget; unknown capacity stays unmeasured; preview preserves original')
+  print('PASS native Responses capsule and unknown capacity stay unmeasured independently of UTF-8 storage; preview preserves original')
   assert not errors;lib.dc_close(db)
   print('PASS image history requires explicit supported model/protocol capability; canonical image is never silently dropped (image fixtures do not claim actual decoding/vision)')
   verify_atomic_thinking_control(root,model['endpoint'])

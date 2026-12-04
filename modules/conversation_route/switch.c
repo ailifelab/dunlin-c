@@ -8,6 +8,7 @@
 #include "dunlin/compact/json.h"
 #include "dunlin/compact/agent.h"
 #include "dunlin/compact/protocol.h"
+#include "../context/token_estimate.h"
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
@@ -52,32 +53,52 @@ static int history_counts(J *checkpoint,int64_t *count,int64_t *tools,int64_t *i
   }else if(!json_object_is_type(content,json_type_string)&&!(eq(role,"assistant")&&!content))return 0;
  }return 1;
 }
-/* Use the compactor's compact UTF-8 JSON byte measure on portable history.
- * System prompts, selected references, future tools and image pricing are
- * finalized at request admission. Provider continuation data is private. */
-static size_t history_bytes(J *messages){
+/* Price the portable history with the same heuristic as request admission.
+ * UTF-8 storage bytes are a separate diagnostic, never a token count. Required
+ * next-request prompts/tools/inputs are finalized at admission. Do not claim a
+ * price for media, annexes or provider-private continuation data. */
+static int history_copy(J *to,const char *key,J *value){
+ J *copy=json_object_get(value);
+ if(json_object_object_add(to,key,copy)==0)return 1;
+ json_object_put(copy);return 0;
+}
+static int history_measure(J *messages,size_t *bytes,size_t *tokens,int *priced){
  size_t n=messages?json_object_array_length(messages):0;
- if(!n)return 0;
- size_t total=2;
+ *bytes=*tokens=0;*priced=1;
+ if(!n)return 1;
+ J *portable=json_object_new_array();if(!portable)return 0;
  for(size_t i=0;i<n;i++){
   J *message=json_object_array_get_idx(messages,i),*wire=json_object_new_object();
+  if(!wire){json_object_put(portable);return 0;}
+  const char *unpriced[]={"_dunlin_attachments",DC_TOOL_ATTACHMENTS,DC_TOOL_ATTACHMENT_CHILDREN,
+   "_dunlin_tool_image","_dunlin_provider","reasoning_content","reasoning_details","encrypted_content"};
+  for(size_t k=0;k<sizeof unpriced/sizeof *unpriced;k++){
+   J *v=get(message,unpriced[k]);
+   if(v&&!(json_object_is_type(v,json_type_string)&&!json_object_get_string_len(v))&&
+      !(json_object_is_type(v,json_type_array)&&!json_object_array_length(v)))*priced=0;
+  }
   const char *fields[]={"role","name","tool_call_id","tool_calls"};
   for(size_t k=0;k<sizeof fields/sizeof *fields;k++){
-   J *v=get(message,fields[k]);if(v)json_object_object_add(wire,fields[k],json_object_get(v));
+   J *v=get(message,fields[k]);
+   if(v&&!history_copy(wire,fields[k],v)){json_object_put(wire);json_object_put(portable);return 0;}
   }
   J *content=get(message,"content");
   if(json_object_is_type(content,json_type_array)){
-   J *parts=json_object_new_array();
+   J *parts=json_object_new_array();if(!parts){json_object_put(wire);json_object_put(portable);return 0;}
    for(size_t k=0;k<json_object_array_length(content);k++){
     J *part=json_object_array_get_idx(content,k);
-    if(eq(str(part,"type"),"text"))json_object_array_add(parts,json_object_get(part));
+    if(eq(str(part,"type"),"text")){
+     if(json_object_array_add(parts,json_object_get(part))){json_object_put(part);json_object_put(parts);json_object_put(wire);json_object_put(portable);return 0;}
+    }else *priced=0;
    }
-   json_object_object_add(wire,"content",parts);
-  }else json_object_object_add(wire,"content",json_object_get(content));
-  total+=strlen(json_object_to_json_string_ext(wire,JSON_C_TO_STRING_PLAIN))+(i!=0);
-  json_object_put(wire);
+   if(json_object_object_add(wire,"content",parts)){json_object_put(parts);json_object_put(wire);json_object_put(portable);return 0;}
+  }else if(!history_copy(wire,"content",content)){json_object_put(wire);json_object_put(portable);return 0;}
+  if(json_object_array_add(portable,wire)){json_object_put(wire);json_object_put(portable);return 0;}
  }
- return total;
+ const char *raw=json_object_to_json_string_ext(portable,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE);
+ if(!raw){json_object_put(portable);return 0;}
+ *bytes=strlen(raw);if(*priced)*tokens=dc_context_text_tokens(portable);
+ json_object_put(portable);return 1;
 }
 /* Preserve the single-draft token for existing callers. When queued sources
  * exist, bind review to the same revision used by attachment submission. */
@@ -169,7 +190,8 @@ static J *review(dc_store *s,J *r,int apply){
  }
  if(!error&&(json_object_get_boolean(get(checkpoint,"active"))||get(checkpoint,"pending")))error="model_switch_active_checkpoint";
  if(!error&&apply&&(!eq(current,str(r,"currentID"))||!eq(hash,str(r,"historyHash"))))error="model_switch_history_changed";
- size_t history_size=error?0:history_bytes(messages);
+ size_t history_size=0,history_tokens=0;int history_priced=0;
+ if(!error&&!history_measure(messages,&history_size,&history_tokens,&history_priced))error="model_switch_storage_error";
  json_object_put(checkpoint);
  if(error){free(current);json_object_put(registry_reply);return reply(NULL,error);}
  char pending[65]={0};int64_t pending_images=0;
@@ -195,9 +217,10 @@ static J *review(dc_store *s,J *r,int apply){
  json_object_object_add(data,"canSwitch",json_object_new_boolean(blocked==NULL));if(blocked)text(data,"reason",blocked);
  dc_context_capabilities cap={.model_limit=(uint64_t)json_object_get_int64(get(model,"contextLimit")),.deployment_limit=(uint64_t)json_object_get_int64(get(model,"deploymentLimit")),.selected_limit=(uint64_t)json_object_get_int64(get(model,"contextBudget")),.client_limit=4194304,.output_limit=65536,.requested_output=(uint64_t)json_object_get_int64(get(model,"maxOutput")),.overhead_reserve=get(model,"contextReserve")?(uint64_t)json_object_get_int64(get(model,"contextReserve")):512};
  const char *limits[]={"outputLimit","advertisedOutputLimit"};for(size_t i=0;i<2;i++){J *v=get(model,limits[i]);if(v&&(uint64_t)json_object_get_int64(v)<cap.output_limit)cap.output_limit=(uint64_t)json_object_get_int64(v);}
- dc_context_range budget={0};int known=dc_context_budget_with_input_limit(&cap,(uint64_t)json_object_get_int64(get(model,"inputLimit")),&budget)==DC_CONTEXT_VALID;json_object_object_add(data,"contextKnown",json_object_new_boolean(known));number(data,"historyEstimateBytes",(int64_t)history_size);
- text(data,"estimateKind","portable-history-utf8-bytes");
- text(data,"contextFit",!known?"unmeasured":history_size>=budget.input_budget?"requires_compaction":"within_history_estimate");
+ dc_context_range budget={0};int known=dc_context_budget_with_input_limit(&cap,(uint64_t)json_object_get_int64(get(model,"inputLimit")),&budget)==DC_CONTEXT_VALID;json_object_object_add(data,"contextKnown",json_object_new_boolean(known));number(data,"historyBytes",(int64_t)history_size);
+ text(data,"estimateKind",history_priced?"portable-history-heuristic-tokens":"unmeasured");
+ if(history_priced)number(data,"historyEstimateTokens",(int64_t)history_tokens);
+ text(data,"contextFit",!known||!history_priced?"unmeasured":history_tokens>=budget.input_budget?"requires_compaction":"within_history_estimate");
  if(known){number(data,"contextSelected",(int64_t)budget.selected);number(data,"inputBudget",(int64_t)budget.input_budget);}
  if(apply){
   if(options_changed&&(error=publish_options(s,registry,revision,data))){

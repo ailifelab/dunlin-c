@@ -27,7 +27,9 @@ struct ModelSwitchReview: Decodable, Identifiable {
   let reason: String?
   let contextKnown: Bool
   let contextSelected: Int?
-  let historyEstimateBytes: Int?
+  let historyBytes: Int?
+  let historyEstimateTokens: Int?
+  let estimateKind: String
   let inputBudget: Int?
   let contextFit: String
   let thinkingControl: String?
@@ -50,7 +52,7 @@ struct ModelSwitchView: View {
         Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
       VStack(alignment: .leading, spacing: 14) {
         Label(
-          needsCompression ? "文字历史超过目标输入预算" : review.canSwitch ? "上下文保留检查通过" : "需要确认模型能力",
+          needsCompression ? "历史估算超过目标输入预算" : review.canSwitch ? "聊天记录保留检查通过" : "需要确认模型能力",
           systemImage: review.canSwitch && !needsCompression ? "checkmark.circle" : "exclamationmark.triangle"
         )
         .font(.title3.weight(.semibold))
@@ -80,14 +82,21 @@ struct ModelSwitchView: View {
             Text("另有 \(count) 张待发图片，切换后仍会保留。发送新图片需要可用的图片模型和图片传递方式。")
           }
         }
-        if review.contextKnown, let estimate = review.historyEstimateBytes, let budget = review.inputBudget {
-          Text("已保存的文字和工具记录约占 \(estimate.formatted()) 个 UTF-8 字节。目标模型可用输入预算为 \(budget.formatted())。")
+        if review.contextKnown, let estimate = review.historyEstimateTokens, let budget = review.inputBudget {
+          Text("已保存的文字和工具记录估算为 \(estimate.formatted()) tokens。目标模型可用输入预算为 \(budget.formatted()) tokens。")
+            .accessibilityIdentifier("model.switch.historyEstimate")
           Text(needsCompression
                ? "按本地估算，下一次发送前需要整理历史或调高预算。原文仍可回看。"
                : "发送前会连同系统提示、工具和新输入再次检查。")
-          Text("本地使用保守字节估算，实际 token 用量由服务商返回。").font(.caption)
+          Text("这是启发式估算，可能低估实际用量，并非目标模型 tokenizer。尚未包含下一轮指令、工具定义和新输入；当前预览不保证请求能容纳。").font(.caption)
+        } else if review.estimateKind == "unmeasured" {
+          Text("历史含尚未计价的媒体、附件或模型续接内容，当前不能估算完整历史的 token 用量。发送前仍需重新检查。")
+            .accessibilityIdentifier("model.switch.historyUnmeasured")
         } else {
           Text("目标模型的窗口尚未确认，可在模型设置中补充。")
+        }
+        if let bytes = review.historyBytes {
+          Text("可移植文字记录：\(bytes.formatted()) 字节（存储大小，不用于 token 预算比较）。").font(.caption)
         }
         if !review.canSwitch { Text(modelSwitchExplanation(review.reason)) }
 
