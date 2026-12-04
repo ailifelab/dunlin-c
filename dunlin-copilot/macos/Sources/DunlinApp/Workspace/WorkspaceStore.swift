@@ -1996,15 +1996,9 @@ private struct ChatRunIssue {
 
   func testConnection(profile: String? = nil) {
     guard !busy, !checkingConnection, !configSaving, configurationReady,
-      let p = profiles.first(where: { $0.id == (profile ?? defaultProfileID) })
+      let h = handle, let p = profiles.first(where: { $0.id == (profile ?? defaultProfileID) })
     else { return }
-    let config: [String: Any] = [
-      "base_url": p.endpoint, "model": p.model, "protocol": p.protocolName,
-      "desktop_auth": p.authentication ?? "auto",
-    ]
-    guard let data = try? JSONSerialization.data(withJSONObject: config),
-      let raw = String(data: data, encoding: .utf8)
-    else { return }
+    let revision = configRevision
     checkingConnection = true
     connectionStatus = "正在检查…"
     let epoch = identityEpoch
@@ -2023,7 +2017,7 @@ private struct ChatRunIssue {
         }
         return
       }
-      let result = self.decode(dc_probe_model(raw, secret, nil), as: ModelProbe.self)
+      let result = self.decode(dc_probe_model_capabilities(h.raw, p.id, revision, secret, nil), as: ModelProbe.self)
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch else { return }
         self.checkingConnection = false
@@ -2031,37 +2025,31 @@ private struct ChatRunIssue {
           self.connectionStatus = "连接检查未返回有效结果"
           return
         }
-        guard self.profiles.contains(p) else {
+        guard self.configRevision == revision, self.profiles.contains(p) else {
           self.connectionStatus = "配置已变化，请重新测试"
           return
         }
         if !result.ok {
-          switch result.httpStatus {
-          case 401, 403: self.connectionStatus = "认证未通过（HTTP \(result.httpStatus)），请检查模型密钥。"
+          switch result.httpStatus ?? 0 {
+          case 401, 403: self.connectionStatus = "认证未通过（HTTP \(result.httpStatus ?? 0)），请检查模型密钥。"
           case 429: self.connectionStatus = "服务正在限流，请稍后重试。"
           case 300...399: self.connectionStatus = "服务返回重定向，未转发密钥；请填写最终 API 地址。"
           default:
             self.connectionStatus =
-              result.httpStatus > 0 ? "服务返回 HTTP \(result.httpStatus)" : "无法连接服务，请检查地址和服务状态。"
+              (result.httpStatus ?? 0) > 0 ? "服务返回 HTTP \(result.httpStatus ?? 0)" : "无法连接服务或配置已变化，请重新检查。"
           }
           return
         }
         self.connectionStatus =
-          result.listKnown
-          ? (result.modelFound ? "连接正常 · 已找到模型" : "连接正常 · 列表中未找到此模型 ID")
+          result.listKnown == true
+          ? (result.modelFound == true ? "连接正常 · 已找到模型" : "连接正常 · 列表中未找到此模型 ID")
           : "HTTP 可达 · 模型目录格式未知，可保存后通过聊天验证。"
-        if result.modelFound {
-          if self.chats.contains(where: { $0.active && $0.model == p.id }) {
-            self.connectionStatus += "；能力数据将在未完成回合结算后重新检查并应用。"
-            return
-          }
-          self.applyModelCapabilities(
-            p.id, contextLimit: result.contextLimit ?? 0, inputLimit: result.inputLimit,
-            outputLimit: result.outputLimit,
-            source: result.source
-          ) { ok, message in
-            if !ok { self.connectionStatus += "；能力信息未保存：\(message)" }
-          }
+        if result.capabilitiesStored == true, let registry = result.registry {
+          self.acceptConfiguration(registry)
+          self.saveSettings()
+          self.connectionStatus += "；已保存当前连接的能力观察。"
+        } else if result.modelFound == true {
+          self.connectionStatus += "；能力观察未保存：" + self.configurationError(result.capabilityError)
         }
       }
     }

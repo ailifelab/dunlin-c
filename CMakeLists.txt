@@ -1,6 +1,23 @@
 cmake_minimum_required(VERSION 3.20)
 project(dunlin_c_kernel VERSION 0.2.5 LANGUAGES C)
 
+# Optional facts/serialization component; no kernel, desktop, network or vault.
+option(DUNLIN_BUILD_MODEL_CAPABILITIES "Build independent versioned capability facts" OFF)
+if(DUNLIN_BUILD_MODEL_CAPABILITIES)
+    find_package(json-c CONFIG REQUIRED)
+    add_library(dunlin_model_capabilities STATIC modules/context/model_capabilities.c modules/content/hash.c)
+    add_library(DunlinC::ModelCapabilities ALIAS dunlin_model_capabilities)
+    target_include_directories(dunlin_model_capabilities PUBLIC include)
+    target_compile_features(dunlin_model_capabilities PUBLIC c_std_11)
+    target_link_libraries(dunlin_model_capabilities PUBLIC json-c::json-c)
+    if(BUILD_TESTING)
+        enable_testing()
+        add_executable(dunlin_model_capabilities_test tests/model_capabilities.c dunlin-compact/runtime/json.c)
+        target_link_libraries(dunlin_model_capabilities_test PRIVATE DunlinC::ModelCapabilities)
+        add_test(NAME dunlin.model-capabilities.standalone COMMAND dunlin_model_capabilities_test)
+    endif()
+endif()
+
 # Optional C11 execution-root control, independently usable without an app.
 option(DUNLIN_BUILD_GRANT_CANCELLATION "Build exact active-grant cancellation control" OFF)
 if(DUNLIN_BUILD_GRANT_CANCELLATION)

@@ -25,6 +25,51 @@ static int budget_preview_integer(dc_store *s,const char *sql,const char *chat,i
  if(ok)*value=sqlite3_column_int(q,0);
  sqlite3_finalize(q);return ok;
 }
+/* Attachment schema is lazy. Read its committed presence, then use the generic
+ * metadata reader; never initialize/upgrade the writer during a preview. The
+ * desktop queue maps private draft owners to a chat and must also be checked. */
+static int budget_preview_attachments(dc_store *s,const char *chat,int *pending){
+ sqlite3_stmt *q=prepare(s,"SELECT name,type FROM sqlite_master WHERE name IN("
+  "'attachment_resources','attachment_drafts','attachment_messages','chat_attachment_queue')");
+ if(!q)return 0;
+ unsigned tables=0;int rc,ok=1,found=0;
+ const char *names[]={"attachment_resources","attachment_drafts","attachment_messages","chat_attachment_queue"};
+ while((rc=sqlite3_step(q))==SQLITE_ROW){
+  const char *name=(const char*)sqlite3_column_text(q,0),*type=(const char*)sqlite3_column_text(q,1);
+  if(!name||!type||strcmp(type,"table")){ok=0;break;}
+  for(unsigned i=0;i<4;i++)if(!strcmp(name,names[i]))tables|=1u<<i;
+ }
+ if(rc!=SQLITE_DONE)ok=0;
+ if(sqlite3_finalize(q)!=SQLITE_OK)ok=0;
+ if(!ok)return 0;
+ if(!tables){*pending=0;return 1;}
+ if((tables&7u)!=7u)return 0; /* A partial schema is not an empty draft set. */
+ dl_attachment_store *reader=dl_attachments_reader(s->db);if(!reader)return 0;
+ dl_attachment_draft draft;
+ dl_attachment_status status=dl_attachments_draft(reader,DL_ATTACHMENT_CHAT,chat,&draft);
+ if(status==DL_ATTACHMENT_OK)found=1;
+ else if(status!=DL_ATTACHMENT_NOT_FOUND)ok=0;
+ if(ok&&(tables&8u)){
+  /* Normal chat queues admit at most 64 members. Inspect one extra row so a
+   * broken over-limit queue fails closed instead of being silently truncated. */
+  unsigned queued=0;
+  q=prepare(s,"SELECT owner,id FROM chat_attachment_queue WHERE chat=? ORDER BY position LIMIT 65");
+  if(q)bind(q,1,chat);else ok=0;
+  while(ok&&(rc=sqlite3_step(q))==SQLITE_ROW){
+   if(++queued>64){ok=0;break;}
+   const char *owner=(const char*)sqlite3_column_text(q,0),*id=(const char*)sqlite3_column_text(q,1);
+   if(sqlite3_column_type(q,0)!=SQLITE_TEXT||sqlite3_column_type(q,1)!=SQLITE_TEXT||
+      !owner||!id||(size_t)sqlite3_column_bytes(q,0)!=strlen(owner)||sqlite3_column_bytes(q,1)!=32||
+      strlen(id)!=32||dl_attachments_draft(reader,DL_ATTACHMENT_CHAT,owner,&draft)!=DL_ATTACHMENT_OK||strcmp(id,draft.id))ok=0;
+   else found=1;
+  }
+  if(rc!=SQLITE_DONE)ok=0;
+  if(sqlite3_finalize(q)!=SQLITE_OK)ok=0;
+ }
+ dl_attachments_close(reader);
+ if(ok)*pending=found;
+ return ok;
+}
 static dunlin_model_status budget_preview_capture(void *ctx,const dunlin_model_config *cfg,
  const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
  J **out,char *error,size_t size){
@@ -101,9 +146,10 @@ J *dc_budget_preview_request(dc_store *s,J *request){
   snprintf(detail,sizeof detail,"协作任务需要所属运行器的完整上下文，当前预览不可用。");goto done;
  }
  int attachments=0;
- char draft_query[160];snprintf(draft_query,sizeof draft_query,
-  "SELECT EXISTS(SELECT 1 FROM attachment_drafts WHERE owner=? AND scope=%d)",DL_ATTACHMENT_CHAT);
- if(!budget_preview_integer(s,draft_query,chat,&attachments)||attachments){
+ if(!budget_preview_attachments(s,chat,&attachments)){
+  snprintf(detail,sizeof detail,"附件状态无法读取，当前不能提供完整预算范围。");goto done;
+ }
+ if(attachments){
   snprintf(detail,sizeof detail,"草稿含待确认附件，当前预览不会忽略这些输入来计算下限。");goto done;
  }
  J *prior=get(checkpoint,"messages");

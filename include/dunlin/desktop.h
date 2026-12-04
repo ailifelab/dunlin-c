@@ -370,6 +370,21 @@ char *dc_preview_file(const char *root,const char *relative_path);
  * Does not persist selection, infer reasoning support or return credentials. */
 char *dc_list_models(const char *settings_json,const char *secret,const dc_hooks *);
 char *dc_probe_model(const char *settings_json,const char *secret,const dc_hooks *);
+/* Probe the exact saved model route, then atomically publish a bound
+ * ModelCapabilities@1 observation and registry revision. Only this native
+ * transport entry establishes service origin; config/import JSON cannot do so.
+ * Requires an idle serialized store connection with no caller transaction.
+ * Borrow store/id/secret/hooks until return. The bounded HTTP probe runs without
+ * a DB transaction; changed revision/route, cancellation, incompatible limits
+ * or storage failure publishes no partial observation. Does not run a model or
+ * tool, renew an account, or retain/persist credentials. Returns malloc-owned
+ * ModelProbe JSON (dc_free): capabilitiesStored plus registry on success, or a
+ * static capabilityError when the transport result could not be applied.
+ * Missing model/invalid input/storage can return ok:false. NULL on allocation
+ * failure is not success. Service-reported limits are not a tokenizer, measured
+ * deployment guarantee or host resource recommendation. */
+char *dc_probe_model_capabilities(dc_store *,const char *id,int64_t registry_revision,
+    const char *secret,const dc_hooks *);
 /* Explicit minimal text generation, separate from inventory, chat and tools.
  * Public provider DTO includes testModel and versioned credential reference;
  * borrowed key is never persisted. Same serialized-store rule as dc_run.

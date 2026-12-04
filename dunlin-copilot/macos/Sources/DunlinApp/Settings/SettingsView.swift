@@ -321,6 +321,7 @@ struct ModelEditor: View {
   @State private var ownerEpoch: Int64?
   @State private var warning = ""
   @State private var deploymentVisible = false
+  @State private var capabilityDetailsVisible = false
   @State private var budgetNotice = ""
   @State private var chatBudgetEnabled = true
   @State private var budgetPreview: ChatBudgetPreview?
@@ -452,8 +453,11 @@ struct ModelEditor: View {
               } else if draft.inputModalities?.contains("image") == true {
                 Text("文本与图片（当前协议不支持）").tag("image")
               }
-            }.accessibilityIdentifier("model.input-modalities")
-            Text("按服务实际支持的输入填写。含图片的聊天不会静默丢弃图片后切换到文本模型。")
+            }.disabled(draft.capabilitiesRecord != nil)
+              .accessibilityIdentifier("model.input-modalities")
+            Text(draft.capabilitiesRecord == nil
+              ? "按服务实际支持的输入填写。含图片的聊天不会静默丢弃图片后切换到文本模型。"
+              : "输入能力来自当前连接的服务观察。重新检查服务可刷新；手动声明不会覆盖这份观察。")
               .font(.caption).foregroundStyle(.secondary)
           }
           Section("请求选项") {
@@ -514,6 +518,30 @@ struct ModelEditor: View {
             chatBudgetPreviewSection
           }
           Section("全局模型能力与预算") {
+            if let record = draft.capabilitiesRecord {
+              Text(record.sourceDescription).font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("model.capabilities.source")
+              DisclosureGroup("能力来源与版本", isExpanded: $capabilityDetailsVisible) {
+                LabeledContent("观察时间", value: Date(timeIntervalSince1970: Double(record.source.observedAt)).formatted())
+                LabeledContent("记录版本", value: "\(draft.capabilitiesRevision?.prefix(8) ?? "")…")
+                LabeledContent("模型版本", value: record.modelRevision ?? "服务未报告")
+                LabeledContent("Tokenizer 版本", value: record.tokenizerRevision ?? "服务未报告，不能声称精确计量")
+                LabeledContent("协议投影版本", value: record.binding.protocolRevision)
+                Text("连接、模型或凭据引用变化后，旧观察不能继续用于当前连接。")
+                  .font(.caption).foregroundStyle(.secondary)
+              }.accessibilityIdentifier("model.capabilities.details")
+                .accessibilityAction { capabilityDetailsVisible.toggle() }
+            } else if draft.contextLimit != nil || draft.inputLimit != nil || draft.deploymentLimit != nil {
+              Text("这些数值是未经绑定核验的配置声明；手填和导入不会变成已核验的服务能力。可保存连接后重新检查服务。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("model.capabilities.unverified")
+            }
+            if draft.capabilityIssue != nil {
+              Text("旧服务能力记录与当前连接不匹配或暂不可用。请重新检查服务；原始记录保留。")
+                .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("model.capabilities.stale")
+            }
             if let capability = draft.contextLimit {
               let estimated = draft.contextSource == "服务返回输入上限，作为保守总窗口使用"
                 || draft.contextSource == "provider-input-limit-conservative"
@@ -607,12 +635,15 @@ struct ModelEditor: View {
               .font(.caption).foregroundStyle(.secondary)
               HStack {
                 Button("填写部署能力…") { deploymentVisible = true }
-                if store.profiles.contains(where: { $0.id == draft.id }) {
-                  Button("重新检查服务能力") { store.testConnection(profile: draft.id) }
-                    .disabled(
-                      draft.endpoint != original.endpoint || draft.model != original.model
-                        || draft.protocolName != original.protocolName || store.checkingConnection)
-                }
+              }
+            }
+            if store.profiles.contains(where: { $0.id == draft.id }) {
+              Button("重新检查服务能力") { store.testConnection(profile: draft.id) }
+                .disabled(!capabilityConnectionMatchesSaved || store.checkingConnection)
+                .accessibilityIdentifier("model.capabilities.refresh")
+              if !store.connectionStatus.isEmpty {
+                Text(store.connectionStatus).font(.callout).textSelection(.enabled)
+                  .accessibilityIdentifier("model.capabilities.status")
               }
             }
             TextField("最大输出 tokens", value: $draft.maxOutput, format: .number)
@@ -699,17 +730,33 @@ struct ModelEditor: View {
       guard let before = old.first(where: { $0.id == draft.id }),
         let after = models.first(where: { $0.id == draft.id }),
         draft.endpoint == before.endpoint, draft.model == before.model,
-        draft.protocolName == before.protocolName
+        draft.protocolName == before.protocolName, draft.providerID == before.providerID,
+        draft.authentication == before.authentication, draft.credentialID == before.credentialID,
+        draft.credentialRevision == before.credentialRevision, draft.keyEnvironment == before.keyEnvironment
       else { return }
-      if draft.contextLimit == before.contextLimit { draft.contextLimit = after.contextLimit }
-      if draft.inputLimit == before.inputLimit { draft.inputLimit = after.inputLimit }
+      // A fresh bound observation owns these fields. Keeping a dirty manual
+      // modality beside its read-only receipt would make the editor unsavable.
+      let observed = after.capabilitiesRecord != nil
+      if observed || draft.contextLimit == before.contextLimit { draft.contextLimit = after.contextLimit }
+      if observed || draft.inputLimit == before.inputLimit { draft.inputLimit = after.inputLimit }
+      if observed || draft.inputModalities == before.inputModalities { draft.inputModalities = after.inputModalities }
       if draft.contextSource == before.contextSource { draft.contextSource = after.contextSource }
-      if draft.advertisedOutputLimit == before.advertisedOutputLimit {
+      if draft.capabilitiesRecord == before.capabilitiesRecord { draft.capabilitiesRecord = after.capabilitiesRecord }
+      if draft.capabilitiesRevision == before.capabilitiesRevision { draft.capabilitiesRevision = after.capabilitiesRevision }
+      if draft.capabilityIssue == before.capabilityIssue { draft.capabilityIssue = after.capabilityIssue }
+      if observed || draft.advertisedOutputLimit == before.advertisedOutputLimit {
         draft.advertisedOutputLimit = after.advertisedOutputLimit
       }
       if draft.maxOutput == before.maxOutput { draft.maxOutput = after.maxOutput }
       if draft.contextBudget == before.contextBudget { draft.contextBudget = after.contextBudget }
     }
+  }
+  private var capabilityConnectionMatchesSaved: Bool {
+    guard let saved = store.profiles.first(where: { $0.id == draft.id }) else { return false }
+    return draft.endpoint == saved.endpoint && draft.model == saved.model
+      && draft.protocolName == saved.protocolName && draft.providerID == saved.providerID
+      && draft.authentication == saved.authentication && draft.credentialID == saved.credentialID
+      && draft.credentialRevision == saved.credentialRevision && draft.keyEnvironment == saved.keyEnvironment
   }
   private var budgetPreviewKey: ChatBudgetPreviewKey {
     store.chatBudgetPreviewKey(edited: draft,
