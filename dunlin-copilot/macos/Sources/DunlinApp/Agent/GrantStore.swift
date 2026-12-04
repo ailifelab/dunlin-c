@@ -69,7 +69,7 @@ private extension StoredGrant {
   var record: GrantRecord {
     GrantRecord(chat: chat, tool: tool, arguments: arguments, allowed: allowed,
       date: Date(timeIntervalSince1970: Double(started)), recordID: id, status: status,
-      waitMs: waitMs, decided: decided, ended: ended)
+      waitMs: waitMs, decided: decided, ended: ended, origin: origin, execution: execution)
   }
 }
 
@@ -86,9 +86,29 @@ struct GrantSettings: View {
   @State private var filterStatus = ""
   @State private var filterTool = ""
   @State private var toolInput = ""
+  @State private var originKind = ""
+  @State private var originSource = ""
+  @State private var originPackage = ""
+  @State private var capability = ""
+  @State private var executionStatus = ""
+  @State private var sourceInput = ""
+  @State private var packageInput = ""
+  @State private var capabilityInput = ""
 
   private var filterKey: [String] {
-    [history ? "history" : "active", filterChat, filterStatus, filterTool]
+    [history ? "history" : "active", filterChat, filterStatus, filterTool,
+     originKind, originSource, originPackage, capability, executionStatus]
+  }
+  private func applyTextFilters() {
+    filterTool = toolInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    originSource = sourceInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    originPackage = packageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    capability = capabilityInput
+  }
+  private func clearFilters() {
+    filterChat = ""; filterStatus = ""; filterTool = ""; toolInput = ""
+    originKind = ""; originSource = ""; originPackage = ""; capability = ""; executionStatus = ""
+    sourceInput = ""; packageInput = ""; capabilityInput = ""
   }
 
   private func load(before: Int64 = 0) {
@@ -98,11 +118,16 @@ struct GrantSettings: View {
     loading = true
     store.readLocalView(["op": "grants.list", "scope": history ? "history" : "active",
                          "chat": filterChat, "tool": filterTool, "status": filterStatus,
+                         "originKind": originKind, "originSource": originSource,
+                         "originPackage": originPackage, "capability": capability,
+                         "executionStatus": executionStatus,
                          "before": before, "limit": 200], as: [StoredGrant].self) { reply in
       guard readID == id, filterKey == queryKey, store.identityEpoch == epoch else { return }
       loading = false
       guard reply.ok, let page = reply.data else {
-        error = store.workspaceError(reply.error); return
+        error = reply.error == "invalid_grant_filter"
+          ? "筛选条件无效，请缩短填写的名称或重新选择状态。" : store.workspaceError(reply.error)
+        return
       }
       error = ""
       if before == 0 { rows = page } else { rows.append(contentsOf: page) }
@@ -135,15 +160,18 @@ struct GrantSettings: View {
           Text("中断待核对").tag("interrupted")
         }.frame(maxWidth: .infinity).accessibilityIdentifier("grant.filter.status")
       }.pickerStyle(.menu)
+      observationFilters
       HStack {
         TextField("工具名称（精确匹配）", text: $toolInput)
           .accessibilityIdentifier("grant.filter.tool")
-          .onSubmit { filterTool = toolInput.trimmingCharacters(in: .whitespacesAndNewlines) }
-        Button("筛选") { filterTool = toolInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+          .onSubmit(applyTextFilters)
+        TextField("能力名称（精确匹配）", text: $capabilityInput)
+          .accessibilityIdentifier("grant.filter.capability").onSubmit(applyTextFilters)
+        Button("筛选", action: applyTextFilters)
           .accessibilityIdentifier("grant.filter.apply")
-        Button("清除筛选") {
-          filterChat = ""; filterStatus = ""; filterTool = ""; toolInput = ""
-        }.disabled(filterChat.isEmpty && filterStatus.isEmpty && filterTool.isEmpty && toolInput.isEmpty)
+        Button("清除筛选", action: clearFilters)
+          .disabled(filterKey.dropFirst().allSatisfy(\.isEmpty) &&
+                    [toolInput, sourceInput, packageInput, capabilityInput].allSatisfy(\.isEmpty))
           .accessibilityIdentifier("grant.filter.clear")
       }
       Text("筛选仅影响下方工具调用记录；系统与账号授权在上方单独显示。")
@@ -157,6 +185,13 @@ struct GrantSettings: View {
               .font(.callout).foregroundStyle(.secondary)
             Button("仅看此聊天") { filterChat = row.chat }
               .buttonStyle(.link).accessibilityIdentifier("grant.filter.source.\(row.id)")
+            ToolGrantObservationView(grant: grant)
+            if let origin = row.origin, origin.kind != "unrecorded" {
+              Button("仅看此来源") {
+                originKind = origin.kind; originSource = origin.source; originPackage = origin.package
+                sourceInput = origin.source; packageInput = origin.package
+              }.buttonStyle(.link).accessibilityIdentifier("grant.filter.origin.\(row.id)")
+            }
             DisclosureGroup("调用参数") {
               Text(row.arguments).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             }.font(.callout)
@@ -192,7 +227,7 @@ struct GrantSettings: View {
       .onChange(of: filterKey) { _, _ in rows = []; more = false; load() }
       .onChange(of: store.identityEpoch) { _, _ in
         rows = []; more = false; result = nil
-        filterChat = ""; filterStatus = ""; filterTool = ""; toolInput = ""
+        clearFilters()
         load()
       }
       .onDisappear { readID = UUID(); loading = false }
@@ -200,6 +235,54 @@ struct GrantSettings: View {
       .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
         if store.busy && !history && !loading && !more { load() }
       }.grantResult($result)
+  }
+  private var observationFilters: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 16) {
+        Picker("来源类型", selection: $originKind) {
+          Text("全部来源").tag("")
+          Text("宿主工具").tag("host")
+          Text("插件").tag("extension")
+          Text("MCP 服务").tag("mcp")
+          Text("未记录来源").tag("unrecorded")
+        }.accessibilityIdentifier("grant.filter.originKind")
+        Picker("执行情况", selection: $executionStatus) {
+          Text("全部执行情况").tag("")
+          Text("尚未开始").tag("not_started")
+          Text("正在执行").tag("running")
+          Text("等待结算").tag("settling")
+          Text("已完成").tag("completed")
+          Text("已取消").tag("cancelled")
+          Text("未获授权").tag("denied")
+          Text("执行失败").tag("execution_failed")
+          Text("工具失败").tag("failed")
+          Text("已超时").tag("timeout")
+          Text("结果未知").tag("unknown")
+          Text("中断待核对").tag("interrupted")
+          Text("结果尚未确认").tag("unconfirmed")
+          Text("执行未记录").tag("unrecorded")
+        }.accessibilityIdentifier("grant.filter.execution")
+      }.pickerStyle(.menu)
+      HStack {
+        TextField("来源 ID（精确匹配）", text: $sourceInput)
+          .accessibilityIdentifier("grant.filter.originSource").onSubmit(applyTextFilters)
+        TextField("插件包名（可选）", text: $packageInput)
+          .accessibilityIdentifier("grant.filter.originPackage").onSubmit(applyTextFilters)
+      }
+    }
+  }
+}
+
+struct ToolGrantObservationView: View {
+  let grant: GrantRecord
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(grant.origin?.label ?? "来源未记录")
+      if let capability = grant.origin?.capability, !capability.isEmpty {
+        Text("能力：\(capability)")
+      }
+      Text("执行：\(grant.execution?.label ?? "执行情况未记录或无法关联")")
+    }.font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
   }
 }
 
@@ -248,6 +331,7 @@ private struct ToolGrantReceiptView: View {
     VStack(alignment: .leading, spacing: 14) {
       Text("授权处理结果").font(.title2.weight(.semibold))
       Text(grant.tool).font(.headline)
+      ToolGrantObservationView(grant: grant)
       Text(active ? (stopMessage.isEmpty ? receipt.message : stopMessage) : "这次调用已经结束。已执行的文件和命令操作会保留。")
         .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
       VStack(spacing: 0) {

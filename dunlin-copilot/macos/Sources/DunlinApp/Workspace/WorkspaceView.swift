@@ -1071,6 +1071,7 @@ struct MainView: View {
             GroupBox {
               VStack(alignment:.leading,spacing:8) {
                 HStack {Text(g.tool).fontWeight(.semibold);Spacer();Text(grantStatus(g)).foregroundStyle(.secondary)}
+                ToolGrantObservationView(grant: g)
                 Text(g.arguments).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 HStack {
                   Text(g.date,format:.dateTime)

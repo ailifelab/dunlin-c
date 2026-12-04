@@ -1,5 +1,6 @@
 #ifndef DUNLIN_DESKTOP_EXTENSION_TOOLS_H
 #define DUNLIN_DESKTOP_EXTENSION_TOOLS_H
+#include "tool_origin.h"
 #include "internal.h"
 #include "dunlin/compact/agent.h"
 #include "tool_records.h"

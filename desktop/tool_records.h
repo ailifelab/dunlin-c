@@ -9,6 +9,10 @@ typedef struct {
  size_t execution_limit;
  const ah_tool_pipeline_v1 *inner;
  const ah_tool_service *tools;
+ /* Borrowed frozen catalogs, valid through the last admission callback. They
+  * describe the actually composed service; finish never dereferences them. */
+ struct json_object *extension_catalog,*mcp_catalog;
+ int origin_catalogs_known; /* NULL catalogs mean none only with a valid snapshot. */
  dc_tool_record_call *calls,*serial;
 } dc_tool_record_run;
 int dc_tool_records_schema(dc_store *);

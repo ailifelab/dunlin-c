@@ -123,12 +123,13 @@ with tempfile.TemporaryDirectory(prefix='dunlin-tool-records-') as tmp:
  command=detail(rows()[0])
  assert command['stage']=='committed',command
  if sys.platform=='darwin':
-  # This SDK fixture has no configured guest. Shell admission must fail closed.
+  # No configured guest: execution is denied, then the settled observation is
+  # returned to the model under the frozen recoverable-tool-failure contract.
   search='macOS workspace execution requires a configured Dunlin guest'
-  assert failed=={'status':'denied','text':search} and len(requests)==before+1,failed
+  assert failed=={'status':'completed','text':'Tool failed; task incomplete. Actual observation: '+search} and len(requests)==before+2,failed
   assert command['outcome']==command['execution']['status']=='denied',command
   assert command['result']==command['execution']['output']==search,command
-  print('PASS unconfigured macOS guest refuses the shell, commits denial and sends no successor')
+  print('PASS unconfigured macOS guest refuses execution, commits denial and sends the settled observation to the model')
  else:
   assert failed['status']=='completed' and failed['text'].startswith('Tool failed; task incomplete.'),failed
   assert command['outcome']==command['execution']['status']=='execution_failed',command

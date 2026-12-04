@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../desktop/tool_records.h"
 #include "../../desktop/ptc.h"
+#include "../../desktop/tool_origin.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/agent_presentation.h"
 #include "dunlin/content_hash.h"
@@ -26,8 +27,11 @@ int dc_tool_records_schema(dc_store *s){int ok=sql(s,
  "CREATE TABLE IF NOT EXISTS tool_records(id INTEGER PRIMARY KEY,chat TEXT NOT NULL,run TEXT NOT NULL,proposal INTEGER NOT NULL,call_id TEXT NOT NULL,name TEXT NOT NULL,arguments TEXT NOT NULL,result TEXT,result_sequence INTEGER,stage TEXT NOT NULL DEFAULT 'proposed',outcome TEXT,grant_id INTEGER,wait_ms INTEGER,started INTEGER,execution_ms INTEGER,committed_ms INTEGER,created INTEGER NOT NULL DEFAULT(unixepoch()),historical INTEGER NOT NULL DEFAULT 0,UNIQUE(chat,run,proposal,call_id));"
  "CREATE INDEX IF NOT EXISTS tool_records_chat ON tool_records(chat,id DESC);"
  "CREATE INDEX IF NOT EXISTS tool_records_run ON tool_records(chat,run,proposal,call_id);"
+ "CREATE INDEX IF NOT EXISTS tool_records_grant ON tool_records(grant_id,chat,name);"
  "CREATE TABLE IF NOT EXISTS tool_record_migrations(chat TEXT PRIMARY KEY);"
  "CREATE TABLE IF NOT EXISTS tool_record_schemas(record INTEGER PRIMARY KEY,schema TEXT NOT NULL);"
+ "CREATE TABLE IF NOT EXISTS tool_record_origins(record INTEGER PRIMARY KEY,kind TEXT NOT NULL,source TEXT NOT NULL,package TEXT NOT NULL,version TEXT NOT NULL,capability TEXT NOT NULL);"
+ "CREATE TRIGGER IF NOT EXISTS tool_record_origins_delete AFTER DELETE ON tool_records BEGIN DELETE FROM tool_record_origins WHERE record=OLD.id; END;"
  "CREATE TABLE IF NOT EXISTS tool_execution_facts(record INTEGER PRIMARY KEY,status TEXT NOT NULL,output TEXT,bytes INTEGER NOT NULL,omitted TEXT,post_status TEXT NOT NULL);"
  "CREATE TRIGGER IF NOT EXISTS tool_execution_facts_delete AFTER DELETE ON tool_records BEGIN DELETE FROM tool_execution_facts WHERE record=OLD.id; END;"
  "UPDATE tool_records SET stage='interrupted' WHERE stage IN('running','returned','validating','awaiting');");
@@ -129,8 +133,17 @@ static ah_status admit(dc_tool_record_run *r,const char *id,const char *name,int
  if(r->tools&&r->tools->schema){
   J *schemas=r->tools->schema(r->tools->ctx),*schema=NULL;
   if(json_object_is_type(schemas,json_type_array))for(size_t i=0;i<json_object_array_length(schemas);i++){J *v=json_object_array_get_idx(schemas,i);if(eq(str(get(v,"function"),"name"),name)){schema=v;break;}}
-  int saved=1;if(schema){const char *raw=json_object_to_json_string_ext(schema,JSON_C_TO_STRING_PLAIN);saved=strlen(raw)<=262144;if(saved){q=prep(r->store,"INSERT OR IGNORE INTO tool_record_schemas(record,schema) VALUES(?,?)");if(q){sqlite3_bind_int64(q,1,call->record);bind(q,2,raw);}saved=done(q);}}
-  json_object_put(schemas);if(!saved){snprintf(error,cap,"cannot save recorded tool schema");return AH_FAILED;}
+  J *origin=dc_tool_origin(name,r->origin_catalogs_known?schema:NULL,r->extension_catalog,r->mcp_catalog);
+  int saved=origin&&sql(r->store,"SAVEPOINT tool_schema_origin");
+  if(saved&&schema){const char *raw=json_object_to_json_string_ext(schema,JSON_C_TO_STRING_PLAIN);saved=strlen(raw)<=262144;if(saved){q=prep(r->store,"INSERT OR IGNORE INTO tool_record_schemas(record,schema) VALUES(?,?)");if(q){sqlite3_bind_int64(q,1,call->record);bind(q,2,raw);}saved=done(q);}}
+  if(saved){
+   q=prep(r->store,"INSERT OR IGNORE INTO tool_record_origins(record,kind,source,package,version,capability) VALUES(?,?,?,?,?,?)");
+   if(q){sqlite3_bind_int64(q,1,call->record);const char *keys[]={"kind","source","package","version","capability"};for(int i=0;i<5;i++)bind(q,i+2,str(origin,keys[i]));}
+   saved=done(q);
+  }
+  if(saved)saved=sql(r->store,"RELEASE tool_schema_origin");
+  if(!saved){sql(r->store,"ROLLBACK TO tool_schema_origin");sql(r->store,"RELEASE tool_schema_origin");}
+  json_object_put(origin);json_object_put(schemas);if(!saved){snprintf(error,cap,"cannot save recorded tool schema or origin");return AH_FAILED;}
  }
  q=prep(r->store,"UPDATE tool_records SET stage='validating',started=NULL,execution_ms=NULL,committed_ms=NULL,run=CASE WHEN historical<>0 THEN ? ELSE run END WHERE id=? AND result_sequence IS NULL");if(q){bind(q,1,r->run);sqlite3_bind_int64(q,2,call->record);}if(!done(q)){snprintf(error,cap,"cannot save tool validation record");return AH_FAILED;}
  return AH_DONE;

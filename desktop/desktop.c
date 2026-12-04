@@ -3425,6 +3425,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         dunlin_set_model_trace(r,1);
         tool_records.inner=ak_get(dunlin_scope(r),"tool.pipeline",1);
         tool_records.tools=run_tools?run_tools:ak_get(dunlin_scope(r),"tools",1);
+        tool_records.extension_catalog=get(trace_config,"_extension_catalog");
+        tool_records.mcp_catalog=get(trace_config,"_mcp_catalog");
+        tool_records.origin_catalogs_known=json_object_is_type(trace_config,json_type_object);
         tool_records.execution_limit=dunlin_limits(r)->max_output_bytes;
         ah_tool_pipeline_v1 tool_pipeline=dc_tool_records_pipeline(&tool_records);
         dunlin_set_tool_pipeline(r,&tool_pipeline);
