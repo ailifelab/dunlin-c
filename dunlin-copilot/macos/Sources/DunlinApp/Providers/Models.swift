@@ -329,6 +329,50 @@ struct GrantRecord: Identifiable {
   var waitMs = 0
   var decided: Int64 = 0
   var ended: Int64 = 0
+  var origin: ToolGrantOrigin?
+  var execution: ToolGrantExecution?
+}
+struct ToolGrantOrigin: Decodable {
+  let kind: String
+  let source: String
+  let package: String
+  let version: String
+  let capability: String
+  var label: String {
+    switch kind {
+    case "host": return "宿主工具"
+    case "extension": return "插件：\(source) / \(package)" + (version.isEmpty ? "" : " · \(version)")
+    case "mcp": return "MCP 服务：\(source)"
+    default: return "来源未记录"
+    }
+  }
+}
+struct ToolGrantExecution: Decodable {
+  let recordID: Int64?
+  let stage: String?
+  let outcome: String?
+  let status: String
+  var label: String {
+    switch status {
+    case "completed", "concluded", "concludes_batch": return "已完成"
+    case "cancelled": return "已取消"
+    case "denied": return "未获授权，未执行"
+    case "unknown": return "结果未知"
+    case "interrupted": return "已中断，结果待核对"
+    case "unconfirmed": return "结果尚未确认"
+    case "not_started": return "尚未开始"
+    case "not_executed": return "未执行"
+    case "running": return "正在执行"
+    case "settling": return "等待结算"
+    case "timeout": return "已超时"
+    case "failed", "execution_failed": return "执行失败"
+    case "invalid_arguments": return "参数错误"
+    case "tool_unavailable": return "工具不可用"
+    case "budget", "round_paused": return "预算已用尽"
+    case "busy": return "暂时无法执行"
+    default: return "执行情况未记录或无法关联"
+    }
+  }
 }
 struct StoredGrant: Decodable {
   let id: Int64
@@ -342,6 +386,8 @@ struct StoredGrant: Decodable {
   let decided: Int64
   let ended: Int64
   let waitMs: Int
+  let origin: ToolGrantOrigin?
+  let execution: ToolGrantExecution?
 }
 
 struct SkillResource: Codable, Hashable {

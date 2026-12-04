@@ -219,9 +219,9 @@ int dc_extension_tools_open(dc_store *store,const char *chat,const ah_tool_servi
  if(!store||!chat||!base||!base->ctx||!out||!json_object_is_type(snapshot,json_type_array))return 0;*out=(ah_tool_service){0};
  tools *t=calloc(1,sizeof *t);if(!t)return 0;t->store=store;t->chat=strdup(chat);t->base=base;t->rows=json_object_new_array();
  J *rows=snapshot;for(size_t i=0;i<json_object_array_length(rows);i++){
-  J *row=json_object_array_get_idx(rows,i),*definition=get(row,"schema");const char *name=str(definition,"name"),*digest=str(row,"digest");
-  if(!name||!digest||strlen(digest)!=64||strlen(name)>39||strspn(name,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")!=strlen(name)||!json_object_is_type(get(definition,"parameters"),json_type_object))continue;
-  char alias[65];snprintf(alias,sizeof alias,"ext_%.20s_%s",digest,name);J *cloned=copy(row);if(!cloned||find(t,alias)){json_object_put(cloned);dc_extension_tools_close(&(ah_tool_service){.ctx=t});return 0;}json_object_object_add(cloned,"alias",json_object_new_string(alias));json_object_array_add(t->rows,cloned);
+  J *row=json_object_array_get_idx(rows,i);char alias[65];
+  if(!dc_extension_tool_alias(row,alias))continue;
+  J *cloned=copy(row);if(!cloned||find(t,alias)){json_object_put(cloned);dc_extension_tools_close(&(ah_tool_service){.ctx=t});return 0;}json_object_object_add(cloned,"alias",json_object_new_string(alias));json_object_array_add(t->rows,cloned);
  }
  if(!t->chat){dc_extension_tools_close(&(ah_tool_service){.ctx=t});return 0;}
  *out=(ah_tool_service){t,schema,check,call};return 1;
