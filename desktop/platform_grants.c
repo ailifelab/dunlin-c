@@ -86,19 +86,62 @@ int dc_remote_account_record(dc_store *s,const char *id,const char *chat,const c
  }
  dl_grant_close(b);return ok;
 }
-char *dc_remote_account_revoke(dc_store *s,const char *id,const char *endpoint,const char *token){
+static char *remote_account_revoke(dc_store *s,const char *id,const char *endpoint,const char *token,int guarded,int64_t expected_generation){
  if(!s||!id||(token&&*token&&!valid_endpoint(endpoint))||(token&&strlen(token)>16384))return NULL;
  char *principal=owner(s);dl_grant_broker *b=principal?dl_grant_open(s->db,principal,0):NULL;sqlite3_stmt *q=NULL;
  int match=b&&sqlite3_prepare_v2(s->db,"SELECT 1 FROM remote_grant_endpoints e JOIN capability_leases l ON l.id=e.id WHERE e.id=? AND (? IS NULL OR e.endpoint=?) AND l.principal=? AND l.protocol='oauth-revocation'",-1,&q,NULL)==SQLITE_OK;
  if(match){sqlite3_bind_text(q,1,id,-1,SQLITE_TRANSIENT);sqlite3_bind_text(q,2,endpoint,-1,SQLITE_TRANSIENT);sqlite3_bind_text(q,3,endpoint,-1,SQLITE_TRANSIENT);sqlite3_bind_text(q,4,principal,-1,SQLITE_TRANSIENT);match=sqlite3_step(q)==SQLITE_ROW;}
  sqlite3_finalize(q);free(principal);
  remote_request request={endpoint,token};dl_grant_adapter adapter={"oauth-revocation",&request,revoke_remote};
- int ok=match&&dl_grant_register(b,&adapter)&&dl_grant_revoke(b,id,time(NULL));
+ int ok=match&&dl_grant_register(b,&adapter)&&(guarded?
+    dl_grant_revoke_generation(b,id,expected_generation,time(NULL)):dl_grant_revoke(b,id,time(NULL)));
  char *rows=ok?dl_grant_list(b,""):NULL;dl_grant_close(b);return rows;
 }
+char *dc_remote_account_revoke(dc_store *s,const char *id,const char *endpoint,const char *token){
+ return remote_account_revoke(s,id,endpoint,token,0,0);
+}
+char *dc_remote_account_revoke_generation(dc_store *s,const char *id,const char *endpoint,const char *token,int64_t expected_generation){
+ if(expected_generation<0||!valid_endpoint(endpoint))return NULL;
+ return remote_account_revoke(s,id,endpoint,token,1,expected_generation);
+}
 J *dc_platform_grants_request(dc_store *s,J *r){
- const char *op=str(r,"op");char *principal=owner(s);if(!principal)return reply("identity_not_bound",NULL);
+ const char *op=str(r,"op");
+ J *expected=NULL;int guarded=op&&!strcmp(op,"grants.platform.revoke")&&json_object_object_get_ex(r,"expectedGeneration",&expected);
+ if(guarded&&(!json_object_is_type(expected,json_type_int)||json_object_get_int64(expected)<0||json_object_get_uint64(expected)>INT64_MAX))return reply("invalid_grant_generation",NULL);
+ dl_grant_page_query query={NULL,NULL,0,200};
+ int paging=op&&!strcmp(op,"grants.platform.page");
+ if(paging){
+  J *value=NULL;
+  if(json_object_object_get_ex(r,"chat",&value)){
+   query.chat=str(r,"chat");if(!query.chat||strlen(query.chat)>128)return reply("invalid_grant_chat",NULL);
+  }
+  if(json_object_object_get_ex(r,"id",&value)){
+   query.id=str(r,"id");if(!query.id||strlen(query.id)>128)return reply("invalid_grant_id",NULL);
+  }
+  if(json_object_object_get_ex(r,"before",&value)){
+   if(!json_object_is_type(value,json_type_int)||json_object_get_int64(value)<0||json_object_get_uint64(value)>INT64_MAX)return reply("invalid_grant_cursor",NULL);
+   query.before=json_object_get_int64(value);
+  }
+  if(json_object_object_get_ex(r,"limit",&value)){
+   if(!json_object_is_type(value,json_type_int)||json_object_get_int64(value)<1||json_object_get_uint64(value)>200)return reply("invalid_grant_limit",NULL);
+   query.limit=(unsigned)json_object_get_int64(value);
+  }
+  /* A read RPC must not initialize or repair schema on a writer connection.
+   * Host serialization keeps this preflight valid through broker open. */
+  sqlite3_stmt *q=NULL;
+  int ready=sqlite3_prepare_v2(s->db,"SELECT count(*) FROM sqlite_master WHERE "
+    "(type='table' AND name IN('capability_leases','capability_revoke_attempts')) OR "
+    "(type='index' AND name='capability_owner') OR "
+    "(type='trigger' AND name IN('capability_attempt_start','capability_attempt_settle','capability_attempt_delete'))",-1,&q,NULL)==SQLITE_OK;
+  ready=ready&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_int(q,0)==6;
+  sqlite3_finalize(q);if(!ready)return reply("storage_error",NULL);
+ }
+ char *principal=owner(s);if(!principal)return reply("identity_not_bound",NULL);
  dl_grant_broker *b=dl_grant_open(s->db,principal,0);free(principal);if(!b)return reply("storage_error",NULL);
+ if(paging){
+  char *raw=dl_grant_page(b,&query);J *data=raw?dunlin_json_parse(raw,strlen(raw)):NULL;
+  dl_grant_free(raw);dl_grant_close(b);return reply(data?NULL:"storage_error",data);
+ }
  dl_grant_adapter adapter={"macos-tcc",s,revoke_tcc};dl_grant_register(b,&adapter);J *out=NULL;
  if(op&&(!strcmp(op,"grants.platform.list")||!strcmp(op,"grants.platform.attempts"))){
   int listing=!strcmp(op,"grants.platform.list");
@@ -122,7 +165,8 @@ J *dc_platform_grants_request(dc_store *s,J *r){
   /* App-wide OS permission reset only after every app call has stopped. */
   sqlite3_stmt *q=NULL;sqlite3_prepare_v2(s->db,"SELECT 1 FROM media_calls WHERE state IN('connecting','live') LIMIT 1",-1,&q,NULL);int rc=q?sqlite3_step(q):SQLITE_ERROR;sqlite3_finalize(q);
   if(rc!=SQLITE_DONE)out=reply("stop_media_before_revoking",NULL);
-  else{int ok=dl_grant_revoke(b,str(r,"id"),(int64_t)time(NULL));char *raw=ok?dl_grant_list(b,""):NULL;J *data=raw?dunlin_json_parse(raw,strlen(raw)):NULL;dl_grant_free(raw);out=reply(ok?NULL:"permission_revoke_failed",data);}
+  else{int ok=guarded?dl_grant_revoke_generation(b,str(r,"id"),json_object_get_int64(expected),(int64_t)time(NULL)):
+    dl_grant_revoke(b,str(r,"id"),(int64_t)time(NULL));char *raw=ok?dl_grant_list(b,""):NULL;J *data=raw?dunlin_json_parse(raw,strlen(raw)):NULL;dl_grant_free(raw);out=reply(ok?NULL:"permission_revoke_failed",data);}
  }else out=reply("unsupported_operation",NULL);
  dl_grant_close(b);return out;
 }

@@ -129,6 +129,16 @@ int dc_configure_workspace_guest(dc_store *,const char *template_directory);
 int dc_remote_account_record(dc_store *,const char *id,const char *chat,const char *label,
     const char *endpoint,int64_t expires);
 char *dc_remote_account_revoke(dc_store *,const char *id,const char *expected_endpoint,const char *token);
+/* Conditional explicit account revocation: expected_endpoint must be a valid
+ * HTTPS endpoint matching this store's bound principal/record; generation must
+ * be nonnegative and is atomically checked by the C grant broker before intent.
+ * Unknown/revoking/stale records never invoke the adapter. NULL/empty token
+ * reports needs_user without network access. Inputs are borrowed for the call;
+ * serialize access and keep the store alive until return. Returns an owned safe
+ * JSON list (dc_free), or NULL on rejection/storage error. NULL never authorizes
+ * replay; re-read the exact record. Legacy dc_remote_account_revoke is unchanged. */
+char *dc_remote_account_revoke_generation(dc_store *,const char *id,
+    const char *expected_endpoint,const char *token,int64_t expected_generation);
 void dc_free(void *);
 int dc_add_chat(dc_store *,const char *id,const char *title,const char *workspace);
 int dc_delete_chat(dc_store *,const char *id);

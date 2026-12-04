@@ -69,6 +69,22 @@ test-grant-cancellation: $(BUILD)/grant-cancellation-test $(BUILD)/grant-cancell
 	$(BUILD)/grant-cancellation-fault-test
 test-agent-contracts: test-grant-cancellation
 
+# Bounded broker pages and read-only platform RPC; no app SDK or native UI.
+.PHONY: test-grant-pages
+$(BUILD)/grant-pages-test: tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DESKTOP_CFLAGS) -DDL_GRANT_PAGE_READER_TEST $(filter %.c,$^) -lsqlite3 $(DESKTOP_LIBS) -o $@
+test-grant-pages: $(BUILD)/grant-pages-test
+	$(BUILD)/grant-pages-test $(abspath $(BUILD))
+test-agent-contracts: test-grant-pages
+
+ifeq ($(shell uname -s),Darwin)
+.PHONY: test-application-grant-batch
+test-application-grant-batch:
+	python3 -B tests/application_grant_batch.py $(BUILD)/application-grant-batch
+test-agent-contracts: test-application-grant-batch
+endif
+
 .PHONY: all runtime-data kernel test check test-kernel
 all: runtime-data $(BUILD)/dunlin
 runtime-data:
