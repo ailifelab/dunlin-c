@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
 project(dunlin_c_kernel VERSION 0.2.5 LANGUAGES C)
 
+# Optional C11 execution-root control, independently usable without an app.
+option(DUNLIN_BUILD_GRANT_CANCELLATION "Build exact active-grant cancellation control" OFF)
+if(DUNLIN_BUILD_GRANT_CANCELLATION)
+    add_library(dunlin_grant_cancellation STATIC modules/grants/cancellation.c)
+    add_library(DunlinC::GrantCancellation ALIAS dunlin_grant_cancellation)
+    target_include_directories(dunlin_grant_cancellation PUBLIC include)
+    target_compile_features(dunlin_grant_cancellation PUBLIC c_std_11)
+    if(BUILD_TESTING)
+        enable_testing()
+        find_package(Threads REQUIRED)
+        add_executable(dunlin_grant_cancellation_test tests/grant_cancellation.c)
+        target_link_libraries(dunlin_grant_cancellation_test PRIVATE DunlinC::GrantCancellation Threads::Threads)
+        add_test(NAME dunlin.grant-cancellation.standalone COMMAND dunlin_grant_cancellation_test)
+    endif()
+endif()
+
 if(MSVC)
     add_compile_options(/utf-8)
 endif()

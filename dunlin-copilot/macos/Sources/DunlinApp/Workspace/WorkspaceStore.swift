@@ -1248,6 +1248,15 @@ private struct ChatRunIssue {
       && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil
     let pendingDrafts = draftQueue
     let execute: @Sendable (NativeStoreReference, String?) -> Void = { h, prepared in
+      guard let control = box.grantCancellation.raw,
+            dc_set_grant_cancellation(h.raw, control) != 0 else {
+        DispatchQueue.main.async {
+          self.finishRunAdmission(id: id, runID: uiRun, input: input,
+            restoreDraft: followup == nil,
+            issue: ChatRunIssue(message: "无法建立本次工具调用的取消控制，尚未执行操作，请重试。"))
+        }
+        return
+      }
       // The run may clear the submitted draft only after its queued save.
       pendingDrafts.sync {}
       let mapped = self.coreModelSettings(h, id: p.id, revision: configurationRevision)
@@ -1690,6 +1699,17 @@ private struct ChatRunIssue {
   func cancelGoalWake() {
     goalWake?.task.cancel()
     goalWake = nil
+  }
+  // Capture these owners before an asynchronous grant lookup. The C control
+  // validates the exact active grant at the cancellation linearization point.
+  func chatGrantCancellationOwners() -> [GrantCancellationOwner] {
+    chatRuns.values.filter { $0.epoch == identityEpoch }.map { run in
+      GrantCancellationOwner(control: run.callbacks.grantCancellation, cancel: { [weak self, weak run] in
+        guard let self, let run else { return }
+        if self.chatRuns[run.chat] === run { self.stopChatRun(run.chat) }
+        else { run.callbacks.cancel() }
+      })
+    }
   }
   func stopChatRun(_ chat: String) {
     guard let run = chatRuns[chat] else { return }

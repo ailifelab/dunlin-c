@@ -53,6 +53,22 @@ endif
 endif
 ARCHIVES = $(BUILD)/libdunlin.a $(BUILD)/libdunlin-kernel.a
 
+# Independent C11 active-grant cancellation control; no kernel/desktop deps.
+.PHONY: grant-cancellation test-grant-cancellation
+grant-cancellation: $(BUILD)/libdunlin-grant-cancellation.a
+$(BUILD)/libdunlin-grant-cancellation.a: $(BUILD)/modules/grants/cancellation.o
+	$(AR) rcs $@ $^
+$(BUILD)/grant-cancellation-test: tests/grant_cancellation.c modules/grants/cancellation.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -pthread -o $@
+$(BUILD)/grant-cancellation-fault-test: tests/grant_cancellation.c modules/grants/cancellation.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DDUNLIN_GRANT_FAULTS -Dmalloc=dl_test_malloc -Dcalloc=dl_test_calloc $^ -pthread -o $@
+test-grant-cancellation: $(BUILD)/grant-cancellation-test $(BUILD)/grant-cancellation-fault-test
+	$(BUILD)/grant-cancellation-test
+	$(BUILD)/grant-cancellation-fault-test
+test-agent-contracts: test-grant-cancellation
+
 .PHONY: all runtime-data kernel test check test-kernel
 all: runtime-data $(BUILD)/dunlin
 runtime-data:

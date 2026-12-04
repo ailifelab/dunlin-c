@@ -7,6 +7,7 @@
 #include "agent_presentation.h"
 #include "model_credentials.h"
 #include "compact/http.h"
+#include "grant_cancellation.h"
 typedef struct dc_store dc_store;
 /* Callbacks are synchronous, borrowed for a run; do not reenter its writer.
  * chat.commit notifies only a durable append: {chat,run,through,settlesModel}.
@@ -16,6 +17,13 @@ typedef struct {void *user;void (*event)(void *,const char *,const char *);int (
 /* One serialized host queue per store. The store holds an exclusive process lock.
  * All returned strings are owned; dc_free releases them. No secret in inventory. */
 dc_store *dc_open(const char *directory);
+/* Before dispatch on the store's serialized owner queue, attach one fresh
+ * execution-root control. Retained by the store and synchronous child workers;
+ * NULL restores the legacy host path. Never replace it during an invocation.
+ * A trusted host requests an exact admitted grant, then wakes its existing UI
+ * approval cancellation. Progress messages do not confer cancellation authority.
+ * Returns 0 for invalid store/reference failure, otherwise 1. */
+int dc_set_grant_cancellation(dc_store *,dl_grant_cancellation *);
 /* Trusted host vault for HTTPS MCP bearer credentials. Callbacks run
  * synchronously on the calling store's serialized queue. They must not reenter
  * the store. Context is borrowed through owner and worker closure; callbacks

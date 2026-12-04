@@ -404,10 +404,15 @@ static int record_result(dispatch *d,const char *id,ah_status status,const char 
     finish_record(d,id,AH_UNKNOWN,"Nested attachment commit failed",grant,NULL,NULL);
     return 0;
 }
-static ah_status authorize(dispatch *d,const char *name,const char *raw,long long *grant){
+static ah_status authorize(dispatch *d,const char *name,const char *raw,long long *grant,
+        dl_grant_registration **registration){
     dc_store *store=d->outer.store;
     *grant=dc_grant_begin(store,d->outer.chat,name,raw);
     if(!*grant)return AH_FAILED;
+    if(store->grant_cancellation){
+        *registration=dl_grant_cancellation_begin(store->grant_cancellation,(uint64_t)*grant);
+        if(!*registration)return AH_FAILED;
+    }
     const dc_hooks *host=d->run->host;
     uint64_t started=clock_ms();
     int allowed=host&&host->approve&&host->approve(host->user,name,raw);
@@ -449,6 +454,7 @@ typedef struct {
     ah_status status;
     int approval,effect,recorded,issued,returned;
     long long grant;
+    dl_grant_registration *registration;
     char *output;
 } nested_call;
 
@@ -496,7 +502,7 @@ static void call_nested(dispatch *d,nested_call *call){
     dc_ptc_run *run=d->run;
     const char *raw=json_object_to_json_string_ext(call->args,JSON_C_TO_STRING_PLAIN);
     if(call->approval||call->effect){
-        call->status=authorize(d,call->name,raw,&call->grant);
+        call->status=authorize(d,call->name,raw,&call->grant,&call->registration);
         if(call->status!=AH_DONE){
             const char *message=call->status==AH_CANCELLED?"Nested approval interrupted":
                 call->status==AH_DENIED?"Nested tool permission denied":"Nested approval could not be recorded";
@@ -521,6 +527,9 @@ static void call_nested(dispatch *d,nested_call *call){
 }
 
 static J *settle_nested(dispatch *d,nested_call *call){
+    /* Even a refused/interrupted admission owns its registration. Retire before
+     * projection callbacks, SQL finalization and the next nested invocation. */
+    dl_grant_cancellation_end(call->registration);call->registration=NULL;
     ah_status status=call->status;
     int concludes=status==AH_TOOL_CONCLUDE_BATCH;
     if(concludes)status=AH_DONE;

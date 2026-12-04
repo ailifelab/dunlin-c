@@ -505,6 +505,13 @@ dc_store *dc_open(const char *directory){
     #endif
     return s;
 }
+int dc_set_grant_cancellation(dc_store *s,dl_grant_cancellation *control){
+    if(!s)return 0;
+    dl_grant_cancellation *copy=dl_grant_cancellation_retain(control);
+    if(control&&!copy)return 0;
+    dl_grant_cancellation_close(s->grant_cancellation);
+    s->grant_cancellation=copy;return 1;
+}
 dc_store *dc_open_agent_worker(dc_store *owner){
     if(!owner||owner->lock<0||!owner->directory||!sqlite3_get_autocommit(owner->db))return NULL;
     dc_store *s=calloc(1,sizeof *s);if(!s)return NULL;s->lock=dup(owner->lock);s->directory=strdup(owner->directory);
@@ -522,6 +529,7 @@ dc_store *dc_open_agent_worker(dc_store *owner){
     s->web_search_host=owner->web_search_host;
     s->web_search_vault=owner->web_search_vault;
     s->web_search_vault.save=NULL;
+    if(!dc_set_grant_cancellation(s,owner->grant_cancellation)){dc_close(s);return NULL;}
 #ifdef __APPLE__
     s->workspace_guest=dc_workspace_guest_retain(owner->workspace_guest);
 #endif
@@ -549,6 +557,7 @@ int dc_chat_worker_handoff_goal(dc_store *owner,dc_store *worker){
 }
 void dc_close(dc_store *s){
     if(s){
+        dl_grant_cancellation_close(s->grant_cancellation);
 #ifdef __APPLE__
         dc_workspace_guest_release(s->workspace_guest);
 #endif
@@ -2225,7 +2234,11 @@ static int session_save(void *ctx,J *value){
 static void session_close(void *ctx){
     (void)ctx;
 }
-typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
+typedef struct dc_observer_grant {
+    dl_grant_registration *registration;
+    struct dc_observer_grant *next;
+} dc_observer_grant;
+typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;dc_observer_grant *grant_registrations;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
 #ifdef __APPLE__
 typedef struct {
     dc_observer *observer;
@@ -2257,6 +2270,17 @@ static dunlin_permission_decision desktop_permission_decide(void *unused,const c
            !strcmp(name,"mkdir_workspace")||
            !strcmp(name,"write")||!strcmp(name,"edit")?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
 }
+/* Retire control before the next step, independently of SQL finalization.
+ * No UI/progress event can register or request this control. */
+static void end_grant_registration(dc_observer *o){
+    dc_observer_grant *entry=o->grant_registrations;
+    if(!entry)return;
+    o->grant_registrations=entry->next;
+    dl_grant_cancellation_end(entry->registration);free(entry);
+}
+static void end_grant_registrations(dc_observer *o){
+    while(o->grant_registrations)end_grant_registration(o);
+}
 static int approval(void *ctx,const char *name,const char *args){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
     /* Decide the mode before publishing the pending grant. A blocked native
@@ -2266,6 +2290,12 @@ static int approval(void *ctx,const char *name,const char *args){
     long long grant=dc_grant_begin(o->store,o->chat,name,args);
     if(!grant){o->grant_error=1;return 0;}
     if(!dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,DC_TOOL_APPROVAL_PENDING,0)){o->grant_error=1;return 0;}
+    if(o->store->grant_cancellation){
+        dc_observer_grant *entry=calloc(1,sizeof *entry);
+        if(entry)entry->registration=dl_grant_cancellation_begin(o->store->grant_cancellation,(uint64_t)grant);
+        if(!entry||!entry->registration){free(entry);o->grant_error=1;return 0;}
+        entry->next=o->grant_registrations;o->grant_registrations=entry;
+    }
     J *review=json_object_new_object();json_object_object_add(review,"grant",json_object_new_int64(grant));json_object_object_add(review,"tool",json_object_new_string(name));json_object_object_add(review,"arguments",json_object_new_string(args));
     const char *raw=json_object_to_json_string_ext(review,JSON_C_TO_STRING_PLAIN);dl_trajectory_event(o->session?o->session->trace:NULL,"approval.request",raw,strlen(raw));json_object_put(review);
     uint64_t start=ah_linux_now_ms(NULL);
@@ -2282,7 +2312,7 @@ static int approval(void *ctx,const char *name,const char *args){
         dunlin_permission_authorize(&permission,name,args);
     if(path_review&&result!=1&&result!=2)result=0;
     uint64_t elapsed=ah_linux_now_ms(NULL)-start;o->approval_ms+=elapsed;
-    o->approval_stopped=h&&h->cancelled&&h->cancelled(h->user);
+    o->approval_stopped=dl_grant_cancellation_requested(o->store->grant_cancellation)||(h&&h->cancelled&&h->cancelled(h->user));
     if(o->approval_stopped)result=0;
     int committed=o->approval_stopped?dc_grant_interrupt(o->store,grant,elapsed):dc_grant_decide(o->store,grant,result!=0,elapsed);
     dc_tool_approval state=o->approval_stopped?DC_TOOL_APPROVAL_INTERRUPTED:
@@ -2290,6 +2320,7 @@ static int approval(void *ctx,const char *name,const char *args){
     committed=committed&&dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,state,elapsed);
     char decision[256];int n=snprintf(decision,sizeof decision,"{\"grant\":%lld,\"allowed\":%s,\"wait_ms\":%llu,\"committed\":%s,\"interrupted\":%s}",grant,result?"true":"false",(unsigned long long)elapsed,committed?"true":"false",o->approval_stopped?"true":"false");
     if(n>0&&(size_t)n<sizeof decision)dl_trajectory_event(o->session?o->session->trace:NULL,"approval.decision",decision,(size_t)n);
+    if(o->store->grant_cancellation&&(!committed||!result))end_grant_registration(o);
     if(!committed){o->grant_error=1;return 0;}
     o->last_grant=result?grant:0;
     free(o->approved_arguments);o->approved_arguments=result?strdup(args):NULL;
@@ -2297,7 +2328,7 @@ static int approval(void *ctx,const char *name,const char *args){
 }
 static int cancelled(void *ctx){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
-    return o->grant_error||o->approval_stopped||(h&&h->cancelled?h->cancelled(h->user):0);
+    return o->grant_error||o->approval_stopped||dl_grant_cancellation_requested(o->store->grant_cancellation)||(h&&h->cancelled?h->cancelled(h->user):0);
 }
 static void event(void *ctx,const char *name,const char *text,size_t n){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
@@ -2333,6 +2364,8 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
             dl_live_stream_end(o->store->live_stream,o->chat,run);
         }
     }
+    if(!strcmp(name,"tool.post_execute")||!strcmp(name,"tool.outcome_unknown"))
+        end_grant_registrations(o);
     if(o->last_grant&&(!strcmp(name,"tool.post_execute")||!strcmp(name,"tool.outcome_unknown"))){
         if(!dc_grant_end(o->store,o->last_grant))o->grant_error=2;
         o->last_grant=0;
@@ -3573,6 +3606,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(!l.trace){l.trace=dc_trajectory_begin(s,id,l.run,l.trace_model?l.trace_model:"",l.trace_protocol?l.trace_protocol:"",-1,secret);const char *detail=*error?error:"no admitted run or trace unavailable";dl_trajectory_event(l.trace,"admission.result",detail,strlen(detail));}
     dl_trajectory_finish(l.trace,ah_status_name(result.status),(long long)message_count(l.original));l.trace=NULL;json_object_put(trace_config);
     dl_live_stream_end(s->live_stream,id,l.run);
+    end_grant_registrations(&host);
     dc_grants_finish(s,id);
     dc_tool_records_finish(&tool_records,result.status);
     q=prepare(s,"UPDATE run_records SET status=?,finished=unixepoch() WHERE id=?");
