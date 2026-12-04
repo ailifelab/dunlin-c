@@ -28,16 +28,17 @@ struct PermissionModePicker: View {
       }
       Divider()
       if live != nil {
+        Text("生效范围：本次运行")
         Text("仅影响本次运行接下来需要判断权限的操作。正在等待的审批仍需单独处理。")
       } else if futureOnly {
+        Text("生效范围：下一次新回合")
         Text("从下一条新消息起生效。当前回合及恢复审批仍按原规则处理。")
       }
       Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
     } label: {
       Label {
         let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
-        Text(live != nil ? "\(title) · 本次运行" : futureOnly ? "\(title) · 下一次新回合" : title)
-          .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+        Text(title).font(.system(size: 16)).fixedSize()
       } icon: {
         NavigationSymbol(name: "lock.shield", slot: 16)
       }
@@ -45,7 +46,13 @@ struct PermissionModePicker: View {
     .disabled(chat == nil || store.handle == nil || store.creatingChat || store.pendingIdentitySwitch != nil
       || store.terminating || (live == nil && !futureOnly && loading))
     .accessibilityIdentifier("permissions.mode")
-    .help("当前聊天的工具权限；只读操作在所有模式下直接执行")
+    .accessibilityLabel({
+      let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
+      return title
+    }())
+    .help(live != nil ? "影响本次运行接下来的工具操作；等待中的审批仍需单独处理"
+      : futureOnly ? "从下一次新回合起生效；当前回合仍按原规则处理"
+      : "当前聊天的工具权限；只读操作在所有模式下直接执行")
     .task(id: "\(epoch):\(chat ?? "")") { update(nil, chat: chat, epoch: epoch) }
     .onChange(of: store.busy) { _, busy in if !busy { update(nil, chat: chat, epoch: epoch) } }
     .onChange(of: next?.revision) { _, revision in
@@ -80,6 +87,9 @@ private struct PlanModeSelection: Decodable {
 }
 
 struct PlanModeButton: View {
+  var toggleRequest: UUID? = nil
+  var draftRequest: UUID? = nil
+  var selectionChanged: ((Bool?) -> Void)? = nil
   @EnvironmentObject var store: WorkspaceStore
   @State private var selection: PlanModeSelection?
   @State private var requestID = UUID()
@@ -88,7 +98,7 @@ struct PlanModeButton: View {
   var body: some View {
     HStack(spacing: 6) {
       Button { update(selection.map { !$0.wanted }) } label: {
-        Label { Text("计划模式") } icon: {
+        Label { Text("计划模式").fixedSize() } icon: {
           NavigationSymbol(name: selection?.wanted == true ? "list.clipboard.fill" : "list.clipboard", slot: 16)
         }
       }
@@ -97,7 +107,7 @@ struct PlanModeButton: View {
       .accessibilityIdentifier("plan.mode")
       .accessibilityValue(selection?.wanted == true ? "开启" : "关闭")
       .help("回合进行时从下一模型步骤生效。工具操作继续遵循当前权限设置。")
-      Button("计划草稿…") { showDraft = true }
+      Button("计划草稿…") { showDraft = true }.fixedSize()
         .disabled(store.selected == nil || store.creatingChat || store.pendingIdentitySwitch != nil)
         .accessibilityIdentifier("plan.draft.open")
     }
@@ -108,6 +118,13 @@ struct PlanModeButton: View {
     }
     .task(id: "\(store.identityEpoch):\(store.selected ?? ""):\(store.livePlanCheckpoint ?? "")") { update(nil) }
     .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
+    .onChange(of: toggleRequest) { _, request in
+      if request != nil { update(selection.map { !$0.wanted }) }
+    }
+    .onChange(of: draftRequest) { _, request in
+      if request != nil { showDraft = true }
+    }
+    .onChange(of: selection?.wanted, initial: true) { _, wanted in selectionChanged?(wanted) }
   }
 
   private func update(_ target: Bool?) {
