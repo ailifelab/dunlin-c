@@ -69,6 +69,19 @@ test-grant-cancellation: $(BUILD)/grant-cancellation-test $(BUILD)/grant-cancell
 	$(BUILD)/grant-cancellation-fault-test
 test-agent-contracts: test-grant-cancellation
 
+# Independent versioned capability facts; host adapters establish provenance.
+.PHONY: model-capabilities test-model-capabilities
+model-capabilities: $(BUILD)/libdunlin-model-capabilities.a
+$(BUILD)/libdunlin-model-capabilities.a: $(BUILD)/modules/context/model_capabilities.o $(BUILD)/modules/content/hash.o
+	$(AR) rcs $@ $^
+MODEL_CAPABILITIES_JSON_LIB = $(if $(filter Darwin,$(shell uname -s)),$(JSON_C_PREFIX)/lib/libjson-c.a,$(shell pkg-config --libs json-c))
+$(BUILD)/model-capabilities-test: tests/model_capabilities.c modules/context/model_capabilities.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/model_capabilities.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) $(filter %.c,$^) $(MODEL_CAPABILITIES_JSON_LIB) -o $@
+test-model-capabilities: $(BUILD)/model-capabilities-test
+	$(BUILD)/model-capabilities-test
+test-agent-contracts: test-model-capabilities
+
 # Bounded broker pages and read-only platform RPC; no app SDK or native UI.
 .PHONY: test-grant-pages
 $(BUILD)/grant-pages-test: tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h

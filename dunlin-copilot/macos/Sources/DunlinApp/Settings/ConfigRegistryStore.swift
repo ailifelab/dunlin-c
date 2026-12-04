@@ -382,6 +382,7 @@ extension WorkspaceStore {
     case "configuration_model_missing": return "模型配置已移除，请重新选择模型。"
     case "configuration_model_options_unsupported": return "这个模型含有与协议不兼容的旧参数，请在模型设置中修复后保存。"
     case "configuration_capability_conflict": return "服务窗口无法容纳当前协议余量，请核对部署能力与预留后重新检查。"
+    case "configuration_capabilities_readonly": return "服务观察是只读记录。请重新检查服务；手动限制请填写部署能力，不能改写服务报告。"
     case "configuration_revision_conflict", "configuration_revision_or_storage_error":
       return "配置版本已变化或保存失败，请关闭后重新打开此页面。"
     case "configuration_unsupported_or_invalid":

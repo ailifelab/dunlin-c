@@ -4,6 +4,7 @@
 #include "dunlin/provider_endpoint.h"
 #include "dunlin/desktop.h"
 #include "dunlin/deepseek_account.h"
+#include "dunlin/plan_account.h"
 #include "dunlin/compact/model.h"
 #include "dunlin/compact/json.h"
 #include <curl/curl.h>
@@ -15,17 +16,19 @@
 #include <time.h>
 typedef struct json_object J;
 static J *get(J *o,const char *k){J *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
+static const char *str(J *o,const char *k){J *v=get(o,k);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 typedef struct {char *body;size_t used;int limited;const dc_hooks *hooks;} transfer;
 static size_t receive(char *bytes,size_t size,size_t count,void *ctx){transfer *t=ctx;if(size&&count>SIZE_MAX/size)return 0;size_t n=size*count;if(n>1048576-t->used){t->limited=1;return 0;}char *next=realloc(t->body,t->used+n+1);if(!next)return 0;t->body=next;memcpy(next+t->used,bytes,n);t->used+=n;next[t->used]=0;return n;}
 static int progress(void *ctx,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){(void)a;(void)b;(void)c;(void)d;transfer *t=ctx;return t->hooks&&t->hooks->cancelled?t->hooks->cancelled(t->hooks->user):0;}
 static int header(struct curl_slist **list,const char *text){struct curl_slist *next=curl_slist_append(*list,text);if(!next)return 0;*list=next;return 1;}
-static int64_t number(J *o,const char *const *keys){for(size_t i=0;keys[i];i++){J *v=get(o,keys[i]);if(json_object_is_type(v,json_type_int)&&json_object_get_int64(v)>0)return json_object_get_int64(v);}return 0;}
+static int64_t number(J *o,const char *const *keys){for(size_t i=0;keys[i];i++){J *v=get(o,keys[i]);if(json_object_is_type(v,json_type_int)&&json_object_get_int64(v)>0&&json_object_get_uint64(v)<=INT64_MAX)return json_object_get_int64(v);}return 0;}
 static char *probe(const char *raw,const char *secret,const dc_hooks *hooks,int listing){
  if(!raw||strlen(raw)>262144)return NULL;J *cfg=dunlin_json_parse(raw,strlen(raw));const char *endpoint=str(cfg,"base_url"),*model=str(cfg,"model"),*protocol=str(cfg,"protocol"),*auth=str(cfg,"desktop_auth");
  J *out=json_object_new_object(),*inventory=json_object_new_array();int ok=0,known=0,found=0,omlx=0;long status=0;const char *error="invalid_model_configuration";int64_t window=0,input=0,output=0;
  CURL *curl=NULL;struct curl_slist *headers=NULL;transfer t={.hooks=hooks};char sensitive[16500]={0};
- if((protocol&&strcmp(protocol,"chat")&&strcmp(protocol,"responses")&&strcmp(protocol,"anthropic")&&strcmp(protocol,"ollama")&&strcmp(protocol,"gemini"))||!endpoint||(!listing&&!model)||!dunlin_model_url_valid(endpoint)||strlen(endpoint)>2000||(secret&&(strlen(secret)>16384||strpbrk(secret,"\r\n")))||(auth&&strcmp(auth,"auto")&&strcmp(auth,"bearer")&&strcmp(auth,"none")&&strcmp(auth,"deepseek-account"))||(auth&&!strcmp(auth,"none")&&secret&&*secret))goto done;
+ if((protocol&&strcmp(protocol,"chat")&&strcmp(protocol,"responses")&&strcmp(protocol,"anthropic")&&strcmp(protocol,"ollama")&&strcmp(protocol,"gemini"))||!endpoint||(!listing&&!model)||!dunlin_model_url_valid(endpoint)||strlen(endpoint)>2000||(secret&&(strlen(secret)>16384||strpbrk(secret,"\r\n")))||(auth&&strcmp(auth,"auto")&&strcmp(auth,"bearer")&&strcmp(auth,"none")&&strcmp(auth,"deepseek-account")&&strcmp(auth,"kimi-account"))||(auth&&!strcmp(auth,"none")&&secret&&*secret))goto done;
+ int kimi=auth&&!strcmp(auth,"kimi-account");
+ if(kimi&&(!dc_plan_account_target(auth,endpoint,1)||!secret||!*secret))goto done;
  int local_ofm=dc_ofm_is_forward_key(secret);
  if(local_ofm&&(!auth||strcmp(auth,"bearer")||!dc_ofm_is_loopback_url(endpoint)))goto done;
  int account=auth&&!strcmp(auth,"deepseek-account");if(account&&(!dc_deepseek_account_target(endpoint)||!secret||!*secret||!protocol||strcmp(protocol,"anthropic")))goto done;
@@ -35,7 +38,7 @@ static char *probe(const char *raw,const char *secret,const dc_hooks *hooks,int 
  if(!header(&headers,"Accept: application/json"))goto done;
  if(account&&!header(&headers,"User-Agent: " DUNLIN_DEEPSEEK_USER_AGENT))goto done;
  if(anthropic&&!header(&headers,"anthropic-version: 2026-10-21"))goto done;
- if(secret&&*secret){int native_header=!auth||strcmp(auth,"bearer");snprintf(sensitive,sizeof sensitive,"%s%s",account?"x-dsh-auth-token: ":gemini&&native_header?"x-goog-api-key: ":anthropic&&native_header?"x-api-key: ":"Authorization: Bearer ",secret);if(!header(&headers,sensitive))goto done;}
+ if(secret&&*secret){int native_header=!kimi&&(!auth||strcmp(auth,"bearer"));snprintf(sensitive,sizeof sensitive,"%s%s",account?"x-dsh-auth-token: ":gemini&&native_header?"x-goog-api-key: ":anthropic&&native_header?"x-api-key: ":"Authorization: Bearer ",secret);if(!header(&headers,sensitive))goto done;}
  curl=curl_easy_init();if(!curl)goto done;
 #define SET(k,v) do {if(curl_easy_setopt(curl,k,v)!=CURLE_OK)goto done;}while(0)
  if(local_ofm)SET(CURLOPT_PROXY,"");
@@ -59,7 +62,14 @@ static char *probe(const char *raw,const char *secret,const dc_hooks *hooks,int 
    J *row=json_object_array_get_idx(models,i);const char *id=str(row,ollama||gemini?"name":"id");if(gemini&&id&&!strncmp(id,"models/",7))id+=7;
    if(!id||!*id||strlen(id)>512||(secret&&*secret&&strstr(id,secret)))continue;
    const char *windows[]={"context_window","max_model_len","context_length",NULL};const char *inputs[]={"inputTokenLimit","input_token_limit","max_input_tokens",NULL};const char *outputs[]={"max_output_tokens","output_token_limit","outputTokenLimit",NULL};
-   if(!found&&model&&!strcmp(id,model)){found=1;window=number(row,windows);input=number(row,inputs);output=number(row,outputs);}
+   if(!found&&model&&!strcmp(id,model)){
+    found=1;window=number(row,windows);input=number(row,inputs);output=number(row,outputs);
+    const char *rev=str(row,"model_revision");if(!rev)rev=str(row,"revision");
+    if(rev&&*rev&&strlen(rev)<=256&&!(secret&&*secret&&strstr(rev,secret)))json_object_object_add(out,"modelRevision",json_object_new_string(rev));
+    rev=str(row,"tokenizer_revision");
+    if(rev&&*rev&&strlen(rev)<=256&&!(secret&&*secret&&strstr(rev,secret)))json_object_object_add(out,"tokenizerRevision",json_object_new_string(rev));
+    J *content=json_object_new_object();if(content){dc_catalog_inputs(content,row,str(row,"owned_by")&&!strcmp(str(row,"owned_by"),"omlx"));J *types=get(content,"inputModalities");if(types)json_object_object_add(out,"inputModalities",json_object_get(types));json_object_put(content);}
+   }
    if(!listing)continue;
    int duplicate=0;for(size_t n=0;n<json_object_array_length(inventory);n++)if(!strcmp(str(json_object_array_get_idx(inventory,n),"id"),id))duplicate=1;if(duplicate)continue;
    if(json_object_array_length(inventory)==1000){ok=0;error="model_inventory_exceeds_limit";break;}

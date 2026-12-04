@@ -36,8 +36,11 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   var deploymentLimit: Int?
   var outputLimit: Int?
   var advertisedOutputLimit: Int?
+  var capabilitiesRecord: ModelCapabilityRecord?
+  var capabilitiesRevision: String?
+  var capabilityIssue: String?
   var effectiveOutputLimit: Int {
-    [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? 65536
+    min(65536, [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? 65536)
   }
   var contextBudget: Int?
   var contextSource: String?
@@ -53,6 +56,9 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     inputLimit = nil
     advertisedOutputLimit = nil
     contextSource = nil
+    capabilitiesRecord = nil
+    capabilitiesRevision = nil
+    capabilityIssue = nil
     contextBudget = nil
     deploymentLimit = nil
     outputLimit = nil
@@ -124,6 +130,12 @@ struct ContextPreferences: Codable, Equatable {
       "summaryOutput": min(self.summaryOutput, budget.map { Int($0.output) } ?? min(p.maxOutput, p.effectiveOutputLimit)),
     ]
     if let input = p.knownInputLimit { policy["inputLimit"] = input }
+    if let record = p.capabilitiesRecord, let revision = p.capabilitiesRevision,
+       let data = try? JSONEncoder().encode(record),
+       let value = try? JSONSerialization.jsonObject(with: data) {
+      policy["capabilitiesRevision"] = revision
+      policy["modelCapabilities"] = value
+    }
     if policy["strategy"] as? String == "external" { policy["external"] = self.external }
     return policy
   }
@@ -451,14 +463,17 @@ struct CompactionRecord: Decodable, Identifiable {
 
 struct ModelProbe: Decodable {
   let ok: Bool
-  let httpStatus: Int
-  let listKnown: Bool
-  let modelFound: Bool
+  let httpStatus: Int?
+  let listKnown: Bool?
+  let modelFound: Bool?
   let contextLimit: Int?
   let inputLimit: Int?
-  let outputLimit: Int
-  let source: String
+  let outputLimit: Int?
+  let source: String?
   let error: String?
+  let capabilitiesStored: Bool?
+  let capabilityError: String?
+  let registry: ConfigRegistry?
 }
 
 struct HistoryIndexStatus: Decodable {

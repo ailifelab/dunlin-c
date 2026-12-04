@@ -11,6 +11,7 @@
 #include "dunlin/content_hash.h"
 #include "dunlin/deepseek_account.h"
 #include "dunlin/context_budget.h"
+#include "dunlin/model_capabilities.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/compact/agent.h"
 #include <curl/curl.h>
@@ -23,6 +24,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 typedef struct json_object J;
 static J *get(J *o,const char *key){J *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,key,&v);return v;}
@@ -64,6 +66,12 @@ static const struct {const char *profile,*runtime;int64_t min,max;} model_limits
  {"requestTimeoutMs","timeout_ms",1,3600000},
  {"toolTimeoutMs","tool_timeout_ms",1,3600000}
 };
+static int capability_schema(dc_store *);
+static int capability_views(dc_store *,J *models);
+static void capability_strip_view(J *model);
+static const char *capability_normalize_models(J *old_models,J *models);
+static int capability_remove_orphans(dc_store *,J *models);
+static int capability_stage_limits(J *,const dc_model_capabilities_facts *);
 static int optional_text(J *o,const char *k,size_t cap){J *v=get(o,k);return !v||valid_text(text(o,k),cap,1);}
 static int optional_int(J *o,const char *k,int64_t min,int64_t max){J *v=get(o,k);return !v||integer(v,min,max);}
 static int connection(J *v){const char *mode=text(v,"authentication");if(dc_plan_account_mode(mode)&&(!dc_plan_account_target(mode,text(v,"endpoint"),1)||!ident(text(v,"credentialID"))||json_object_get_int64(get(v,"credentialRevision"))<1||(eq(mode,"chatgpt-account")&&!eq(text(v,"protocolName"),"responses"))))return 0;if(eq(text(v,"authentication"),"deepseek-account")&&(!dc_deepseek_account_target(text(v,"endpoint"))||!eq(text(v,"protocolName"),"anthropic")||!ident(text(v,"credentialID"))||json_object_get_int64(get(v,"credentialRevision"))<1))return 0;return ident(text(v,"id"))&&valid_text(text(v,"name"),256,0)&&endpoint(text(v,"endpoint"))&&protocol(text(v,"protocolName"))&&(!get(v,"credentialID")||ident(text(v,"credentialID")))&&(!get(v,"authentication")||eq(text(v,"authentication"),"auto")||eq(text(v,"authentication"),"bearer")||eq(text(v,"authentication"),"none")||eq(text(v,"authentication"),"deepseek-account")||dc_plan_account_mode(text(v,"authentication")))&&optional_int(v,"credentialRevision",0,INT64_MAX);}
@@ -159,7 +167,7 @@ int dc_config_schema(dc_store *s){return sql(s,
  "INSERT OR IGNORE INTO configuration_registry VALUES(1,0,'[]','[]');"
  "CREATE TABLE IF NOT EXISTS configuration_model_visibility(model TEXT PRIMARY KEY,visible INTEGER NOT NULL CHECK(visible IN(0,1)));"
  "CREATE TABLE IF NOT EXISTS configuration_model_input_limits(id TEXT PRIMARY KEY,endpoint TEXT NOT NULL,wire_model TEXT NOT NULL,protocol TEXT NOT NULL,limit_tokens INTEGER NOT NULL CHECK(limit_tokens BETWEEN 1 AND 4194304));"
- "CREATE TABLE IF NOT EXISTS configuration_imports(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,models TEXT NOT NULL,providers TEXT NOT NULL,warnings TEXT NOT NULL,expires INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);")&&dc_connection_test_schema(s);}
+ "CREATE TABLE IF NOT EXISTS configuration_imports(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,models TEXT NOT NULL,providers TEXT NOT NULL,warnings TEXT NOT NULL,expires INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);")&&dc_connection_test_schema(s)&&capability_schema(s);}
 /* UI presentation stays outside the strict model JSON understood by older
  * frozen clients. Their existing routes/history remain readable on rollback. */
 static int presentation(dc_store *s,J *models){
@@ -197,11 +205,11 @@ static int input_limits(dc_store *s,J *models){
 }
 static J *list(dc_store *s){
  sqlite3_stmt *q=prep(s,"SELECT revision,models,providers FROM configuration_registry WHERE singleton=1");J *v=NULL;
- if(q&&sqlite3_step(q)==SQLITE_ROW){J *m=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*p=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));if(validate_mode(m,p,1)&&presentation(s,m)&&input_limits(s,m)){v=json_object_new_object();json_object_object_add(v,"revision",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"models",m);json_object_object_add(v,"providers",p);J *issues=json_object_new_array();for(size_t i=0;i<json_object_array_length(m);i++){J *model=json_object_array_get_idx(m,i);if(!request_options(model)){J *issue=json_object_new_object();add(issue,"id",text(model,"id"));add(issue,"error","unsupported_request_options");json_object_array_add(issues,issue);}}json_object_object_add(v,"modelIssues",issues);J *tests=dc_connection_tests(s,p);if(tests)json_object_object_add(v,"connectionTests",tests);else{json_object_put(v);v=NULL;}}else{json_object_put(m);json_object_put(p);}}sqlite3_finalize(q);return v;
+ if(q&&sqlite3_step(q)==SQLITE_ROW){J *m=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*p=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));if(validate_mode(m,p,1)&&presentation(s,m)&&input_limits(s,m)&&capability_views(s,m)){v=json_object_new_object();json_object_object_add(v,"revision",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"models",m);json_object_object_add(v,"providers",p);J *issues=json_object_new_array();for(size_t i=0;i<json_object_array_length(m);i++){J *model=json_object_array_get_idx(m,i);if(!request_options(model)){J *issue=json_object_new_object();add(issue,"id",text(model,"id"));add(issue,"error","unsupported_request_options");json_object_array_add(issues,issue);}}json_object_object_add(v,"modelIssues",issues);J *tests=dc_connection_tests(s,p);if(tests)json_object_object_add(v,"connectionTests",tests);else{json_object_put(v);v=NULL;}}else{json_object_put(m);json_object_put(p);}}sqlite3_finalize(q);return v;
 }
 static int same_runtime(J *a,J *b){
  if(!a||!b)return 0;J *x=NULL,*y=NULL;if(json_object_deep_copy(a,&x,NULL)||json_object_deep_copy(b,&y,NULL)){json_object_put(x);json_object_put(y);return 0;}
- json_object_object_del(x,"name");json_object_object_del(y,"name");json_object_object_del(x,"chatVisible");json_object_object_del(y,"chatVisible");int equal=json_object_equal(x,y);json_object_put(x);json_object_put(y);return equal;
+ json_object_object_del(x,"name");json_object_object_del(y,"name");json_object_object_del(x,"chatVisible");json_object_object_del(y,"chatVisible");capability_strip_view(x);capability_strip_view(y);int equal=json_object_equal(x,y);json_object_put(x);json_object_put(y);return equal;
 }
 static int valid_update(J *models,J *providers,J *old_models){
  if(!validate_mode(models,providers,1))return 0;
@@ -219,7 +227,7 @@ static int publish(dc_store *s,J *models,J *providers,int64_t revision){
  J *stored=NULL;if(json_object_deep_copy(models,&stored,NULL)||!stored)return 0;
  for(size_t i=0;i<json_object_array_length(stored);i++){
   J *model=json_object_array_get_idx(stored,i);
-  json_object_object_del(model,"chatVisible");json_object_object_del(model,"inputLimit");
+  json_object_object_del(model,"chatVisible");json_object_object_del(model,"inputLimit");capability_strip_view(model);
  }
  if(!sql(s,"SAVEPOINT configuration_presentation_publish")){json_object_put(stored);return 0;}
  sqlite3_stmt *q=prep(s,"UPDATE configuration_registry SET models=?,providers=?,revision=revision+1 WHERE singleton=1 AND revision=? AND revision<9223372036854775807");
@@ -236,16 +244,22 @@ static int publish(dc_store *s,J *models,J *providers,int64_t revision){
   if(q){bind_text(q,1,text(model,"id"));bind_text(q,2,text(model,"endpoint"));bind_text(q,3,text(model,"model"));bind_text(q,4,text(model,"protocolName"));sqlite3_bind_int64(q,5,json_object_get_int64(input));}
   ok=done(q);
  }
+ if(ok)ok=capability_remove_orphans(s,models);
  if(ok)ok=sql(s,"RELEASE configuration_presentation_publish");
  if(!ok){sql(s,"ROLLBACK TO configuration_presentation_publish");sql(s,"RELEASE configuration_presentation_publish");}return ok;
 }
 
 static J *save(dc_store *s,J *r){
- J *models=get(r,"models"),*providers=get(r,"providers"),*old=list(s);if(!old)return fail("configuration_storage_error");int64_t rev=json_object_get_int64(get(old,"revision"));
- if(!valid_update(models,providers,get(old,"models"))){json_object_put(old);return fail("configuration_invalid");}
- if(!integer(get(r,"revision"),0,INT64_MAX)||json_object_get_int64(get(r,"revision"))!=rev){json_object_put(old);return fail("configuration_revision_conflict");}
- if(!active_guard(s,old,models)){json_object_put(old);return fail("configuration_active_route");}json_object_put(old);
- if(!publish(s,models,providers,rev))return fail("configuration_revision_or_storage_error");return reply(1,NULL,list(s));
+ J *models=NULL,*providers=get(r,"providers"),*old=list(s);if(!old)return fail("configuration_storage_error");
+ if(json_object_deep_copy(get(r,"models"),&models,NULL)||!json_object_is_type(models,json_type_array)){json_object_put(old);json_object_put(models);return fail("configuration_invalid");}
+ int64_t rev=json_object_get_int64(get(old,"revision"));
+ if(!integer(get(r,"revision"),0,INT64_MAX)||json_object_get_int64(get(r,"revision"))!=rev){json_object_put(models);json_object_put(old);return fail("configuration_revision_conflict");}
+ const char *normalization=capability_normalize_models(get(old,"models"),models);
+ if(normalization){json_object_put(models);json_object_put(old);return fail(normalization);}
+ if(!valid_update(models,providers,get(old,"models"))){json_object_put(models);json_object_put(old);return fail("configuration_invalid");}
+ if(!active_guard(s,old,models)){json_object_put(models);json_object_put(old);return fail("configuration_active_route");}json_object_put(old);
+ int ok=publish(s,models,providers,rev);json_object_put(models);
+ if(!ok)return fail("configuration_revision_or_storage_error");return reply(1,NULL,list(s));
 }
 static void warning(J *a,const char *v){json_object_array_add(a,json_object_new_string(v));}
 static int copy_key(J *to,J *from,const char *source,const char *target){J *v=get(from,source);if(v)json_object_object_add(to,target,json_object_get(v));return v!=NULL;}
@@ -351,6 +365,11 @@ static J *preview(dc_store *s,J *r){
  J *old=list(s);if(!old){json_object_put(parsed);return fail("configuration_storage_error");}
  J *models=json_object_new_array(),*providers=json_object_new_array(),*warnings=json_object_new_array(),*diagnostic=NULL,*source_providers=json_object_new_object();int ok=1;
  if(eq(text(parsed,"format"),"dunlin.config")){
+  /* Portable declarations may contain a prior read-only UI projection. Import
+   * drops that origin claim; only a fresh host observation can establish it. */
+  J *declared=get(parsed,"models");
+  if(json_object_is_type(declared,json_type_array))for(size_t i=0;i<json_object_array_length(declared);i++)
+   capability_strip_view(json_object_array_get_idx(declared,i));
   const char *const keys[]={"format","version","models","providers",NULL};ok=fields(parsed,keys)&&integer(get(parsed,"version"),1,1)&&validate(get(parsed,"models"),get(parsed,"providers"));
   J *mapping=json_object_new_object();
   if(ok)for(size_t i=0;i<json_object_array_length(get(parsed,"providers"));i++){J *v=NULL;json_object_deep_copy(json_object_array_get_idx(get(parsed,"providers"),i),&v,NULL);if(!v){ok=0;break;}char id[65];nonce(id);add(mapping,text(v,"id"),id);add(v,"id",id);json_object_object_del(v,"credentialID");json_object_object_add(v,"credentialRevision",json_object_new_int(0));dc_config_import_fresh_alias(v,get(old,"providers"),providers,warnings);json_object_array_add(providers,v);}
@@ -378,10 +397,13 @@ static J *apply(dc_store *s,J *r){
  sqlite3_stmt *q=prep(s,"SELECT revision,models,providers FROM configuration_imports WHERE id=? AND consumed=0 AND expires>=unixepoch()");if(q)bind_text(q,1,id);int found=q&&sqlite3_step(q)==SQLITE_ROW;int64_t revision=found?sqlite3_column_int64(q,0):-1;J *m=found?dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)):NULL,*p=found?dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2)):NULL;sqlite3_finalize(q);
  J *current=list(s);int ok=current&&json_object_get_int64(get(current,"revision"))==revision&&validate(m,p);
  if(ok){for(size_t i=0;i<json_object_array_length(m);i++){J *v=json_object_array_get_idx(m,i);if(find(get(current,"models"),text(v,"id")))ok=0;json_object_array_add(get(current,"models"),json_object_get(v));}for(size_t i=0;i<json_object_array_length(p);i++){J *v=json_object_array_get_idx(p,i);if(find(get(current,"providers"),text(v,"id")))ok=0;json_object_array_add(get(current,"providers"),json_object_get(v));}}
+ if(ok)for(size_t i=0;i<json_object_array_length(get(current,"models"));i++)
+  capability_strip_view(json_object_array_get_idx(get(current,"models"),i));
  ok=ok&&validate_mode(get(current,"models"),get(current,"providers"),1)&&publish(s,get(current,"models"),get(current,"providers"),revision);
  if(ok){q=prep(s,"UPDATE configuration_imports SET consumed=1 WHERE id=? AND consumed=0");if(q)bind_text(q,1,id);ok=done(q)&&sqlite3_changes(s->db)==1;}
  if(!ok||!sql(s,"COMMIT")){sql(s,"ROLLBACK");ok=0;}json_object_put(m);json_object_put(p);json_object_put(current);return ok?reply(1,NULL,list(s)):fail("configuration_plan_stale_or_storage_error");
 }
+#include "capability_records.inc"
 J *dc_config_request(dc_store *s,J *r){
  const char *op=text(r,"op");if(eq(op,"config.list")){J *v=list(s);return v?reply(1,NULL,v):fail("configuration_storage_error");}
  if(eq(op,"config.model"))return model_settings(s,r);
