@@ -46,6 +46,7 @@
 #include "model_identity.h"
 #include "compaction.h"
 #include "preparation.h"
+#include "request_snapshot.h"
 #include "index_control.h"
 #include "agents.h"
 #include "chat_followups.h"
@@ -3148,21 +3149,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         }
         json_object_object_add(cfg,"_mcp_resource_attachments",json_object_new_boolean(1));
     }
-    char *profile_config=NULL;
-    if(use_adapter){
-        J *identity=json_object_new_object();
-        json_object_object_add(identity,"public_settings",json_tokener_parse(settings));
-        json_object_object_add(identity,"effective",clone_json(cfg));
-        /* Media projection adds an implicit message count after this identity
-         * is captured. Cold loading restores that same runtime count earlier.
-         * Keep the original implicit identity while retaining the frozen limit
-         * in cfg; explicit public limits continue to participate in the hash. */
-        J *identity_messages=get(get(identity,"effective"),"max_messages");
-        if(desktop_defaults&&!get(get(identity,"public_settings"),"max_messages")&&
-           identity_messages&&json_object_is_type(identity_messages,json_type_int)&&
-           json_object_get_int64(identity_messages)==4096)
-            json_object_object_del(get(identity,"effective"),"max_messages");
-        profile_config=copyjson(identity);json_object_put(identity);
+    char *profile_config=use_adapter?dc_request_profile_snapshot(cfg,settings,desktop_defaults):NULL;
+    if(use_adapter&&!profile_config){
+        dc_mcp_session_close(mcp_session);free(expanded);free(workspace);
+        dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);
+        return NULL;
     }
     J *context_settings=get(cfg,"desktop_context");
     char context_error[512]={0};
@@ -3204,53 +3195,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     json_object_object_add(cfg,"enabled_tools",a);
     snprintf(tmp,sizeof tmp,"%s/config-XXXXXX",s->directory);
     int fd=mkstemp(tmp);
-    J *audit=clone_json(cfg);
-    if(no_work_root)json_object_object_add(cfg,"workspace",json_object_new_string(runtime_directory));
-    if(audit&&ptc_pipeline)json_object_object_add(audit,"_ptc_host_policy",json_object_new_string(ptc_pipeline->binding));
-    if(audit&&context_audit)json_object_object_add(audit,"_context_policy",context_audit);else json_object_put(context_audit);
-    json_object_object_del(cfg,"desktop_knowledge");
-    json_object_object_del(cfg,"_knowledge_snapshot");
-    json_object_object_del(cfg,"_frozen_skills");
-    json_object_object_del(cfg,"_extension_catalog");
-    json_object_object_del(cfg,"_extension_attachments");
-    json_object_object_del(cfg,"_mcp_catalog");
-    json_object_object_del(cfg,"_mcp_resource_attachments");
-    json_object_object_del(cfg,"_mcp_base_output_bytes");
-    json_object_object_del(cfg,"_extension_context");
-    json_object_object_del(cfg,"_public_settings");
-    json_object_object_del(cfg,"_public_settings_raw");
-    json_object_object_del(cfg,"_tool_policy");
-    json_object_object_del(cfg,"_permission_mode");
-    json_object_object_del(cfg,"_workspace_binding");
-    json_object_object_del(cfg,"_background_jobs");
-    json_object_object_del(cfg,"_web_fetch");
-    json_object_object_del(cfg,"_web_search_revision");
-    json_object_object_del(cfg,"_web_search_display");
-    json_object_object_del(cfg,"_web_fetch_http_errors");
-    json_object_object_del(cfg,"_web_fetch_redirect");
-    json_object_object_del(cfg,"_web_fetch_display");
-    json_object_object_del(cfg,"_ordinary_delegation");
-    json_object_object_del(cfg,"_media_projection");
-    json_object_object_del(cfg,"desktop_input_modalities");
-    json_object_object_del(cfg,"desktop_profile_id");
-    json_object_object_del(cfg,"desktop_credential_revision");
-    json_object_object_del(cfg,"desktop_credential_id");
-    json_object_object_del(cfg,"desktop_provider_id");
-    json_object_object_del(cfg,"desktop_file_profile");
-    json_object_object_del(cfg,"desktop_inbox_profile");
-    json_object_object_del(cfg,"desktop_persistent_shell");
-    json_object_object_del(cfg,"_persistent_shell_enabled");
-    json_object_object_del(cfg,"desktop_followup_basis");
-    json_object_object_del(cfg,"desktop_terminal_review");
-    json_object_object_del(cfg,"desktop_native_round_budget");
-    json_object_object_del(cfg,"_desktop_turn_defaults");
-    json_object_object_del(cfg,"desktop_ptc_only");
-    json_object_object_del(cfg,"desktop_retry_policy");
-    json_object_object_del(cfg,"desktop_attachment_queue");
-    char *data=copyjson(cfg);
-    char *run_snapshot=copyjson(audit);json_object_put(audit);
+    char *data=NULL,*run_snapshot=NULL;
+    int prepared=dc_request_runtime_snapshot(cfg,no_work_root?runtime_directory:NULL,
+        ptc_pipeline?ptc_pipeline->binding:NULL,context_audit,&data,&run_snapshot);
+    json_object_put(context_audit);
     json_object_put(cfg);
-    if(fd<0||!data||!run_snapshot||(run_snapshot&&strlen(run_snapshot)>4194304)){
+    if(fd<0||!prepared||!data||!run_snapshot||(run_snapshot&&strlen(run_snapshot)>4194304)){
         if(fd>=0){
             close(fd);
             unlink(tmp);
