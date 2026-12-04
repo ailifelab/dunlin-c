@@ -1731,10 +1731,19 @@ static J *settled_inventory_programs(const lease *l){
     while((rc=sqlite3_step(q))==SQLITE_ROW){
         const char *raw=(const char *)sqlite3_column_text(q,0);
         J *receipt=raw?dunlin_json_parse(raw,strlen(raw)):NULL,*rows=get(receipt,"programs");
-        for(size_t i=0;json_object_is_type(rows,json_type_array)&&i<json_object_array_length(rows);i++){
+        /* A failed newest receipt must not revive older executable authority. */
+        if(!receipt||!json_object_is_type(rows,json_type_array)){json_object_put(receipt);goto failed;}
+        for(size_t i=0;i<json_object_array_length(rows);i++){
             J *row=json_object_array_get_idx(rows,i),*available=get(row,"available");
-            const char *name=json_object_get_string(get(row,"name")),*found=json_object_get_string(get(row,"path"));
-            if(!name||!*name||strlen(name)>128||!found||!json_object_is_type(available,json_type_boolean)||get(seen,name))continue;
+            J *name_value=get(row,"name"),*path_value=get(row,"path");
+            const char *name=json_object_is_type(name_value,json_type_string)?json_object_get_string(name_value):NULL;
+            const char *found=json_object_is_type(path_value,json_type_string)?json_object_get_string(path_value):NULL;
+            if(!name||!*name||strlen(name)>128||strlen(name)!=(size_t)json_object_get_string_len(name_value)||
+               !found||strlen(found)!=(size_t)json_object_get_string_len(path_value)||
+               !json_object_is_type(available,json_type_boolean)){
+                json_object_put(receipt);goto failed;
+            }
+            if(get(seen,name))continue;
             if(json_object_array_length(programs)>=256)break;
             J *marker=json_object_new_boolean(1);
             if(!marker){json_object_put(receipt);goto failed;}
@@ -3061,10 +3070,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         !strcmp(model_workspace,workspace)&&!strcmp(model_device,workspace_device)&&!strcmp(model_inode,workspace_inode);
     if(disclose_workspace&&!dc_project_tools_bound_reads(&file_tools,model_workspace))adapter_ok=0;
 #ifdef __APPLE__
-    int local_command=adapter_ok&&use_adapter&&!no_work_root&&!s->workspace_guest&&
-        dc_workspace_local_command_available();
-    if(adapter_ok&&use_adapter&&(s->workspace_guest||local_command))
-        dc_project_tools_require_isolated_commands(&file_tools,s->workspace_guest!=NULL);
+    int local_probe=adapter_ok&&use_adapter&&!no_work_root&&dc_workspace_local_command_available();
+    int local_command=local_probe&&!s->workspace_guest;
+    if(adapter_ok&&use_adapter)
+        dc_project_tools_require_isolated_commands(&file_tools,s->workspace_guest?1:local_command?0:-1);
 #endif
     json_object_object_del(cfg,"desktop_tools");
     if(!adapter_ok){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"无法打开项目工具服务\"}");}
@@ -3413,12 +3422,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
            !ptc_only&&!ptc_pipeline&&!native_followup&&!dc_agents_job_input(s))
             run_tools=&exec_batch_adapter;
         dc_workspace_guest_route guest_route={.guest=s->workspace_guest,.project=use_adapter?&file_tools:NULL,
-            .local_state=local_command?s->directory:NULL};
+            .local_state=local_probe?s->directory:NULL};
         ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
         if(guest_route.guest||local_command)dunlin_set_approved_effects(r,&guest_effects);
-        if(use_adapter&&local_command&&!guest_route.guest){
+        if(use_adapter){
             J *programs=settled_inventory_programs(&l);
-            dc_project_tools_probes(&file_tools,&guest_route,dc_workspace_local_probe,programs);
+            dc_project_tools_probes(&file_tools,&guest_route,local_probe?dc_workspace_local_probe:NULL,programs);
             json_object_put(programs);
         }
 #endif

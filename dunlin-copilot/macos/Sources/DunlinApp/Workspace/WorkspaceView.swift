@@ -991,8 +991,9 @@ struct MainView: View {
       Text(store.error).textSelection(.enabled).font(.callout)
       Spacer()
       if !store.selectedChatBusy {
-        if store.error == WorkspaceStore.commandEnvironmentUnavailable {
-          Button("打开命令运行环境") { store.settingsSection = "命令运行环境"; openSettings() }
+        if store.error == WorkspaceStore.commandEnvironmentUnavailable
+          || store.error == WorkspaceStore.commandEnvironmentSignatureUnavailable {
+          Button("打开命令执行环境") { store.settingsSection = "命令执行环境"; openSettings() }
             .accessibilityIdentifier("chat.command-environment")
         }
         if store.canRecoverCredential {

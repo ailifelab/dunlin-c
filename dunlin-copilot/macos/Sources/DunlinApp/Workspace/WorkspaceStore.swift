@@ -301,7 +301,8 @@ private struct ChatRunIssue {
   @Published var failedTurn: (chat:String, run:String, expandContext:Bool)?
   @Published var error = ""
   @Published private(set) var workspaceStartupError: String?
-  static let commandEnvironmentUnavailable = "当前命令需要已配置的独立运行环境。请打开「命令运行环境」查看。"
+  static let commandEnvironmentUnavailable = "命令执行环境不可用，命令未运行。请打开“设置 → 命令执行环境”查看状态和启用方式。"
+  static let commandEnvironmentSignatureUnavailable = "本机命令组件签名校验失败，命令未运行。请打开“设置 → 命令执行环境”查看。"
   @Published var commandEnvironmentLoaded = false
   private(set) var activeCommandTemplatePath: String?
   @Published private(set) var commandTemplateNeedsRestart = false
@@ -592,6 +593,7 @@ private struct ChatRunIssue {
 
   let rootDirectory: URL
   init() {
+    NativeCommandSearchPath.install()
     let args = ProcessInfo.processInfo.arguments
     if let i = args.firstIndex(of: "--data-dir"), i + 1 < args.count {
       directory = URL(fileURLWithPath: args[i + 1], isDirectory: true)
@@ -1436,7 +1438,7 @@ private struct ChatRunIssue {
             case "permission denied":
               issue.message = "本次工具请求未获授权。已完成的操作保留，可在工具记录中查看。"
             case "Local project command helper failed code signature validation":
-              issue.message = "本机命令组件签名校验失败，命令未运行。"
+              issue.message = Self.commandEnvironmentSignatureUnavailable
             case "macOS workspace execution requires a configured Dunlin guest",
                  "macOS background commands require a configured Dunlin workspace guest":
               issue.message = Self.commandEnvironmentUnavailable

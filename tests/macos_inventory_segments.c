@@ -288,8 +288,17 @@ int main(int argc, char **argv) {
     if(argc == 3)check_workspace_correction(&service, argv[1]);
     dc_project_tools_require_isolated_commands(&service, 1);
     args = shell_args("command -v node; ls -d /Applications/Safari.app");
+    /* G2: the selected executor does not turn a bounded host observation
+     * into an effect. Unrecognized commands below still need approval. */
+    assert(requires_approval(&service, args) == 0);
+    char *guest_raw = NULL;
+    assert(service.call(service.ctx, "shell", args, NULL, 32768, 1000, &guest_raw) == AH_DONE);
+    struct json_object *guest_rows = observations(guest_raw, 2);
+    json_object_put(guest_rows);
+    json_object_put(args);
+    args = shell_args("command -v node; touch owned-side-effect");
     assert(requires_approval(&service, args) == 1);
     json_object_put(args);
     dc_project_tools_close(&service);
-    puts("PASS bounded host observations, && short circuit, unknown syntax and Guest approval");
+    puts("PASS bounded host observations, && short circuit, unknown syntax and Guest observation/effect separation");
 }

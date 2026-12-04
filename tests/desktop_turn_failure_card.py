@@ -292,6 +292,30 @@ def main():
     alias = card(dict(error="workspace_parent_missing", path="receipt/卡片.html"), arguments={})
     assert "父目录不存在" in alias["text"] and "receipt/卡片.html" in alias["text"], alias
     assert "mkdir_workspace" in alias["text"], alias
+    def command_receipt(payload):
+        payload["tools"][0].update(name="shell", arguments='{"command":"node --version"}')
+        payload["state"]["messages"][1]["tool_calls"][0]["function"].update(
+            name="shell", arguments='{"command":"node --version"}')
+
+    enable = "本机命令执行器不可用，当前程序探测未执行。可通过 设置 → 命令执行环境 启用本机执行器"
+    unavailable = dict(error="executor_unavailable", effectApplied=False, message=enable,
+                       hostObservations=[dict(status="found", exit_code=0)], unexecutedSegment=1)
+    projection = card(unavailable, amend=command_receipt)
+    assert enable in projection["text"] and "启用操作不会自动重跑命令" in projection["text"], projection
+    assert "探测未完成" in projection["text"] and "本次探测未执行" not in projection["text"], projection
+    assert "executor_unavailable" not in projection["text"], projection
+    fallback = card(dict(error="executor_unavailable", effectApplied=False), amend=command_receipt)
+    assert "探测未完成" in fallback["text"] and "探测未执行" not in fallback["text"] and "设置 → 命令执行环境" in fallback["text"], fallback
+    for applied in (True, 0, "false", None, [], {}):
+        untrusted = card(dict(error="executor_unavailable", effectApplied=applied, message=enable,
+                             fix="探测未执行"), amend=command_receipt)
+        assert "探测未执行" not in untrusted["text"] and "启用本机执行器" not in untrusted["text"], untrusted
+    uncertain_probe = card(unavailable, error="unknown", run_status="unknown", active=True,
+                           amend=command_receipt)
+    assert uncertain_probe["requiresRecovery"] and "探测未执行" not in uncertain_probe["text"], uncertain_probe
+    assert "探测未完成" not in uncertain_probe["text"], uncertain_probe
+    assert "启用本机执行器" not in uncertain_probe["text"], uncertain_probe
+
     for code, chinese in [("permission_denied", "权限"),
                           ("parent_unsafe", "父目录越出工作区、包含符号链接或不是目录"),
                           ("workspace_registry_unavailable", "工作区登记"),

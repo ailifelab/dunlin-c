@@ -3398,7 +3398,7 @@ static inventory_probe probe_kind(const files *s,J *argv){
  }
  if(inventory_python_version(argv))return probe_python_version;
  if(!strcmp(program,"echo")||!strcmp(program,"/bin/echo")||!strcmp(program,"/usr/bin/echo"))return probe_echo;
- if(s->probe_runner){
+ {
   int kind=dc_inventory_program_probe(argv,s->observed_programs);
   if(kind==1)return probe_program_version;
   if(kind==2){
@@ -3410,25 +3410,61 @@ static inventory_probe probe_kind(const files *s,J *argv){
  return probe_unknown;
 }
 
-/* Desktop inventory observes host metadata. It never starts a shell or
- * acquires authority for an unrecognized segment. Guest commands keep their
- * original route and approval rules. */
+/* Resolve a bare name only from this service's successful host inventory.
+ * Execution receives the observed absolute path, never a fresh PATH lookup. */
+static int probe_observed_program(const files *s,J *argv){
+ if(!literal_argv_valid(argv))return 0;
+ const char *name=probe_arg(argv,0);
+ if(name[0]=='/'||strchr(name,'/'))return 1;
+ const char *path=NULL;
+ for(size_t i=0;s->observed_programs&&i<json_object_array_length(s->observed_programs);i++){
+  J *row=json_object_array_get_idx(s->observed_programs,i),*available=get(row,"available");
+  const char *observed_name=str(row,"name"),*observed_path=str(row,"path");
+  if(!observed_name||strcmp(observed_name,name)||!observed_path||observed_path[0]!='/'||
+     !json_object_is_type(available,json_type_boolean)||!json_object_get_boolean(available))continue;
+  if(path&&strcmp(path,observed_path))return 0;
+  path=observed_path;
+ }
+ if(!path)return 1;
+ /* Only the version / Node syntax shapes can use an inventory alias. */
+ size_t n=json_object_array_length(argv);
+ const char *flag=n>1?probe_arg(argv,1):"";
+ if(!((n==2&&(!strcmp(flag,"--version")||!strcmp(flag,"-v")||!strcmp(flag,"-V")))||
+      (n==3&&!strcmp(name,"node")&&!strcmp(flag,"--check"))))return 1;
+ J *absolute=json_object_new_string(path);
+ if(!absolute)return 0;
+ if(json_object_array_put_idx(argv,0,absolute)){json_object_put(absolute);return 0;}
+ return 1;
+}
+
+/* Inventory is a host observation in every executor state. It never starts a
+ * shell or acquires authority for an unrecognized segment. Arbitrary commands
+ * still use the configured, separately approved executor. */
 static J *workspace_inventory_plan(const files *s,const char *name,J *args){
- if(!s->protect_credentials||s->isolated_commands==1)return NULL;
+ if(!s->protect_credentials)return NULL;
  J *plan=NULL;
  if(!strcmp(name,"shell"))plan=dc_literal_shell_segments(str(args,"command"));
  else if(!strcmp(name,"exec")){
-  J *argv=dc_literal_command_argv(name,args),*segment=json_object_new_object();
-  plan=json_object_new_array();
-  if(!argv||!segment||!plan){json_object_put(argv);json_object_put(segment);json_object_put(plan);return NULL;}
-  json_object_object_add(segment,"argv",argv);
-  json_object_object_add(segment,"requiresSuccess",json_object_new_boolean(0));
-  json_object_object_add(segment,"statusVariables",json_object_new_array());
-  if(json_object_array_add(plan,segment)){json_object_put(segment);json_object_put(plan);return NULL;}
+  J *argv=dc_literal_command_argv(name,args);
+  if(!literal_argv_valid(argv)){json_object_put(argv);return NULL;}
+  if(json_object_array_length(argv)==3&&
+     (!strcmp(probe_arg(argv,0),"/bin/sh")||!strcmp(probe_arg(argv,0),"/bin/bash"))&&
+     !strcmp(probe_arg(argv,1),"-c")){
+   plan=dc_literal_shell_segments(probe_arg(argv,2));json_object_put(argv);
+  }else{
+   J *segment=json_object_new_object(),*condition=json_object_new_boolean(0),*variables=json_object_new_array();
+   plan=json_object_new_array();
+   if(!segment||!condition||!variables||!plan){json_object_put(argv);json_object_put(segment);json_object_put(condition);json_object_put(variables);json_object_put(plan);return NULL;}
+   if(json_object_object_add(segment,"argv",argv)){json_object_put(argv);json_object_put(segment);json_object_put(condition);json_object_put(variables);json_object_put(plan);return NULL;}
+   if(json_object_object_add(segment,"requiresSuccess",condition)){json_object_put(condition);json_object_put(variables);json_object_put(segment);json_object_put(plan);return NULL;}
+   if(json_object_object_add(segment,"statusVariables",variables)){json_object_put(variables);json_object_put(segment);json_object_put(plan);return NULL;}
+   if(json_object_array_add(plan,segment)){json_object_put(segment);json_object_put(plan);return NULL;}
+  }
  }
  if(!plan)return NULL;
  for(size_t i=0;i<json_object_array_length(plan);i++){
   J *segment=json_object_array_get_idx(plan,i);
+  if(!probe_observed_program(s,get(segment,"argv"))){json_object_put(plan);return NULL;}
   inventory_probe kind=probe_kind(s,get(segment,"argv"));
   J *value=kind==probe_unknown?NULL:json_object_new_int(kind);
   if(!value||json_object_object_add(segment,"kind",value)){
@@ -3439,17 +3475,74 @@ static J *workspace_inventory_plan(const files *s,const char *name,J *args){
  return plan;
 }
 
-static const char *command_policy_reason(J *argv){
+static const char *command_policy_reason_depth(J *argv,unsigned depth){
+ const char *unsupported="Cannot inspect this env wrapper. Use separate literal options and arguments; use mkdir_workspace for workspace directories.";
+ if(depth>16)return unsupported;
  if(!literal_argv_valid(argv))return NULL;
  size_t count=json_object_array_length(argv),at=0;
- const char *program=probe_arg(argv,at);
- const char *last=strrchr(program,'/');
- program=last?last+1:program;
- if(count>=3&&(!strcmp(program,"sudo")||!strcmp(program,"env")||!strcmp(program,"command"))){
-  program=probe_arg(argv,++at);
-  last=strrchr(program,'/');
-  if(last)program=last+1;
+ const char *program=NULL;
+ /* Walk transparent literal wrappers, including their option operands and
+  * env assignments. Stop at the actual program: SSH's quoted payload is data
+  * here, not another local command to which workspace guards should apply. */
+ while(at<count){
+  const char *word=probe_arg(argv,at),*equals=strchr(word,'=');
+  size_t key=equals?(size_t)(equals-word):0;
+  if(key&&(word[0]=='_'||(word[0]>='A'&&word[0]<='Z')||(word[0]>='a'&&word[0]<='z'))&&
+     strspn(word,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")==key){at++;continue;}
+  const char *last=strrchr(word,'/');program=last?last+1:word;
+  int env=!strcmp(program,"env"),sudo=!strcmp(program,"sudo"),command=!strcmp(program,"command"),exec=!strcmp(program,"exec");
+  if(!env&&!sudo&&!command&&!exec)break;
+  at++;
+  while(at<count&&probe_arg(argv,at)[0]=='-'){
+   const char *flag=probe_arg(argv,at++);
+   if(command&&(!strcmp(flag,"-v")||!strcmp(flag,"-V")))return NULL;
+   if(!strcmp(flag,"--"))break;
+   const char *split=NULL;
+   if(env&&(!strcmp(flag,"-S")||!strcmp(flag,"--split-string"))){
+    if(at==count)return unsupported;
+    split=probe_arg(argv,at++);
+   }else if(env&&!strncmp(flag,"--split-string=",15))split=flag+15;
+   else if(env&&!strncmp(flag,"-S",2))split=flag+2;
+   if(split){
+    /* env splits words, it does not execute shell operators. Accept only a
+     * bounded literal word list for inspection and retain the original tail.
+     * This never rewrites execution or grants the wrapped command permission. */
+    /* env has extra escapes (notably \\_ word separation) and expansion
+     * rules. Do not interpret those through the shell literal lexer. */
+    if(strpbrk(split,"\\$#"))return unsupported;
+    J *segments=dc_literal_shell_segments(split);
+    J *segment=segments&&json_object_array_length(segments)==1?json_object_array_get_idx(segments,0):NULL;
+    J *parsed=get(segment,"argv"),*variables=get(segment,"statusVariables");
+    J *words=json_object_new_array();
+    const char *reason=unsupported;
+    int valid=literal_argv_valid(parsed)&&variables&&json_object_array_length(variables)==0&&words;
+    if(valid){
+     /* Split words re-enter env option processing, not program dispatch. */
+     J *env_word=json_object_new_string("env");
+     if(!env_word)valid=0;
+     else if(json_object_array_add(words,env_word)){json_object_put(env_word);valid=0;}
+     for(size_t i=0;valid&&i<json_object_array_length(parsed);i++){
+      J *word=json_object_get(json_object_array_get_idx(parsed,i));
+      if(json_object_array_add(words,word)){json_object_put(word);valid=0;}
+     }
+     for(size_t i=at;valid&&i<count;i++){
+      J *word=json_object_get(json_object_array_get_idx(argv,i));
+      if(json_object_array_add(words,word)){json_object_put(word);valid=0;break;}
+     }
+     if(valid)reason=command_policy_reason_depth(words,depth+1);
+    }
+    json_object_put(words);json_object_put(segments);
+    return reason;
+   }
+   int operand=(env&&(!strcmp(flag,"-u")||!strcmp(flag,"--unset")||!strcmp(flag,"-C")||!strcmp(flag,"--chdir")||!strcmp(flag,"-P")))||
+      (sudo&&(!strcmp(flag,"-u")||!strcmp(flag,"--user")||!strcmp(flag,"-g")||!strcmp(flag,"--group")||
+              !strcmp(flag,"-h")||!strcmp(flag,"--host")||!strcmp(flag,"-p")||!strcmp(flag,"--prompt")||!strcmp(flag,"-C")))||
+      (exec&&!strcmp(flag,"-a"));
+   if(env&&!operand&&strcmp(flag,"-i")&&strcmp(flag,"--ignore-environment")&&strcmp(flag,"-v"))return unsupported;
+   if(operand&&at<count)at++;
+  }
  }
+ if(at==count||!program)return NULL;
  const char *subcommand=at+1<count?probe_arg(argv,at+1):"";
  int pip=!strcmp(program,"pip")||!strcmp(program,"pip3");
  int python=!strcmp(program,"python")||!strcmp(program,"python3");
@@ -3462,6 +3555,10 @@ static const char *command_policy_reason(J *argv){
    return "Use the bound workspace only. Call mkdir_workspace with a project-relative path, such as .tmp or out. Do not retry /tmp, /private/tmp, or any absolute destination.";
  }
  return NULL;
+}
+
+static const char *command_policy_reason(J *argv){
+ return command_policy_reason_depth(argv,0);
 }
 
 static const char *workspace_command_policy(const char *name,J *args){
@@ -3585,6 +3682,20 @@ static J *probe_echo_value(J *segment,int previous){
  buffer[used]=0;return json_object_new_string_len(buffer,(int)used);
 }
 
+static ah_status probe_unavailable(char **out,size_t cap,J *rows){
+ static const char body[]="{\"error\":\"executor_unavailable\",\"effectApplied\":false,\"message\":\"本机命令执行器不可用，当前程序探测未执行。可通过 设置 → 命令执行环境 启用本机执行器\"}";
+ J *receipt=dunlin_json_parse(body,sizeof body-1);
+ if(!receipt)return result(out,AH_FAILED,"could not allocate unavailable probe observation");
+ if(!inventory_add(receipt,"hostObservations",json_object_get(rows))||
+    !inventory_add(receipt,"unexecutedSegment",json_object_new_int((int)json_object_array_length(rows)))){
+  json_object_put(receipt);return result(out,AH_FAILED,"could not retain settled probe observations");
+ }
+ const char *encoded=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);
+ ah_status status=!encoded?result(out,AH_FAILED,"could not encode unavailable probe observation"):
+     strlen(encoded)>cap?result(out,AH_BUDGET,"no budget for unavailable probe observation"):
+     result(out,AH_TOOL_REPORTED_FAILURE,encoded);
+ json_object_put(receipt);return status;
+}
 static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  J *rows=json_object_new_array();
  if(!rows)return result(out,AH_FAILED,"could not allocate inventory output");
@@ -3640,6 +3751,7 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
     }
     status=code?"not_found":"found";
    }else if(kind==probe_program_version||kind==probe_node_syntax){
+    if(!s->probe_runner){ah_status unavailable=probe_unavailable(out,cap,rows);json_object_put(rows);return unavailable;}
     uint64_t elapsed=ah_os_now_ms(NULL)-start;
     if(timeout&&elapsed>=timeout){json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out");}
     const char *command[67]={0};
@@ -3653,7 +3765,11 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
     }
     if(ran==AH_DONE||ran==AH_EXEC_FAILED)execution=raw?dunlin_json_parse(raw,strlen(raw)):NULL;
     free(raw);
-    if(!execution){json_object_put(rows);return result(out,ran==AH_DONE?AH_FAILED:ran,"private input probe did not complete");}
+    if(!execution){
+     if(ran==AH_TOOL_UNAVAILABLE){ah_status unavailable=probe_unavailable(out,cap,rows);json_object_put(rows);return unavailable;}
+     json_object_put(rows);
+     return result(out,ran==AH_DONE?AH_FAILED:ran,"private input probe did not complete");
+    }
     J *exit_value=get(execution,"exit_code");
     const char *execution_cwd=str(execution,"cwd");
     if(!json_object_is_type(exit_value,json_type_int)||json_object_get_int64(exit_value)<0||
@@ -3843,6 +3959,9 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
 #ifdef __APPLE__
    J *inventory=workspace_inventory_plan(s,name,args);
    if(inventory){json_object_put(inventory);*approval=*effect=0;return AH_DONE;}
+   if(s->isolated_commands<0&&(!strcmp(name,"shell")||!strcmp(name,"exec"))){
+    *approval=*effect=0;snprintf(error,cap,"Command executor unavailable. 可通过 设置 → 命令执行环境 启用本机执行器");return AH_TOOL_UNAVAILABLE;
+   }
 #endif
    /* The configured macOS executor admits processes through the approved
     * effect route. A platform read-only classification alone cannot use it. */
@@ -3987,6 +4106,8 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   json_object_put(inventory);
   return status;
  }
+ if(s->isolated_commands<0&&(!strcmp(name,"shell")||!strcmp(name,"exec")))
+  return result(out,AH_TOOL_UNAVAILABLE,"Command executor unavailable. 可通过 设置 → 命令执行环境 启用本机执行器");
 #endif
  return s->commands.call(s->commands.ctx,name,args,hooks,cap,timeout,out);
 }
@@ -4060,7 +4181,7 @@ int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
  return s->bound_read_path!=NULL;
 }
 void dc_project_tools_require_isolated_commands(ah_tool_service *tools,int guest){
- if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=guest?1:2;
+ if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=guest<0?-1:guest?1:2;
 }
 void dc_project_tools_probes(ah_tool_service *tools,void *context,dc_project_probe_runner runner,J *programs){
  if(!tools||tools->schema!=schema||!tools->ctx)return;

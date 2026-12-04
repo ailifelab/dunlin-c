@@ -70,7 +70,8 @@ static void release(void *user,void *memory) { (void)user; free(memory); }
 
 static dunlin_permission_decision workspace_decide(void *unused,const char *name,const char *arguments) {
     (void)unused;(void)arguments;
-    return name&&!strcmp(name,"write_file")?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
+    return name&&(!strcmp(name,"write_file")||!strcmp(name,"patch_file")||!strcmp(name,"mkdir_workspace"))
+        ?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
 }
 static const dunlin_permission_adapter_v1 workspace_adapter={NULL,workspace_decide};
 
