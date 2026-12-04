@@ -131,6 +131,7 @@ private struct ScheduleDraft {
 }
 
 struct ChatScheduleButton: View {
+  var openRequest: UUID? = nil
   private struct Target: Identifiable {
     let id: String
     let epoch: Int64
@@ -144,11 +145,16 @@ struct ChatScheduleButton: View {
       if let chat = store.selected { presented = Target(id: chat, epoch: store.identityEpoch) }
     }
     .buttonStyle(.plain)
-    .font(.system(size:14)).fixedSize()
+    .font(.system(size:16)).fixedSize()
     .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
     .accessibilityIdentifier("schedule.open")
     .sheet(item: $presented) { target in
       ChatSchedulePanel(chat: target.id, epoch: target.epoch).environmentObject(store)
+    }
+    .onChange(of: openRequest) { _, request in
+      if request != nil, let chat = store.selected {
+        presented = Target(id: chat, epoch: store.identityEpoch)
+      }
     }
   }
 }

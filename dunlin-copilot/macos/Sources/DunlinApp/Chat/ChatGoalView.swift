@@ -79,17 +79,18 @@ extension WorkspaceStore {
 }
 
 struct ChatGoalButton: View {
+  var openRequest: UUID? = nil
   @EnvironmentObject private var store: WorkspaceStore
   @State private var presented: GoalComposerRequest?
   @State private var lastTarget: GoalComposerRequest?
 
   var body: some View {
-    Button("目标…") {
+    Button("聊天目标…") {
       guard let chat = store.selected else { return }
       present(GoalComposerRequest(chat: chat, epoch: store.identityEpoch, objective: ""))
     }
       .buttonStyle(.plain)
-      .font(.system(size:14)).fixedSize()
+      .font(.system(size:16)).fixedSize()
       .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
       .accessibilityIdentifier("goal.open")
       .sheet(item: $presented, onDismiss: continueIfReady) { target in
@@ -104,6 +105,10 @@ struct ChatGoalButton: View {
       }
       .onChange(of: store.goalComposerRequest) { _, request in
         if let request { present(request); store.goalComposerRequest = nil }
+      }
+      .onChange(of: openRequest) { _, request in
+        guard request != nil, let chat = store.selected else { return }
+        present(GoalComposerRequest(chat: chat, epoch: store.identityEpoch, objective: ""))
       }
   }
 

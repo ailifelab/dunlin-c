@@ -212,7 +212,7 @@ struct ChatModelPicker: View {
         Text(store.requiresModelSelection ? "选择模型" : store.profiles.first(where: {
           $0.id == store.profileID
         })?.name ?? "选择模型")
-          .lineLimit(2).fixedSize(horizontal:false,vertical:true)
+          .font(.system(size: 16)).fixedSize(horizontal:false,vertical:true)
           .frame(maxWidth:210,alignment:.leading)
           .layoutPriority(1)
         Image(systemName: "chevron.down").font(.caption2)
@@ -260,7 +260,7 @@ private struct ChatModelPickerPanel:View {
     VStack(alignment:.leading,spacing:12) { Text(title).font(.headline); ScrollView { VStack(alignment:.leading,spacing:4,content:content).frame(maxWidth:.infinity,alignment:.leading) } }.frame(width:190)
   }
   private func choice(_ title:String,selected:Bool,action:@escaping ()->Void)->some View {
-    Button(action:action) { HStack { Text(title).lineLimit(2); Spacer(minLength:4); if selected { Image(systemName:"checkmark") } }.padding(8).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle()) }
+    Button(action:action) { HStack { Text(title).fixedSize(horizontal:false,vertical:true); Spacer(minLength:4); if selected { Image(systemName:"checkmark") } }.padding(8).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle()) }
       .buttonStyle(.plain).background(selected ? Color.accentColor.opacity(0.12) : Color.clear,in:RoundedRectangle(cornerRadius:6))
   }
 }

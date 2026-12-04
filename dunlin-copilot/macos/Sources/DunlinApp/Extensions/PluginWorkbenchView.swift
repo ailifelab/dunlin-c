@@ -12,6 +12,7 @@ private let companionTitles = [
 struct ChatCompanions: View {
   @EnvironmentObject var store: WorkspaceStore
   let chat: String
+  var openRequest: UUID? = nil
   @State private var selection: String?
   @State private var showing = false
 
@@ -20,6 +21,7 @@ struct ChatCompanions: View {
     if let first = clients.first {
       Button { showing.toggle() } label: { Label("桌宠", systemImage: "pawprint") }
         .accessibilityIdentifier("chat.companions")
+        .onChange(of: openRequest) { _, request in if request != nil { showing = true } }
         .popover(isPresented: $showing) {
           let client = clients.first { $0.ownerID == selection } ?? first
           VStack(spacing: 0) {
