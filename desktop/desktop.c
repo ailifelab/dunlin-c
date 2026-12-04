@@ -47,6 +47,8 @@
 #include "compaction.h"
 #include "preparation.h"
 #include "request_snapshot.h"
+#include "budget_preview.h"
+#include "dunlin/compact/request_prompt.h"
 #include "index_control.h"
 #include "agents.h"
 #include "chat_followups.h"
@@ -2401,6 +2403,64 @@ static int append_skills(J *cfg,J *skills){
     }
     json_object_object_add(cfg,"system_prompt",json_object_new_string_len(prompt,(int)used));free(prompt);return 1;
 }
+/* Pure preparation of the exact host/Skills system prompt. Only cfg changes;
+ * the store supplies borrowed already-injected instructions, never I/O here.
+ * 0 allocation failure, 1 prepared, 2 enabled Skills exceed the existing cap. */
+static int prepare_desktop_prompt(dc_store *s,J *cfg,J *project,J *enabled_skills,
+    int use_adapter,int prior_active,int unavailable,int unbound,
+    int disclose_workspace,const char *model_workspace,const char *effective_policy){
+    if(project){
+        const char *instructions=json_object_get_string(get(project,"instructions"));
+        const char *system=json_object_get_string(get(cfg,"system_prompt"));
+        if(instructions&&*instructions){
+            size_t n=strlen(system?system:"")+strlen(instructions)+64;char *prompt=malloc(n);
+            if(!prompt){return 0;}
+            snprintf(prompt,n,"%s\n\nProject instructions:\n%s",system?system:"",instructions);
+            json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);
+        }
+    }
+    /* New turns only: frozen pending turns retain their admitted prompt. */
+    if(use_adapter&&(!prior_active||unavailable)){
+        const char *base=json_object_get_string(get(cfg,"system_prompt")),*contract=dc_agent_feedback_prompt();
+        const char *structured=dc_agents_structured_instruction(s);
+        char *host_contract=dc_agent_host_contract("zh-CN",1,0,0);
+        J *root_label=disclose_workspace?json_object_new_string(model_workspace):NULL;
+        const char *root_value=root_label?json_object_to_json_string_ext(root_label,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE):"";
+        const char *workspace_note=unavailable?"The bound working folder is unavailable. Tell the user and continue with text only.":
+            unbound?"This chat has no project binding. Relative file paths address its own default workspace.":
+            disclose_workspace?(project?"Current working folder for this project chat: ":"Current working folder for this ordinary chat: "):
+            "This chat has a working folder.";
+        const char *read_note=unbound&&strcmp(effective_policy,"noTools")?
+            "\nUse filesystem tools only when requested. Use a relative filename for new output and the literal absolute path for a user-requested external file. For an explicitly requested directory-wide edit, request directory access first. Shell and subprocesses are unavailable.":
+            strcmp(effective_policy,"noTools")?
+            "\nIf asked to inspect the bound folder, use list_files with an empty path to see its root, then read or search relative paths. "
+            "If a listing reports truncated=true, use nextAfter as after to continue listing the same path. "
+            "Use these read-only tools without a shell. A command backend failure does not make the bound files unavailable.":
+            "\nThe current tool policy does not permit filesystem access.";
+        const char *write_note="";
+        const char *terminal_note="\n凡是要用户在终端执行的命令（最终回复里的命令块），必须 cd 到绝对目录或使用绝对路径，"
+            "形如：cd /abs/project && node --check /abs/file 或直接 /abs/path/node --check /abs/file。禁止只给相对路径命令。"
+            "优先使用上述当前工作目录；不得让用户 cd 到工具的私有输入快照 cwd。路径含空格时正确引用。";
+#ifdef __APPLE__
+        if(disclose_workspace&&!strcmp(effective_policy,"ask"))
+            write_note="\nFor output files, create any missing project-relative parent with mkdir_workspace before write_file. "
+                "Use .tmp/ inside the project for scratch files. Never write to /tmp, /private/tmp or other absolute paths. "
+                "If a required program is unavailable, report it and continue independent work. Ask the user before arranging installation.";
+#endif
+        size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
+            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+strlen(terminal_note)+7;
+        char *prompt=host_contract&&(!disclose_workspace||root_label)?malloc(n):NULL;
+        if(!prompt){json_object_put(root_label);free(host_contract);return 0;}
+        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
+            read_note,write_note,terminal_note,structured?"\n\n":"",structured?structured:"");
+        json_object_put(root_label);
+        json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);free(host_contract);
+    }
+    if(json_object_array_length(enabled_skills)&&!append_skills(cfg,enabled_skills)){
+        return 2;
+    }
+    return 1;
+}
 static int ptc_binding_matches(dc_store *s,const char *chat,const char *run,const dc_ptc_pipeline_v1 *pipeline){
     if(!run)return !pipeline;
     sqlite3_stmt *q=prepare(s,"SELECT json_extract(snapshot,'$._ptc_host_policy') FROM run_records WHERE id=? AND chat=?");
@@ -2975,55 +3035,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
 #endif
     json_object_object_del(cfg,"desktop_tools");
     if(!adapter_ok){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"failed\",\"text\":\"无法打开项目工具服务\"}");}
-    if(project){
-        const char *instructions=json_object_get_string(get(project,"instructions"));
-        const char *system=json_object_get_string(get(cfg,"system_prompt"));
-        if(instructions&&*instructions){
-            size_t n=strlen(system?system:"")+strlen(instructions)+64;char *prompt=malloc(n);
-            if(!prompt){json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
-            snprintf(prompt,n,"%s\n\nProject instructions:\n%s",system?system:"",instructions);
-            json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);
-        }
-    }
-    /* New turns only: frozen pending turns retain their admitted prompt. */
-    if(use_adapter&&(!prior_active||unavailable)){
-        const char *base=json_object_get_string(get(cfg,"system_prompt")),*contract=dc_agent_feedback_prompt();
-        const char *structured=dc_agents_structured_instruction(s);
-        char *host_contract=dc_agent_host_contract("zh-CN",1,0,0);
-        J *root_label=disclose_workspace?json_object_new_string(model_workspace):NULL;
-        const char *root_value=root_label?json_object_to_json_string_ext(root_label,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE):"";
-        const char *workspace_note=unavailable?"The bound working folder is unavailable. Tell the user and continue with text only.":
-            unbound?"This chat has no project binding. Relative file paths address its own default workspace.":
-            disclose_workspace?(project?"Current working folder for this project chat: ":"Current working folder for this ordinary chat: "):
-            "This chat has a working folder.";
-        const char *read_note=unbound&&strcmp(effective_policy,"noTools")?
-            "\nUse filesystem tools only when requested. Use a relative filename for new output and the literal absolute path for a user-requested external file. For an explicitly requested directory-wide edit, request directory access first. Shell and subprocesses are unavailable.":
-            strcmp(effective_policy,"noTools")?
-            "\nIf asked to inspect the bound folder, use list_files with an empty path to see its root, then read or search relative paths. "
-            "If a listing reports truncated=true, use nextAfter as after to continue listing the same path. "
-            "Use these read-only tools without a shell. A command backend failure does not make the bound files unavailable.":
-            "\nThe current tool policy does not permit filesystem access.";
-        const char *write_note="";
-        const char *terminal_note="\n凡是要用户在终端执行的命令（最终回复里的命令块），必须 cd 到绝对目录或使用绝对路径，"
-            "形如：cd /abs/project && node --check /abs/file 或直接 /abs/path/node --check /abs/file。禁止只给相对路径命令。"
-            "优先使用上述当前工作目录；不得让用户 cd 到工具的私有输入快照 cwd。路径含空格时正确引用。";
-#ifdef __APPLE__
-        if(disclose_workspace&&!strcmp(effective_policy,"ask"))
-            write_note="\nFor output files, create any missing project-relative parent with mkdir_workspace before write_file. "
-                "Use .tmp/ inside the project for scratch files. Never write to /tmp, /private/tmp or other absolute paths. "
-                "If a required program is unavailable, report it and continue independent work. Ask the user before arranging installation.";
-#endif
-        size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
-            (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+strlen(terminal_note)+7;
-        char *prompt=host_contract&&(!disclose_workspace||root_label)?malloc(n):NULL;
-        if(!prompt){json_object_put(root_label);free(host_contract);json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return NULL;}
-        snprintf(prompt,n,"%s\n\n%s\n%s\n\n%s%s%s%s%s%s%s",base?base:"",contract,host_contract,workspace_note,root_value,
-            read_note,write_note,terminal_note,structured?"\n\n":"",structured?structured:"");
-        json_object_put(root_label);
-        json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);free(host_contract);
-    }
-    if(json_object_array_length(enabled_skills)&&!append_skills(cfg,enabled_skills)){
-        json_object_put(enabled_skills);dc_project_tools_close(&file_tools);json_object_put(project);json_object_put(cfg);free(workspace);return strdup("{\"status\":\"budget_exhausted\",\"text\":\"启用的 Skills 内容超过当前配置上限，请关闭部分项目或对话 Skills。\"}");
+    int prompt_ready=prepare_desktop_prompt(s,cfg,project,enabled_skills,use_adapter,
+        prior_active,unavailable,unbound,disclose_workspace,model_workspace,effective_policy);
+    if(prompt_ready!=1){
+        json_object_put(enabled_skills);dc_project_tools_close(&file_tools);
+        json_object_put(project);json_object_put(cfg);free(workspace);
+        return prompt_ready==2?strdup("{\"status\":\"budget_exhausted\",\"text\":\"启用的 Skills 内容超过当前配置上限，请关闭部分项目或对话 Skills。\"}"):NULL;
     }
     /* The admitted effective prompt includes host guidance and frozen Skills.
      * Rebuilding from public settings on recovery omits the new-turn-only host
@@ -4140,3 +4157,5 @@ char *dc_search_filtered(dc_store *s,const char *query,const char *project,int64
     json_object_put(matches);
     return r;
 }
+
+#include "budget_preview.inc"

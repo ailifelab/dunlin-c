@@ -155,7 +155,7 @@ if(WIN32)
     target_compile_options(dunlin_agent PRIVATE /W4)
 
     add_library(dunlin_runtime STATIC
-        dunlin-compact/runtime/runtime.c dunlin-compact/runtime/intent.c dunlin-compact/runtime/profile_hash.c dunlin-compact/runtime/credential.c)
+        dunlin-compact/runtime/runtime.c dunlin-compact/runtime/request_prompt.c dunlin-compact/runtime/intent.c dunlin-compact/runtime/profile_hash.c dunlin-compact/runtime/credential.c)
     add_library(DunlinC::Runtime ALIAS dunlin_runtime)
     target_include_directories(dunlin_runtime PRIVATE include dunlin-compact/plugins dunlin-compact/runtime dunlin-compact/platform)
     target_link_libraries(dunlin_runtime PUBLIC DunlinC::Kernel DunlinC::Agent)

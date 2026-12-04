@@ -727,6 +727,12 @@ J *dc_knowledge_snapshot(dc_store *s,const char *chat,const char *query,const ch
  }
  return snapshot;
 }
+J *dc_knowledge_snapshot_read(dc_store *s,const char *chat,const char *query,J *options,const char **error){
+ if(!s||sqlite3_get_autocommit(s->db)){
+  if(error)*error="knowledge_read_snapshot_required";return NULL;
+ }
+ return knowledge_snapshot(s,chat,query,NULL,options,NULL,error);
+}
 
 static int snapshot_valid(dc_store *s,J *snapshot,const char *chat,const char *project){
  char *principal=owner(s);
