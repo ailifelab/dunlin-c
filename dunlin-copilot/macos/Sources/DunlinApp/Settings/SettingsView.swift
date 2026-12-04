@@ -322,6 +322,14 @@ struct ModelEditor: View {
   @State private var warning = ""
   @State private var deploymentVisible = false
   @State private var budgetNotice = ""
+  @State private var chatBudgetEnabled = true
+  @State private var budgetPreview: ChatBudgetPreview?
+  @State private var budgetPreviewResultKey: ChatBudgetPreviewKey?
+  @State private var budgetPreviewRequest = UUID()
+  @State private var budgetPreviewWork: DispatchWorkItem?
+  @State private var budgetPreviewLoading = false
+  @State private var budgetPreviewIssue = ""
+  @State private var budgetPreviewVisible = false
   init(profile: ModelProfile, page: Binding<String>, onClose: @escaping () -> Void) {
     original = profile
     _page = page
@@ -502,7 +510,10 @@ struct ModelEditor: View {
           }
         }
         if page == "budget" {
-          Section("上下文能力与预算") {
+          Section("当前聊天草稿") {
+            chatBudgetPreviewSection
+          }
+          Section("全局模型能力与预算") {
             if let capability = draft.contextLimit {
               let estimated = draft.contextSource == "服务返回输入上限，作为保守总窗口使用"
                 || draft.contextSource == "provider-input-limit-conservative"
@@ -542,12 +553,21 @@ struct ModelEditor: View {
                   }), format: .number)
               Text("手动填写的是部署声明，不会标记为已实测的服务能力。").font(.caption).foregroundStyle(.secondary)
             }
-            if let range = draft.contextEditorRange {
-              LabeledContent("上下文预算", value: "\(range.selected) tokens")
+            Text(chatBudgetEnabled && matchingBudgetPreview != nil
+              ? "下方预算使用当前聊天草稿的估算保护下限；保存仍会更新此全局模型配置。"
+              : "下方仅校验全局模型能力，不代表当前聊天草稿能放入窗口。")
+              .font(.caption).foregroundStyle(.secondary)
+            if chatBudgetRangeConflict {
+              Text("当前聊天草稿没有有效预算范围。请缩短草稿、减少来源，或确认更大的部署窗口后刷新。也可关闭聊天下限，仅编辑全局能力预算。")
+                .foregroundStyle(.orange).textSelection(.enabled)
+                .accessibilityIdentifier("model.chatBudget.conflict")
+            } else if let range = draft.editorContextRange(
+              choice: draft.contextBudget == 0 ? nil : draft.contextBudget, protectedInput: currentProtectedInput) {
+              LabeledContent(currentProtectedInput == nil ? "全局上下文预算" : "当前聊天草稿预算", value: "\(range.selected) tokens")
               if range.maximum > range.minimum {
                 Slider(
                   value: Binding(
-                    get: { Double(draft.contextEditorRange?.selected ?? range.recommended) },
+                    get: { Double(range.selected) },
                     set: { setBudget(Int($0.rounded())) }),
                   in: Double(range.minimum)...Double(range.maximum), step: 1
                 )
@@ -556,7 +576,7 @@ struct ModelEditor: View {
               HStack {
                 Text("\(range.minimum)")
                 Spacer()
-                Button("使用自动预算 \(range.recommended)") {
+                Button("使用能力上限 \(range.maximum)") {
                   draft.contextBudget = nil
                   budgetNotice = ""
                 }
@@ -566,12 +586,12 @@ struct ModelEditor: View {
               TextField(
                 "精确预算值",
                 value: Binding(
-                  get: { Int(draft.contextEditorRange?.selected ?? range.selected) },
+                  get: { Int(range.selected) },
                   set: { setBudget($0) }), format: .number)
                 .accessibilityIdentifier("model.contextBudget.precise")
               if !budgetNotice.isEmpty { Text(budgetNotice).font(.caption).foregroundStyle(.secondary) }
               Text(
-                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。窗口上限取模型与部署限制的较小值。输入和工具定义采用启发式 token 估算，可能低估实际用量。这里的下限仅用于配置校验；发送前会另行检查当前请求。"
+                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。能力上限取模型、部署和客户端限制的交集。资源推荐尚未验证；上限不是资源推荐值。聊天下限仅在匹配的当前草稿预览有效时应用，发送前仍会重新检查请求。"
               ).font(.caption).foregroundStyle(.secondary)
               LabeledContent(
                 "预算分配",
@@ -634,6 +654,8 @@ struct ModelEditor: View {
     }.frame(maxWidth: .infinity, minHeight: 530).disabled(store.configSaving).onAppear(
       perform: {
         ownerEpoch = store.identityEpoch
+        budgetPreviewVisible = true
+        scheduleBudgetPreview()
         normalizeBudget()
         if draft.protocolName != "chat", draft.enableThinking != nil || draft.chatTemplate != nil {
           draft.enableThinking = nil
@@ -650,6 +672,8 @@ struct ModelEditor: View {
       onClose()
     }
     .onDisappear {
+      budgetPreviewVisible = false
+      invalidateBudgetPreview()
       credentialRead = nil
       credentialSave = nil
       editorInstance = UUID()
@@ -657,7 +681,18 @@ struct ModelEditor: View {
     .onChange(of: draft) { _, _ in saveRequiresAuthorization = false }
     .onChange(of: secret) { _, _ in saveRequiresAuthorization = false }
     .onChange(of: draft.authentication) { _, _ in loadSecret() }
-    .onChange(of: page) { _, next in if next == "connection" && !credentialLoaded { loadSecret() } }
+    .onChange(of: page) { _, next in
+      if next == "connection" && !credentialLoaded { loadSecret() }
+      scheduleBudgetPreview()
+    }
+    .onChange(of: budgetPreviewKey) { _, _ in scheduleBudgetPreview() }
+    .onChange(of: chatBudgetEnabled) { _, _ in normalizeBudget() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      scheduleBudgetPreview(immediate: true)
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+      invalidateBudgetPreview()
+    }
     .onChange(of: [draft.contextLimit ?? 0, draft.inputLimit ?? 0, draft.deploymentLimit ?? 0, draft.outputLimit ?? 0,
       draft.advertisedOutputLimit ?? 0, draft.maxOutput, draft.contextReserve ?? 512]) { _, _ in normalizeBudget() }
     .onChange(of: store.profiles) { old, models in
@@ -676,13 +711,126 @@ struct ModelEditor: View {
       if draft.contextBudget == before.contextBudget { draft.contextBudget = after.contextBudget }
     }
   }
+  private var budgetPreviewKey: ChatBudgetPreviewKey {
+    store.chatBudgetPreviewKey(edited: draft,
+      unsavedCredential: secret != (originalSecret ?? "")
+        || !ChatBudgetPreview.matchesPersistedConnection(draft, original))
+  }
+  private var matchingBudgetPreview: ChatBudgetPreview? {
+    guard budgetPreviewVisible, page == "budget", budgetPreviewResultKey == budgetPreviewKey,
+      budgetPreviewKey.unavailableReason == nil,
+      let budgetPreview, budgetPreview.hasMeasurement else { return nil }
+    return budgetPreview
+  }
+  private var currentProtectedInput: UInt64? {
+    chatBudgetEnabled ? matchingBudgetPreview?.protectedInput : nil
+  }
+  private var chatBudgetRangeConflict: Bool {
+    guard chatBudgetEnabled, let preview = matchingBudgetPreview,
+      let minimum = preview.minimumWindow, let maximum = preview.maximumWindow else { return false }
+    return minimum > maximum || draft.editorContextRange(choice: nil,
+      protectedInput: preview.protectedInput) == nil
+  }
+  @ViewBuilder private var chatBudgetPreviewSection: some View {
+    if let chat = store.selectedChat {
+      LabeledContent("聊天", value: chat.title.isEmpty ? chat.id : chat.title)
+    }
+    Text("使用当前输入框草稿与已选来源；不发送模型请求，也不保存设置。")
+      .font(.caption).foregroundStyle(.secondary)
+    Toggle("应用当前聊天草稿下限", isOn: $chatBudgetEnabled)
+      .accessibilityIdentifier("model.chatBudget.enabled")
+    HStack {
+      Button("刷新文件与来源") { scheduleBudgetPreview(immediate: true) }
+        .accessibilityIdentifier("model.chatBudget.refresh")
+      if budgetPreviewLoading { ProgressView("正在准备草稿快照…").controlSize(.small) }
+    }
+    if let reason = budgetPreviewKey.unavailableReason {
+      Text(reason).foregroundStyle(.secondary).textSelection(.enabled)
+        .accessibilityIdentifier("model.chatBudget.unavailable")
+    } else if let preview = matchingBudgetPreview {
+      LabeledContent("估算保护输入", value: "\(preview.protectedInput!) tokens")
+        .accessibilityIdentifier("model.chatBudget.protectedInput")
+      LabeledContent("估算完整输入", value: "\(preview.fullInput!) tokens")
+      LabeledContent("草稿所需最小窗口", value: "\(preview.minimumWindow!) tokens")
+        .accessibilityIdentifier("model.chatBudget.minimum")
+      LabeledContent("可用窗口上限", value: "\(preview.maximumWindow!) tokens")
+      LabeledContent("输出 / 协议余量 / 工具数",
+        value: "\(preview.outputReserve!) / \(preview.protocolReserve!) / \(preview.toolCount!)")
+      if preview.requiresSummary == true {
+        Text("仍需语义摘要。此处仅检查必要保护下限，尚未执行摘要，也未证明完整请求可用。")
+          .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+      }
+      if preview.canFit == false {
+        Text("当前窗口未通过这份草稿的估算保护下限检查。请调整预算或输入后重新预览；压缩结果尚未预测。")
+          .foregroundStyle(.orange).textSelection(.enabled)
+      }
+      if let reason = preview.reason, !reason.isEmpty {
+        Text(reason).font(.callout).textSelection(.enabled)
+      }
+      Text("启发式 token 估算，可能低估实际用量，不是真实 tokenizer 保证。文件变更后请刷新；发送时会重新准备与校验。")
+        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+    } else if !budgetPreviewIssue.isEmpty {
+      Text(budgetPreviewIssue).foregroundStyle(.secondary).textSelection(.enabled)
+        .accessibilityIdentifier("model.chatBudget.unavailable")
+    } else if !budgetPreviewLoading {
+      Text("尚无当前草稿的有效预览，请刷新。下方保留全局能力配置语义。")
+        .font(.caption).foregroundStyle(.secondary)
+    }
+  }
+  private func invalidateBudgetPreview() {
+    budgetPreviewRequest = UUID()
+    budgetPreviewWork?.cancel()
+    budgetPreviewWork = nil
+    budgetPreview = nil
+    budgetPreviewResultKey = nil
+    budgetPreviewLoading = false
+    budgetPreviewIssue = ""
+  }
+  private func scheduleBudgetPreview(immediate: Bool = false) {
+    invalidateBudgetPreview()
+    guard budgetPreviewVisible, page == "budget" else { return }
+    let key = budgetPreviewKey
+    guard key.unavailableReason == nil else { return }
+    let request = budgetPreviewRequest
+    budgetPreviewLoading = true
+    let work = DispatchWorkItem {
+      guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
+        store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
+      store.previewChatBudget(key) { reply in
+        guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
+          store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
+        budgetPreviewWork = nil
+        budgetPreviewLoading = false
+        guard reply.ok, let preview = reply.data else {
+          budgetPreviewIssue = "当前草稿预览不可用，请稍后刷新。"
+          return
+        }
+        guard preview.available else {
+          budgetPreviewIssue = preview.reason ?? "当前来源快照暂不可估算。"
+          return
+        }
+        guard preview.hasMeasurement else {
+          budgetPreviewIssue = "预览未返回完整的估算快照，暂不应用聊天下限。"
+          return
+        }
+        budgetPreview = preview
+        budgetPreviewResultKey = key
+        normalizeBudget()
+      }
+    }
+    budgetPreviewWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + (immediate ? 0 : 0.35), execute: work)
+  }
   private func setBudget(_ value: Int) {
-    guard let range = draft.contextEditorRange, draft.setEditorContextBudget(value) else { return }
-    budgetNotice = draft.contextBudget == value ? "" : "预算已调整到有效范围 \(range.minimum)…\(range.maximum) 内。"
+    guard !chatBudgetRangeConflict,
+      let range = draft.editorContextRange(choice: value, protectedInput: currentProtectedInput),
+      draft.setEditorContextBudget(value, protectedInput: currentProtectedInput) else { return }
+    budgetNotice = draft.contextBudget == value ? "" : "预算已调整到有效范围 \(range.minimum)…\(range.maximum) 内；尚未保存。"
   }
   private func normalizeBudget() {
-    guard let choice = draft.contextBudget, choice != 0,
-      let range = draft.contextEditorRange, Int(range.selected) != choice else { return }
+    guard !chatBudgetRangeConflict, let choice = draft.contextBudget, choice != 0,
+      let range = draft.editorContextRange(choice: choice, protectedInput: currentProtectedInput),
+      Int(range.selected) != choice else { return }
     setBudget(choice)
   }
   private func capability(_ title: String, id: String) -> some View {

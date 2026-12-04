@@ -1,4 +1,5 @@
 #define _XOPEN_SOURCE 700
+#include "budget_preview.h"
 #include "recovery.h"
 #include "permissions.h"
 #include "plan_review.h"
@@ -376,6 +377,7 @@ static J *request(dc_store *s,J *r){
  if(!strncmp(op,"catalog.",8))return dc_catalog_request(s,r,NULL);
  if(!strncmp(op,"skills.",7))return dc_skills_request(s,r);
  if(!strncmp(op,"grants.",7))return dc_grants_request(s,r);
+ if(!strcmp(op,"context.preview"))return dc_budget_preview_request(s,r);
  if(!strncmp(op,"context.",8))return dc_compaction_request(s,r);
  if(!strncmp(op,"index.",6))return dc_index_request(s,r);
  if(!strcmp(op,"projects.list"))return dc_workspace_projects(s);
@@ -409,7 +411,7 @@ static J *request(dc_store *s,J *r){
 char *dc_workspace_request(dc_store *s,const char *raw){
  if(!s||!raw||strlen(raw)>8388608)return NULL;
  J *r=dunlin_json_parse(raw,strlen(raw));const char *op=str(r,"op");
- if(strlen(raw)>131072&&(!op||(strcmp(op,"config.preview")&&strcmp(op,"config.save")))){json_object_put(r);return NULL;}
+ if(strlen(raw)>131072&&(!op||(strcmp(op,"config.preview")&&strcmp(op,"config.save")&&strcmp(op,"context.preview")))){json_object_put(r);return NULL;}
  J *out=json_object_is_type(r,json_type_object)?request(s,r):fail("invalid_json");
  char *text=out?strdup(json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN)):NULL;json_object_put(out);json_object_put(r);return text;
 }

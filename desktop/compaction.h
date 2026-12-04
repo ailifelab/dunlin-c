@@ -30,4 +30,12 @@ int dc_compactor_can_expand(const dc_compactor *);
 int dc_compactor_source_changed(const dc_compactor *);
 void dc_compactor_close(dc_compactor *);
 struct json_object *dc_compaction_request(dc_store *,struct json_object *);
+/* Read-only planning over an already assembled model-visible text request.
+ * Reuses the production recent-turn selector, quotation and view builders.
+ * Returns owned numeric estimates only, or NULL with a human-readable reason.
+ * No projector/model invocation, checkpoint/cache/source write or tool call.
+ * Caller owns a coherent read snapshot and keeps inputs stable through call. */
+struct json_object *dc_compactor_preview_measure(dc_store *,const char *chat,
+    struct json_object *policy,struct json_object *history,struct json_object *tools,
+    char *error,size_t);
 #endif

@@ -509,6 +509,28 @@ static ah_status dc_plan_tool_call(void *raw,const char *name,J *args,const ah_h
     return decision==2?AH_TOOL_CONCLUDE:AH_DONE;
 }
 
+/* Share exactly the model-visible plan instruction without activating a mode.
+ * Activation remains exclusively in the actual request projector below. */
+static J *dc_plan_prompt_view(J *history,int active,int review_channel){
+    J *view=NULL;
+    if(!active)return json_object_get(history);
+    if(active){
+        view=json_object_new_array();
+        J *guide=json_object_new_object();
+        json_object_object_add(guide,"role",json_object_new_string("system"));
+        const char *instruction=review_channel?
+            "Plan mode is active. Prepare a plan first. Submit the complete Markdown plan with "
+            "exit_plan_mode for human review. Wait for approval before proceeding with the plan. "
+            "Each tool operation still has its own existing permission policy.":
+            "Plan mode is active. Prepare and present a plan. This run has no review channel. "
+            "Ask the user to switch modes before proceeding with the plan.";
+        json_object_object_add(guide,"content",json_object_new_string(instruction));
+        json_object_array_add(view,guide);
+        for(size_t i=0;i<json_object_array_length(history);i++)
+            json_object_array_add(view,json_object_get(json_object_array_get_idx(history,i)));
+    }
+    return view;
+}
 static dunlin_model_status dc_plan_project(void *raw,const dunlin_model_config *model,
     const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
     J **out,char *error,size_t size)
@@ -526,25 +548,12 @@ static dunlin_model_status dc_plan_project(void *raw,const dunlin_model_config *
         return DUNLIN_MODEL_INVALID;
     }
     run->active=mode.active;
-    J *view=history;
-    if(mode.active){
-        view=json_object_new_array();
-        J *guide=json_object_new_object();
-        json_object_object_add(guide,"role",json_object_new_string("system"));
-        const char *instruction=run->base&&session->hooks&&session->hooks->approve?
-            "Plan mode is active. Prepare a plan first. Submit the complete Markdown plan with "
-            "exit_plan_mode for human review. Wait for approval before proceeding with the plan. "
-            "Each tool operation still has its own existing permission policy.":
-            "Plan mode is active. Prepare and present a plan. This run has no review channel. "
-            "Ask the user to switch modes before proceeding with the plan.";
-        json_object_object_add(guide,"content",json_object_new_string(instruction));
-        json_object_array_add(view,guide);
-        for(size_t i=0;i<json_object_array_length(history);i++)
-            json_object_array_add(view,json_object_get(json_object_array_get_idx(history,i)));
-    }
+    J *view=dc_plan_prompt_view(history,mode.active,
+        run->base&&session->hooks&&session->hooks->approve);
+    if(!view){if(size)snprintf(error,size,"Cannot prepare plan mode.");return DUNLIN_MODEL_INVALID;}
     dunlin_model_status result=DUNLIN_MODEL_OK;
     if(run->next)result=run->next->project(run->next->user,model,options,view,tools,events,out,error,size);
     else *out=json_object_get(view);
-    if(view!=history)json_object_put(view);
+    json_object_put(view);
     return result;
 }

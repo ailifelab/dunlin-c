@@ -93,11 +93,12 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   var contextEditorRange: dc_context_range? {
     editorContextRange(choice: contextBudget == 0 ? nil : contextBudget)
   }
-  func editorContextRange(choice: Int?) -> dc_context_range? {
-    ModelContextBudget.preview(contextCapabilities, inputLimit: UInt64(knownInputLimit ?? 0), choice: choice)
+  func editorContextRange(choice: Int?, protectedInput: UInt64? = nil) -> dc_context_range? {
+    ModelContextBudget.preview(contextCapabilities, inputLimit: UInt64(knownInputLimit ?? 0),
+      choice: choice, protectedInput: protectedInput)
   }
-  @discardableResult mutating func setEditorContextBudget(_ value: Int) -> Bool {
-    guard let range = editorContextRange(choice: value) else { return false }
+  @discardableResult mutating func setEditorContextBudget(_ value: Int, protectedInput: UInt64? = nil) -> Bool {
+    guard let range = editorContextRange(choice: value, protectedInput: protectedInput) else { return false }
     contextBudget = Int(range.selected)
     return true
   }

@@ -21,6 +21,7 @@
 #include <time.h>
 #include <inttypes.h>
 typedef struct json_object J;
+static const char recent_omission_notice[]="Earlier complete turns were excluded by the selected recent-verbatim strategy. Do not infer missing facts or prior permissions from this omission.";
 typedef struct dc_recovered_context {
  J *wire;
  size_t first,end;
@@ -817,7 +818,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   char quotes[1024];size_t quote_bytes=source_quotes(c,source,quotes);
   if(quote_bytes){size_t length=strlen(summary);char *with_quotes=realloc(summary,length+quote_bytes+1);if(!with_quotes){free(summary);json_object_put(source);error(err,size,"无法准备原文保护引用，候选摘要未应用。");return keep_fitting_history(c,history,input,out,DUNLIN_MODEL_LIMIT,err,size);}summary=with_quotes;memcpy(summary+length,quotes,quote_bytes+1);}
  }
- if(!summary)summary=strdup("Earlier complete turns were excluded by the selected recent-verbatim strategy. Do not infer missing facts or prior permissions from this omission.");
+ if(!summary)summary=strdup(recent_omission_notice);
  J *result=summary?view(history,cut,summary,c->pins):NULL;
  size_t after=bytes(result);
  size_t after_tokens=result?dc_context_text_tokens(result):0;
@@ -1576,18 +1577,8 @@ dunlin_model_status dc_compactor_recover(void *ctx,const dunlin_model_config *cf
  }
  return status;
 }
-/* Shorten completed tool results in the request copy only. Current tool chains
- * remain exact, including retries after interruption. Preserve UTF-8 boundaries. */
-static dunlin_model_status project_unbound(dc_compactor *c,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
- if(!c->budget){*out=json_object_get(history);apply_recovered(c,out);return DUNLIN_MODEL_OK;}
- if(!c->shorten_tools){
-  J *cached_view=json_object_get(history);apply_recovered(c,&cached_view);
-  dunlin_model_status status=project_text(c,cfg,options,cached_view,tools,events,out,err,size);
-  if(status==DUNLIN_MODEL_OK&&cached_view==history)apply_recovered(c,out);
-  json_object_put(cached_view);
-  if(status!=DUNLIN_MODEL_LIMIT)c->can_expand=0;
-  return status;
- }
+/* Pure request-copy stage shared by sending and draft preview. */
+static dunlin_model_status excerpt_tool_history(dc_compactor *c,J *history,J **out,char *err,size_t size){
  size_t count=json_object_array_length(history),last_user=0;
  for(size_t i=0;i<count;i++){
   J *m=json_object_array_get_idx(history,i);
@@ -1622,6 +1613,23 @@ static dunlin_model_status project_unbound(dc_compactor *c,const dunlin_model_co
   }
   json_object_array_add(view,m);
  }
+ *out=view;return DUNLIN_MODEL_OK;
+}
+/* Shorten completed tool results in the request copy only. Current tool chains
+ * remain exact, including retries after interruption. Preserve UTF-8 boundaries. */
+static dunlin_model_status project_unbound(dc_compactor *c,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,J **out,char *err,size_t size){
+ if(!c->budget){*out=json_object_get(history);apply_recovered(c,out);return DUNLIN_MODEL_OK;}
+ if(!c->shorten_tools){
+  J *cached_view=json_object_get(history);apply_recovered(c,&cached_view);
+  dunlin_model_status status=project_text(c,cfg,options,cached_view,tools,events,out,err,size);
+  if(status==DUNLIN_MODEL_OK&&cached_view==history)apply_recovered(c,out);
+  json_object_put(cached_view);
+  if(status!=DUNLIN_MODEL_LIMIT)c->can_expand=0;
+  return status;
+ }
+ J *view=NULL;
+ dunlin_model_status extracted=excerpt_tool_history(c,history,&view,err,size);
+ if(extracted!=DUNLIN_MODEL_OK)return extracted;
  apply_recovered(c,&view);
  dunlin_model_status status=project_text(c,cfg,options,view,tools,events,out,err,size);
  if(status!=DUNLIN_MODEL_LIMIT)c->can_expand=0;
@@ -1781,6 +1789,91 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
  c->maximum_input=maximum-caps.overhead_reserve;
  c->recover_context=recover;
  c->service=(dunlin_context_projector_v1){c,project};return c;
+}
+J *dc_compactor_preview_measure(dc_store *s,const char *chat,J *policy,J *history,J *tools,
+    char *err,size_t size){
+ if(!s||!chat||!json_object_is_type(policy,json_type_object)||
+    !json_object_is_type(history,json_type_array)||!json_object_is_type(tools,json_type_array)){
+  error(err,size,"预算预览的请求快照无效。");return NULL;
+ }
+ const char *strategy=str(policy,"strategy");
+ if(!strategy||!strcmp(strategy,"external")){
+  error(err,size,"外部策略尚未提供无执行的计量能力，当前预览不可用。");return NULL;
+ }
+ if(!text_cost_supported(history)){
+  error(err,size,"当前请求含尚未定价的媒体内容，不能提供可用预算范围。");return NULL;
+ }
+ J *selected=get(policy,"selectedLimit");
+ if(!json_object_is_type(selected,json_type_int)||json_object_get_int64(selected)<0||
+    json_object_get_uint64(selected)>INT64_MAX){
+  error(err,size,"所选上下文窗口必须是非负整数。");return NULL;
+ }
+ J *settings=NULL;
+ if(json_object_deep_copy(policy,&settings,NULL)||!settings)return NULL;
+ /* Planning must discover the floor even when the saved selection is stale.
+  * All capability/output/policy checks still use the production constructor. */
+ json_object_object_add(settings,"selectedLimit",json_object_new_int(0));
+ dc_compactor *c=dc_compactor_open(s,chat,settings,0,NULL,err,size);
+ json_object_put(settings);
+ if(!c)return NULL;
+ J *required=NULL,*source=NULL,*out=NULL,*prepared=NULL;
+ size_t original_cost=dc_context_text_tokens(history);
+ if(c->shorten_tools){
+  if(excerpt_tool_history(c,history,&prepared,err,size)!=DUNLIN_MODEL_OK)goto done;
+  history=prepared;
+ }
+ size_t n=json_object_array_length(history),cut=0;
+ if(c->automatic){
+  recent_turn_history rows={history,n,NULL};
+  dc_recent_turn_reader reader={&rows,read_recent_turn,NULL};
+  if(dc_context_recent_turns(&reader,n,c->retain,n,&cut)!=DC_RECENT_TURNS_OK){
+   error(err,size,"无法确认必须保留的完整回合，当前预览不可用。");goto done;
+  }
+ }
+ if(cut){
+  source=json_object_new_array();if(!source)goto done;
+  if(!append_range(source,history,0,cut))goto done;
+  if(!strcmp(strategy,"recent"))required=view(history,cut,recent_omission_notice,c->pins);
+  else{
+   char quotes[1024];source_quotes(c,source,quotes);
+   /* A semantic summary is not executed during preview. Count its mandatory
+    * wrapper/quotes with one nonempty character, never invent summary text or
+    * label the resulting necessary floor as a sufficient full projection. */
+   char minimum_summary[1026];snprintf(minimum_summary,sizeof minimum_summary,".%s",quotes);
+   required=view(history,cut,minimum_summary,c->pins);
+  }
+ }else required=json_object_get(history);
+ if(!required)goto done;
+ size_t schemas=dc_context_tool_tokens(tools),full=original_cost,prepared_cost=dc_context_text_tokens(history),protected=dc_context_text_tokens(required);
+ if(full>SIZE_MAX-schemas||prepared_cost>SIZE_MAX-schemas||protected>SIZE_MAX-schemas){
+  error(err,size,"预算预览计量溢出，未提供范围。");goto done;
+ }
+ full+=schemas;protected+=schemas;
+ int reduced=cut&&protected<prepared_cost+schemas;
+ if(!reduced)protected=prepared_cost+schemas;
+ dc_context_capabilities caps=c->capabilities;
+ caps.selected_limit=(uint64_t)json_object_get_int64(get(policy,"selectedLimit"));
+ dc_context_range range;
+ dc_context_status status=dc_context_budget_with_protected_input(&caps,c->input_limit,(uint64_t)protected,&range);
+ if(status==DC_CONTEXT_UNKNOWN||!range.minimum||!range.maximum){
+  error(err,size,"模型窗口尚未确认，不能提供有保证的预算上限。");goto done;
+ }
+ out=json_object_new_object();if(!out)goto done;
+ json_object_object_add(out,"available",json_object_new_boolean(1));
+ json_object_object_add(out,"measure",json_object_new_string("heuristic-token-estimate"));
+ json_object_object_add(out,"scope",json_object_new_string("mandatory-current-draft-view"));
+ json_object_object_add(out,"protectedInput",json_object_new_uint64(protected));
+ json_object_object_add(out,"fullInput",json_object_new_uint64(full));
+ json_object_object_add(out,"minimumWindow",json_object_new_uint64(range.minimum));
+ json_object_object_add(out,"maximumWindow",json_object_new_uint64(range.maximum));
+ json_object_object_add(out,"selectedWindow",json_object_new_uint64(caps.selected_limit?caps.selected_limit:range.maximum));
+ json_object_object_add(out,"outputReserve",json_object_new_uint64(range.output));
+ json_object_object_add(out,"protocolReserve",json_object_new_uint64(caps.overhead_reserve));
+ json_object_object_add(out,"toolCount",json_object_new_int64((int64_t)json_object_array_length(tools)));
+ json_object_object_add(out,"canFit",json_object_new_boolean(status==DC_CONTEXT_VALID&&range.minimum<=range.maximum&&
+     (!c->input_limit||(c->input_limit>caps.overhead_reserve&&protected<c->input_limit-caps.overhead_reserve))));
+ json_object_object_add(out,"requiresSummary",json_object_new_boolean(reduced&&strcmp(strategy,"recent")));
+ done:json_object_put(prepared);json_object_put(source);json_object_put(required);dc_compactor_close(c);return out;
 }
 dc_compactor *dc_compactor_open_recovery(dc_store *s,const char *chat,const dc_hooks *hooks){
  dc_compactor *c=calloc(1,sizeof *c);
