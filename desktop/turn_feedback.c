@@ -195,6 +195,12 @@ static void feedback_text(char *out,size_t capacity,const char *value){
 static void failure_fix(const char *result,char out[513]){
  J *receipt=result&&strnlen(result,1048577)<=1048576?dunlin_json_parse(result,strlen(result)):NULL;
  const char *code=str(receipt,"error"),*fix=str(receipt,"fix");
+ if(same(code,"executor_unavailable")){
+  J *applied=get(receipt,"effectApplied");
+  fix=json_object_is_type(applied,json_type_boolean)&&!json_object_get_boolean(applied)?
+      "可通过 设置 → 命令执行环境 启用本机执行器。启用操作不会自动重跑命令；保留已有结果。":
+      "先查看工具记录，核对命令是否执行及已有结果；不要重复执行。";
+ }
  if(!fix||!*fix){
   if(same(code,"parent_missing")||same(code,"workspace_parent_missing"))
    fix="先用 mkdir_workspace 创建项目内父目录，再仅重试这个文件；保留已完成的结果。";

@@ -177,8 +177,22 @@ int dc_agent_command_permission_reported(const char *tool,const char *result,con
  }
  return 0;
 }
+static int executor_unavailable_no_effect(struct json_object *value){
+ struct json_object *error=NULL,*applied=NULL;
+ if(!json_object_is_type(value,json_type_object))return 0;
+ json_object_object_get_ex(value,"error",&error);json_object_object_get_ex(value,"effectApplied",&applied);
+ const char *code=json_object_is_type(error,json_type_string)?json_object_get_string(error):NULL;
+ return code&&strlen(code)==(size_t)json_object_get_string_len(error)&&!strcmp(code,"executor_unavailable")&&
+     json_object_is_type(applied,json_type_boolean)&&!json_object_get_boolean(applied);
+}
 static const char *failure_reason(struct json_object *value,const char *result,int mutation){
  const char *why=text(value,"error");
+ if(executor_unavailable_no_effect(value)){
+  struct json_object *message=NULL;json_object_object_get_ex(value,"message",&message);
+  const char *description=text(value,"message");size_t length=strlen(description);
+  return length&&length==(size_t)json_object_get_string_len(message)&&ah_utf8_text(description,length)?
+      description:"执行器不可用，探测未完成";
+ }
  if(!strcmp(why,"parent_missing")||!strcmp(why,"workspace_parent_missing"))return "父目录不存在";
  if(!strcmp(why,"parent_unsafe"))return "父目录越出工作区、包含符号链接或不是目录；具体情况请核对路径";
  if(!strcmp(why,"permission_denied"))return "没有访问目标位置所需的权限";
@@ -208,6 +222,7 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  int mutation=!strcmp(tool,"write_file")||!strcmp(tool,"patch_file")||!strcmp(tool,"write")||!strcmp(tool,"edit");
  const char *action=!strcmp(tool,"inspect_environment")?"查看系统与可用程序":!strcmp(tool,"read_file")?"读取文件":!strcmp(tool,"list_files")?"查看目录":mutation?"更新文件":!strcmp(tool,"shell")||!strcmp(tool,"exec")?"执行命令":!strcmp(tool,"delegate_agent")?"委派任务":!strcmp(tool,"todo_write")?"更新任务进度":"调用工具";
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
+ if((!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed"))&&executor_unavailable_no_effect(value))state="探测未完成";
  if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
  if(!strcmp(outcome,"blocked")){
   if(macos_local_signature_failed(result))state="本机命令组件签名校验失败，命令未运行";

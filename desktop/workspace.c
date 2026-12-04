@@ -21,6 +21,9 @@
 #include "media_records.h"
 #include "agents.h"
 #include "project_files.h"
+#ifdef __APPLE__
+#include "workspace_guest.h"
+#endif
 #include "project_context.h"
 #include "model_identity.h"
 #include "model_switch.h"
@@ -360,6 +363,13 @@ static J *chat_cleanup_preview(dc_store *s,const char *id){
 }
 static J *request(dc_store *s,J *r){
  const char *op=str(r,"op");if(!op)return fail("invalid_request");
+#ifdef __APPLE__
+ if(!strcmp(op,"command.environment.status")){
+  if(json_object_object_length(r)!=1)return fail("invalid_request");
+  J *status=dc_workspace_command_environment_status(s);
+  return status?reply(1,NULL,status):fail("command_environment_status_unavailable");
+ }
+#endif
  if(!strncmp(op,"plan.",5))return dc_plan_review_request(s,r);
  if(!strncmp(op,"goal.",5))return dc_goal_request(s,r,0);
  if(!strncmp(op,"schedule.",9))return dc_schedule_request(s,r);

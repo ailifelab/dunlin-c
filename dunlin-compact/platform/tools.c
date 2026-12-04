@@ -32,7 +32,12 @@
 typedef struct json_object J;
 typedef enum { ECHO, CALC, READ_FILE, WRITE_FILE, EXEC, HTTP_GET, SHELL, COUNT } tool_id;
 typedef struct { int dir; unsigned enabled; char *child_path, *child_home; int registration; const workspace_peers *peers; const char *temporary; const ah_process_output_v1 *process_output; } tool_state;
-#define COMMAND_PROBE_GUIDANCE " Receipts include exit_code and an absolute cwd. Do not append echo $? to collect the exit code. Do not add 2>/dev/null: output is already merged and bounded. Multi-target probes may be written on one line. For node/npm/python versions, first inspect_environment, then use the actual reported path with --version."
+#ifdef __APPLE__
+#define COMMAND_REMOTE_GUIDANCE " Local workspace path and installation restrictions apply independently to local command segments. An SSH remote command, including remote mkdir or installation, is reviewed as a remote operation; it is not a local package installation. Remote operations still require approval. Adding ssh elsewhere does not bypass checks on local segments."
+#else
+#define COMMAND_REMOTE_GUIDANCE ""
+#endif
+#define COMMAND_PROBE_GUIDANCE " Receipts include exit_code and an absolute cwd. Do not append echo $? to collect the exit code. Do not add 2>/dev/null: output is already merged and bounded. Multi-target probes may be written on one line. For node/npm/python versions, first inspect_environment, then use the actual reported path with --version." COMMAND_REMOTE_GUIDANCE
 static const struct {
     const char *name, *desc, *params;
     unsigned count;
@@ -548,7 +553,7 @@ static ah_status call_scoped(void *ctx,const char *name,J *a,const ah_hooks *h,s
     case SHELL:
     case EXEC: {
 #ifdef __APPLE__
-        return result(out,AH_DENIED,"macOS workspace execution requires a configured Dunlin guest");
+        return result(out,AH_DENIED,"macOS workspace execution requires a configured Dunlin guest or authenticated local executor. 可通过 设置 → 命令执行环境 启用本机执行器");
 #else
         char *argv[66];
         int id=find_tool(name);

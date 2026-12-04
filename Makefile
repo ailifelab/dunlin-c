@@ -251,6 +251,12 @@ $(BUILD)/agent-contracts-test: $(BUILD)/tests/agent_contracts.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
 $(BUILD)/runtime-profiles-test: $(BUILD)/tests/runtime_profiles.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
+$(BUILD)/runtime-workspace-permissions-test: $(BUILD)/tests/runtime_workspace_permissions.o $(ARCHIVES)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
+.PHONY: test-runtime-workspace-permissions
+test-runtime-workspace-permissions: $(BUILD)/runtime-workspace-permissions-test
+	$(BUILD)/runtime-workspace-permissions-test $(abspath $(BUILD))
+test-agent-contracts test-runtime-profiles: test-runtime-workspace-permissions
 $(BUILD)/dunlin-compact/runtime/runtime_faults.o: dunlin-compact/runtime/runtime.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Djson_object_object_add=dunlin_profile_test_add -MMD -MP -c $< -o $@

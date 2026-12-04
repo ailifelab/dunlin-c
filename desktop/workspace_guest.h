@@ -18,12 +18,21 @@ ah_approved_effects_v1 dc_workspace_guest_effects(dc_workspace_guest_route *);
 dl_workspace_job_runner dc_workspace_guest_job_runner(struct dc_workspace_guest *);
 
 #if defined(__APPLE__)
+struct dc_store;
+/* Read-only live host status, owned JSON object (json_object_put), NULL on
+ * invalid store or allocation failure. Caller serializes store lifetime as for
+ * other workspace operations. Uses the execution resolver; no launch, storage
+ * write, guest health test, credential access or authorization. Guest preference
+ * is the configured live store, independent of chat/tool permission policy.
+ * Data only: {backend,local:{available,reason},guest:{configured}}. */
+struct json_object *dc_workspace_command_environment_status(struct dc_store *);
 int dc_workspace_local_command_available(void);
-/* Matches the injected project probe runner; only private input snapshots. */
+/* Matches the injected project probe runner; only private input snapshots.
+ * A configured guest does not suppress this independently injected local route.
+ * Missing/unauthenticated helper is AH_TOOL_UNAVAILABLE, not execution failure. */
 ah_status dc_workspace_local_probe(void *,int,const char *const [],const char *,
     const ah_hooks *,size_t,unsigned,char **);
 #define DC_MANAGED_PYTHON_EXECUTABLE "/usr/local/libexec/dunlin-python-runtime/bin/python3"
-struct dc_store;
 /* The trusted caller must verify the managed interpreter/dependency closure
  * before dispatch. A NULL error means only that the verified staged package
  * and settings completed the lifecycle. All arguments are borrowed. */

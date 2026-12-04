@@ -27,7 +27,9 @@ int dc_project_tools_temporary(ah_tool_service *,dc_temporary_paths *,const char
     const char *data_directory,int (*review)(void *,const char *,const char *),void *user);
 /* Enable the canonical spelling of the pinned root for read-only paths. */
 int dc_project_tools_bound_reads(ah_tool_service *,const char *canonical_root);
-/* Use the approved process route for commands the host runs in a VM. */
+/* Before publishing: 1 uses the approved VM process route, 0 the approved local
+ * route, -1 means neither executor is available. Literal inventory stays usable
+ * in every state; unavailable process probes return a no-effect observation. */
 void dc_project_tools_require_isolated_commands(ah_tool_service *,int workspace_guest);
 /* Configure before publishing. Probe execution borrows the pinned workspace
  * and literal argv; input is NULL for version-only or a validated relative

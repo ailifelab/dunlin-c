@@ -12,7 +12,7 @@ struct SettingsView: View {
   private let sidebarInset: CGFloat = 16
   private let sidebarRowInset: CGFloat = 14
   private let sections: [(String, String)] = [
-    ("通用", "gearshape"), ("身份与家庭", "person.2"), ("命令运行环境", "terminal"), ("服务商", "network"), ("模型", "cpu"),
+    ("通用", "gearshape"), ("身份与家庭", "person.2"), ("命令执行环境", "terminal"), ("服务商", "network"), ("模型", "cpu"),
     ("上下文压缩", "text.alignleft"), ("导入配置", "square.and.arrow.down"),
     ("Skills", "square.stack.3d.up"), ("插件", "puzzlepiece.extension"),
     ("DSH 兼容环境", "puzzlepiece.extension"), ("MCP 工具", "wrench.and.screwdriver"), ("商店与来源", "storefront"),
@@ -69,7 +69,8 @@ struct SettingsView: View {
     )
     .tint(store.themeTint)
     .environment(\.chatHTMLPalette,store.themeHTMLPalette)
-    .onChange(of: store.settingsSection) { _,value in contextStrategies=false;if value != "记忆与知识库" {store.knowledgePage = .overview};if value != "插件" {store.pluginSettingsPage = .inventory};store.saveSettings() }
+    .onAppear { migrateCommandEnvironmentSection() }
+    .onChange(of: store.settingsSection) { _,value in migrateCommandEnvironmentSection();contextStrategies=false;if value != "记忆与知识库" {store.knowledgePage = .overview};if value != "插件" {store.pluginSettingsPage = .inventory};store.saveSettings() }
     .onChange(of: store.theme) { _, _ in store.saveSettings() }
     .onChange(of: store.showReasoning) { _, _ in store.saveSettings() }
     .onChange(of: store.generalPreferences) { _, _ in store.saveSettings() }
@@ -127,7 +128,7 @@ struct SettingsView: View {
     case "通用": return "为日常聊天设置默认行为。"
     case "服务商": return editingProvider == nil ? "仅管理服务地址、协议与账号认证；模型在“模型”页管理。" : "连接信息与模型参数分开管理。"
     case "外观": return "选择整体外观；第三方主题可以先预览，再决定应用。"
-    case "命令运行环境": return "查看工作区文件、运行任意命令与本机身份分别管理。"
+    case "命令执行环境": return "查看命令执行器的实际状态与启用方式；工作区访问和聊天权限分别管理。"
     case "身份与家庭": return "每个身份有独立聊天、偏好与授权。"
     case "上下文压缩": return contextStrategies ? "选择适合当前平台的策略，查看依赖与信息损失。" : "控制达到请求预算时如何整理历史。"
     case "导入配置":
@@ -152,32 +153,10 @@ struct SettingsView: View {
     }
   }
   private var commandEnvironmentSettings: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      if store.commandEnvironmentLoaded {
-        Text("已关联的项目使用已加载的虚拟机模板运行命令。")
-      } else {
-        Text("已关联的项目可以在本机运行 Shell 和程序，无需填写虚拟机目录。")
-      }
-      Text("命令仍按当前聊天的权限执行。").foregroundStyle(.secondary)
-      Divider()
-      Text("独立虚拟机").font(.headline)
-      if store.commandTemplateNeedsRestart {
-        Text("目录已登记。重新打开 Dunlin 后会检查并加载。")
-      } else if store.commandEnvironmentLoaded {
-        Text("虚拟机模板已加载。运行命令前须在虚拟机中完成首次设置并安装 Dunlin 工作区服务。")
-      } else {
-        Text("虚拟机仅用于显式配置的独立环境。")
-      }
-      if let template = store.commandTemplate {
-        Text(template.path).font(.callout.monospaced()).textSelection(.enabled)
-      }
-      Button("选择已准备好的目录…", action: store.chooseCommandTemplate)
-        .accessibilityIdentifier("command-environment.choose")
-      if !store.commandTemplateError.isEmpty {
-        Text(store.commandTemplateError).foregroundStyle(.secondary)
-      }
-      Text("首次配置由应用维护者使用 Dunlin 安装器准备模板。在虚拟机中完成 macOS 首次设置、安装 Dunlin 工作区服务并关机后，再选择目录。")
-    }.frame(maxWidth: .infinity, alignment: .leading)
+    SettingsCommandEnvironment()
+  }
+  private func migrateCommandEnvironmentSection() {
+    if store.settingsSection == "命令运行环境" { store.settingsSection = "命令执行环境" }
   }
 
   private var runningModelInventory: some View {
@@ -200,7 +179,7 @@ struct SettingsView: View {
     if store.settingsSection.hasPrefix("plugin:") {
       PluginPageView(pageID:String(store.settingsSection.dropFirst(7)))
     } else { switch store.settingsSection {
-    case "命令运行环境": commandEnvironmentSettings
+    case "命令执行环境": commandEnvironmentSettings
     case "语音与视频": MediaSettingsView()
     case "身份与家庭": IdentitiesSettings()
     case "插件":

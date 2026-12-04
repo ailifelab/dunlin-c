@@ -57,12 +57,46 @@ int dc_workspace_local_command_available(void) {
     return workspace_local_bundle_available();
 }
 
+static int command_status_add(struct json_object *object,const char *key,struct json_object *value){
+    if(!value)return 0;
+    if(!json_object_object_add(object,key,value))return 1;
+    json_object_put(value);return 0;
+}
+
+struct json_object *dc_workspace_command_environment_status(dc_store *owner){
+    if(!owner)return NULL;
+    workspace_local_bundle paths;const char *reason=NULL;
+    int local_available=workspace_local_bundle_resolve_with_reason(&paths,&reason);
+    int guest_configured=owner->workspace_guest!=NULL;
+    struct json_object *root=json_object_new_object(),*local=json_object_new_object(),*guest=json_object_new_object();
+    if(!root||!local||!guest)goto failed;
+    if(!command_status_add(local,"available",json_object_new_boolean(local_available)))goto failed;
+    if(reason){if(!command_status_add(local,"reason",json_object_new_string(reason)))goto failed;}
+    else if(json_object_object_add(local,"reason",NULL))goto failed;
+    if(!command_status_add(guest,"configured",json_object_new_boolean(guest_configured))||
+       !command_status_add(root,"backend",json_object_new_string(guest_configured?"guest":local_available?"local":"unavailable")))goto failed;
+    if(json_object_object_add(root,"local",local))goto failed;local=NULL;
+    if(json_object_object_add(root,"guest",guest))goto failed;guest=NULL;
+    return root;
+failed:
+    json_object_put(root);json_object_put(local);json_object_put(guest);return NULL;
+}
+
+static ah_status local_probe_unavailable(char **out){
+    *out=strdup("可通过 设置 → 命令执行环境 启用本机执行器");
+    return AH_TOOL_UNAVAILABLE;
+}
+
 ah_status dc_workspace_local_probe(void *user,int workspace,const char *const argv[],const char *input,
     const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+    if(!out)return AH_FAILED;
+    *out=NULL;
     dc_workspace_guest_route *route=user;
+    workspace_local_bundle paths;
+    if(!route||!route->local_state||!workspace_local_bundle_resolve(&paths))
+        return local_probe_unavailable(out);
     workspace_guest_host_store local;
-    if(!route||route->guest||!route->local_state||
-       !workspace_local_host_store_open(&local,route->local_state)){
+    if(!workspace_local_host_store_open(&local,route->local_state)){
         *out=strdup("Private probe runner unavailable");return AH_READ_FAILED;
     }
     ah_status status=workspace_local_host_probe(&local,workspace,argv,input,hooks,cap,timeout,out);

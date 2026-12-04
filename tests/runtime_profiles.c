@@ -146,6 +146,12 @@ static void legacy(void) {
     const dunlin_permission_v2 *permission=ak_get(dunlin_scope(current),"permission",2);CHECK(permission);
     CHECK(dunlin_set_permission_mode(current,DUNLIN_PERMISSION_AGENT)&&dunlin_get_permission_mode(current)==DUNLIN_PERMISSION_AGENT);
     CHECK(dunlin_permission_authorize(permission,"write_file","{\"path\":\"note\",\"text\":\"x\"}"));
+    CHECK(dunlin_permission_authorize(permission,"patch_file","{\"path\":\"note\",\"old_text\":\"x\",\"new_text\":\"y\"}"));
+    CHECK(dunlin_permission_authorize(permission,"mkdir_workspace","{\"path\":\"out\"}"));
+    CHECK(!dunlin_permission_authorize(permission,"write","{}"));
+    CHECK(!dunlin_permission_authorize(permission,"edit","{}"));
+    CHECK(!dunlin_permission_authorize(permission,"exec","{}"));
+    CHECK(!dunlin_permission_authorize(permission,"patch_file_extra","{}"));
     CHECK(!dunlin_permission_authorize(permission,"shell","{\"command\":\"date\"}"));
     CHECK(dunlin_set_permission_mode(current,DUNLIN_PERMISSION_FULL_ACCESS)&&dunlin_get_permission_mode(current)==DUNLIN_PERMISSION_FULL_ACCESS);
     CHECK(dunlin_permission_authorize(permission,"shell","{\"command\":\"date\"}"));

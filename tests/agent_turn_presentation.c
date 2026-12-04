@@ -20,6 +20,29 @@ int main(void){
  assert(conflict&&strstr(conflict,"文件已存在，本次未覆盖"));free(conflict);
  char *invalid=dc_agent_action_summary("patch_file","{}","{\"error\":\"invalid_arguments\",\"message\":\"patch source fragment not found\"}","execution_failed");
  assert(invalid&&strstr(invalid,"参数不满足要求")&&strstr(invalid,"patch source fragment not found")&&!strstr(invalid,"invalid_arguments"));free(invalid);
+ const char *enable="本机命令执行器不可用，当前程序探测未执行。可通过 设置 → 命令执行环境 启用本机执行器";
+ /* An earlier syntax segment succeeded; only the current version probe did
+  * not run. The summary must not label the entire combo as unexecuted. */
+ char unavailable[768];snprintf(unavailable,sizeof unavailable,"{\"error\":\"executor_unavailable\",\"effectApplied\":false,\"message\":\"%s\",\"hostObservations\":[{\"status\":\"found\",\"exit_code\":0}],\"unexecutedSegment\":1}",enable);
+ char *probe=dc_agent_action_summary("shell","{\"command\":\"node --version\"}",unavailable,"execution_failed");
+ if(!probe||!strstr(probe,enable)||strstr(probe,"executor_unavailable")){
+  fprintf(stderr,"FAIL unavailable probe guidance lost: %s\n",probe?probe:"NULL");free(probe);return 1;
+ }
+ assert(strstr(probe,"探测未完成")&&!strstr(probe,"本次探测未执行")&&!strstr(probe,"执行成功"));free(probe);
+ probe=dc_agent_action_summary("exec","{}",unavailable,"unknown");
+ assert(probe&&strstr(probe,"结果尚未确认")&&!strstr(probe,"未执行")&&!strstr(probe,"探测未完成")&&!strstr(probe,"启用本机执行器"));free(probe);
+ const char *effects[]={"true","0","\"false\"","null","[]","{}"};
+ for(size_t i=0;i<sizeof effects/sizeof *effects;i++){
+  snprintf(unavailable,sizeof unavailable,"{\"error\":\"executor_unavailable\",\"effectApplied\":%s,\"message\":\"%s\"}",effects[i],enable);
+  probe=dc_agent_action_summary("shell","{}",unavailable,"execution_failed");
+  assert(probe&&!strstr(probe,"未执行")&&!strstr(probe,"启用本机执行器"));free(probe);
+ }
+ probe=dc_agent_action_summary("shell","{}","{\"error\":\"executor_unavailable\",\"message\":\"探测未执行\"}","execution_failed");
+ assert(probe&&!strstr(probe,"未执行"));free(probe);
+ probe=dc_agent_action_summary("shell","{}","{\"error\":\"executor_unavailable\\u0000suffix\",\"effectApplied\":false,\"message\":\"探测未执行\"}","execution_failed");
+ assert(probe&&!strstr(probe,"未执行"));free(probe);
+ probe=dc_agent_action_summary("shell","{}","{\"error\":\"executor_unavailable\",\"effectApplied\":false}","execution_failed");
+ assert(probe&&strstr(probe,"探测未完成")&&!strstr(probe,"未执行")&&!strstr(probe,"executor_unavailable")&&!strstr(probe,"设置"));free(probe);
  char *s=dc_agent_action_summary("exec","{\"executable\":\"/usr/bin/python3\",\"argv\":[\"--version\"]}","Python 3.12.3","completed");assert(s&&strstr(s,"python3 --version")&&!strstr(s,"{\""));free(s);
  s=dc_agent_action_summary("exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"do-not-print-this-script\"]}","","failed");assert(s&&!strstr(s,"do-not-print-this-script"));free(s);
  s=dc_agent_action_summary("shell","{\"command\":\"node --check public/photo-viewer.js; npm test\"}","","running");

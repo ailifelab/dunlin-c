@@ -529,7 +529,8 @@ ah_status workspace_local_host_probe(const workspace_guest_host_store *store,int
        !cap||cap>16*1024*1024||!private_directory(store->tasks))return AH_INVALID_ARGUMENTS;
     if(hooks->cancelled&&hooks->cancelled(hooks->user))return AH_CANCELLED;
     workspace_local_bundle bundle;
-    if(!workspace_local_bundle_resolve(&bundle))return message(out,cap,AH_READ_FAILED,"Authenticated private probe helper unavailable");
+    if(!workspace_local_bundle_resolve(&bundle))return message(out,cap,AH_TOOL_UNAVAILABLE,
+        "Authenticated private probe helper unavailable. 可通过 设置 → 命令执行环境 启用本机执行器");
     if(has_ancestor(store->tasks,workspace)!=0||has_ancestor(workspace,store->tasks)!=0)
         return message(out,cap,AH_DENIED,"Probe snapshot must be disjoint from the project");
     uint64_t start=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/UINT64_C(1000000);
