@@ -31,27 +31,26 @@ extension WorkspaceStore {
   }
   func revokeGrant(_ record: GrantRecord, report: @escaping (ToolGrantReceipt) -> Void) {
     guard let id = record.recordID else { return }
+    let owners = chatGrantCancellationOwners() + agentWorkers.values.map { box in
+      GrantCancellationOwner(control: box.grantCancellation, cancel: { box.cancel() })
+    }
     readLocalView(["op":"grants.list","recordID":id,"chat":record.chat],as:[StoredGrant].self) { reply in
       guard let current = reply.data?.first, reply.ok else {
         report(ToolGrantReceipt(grant:record, message:"这项授权暂不可读，请重新核对。")); return
       }
-      self.requestGrantStop(current.record) { message in report(ToolGrantReceipt(grant:current.record,message:message)) }
+      self.requestGrantStop(current.record, owners: owners) { message in report(ToolGrantReceipt(grant:current.record,message:message)) }
     }
   }
-  private func requestGrantStop(_ grant: GrantRecord, report: @escaping (String) -> Void) {
-    let target=GrantCancellationTarget.resolve(status:grant.status,chat:grant.chat,
-      ordinaryChat:isChatRunning(grant.chat) ? grant.chat : nil,workers:Set(agentWorkers.keys),
-      tasks:agentJobs.map{GrantTaskOwner(id:$0.id,chat:$0.chat,parent:$0.parent,
-        active:["running","waiting","cancel_requested"].contains($0.state))})
-    switch target {
-    case .worker(let id):
-      agentWorkers[id]?.cancel()
-      report("正在停止这项授权所属的协作任务。其他任务继续运行，已产生的效果保留。");return
-    case .ordinary:
-      stopChatRun(grant.chat);report("正在停止这项授权所属的任务，等待执行结果结算。已产生的效果保留。");return
-    case .unavailable:
-      reloadAgentJobs();report("尚未找到这项授权所属的运行任务，已刷新状态；请重新核对。");return
-    case .inactive:break
+  private func requestGrantStop(_ grant: GrantRecord, owners: [GrantCancellationOwner],
+                                report: @escaping (String) -> Void) {
+    if ["awaiting", "issued_once"].contains(grant.status) {
+      guard let id = grant.recordID, owners.contains(where: { $0.request(id) }) else {
+        reloadGrants(chat: grant.chat)
+        report("这次调用已经结束或所属执行器已变化，未停止其他调用。请刷新授权记录后核对。")
+        return
+      }
+      report("正在停止这项授权所属的任务，等待执行结果结算。其他任务继续运行，已产生的效果保留。")
+      return
     }
     if busy {report("这次调用的授权已失效；当前执行中的任务不受影响。");return}
     guard let id=grant.recordID else{return}

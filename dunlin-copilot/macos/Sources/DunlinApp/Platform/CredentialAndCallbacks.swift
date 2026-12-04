@@ -8,6 +8,7 @@ import SwiftUI
 final class Callbacks: @unchecked Sendable {
   private let lock = NSCondition()
   private var stopped = false
+  let grantCancellation = NativeGrantCancellation()
   private var nativeCancellation: (() -> Void)?
   // The installed native action may only set an atomic cancellation flag.
   // Run under the lock so clearing it fences lifetime before native close().

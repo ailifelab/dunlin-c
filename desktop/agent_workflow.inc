@@ -181,13 +181,17 @@ static J *workflow_start_child(workflow_run *run,J *args,const char **error){
     }
     const char *exact=json_object_to_json_string_ext(approval,JSON_C_TO_STRING_PLAIN);
     long long grant=dc_grant_begin(store,parent->chat,"delegate_agent",exact);
+    dl_grant_registration *registration=grant&&store->grant_cancellation?
+        dl_grant_cancellation_begin(store->grant_cancellation,(uint64_t)grant):NULL;
+    int control_ready=!store->grant_cancellation||registration!=NULL;
     /* Reverse calls need their own grant and must not replace the outer
        tool's grant or its authorization snapshot. */
     observer origin={.delivery=parent,.outer=parent->hooks,.store=store};
     uint64_t began=now_ms();
-    int allowed=grant&&approve(&origin,"delegate_agent",exact)&&!workflow_cancelled(run);
+    int allowed=grant&&control_ready&&approve(&origin,"delegate_agent",exact)&&!workflow_cancelled(run);
     json_object_put(approval);
     if(!grant||!dc_grant_decide(store,grant,allowed,now_ms()-began)||!allowed){
+        dl_grant_cancellation_end(registration);
         json_object_put(route);
         *error="workflow_child_admission_denied";return NULL;
     }
@@ -199,6 +203,7 @@ static J *workflow_start_child(workflow_run *run,J *args,const char **error){
         parent->budget->remaining--;
         run->count++;
     }else json_object_put(route);
+    dl_grant_cancellation_end(registration);
     if(!dc_grant_end(store,grant)&&admitted)run->unknown=1;
     if(!admitted||run->unknown){
         *error="workflow_child_admission_failed";return NULL;
@@ -372,6 +377,10 @@ static ah_status workflow_call(agent_tools *t,J *args,const ah_hooks *hooks,size
         status=AH_UNKNOWN;
     }else if(!cleaned){
         *out=strdup("workflow_home_cleanup_failed");status=AH_FAILED;
+    }else if(dl_grant_cancellation_requested(t->store->grant_cancellation)){
+        /* The exact owned grant was stopped. Preserve unknown child effects
+         * and failed cleanup above instead of hiding them as cancellation. */
+        *out=strdup("cancelled");status=AH_CANCELLED;
     }else if(ok&&stop){
         J *children=json_object_new_array();
         text(data,"kind","foreground");

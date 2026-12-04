@@ -146,8 +146,8 @@ def fixture(root, server):
     def approve(path, choice, scope="file", access="read"):
         expected.append((dict(path=str(path), scope=scope, access=access), choice))
 
-    def run(prompt, calls=(), chat="a", statuses=("completed",)):
-        row = plan(server, prompt, calls)
+    def run(prompt, calls=(), chat="a", statuses=("completed",), answer="FIXTURE_DONE"):
+        row = plan(server, prompt, calls, answer)
         worker = library.dc_open_agent_worker(store)
         assert worker
         try:
@@ -157,7 +157,17 @@ def fixture(root, server):
             library.dc_close(worker)
         assert not problems and not expected, (problems, expected, reply)
         assert reply["status"] in statuses, (reply, row["receipts"])
+        row["outcome"] = reply
         return row
+
+    def refused(prompt, call, reason):
+        # Returned AH_DENIED is a settled tool observation. Explicit admission
+        # refusal remains terminal, covered separately by desktop_grants.py.
+        answer = "Fixture observed refusal; no write occurred."
+        row = run(prompt, [call], answer=answer)
+        assert len(row["requests"]) == 2 and len(row["receipts"]) == 1, row
+        assert reason in row["receipts"][0], row["receipts"]
+        assert row["outcome"] == dict(status="completed", text=answer), row["outcome"]
 
     try:
         for chat in ("a", "b"):
@@ -195,7 +205,7 @@ def fixture(root, server):
         approve(file, 0)
         assert "OUTLINE_FIXTURE" not in str(run("session isolated", [read(file)], chat="b")["receipts"])
         approve(file, 0, access="readWrite")
-        run("read cannot write", [write(file, "changed")], statuses=("denied",))
+        refused("read cannot write", write(file, "changed"), "External access denied or revoked.")
         assert file.read_text() == "OUTLINE_FIXTURE"
         request(store, op="permissions.paths.revoke", chat="a")
         approve(file, 0)
@@ -219,8 +229,8 @@ def fixture(root, server):
         run("directory replace", [write(target, "UPDATED_FIXTURE", digest)])
         assert target.read_text() == "UPDATED_FIXTURE"
         approve(external / "outside.txt", 0, access="readWrite")
-        run("directory sibling", [write(external / "outside.txt", "escape")], statuses=("denied",))
-        run("directory symlink", [write(folder / "escape/escaped.txt", "escape")], statuses=("denied",))
+        refused("directory sibling", write(external / "outside.txt", "escape"), "External access denied or revoked.")
+        refused("directory symlink", write(folder / "escape/escaped.txt", "escape"), "unsafe")
         run("directory dotdot", [write(str(folder) + "/../escaped.txt", "escape")], statuses=("completed", "invalid_arguments", "failed"))
         run("single symlink", [read(external / "link")])
         run("shell cannot access external", [tool("shell", command=f"cat {file}")], statuses=("completed", "failed"))

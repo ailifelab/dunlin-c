@@ -831,7 +831,7 @@ extension WorkspaceStore {
     }
   }
   func fillAgentWorkers(_ pending:[AgentJob]) {
-    if agentQueueRunning {
+    if agentQueueRunning && !hasChatRuns {
       for job in pending where job.state=="queued" && (agentQueueProject.isEmpty || job.project==agentQueueProject) && agentWorkers[job.id]==nil {
         if agentWorkers.count+helperWorkers.count>=2 {break}
         guard let workspace=agentWorkspace(job) else{continue}
@@ -840,7 +840,7 @@ extension WorkspaceStore {
       }
     }
     if agentWorkers.isEmpty {
-      agentQueueRunning=false;busy = !helperWorkers.isEmpty;if !busy {stopping=false}
+      agentQueueRunning=false;busy = hasChatRuns || !helperWorkers.isEmpty;if !busy {stopping=false}
       reload();loadMessages();prepareIndex();reloadGrants();reloadReceipts()
     }
   }
@@ -920,6 +920,11 @@ extension WorkspaceStore {
         DispatchQueue.main.async {self.finishAgentWorker(job,status:"failed",detail:"无法建立独立执行器或读取模型配置。")};return
       }
       let worker=NativeStoreReference(raw:rawWorker)
+      guard let cancellation = box.grantCancellation.raw,
+            dc_set_grant_cancellation(worker.raw, cancellation) != 0 else {
+        DispatchQueue.main.async { self.finishAgentWorker(job,status:"failed",detail:"无法建立本次工具调用的取消控制，尚未执行操作。") }
+        return
+      }
       settings["stream"]=true;settings["show_reasoning"]=true;settings["desktop_tools"]=policy
       if ptcOnly { settings["desktop_ptc_only"] = true }
       // A scheduled task has no interactive file selection for this turn.
