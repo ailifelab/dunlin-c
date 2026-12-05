@@ -10,6 +10,7 @@
 #include <time.h>
 #endif
 #include "dunlin/compact/agent.h"
+#include "dunlin/compact/agent_reservation.h"
 #include "dunlin/compact/json.h"
 #include "../png.h"
 #include <json-c/json.h>
@@ -20,6 +21,12 @@
 #include <string.h>
 
 typedef struct json_object J;
+typedef struct {
+    void *ticket;
+    J *pair;
+    size_t sequence;
+    int dispatched,notified,pair_saved;
+} reservation_call;
 #define TOOL_CONCLUDES_BATCH "_dunlin_concludes_tool_batch"
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
 struct ah_async_run {
@@ -31,6 +38,7 @@ struct ah_async_run {
     ah_hooks hooks;
     char *id,*input;
     ah_result result;
+    const ah_tool_reservation_v1 *reservation;
     ah_async_phase phase;
     int paused,cancelled;
 };
@@ -74,6 +82,9 @@ typedef struct {
     const ah_parallel_tools_v1 *parallel;
     const ah_step_input_v1 *step_input;
     const ah_approved_effects_v1 *approved_effects;
+    const ah_tool_reservation_v1 *reservation;
+    reservation_call *reservation_call;
+    const char *session_id;
     ah_async_run *async;
     void *lease;
     J *state, *journal, *history, *schemas;
@@ -154,6 +165,10 @@ static int save(turn *t) {
     t->checkpoint_saved=0;
     if(*t->allocation_failed)return 0;
     t->checkpoint_saved=(t->agent->sessions->save(t->lease,t->state)==0);
+    reservation_call *reserved=t->reservation_call;
+    if(t->checkpoint_saved&&reserved&&reserved->pair&&
+       json_object_array_get_idx(get(t->state,"messages"),reserved->sequence)==reserved->pair)
+        reserved->pair_saved=1;
     return t->checkpoint_saved;
 }
 /* JSON-C does not consume a value when attachment fails. Keep ownership
@@ -272,6 +287,75 @@ static int fits(turn *t,J *addition) {
         emit(t,"context.trimmed",note,strlen(note));
     }
     return 1;
+}
+int ah_tool_reservation_valid(const ah_tool_reservation_v1 *service) {
+    if(!service)return 1;
+    return service->abi_version==AH_TOOL_RESERVATION_ABI&&
+        service->struct_size>=offsetof(ah_tool_reservation_v1,finish)+sizeof service->finish&&
+        service->prepare&&service->returned&&service->finish;
+}
+typedef struct { turn *turn; const char *id; } reservation_evaluation;
+static ah_status reservation_evaluate(void *ctx,const J *candidate) {
+    reservation_evaluation *evaluation=ctx;
+    J *message=(J *)candidate;
+    const char *role=str(message,"role"),*id=str(message,"tool_call_id"),*content=str(message,"content");
+    if(!role||strcmp(role,"tool")||!id||strcmp(id,evaluation->id)||!content||
+       (size_t)json_object_get_string_len(get(message,"role"))!=strlen(role)||
+       (size_t)json_object_get_string_len(get(message,"tool_call_id"))!=strlen(id)||
+       (size_t)json_object_get_string_len(get(message,"content"))!=strlen(content)||
+       !ah_utf8_text(content,strlen(content)))return AH_INVALID_ARGUMENTS;
+    if(bytes(message)==SIZE_MAX||bytes(evaluation->turn->history)==SIZE_MAX||
+       bytes(evaluation->turn->schemas)==SIZE_MAX)return AH_FAILED;
+    return within_limits(evaluation->turn,message)?AH_DONE:AH_BUDGET;
+}
+static ah_status reservation_prepare(turn *t,reservation_call *reserved,J *call,J *args,
+        const char *exact,int approval,int effect,int parallel,J *envelope,char *error,size_t cap) {
+    const char *id=str(call,"id"),*name=str(get(call,"function"),"name");
+    reservation_evaluation evaluation={t,id};
+    ah_tool_reservation_view_v1 view={.abi_version=AH_TOOL_RESERVATION_ABI,.struct_size=sizeof view,
+        .session_id=t->session_id,.call_id=id,.name=name,.exact_arguments=exact,
+        .arguments=args,.journal=t->journal,.history=t->history,.schemas=t->schemas,
+        .paired_envelope=envelope,.tools=t->agent->tools,.limits=t->agent->limits,
+        .approval=approval,.effect=effect,.parallel=parallel,
+        .evaluation_context=&evaluation,.evaluate=reservation_evaluate};
+    for(size_t i=0;i<count(t->journal)&&!view.proposal_sequence_known;i++) {
+        J *calls=get(json_object_array_get_idx(t->journal,i),"tool_calls");
+        if(!json_object_is_type(calls,json_type_array))continue;
+        for(size_t j=0;j<count(calls);j++)if(json_object_array_get_idx(calls,j)==call) {
+            view.proposal_sequence=i;view.proposal_sequence_known=1;break;
+        }
+    }
+    if(parallel)view.parallel_attempt=(unsigned)json_object_get_int(get(get(t->state,"parallel_reads"),id));
+    view.history_bytes=bytes(t->history);view.schema_bytes=bytes(t->schemas);view.history_messages=count(t->history);
+    snprintf(error,cap,"tool result reservation rejected call");
+    if(!view.proposal_sequence_known||view.history_bytes==SIZE_MAX||view.schema_bytes==SIZE_MAX||
+       (parallel&&!view.parallel_attempt))return AH_FAILED;
+    reserved->ticket=NULL;
+    ah_status status=t->reservation->prepare(t->reservation->user,&view,&reserved->ticket,error,cap);
+    if(cap)error[cap-1]=0;
+    if(*t->allocation_failed)return AH_FAILED;
+    if(status==AH_DONE)return reserved->ticket?AH_DONE:AH_FAILED;
+    return status==AH_FAILED||status==AH_DENIED||status==AH_BUDGET||
+        status==AH_CANCELLED||status==AH_TIMEOUT?status:AH_FAILED;
+}
+static void reservation_returned(turn *t,reservation_call *reserved,ah_status status,const char *output) {
+    if(!reserved||!reserved->ticket||!reserved->dispatched||reserved->notified)return;
+    reserved->notified=1;
+    const ah_tool_reservation_return_v1 view={status,output,t->agent->limits.max_output_bytes};
+    t->reservation->returned(t->reservation->user,reserved->ticket,&view);
+}
+static void reservation_finish(turn *t,reservation_call *reserved,ah_status status) {
+    if(reserved->ticket) {
+        ah_tool_reservation_finish_v1 view={.loop_status=status};
+        view.disposition=!reserved->dispatched?AH_RESERVATION_NOT_DISPATCHED:
+            reserved->pair_saved?AH_RESERVATION_PAIRED_COMMITTED:AH_RESERVATION_DISPATCHED_UNPAIRED;
+        if(view.disposition==AH_RESERVATION_PAIRED_COMMITTED) {
+            view.message=reserved->pair;view.sequence=reserved->sequence;
+        }
+        void *ticket=reserved->ticket;reserved->ticket=NULL;
+        t->reservation->finish(t->reservation->user,ticket,&view);
+    }
+    json_object_put(reserved->pair);reserved->pair=NULL;
 }
 static J *initial(turn *t) {
     J *o=json_object_new_object();
@@ -1522,6 +1606,7 @@ void ah_tool_projection_dispose(ah_tool_projection *projection) {
 }
 static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status rc,char *output,int effect,J *worker_args,int returned) {
     const ah_agent *a=t->agent;
+    if(returned&&t->reservation_call)reservation_returned(t,t->reservation_call,rc,output);
     int batched=worker_args!=NULL;
     int concludes_batch=rc==AH_TOOL_CONCLUDE_BATCH;
     int reported_failure=rc==AH_TOOL_REPORTED_FAILURE;
@@ -1586,6 +1671,10 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
         ah_tool_projection_dispose(&projection); free(output);
         return reply(effect?AH_UNKNOWN:AH_FAILED,"cannot append tool result");
     }
+    if(t->reservation_call&&t->reservation_call->dispatched) {
+        t->reservation_call->pair=json_object_get(m);
+        t->reservation_call->sequence=count(t->journal)-1;
+    }
     if(returned&&rc==AH_DONE&&output&&*value&&!view.failure_stage&&t->pipeline&&t->parallel&&
        t->parallel->audit&&!get(t->state,"verified_observation"))
         assign(t,t->state,"verified_observation",json_object_new_boolean(1));
@@ -1640,7 +1729,7 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
     ah_tool_projection_dispose(&projection);free(output);
     return r;
 }
-static ah_result invoke(turn *t,J *call) {
+static ah_result invoke_core(turn *t,J *call) {
     const ah_agent *a=t->agent;
     const char *id=str(call,"id");
     J *f=get(call,"function");
@@ -1686,6 +1775,8 @@ static ah_result invoke(turn *t,J *call) {
     if (rc==AH_DONE && !fits(t,envelope)) {
         rc=AH_BUDGET; detail="no budget for paired tool result";
     }
+    if(rc==AH_DONE&&t->reservation)rc=reservation_prepare(t,t->reservation_call,call,args,
+        arguments,approval,effect,0,envelope,error,sizeof error);
     json_object_put(envelope);
     if(rc==AH_DONE && approval &&
        (!a->hooks.approve || !a->hooks.approve(a->hooks.user,name,arguments))) {
@@ -1739,6 +1830,7 @@ static ah_result invoke(turn *t,J *call) {
         return r;
     }
     char *output=NULL;
+    if(t->reservation_call)t->reservation_call->dispatched=1;
     if(dispatch)
         rc=dispatch->execute(dispatch->user,a->tools,operation_id,name,args,&a->hooks,
             a->limits.max_output_bytes,timeout,&output);
@@ -1746,6 +1838,14 @@ static ah_result invoke(turn *t,J *call) {
         rc=a->tools->call(a->tools->ctx,name,args,&a->hooks,a->limits.max_output_bytes,timeout,&output);
     json_object_put(args);
     return settle_tool(t,id,name,rc,output,effect,NULL,1);
+}
+static ah_result invoke(turn *t,J *call) {
+    if(!t->reservation)return invoke_core(t,call);
+    reservation_call reserved={0};t->reservation_call=&reserved;
+    ah_result result=invoke_core(t,call);
+    t->reservation_call=NULL;
+    reservation_finish(t,&reserved,result.status);
+    return result;
 }
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
 typedef struct parallel_batch parallel_batch;
@@ -1759,6 +1859,7 @@ typedef struct {
     char *output;
     int ran;
     uint64_t elapsed_ms;
+    reservation_call reserved;
 } parallel_job;
 struct parallel_batch {
     turn *turn;
@@ -1878,6 +1979,20 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
     if(!checked)return 0; /* Live safety or policy changed after classification. */
     json_object_put(job->args);
     job->args=checked;
+    if(t->reservation) {
+        J *envelope=message(t,"tool","");
+        if(envelope)set_text(t,envelope,"tool_call_id",requested);
+        char error[256]="cannot prepare parallel result reservation";
+        ah_status status=envelope&&!*t->allocation_failed?
+            reservation_prepare(t,&job->reserved,call,job->args,
+                str(get(call,"function"),"arguments"),0,0,1,envelope,error,sizeof error):AH_FAILED;
+        json_object_put(envelope);
+        if(status!=AH_DONE) {
+            free(b->terminal.text);b->terminal=reply(status,error);return 0;
+        }
+        b->interrupted=interrupted(t);
+        if(b->interrupted!=AH_DONE)return 0;
+    }
     unsigned remaining=task_remaining(t);
     if(!remaining) {
         b->interrupted=AH_TIMEOUT;
@@ -1914,7 +2029,15 @@ static dl_tool_batch_commit commit_parallel(void *user,size_t index)
     const ah_parallel_tool_audit_v1 *audit=b->turn->parallel->audit;
     if(audit)audit->returned(audit->user,id,job->result,job->output,job->ran?&job->elapsed_ms:NULL);
     b->turn->checkpoint_saved=0;
+    if(b->turn->reservation) {
+        job->reserved.dispatched=job->ran;
+        b->turn->reservation_call=&job->reserved;
+    }
     ah_result result=settle_tool(b->turn,id,job->name,job->result,job->output,0,job->args,job->ran);
+    if(b->turn->reservation) {
+        b->turn->reservation_call=NULL;
+        reservation_finish(b->turn,&job->reserved,result.status);
+    }
     job->output=NULL;
     if(!b->turn->checkpoint_saved) {
         b->commit_failure=result;
@@ -1974,6 +2097,16 @@ static ah_result invoke_batch(turn *t,J *calls,size_t first)
     dl_tool_batch_result result=dl_tool_batch_run(&host,first,n,t->parallel->capacity);
     if(t->parallel->end_group)t->parallel->end_group(t->parallel->user);
     for(size_t i=0;i<n;i++) {
+        if(t->reservation) {
+            reservation_call *reserved=&b.jobs[i].reserved;
+            reserved->dispatched=b.jobs[i].ran;
+            reservation_returned(t,reserved,b.jobs[i].result,b.jobs[i].output);
+            ah_status stopped=b.interrupted!=AH_DONE?b.interrupted:
+                b.commit_failure.status!=AH_DONE?b.commit_failure.status:
+                b.admission_failure.status!=AH_DONE?b.admission_failure.status:
+                b.terminal.status!=AH_DONE?b.terminal.status:AH_FAILED;
+            reservation_finish(t,reserved,stopped);
+        }
         json_object_put(b.jobs[i].args);
         free(b.jobs[i].output);
     }
@@ -2114,13 +2247,14 @@ static ah_result run(turn *t,const char *input,const ah_png *image) {
         if(r.status!=AH_DONE || r.text) return r;
     }
 }
-static ah_result run_agent_core(const ah_agent *a,const ah_tool_pipeline_v1 *pipeline,const char *id,const char *input,const ah_png *image,int round_slicing,const ah_model_retry_v1 *retry,const ah_tool_result_pipeline_v2 *results,const ah_parallel_tools_v1 *parallel,const ah_step_input_v1 *step,const ah_approved_effects_v1 *effects,ah_async_run *async) {
+static ah_result run_agent_core(const ah_agent *a,const ah_tool_pipeline_v1 *pipeline,const char *id,const char *input,const ah_png *image,int round_slicing,const ah_model_retry_v1 *retry,const ah_tool_result_pipeline_v2 *results,const ah_parallel_tools_v1 *parallel,const ah_step_input_v1 *step,const ah_approved_effects_v1 *effects,ah_async_run *async,const ah_tool_reservation_v1 *reservation) {
     if ((image && !input) || !a || !a->hooks.now_ms || !a->sessions || !a->sessions->open || !a->sessions->save ||
         !a->sessions->close || !a->tools || !a->tools->schema || !a->tools->check || !a->tools->call ||
-        !a->model || !a->model_config || a->limits.task_timeout_ms>INT_MAX)
+        !a->model || !a->model_config || a->limits.task_timeout_ms>INT_MAX||!ah_tool_reservation_valid(reservation))
         return reply(AH_FAILED,"invalid agent configuration");
     turn t={0};int allocation_failed=0;t.allocation_failed=&allocation_failed;
     t.async=async;t.agent=a;t.pipeline=pipeline;t.result_pipeline=results;t.parallel=parallel;t.step_input=step;t.approved_effects=effects;t.round_slicing=round_slicing;t.retry=retry;t.start=a->hooks.now_ms(a->hooks.user);
+    t.reservation=reservation;t.session_id=id;
     ah_status rc=a->sessions->open(a->sessions->ctx,id,&t.lease,&t.state);
     if (rc!=AH_DONE) return reply(rc,rc==AH_BUSY?"session locked":"cannot open session");
     if (!t.state) t.state=initial(&t);
@@ -2134,7 +2268,7 @@ static ah_result run_agent_core(const ah_agent *a,const ah_tool_pipeline_v1 *pip
     return r;
 }
 static ah_result run_agent(const ah_agent *a,const ah_tool_pipeline_v1 *pipeline,const char *id,const char *input,const ah_png *image,int round_slicing,const ah_model_retry_v1 *retry,const ah_tool_result_pipeline_v2 *results,const ah_parallel_tools_v1 *parallel,const ah_step_input_v1 *step,const ah_approved_effects_v1 *effects) {
-    return run_agent_core(a,pipeline,id,input,image,round_slicing,retry,results,parallel,step,effects,NULL);
+    return run_agent_core(a,pipeline,id,input,image,round_slicing,retry,results,parallel,step,effects,NULL,NULL);
 }
 ah_result ah_agent_run(const ah_agent *a,const char *id,const char *input){return run_agent(a,NULL,id,input,NULL,0,NULL,NULL,NULL,NULL,NULL);}
 ah_result ah_agent_run_png(const ah_agent *a,const char *id,const char *input,const ah_png *image){return run_agent(a,NULL,id,input,image,0,NULL,NULL,NULL,NULL,NULL);}
@@ -2183,6 +2317,19 @@ ah_result ah_agent_run_with_effects(const ah_agent_v2 *a,const ah_tool_result_pi
         return reply(AH_FAILED,"invalid result pipeline configuration");
     return run_agent(&a->base,a->pipeline,id,input,image,round_slicing,retry,results,parallel,step,effects);
 }
+static int valid_reserved_options(const ah_reserved_options_v1 *options) {
+    return options&&options->abi_version==AH_TOOL_RESERVATION_ABI&&
+        options->struct_size>=offsetof(ah_reserved_options_v1,reservation)+sizeof options->reservation&&
+        ah_tool_reservation_valid(options->reservation)&&
+        valid_async_options(options->run.agent,options->run.parallel,options->run.step,
+            options->run.effects,options->run.retry,options->run.round_slicing);
+}
+ah_result ah_agent_run_reserved(const ah_reserved_options_v1 *options,const char *id,const char *input,const ah_png *image) {
+    if(!valid_reserved_options(options))return reply(AH_FAILED,"invalid tool reservation configuration");
+    const ah_async_options *run=&options->run;
+    return run_agent_core(&run->agent->base,run->agent->pipeline,id,input,image,run->round_slicing,
+        run->retry,run->results,run->parallel,run->step,run->effects,NULL,options->reservation);
+}
 
 
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
@@ -2209,7 +2356,7 @@ static void *async_execute(void *ctx){
     ah_async_run *job=ctx;
     ah_async_options *o=&job->options;
     ah_result result=run_agent_core(&job->adapter.base,job->adapter.pipeline,job->id,job->input,NULL,
-        o->round_slicing,o->retry,o->results,o->parallel,o->step,o->effects,job);
+        o->round_slicing,o->retry,o->results,o->parallel,o->step,o->effects,job,job->reservation);
     pthread_mutex_lock(&job->lock);
     job->result=result;
     job->phase=AH_ASYNC_FINISHED;
@@ -2226,15 +2373,16 @@ static char *async_copy(const char *s){
 }
 #endif
 
-ah_status ah_async_start(const ah_async_options *o,const char *id,const char *input,ah_async_run **out){
+static ah_status async_start_core(const ah_async_options *o,const char *id,const char *input,ah_async_run **out,const ah_tool_reservation_v1 *reservation){
     if(!out)return AH_FAILED;
     *out=NULL;
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
     if(!id||!o||!valid_async_options(o->agent,o->parallel,o->step,o->effects,o->retry,o->round_slicing)||
-       !o->agent->base.hooks.now_ms)return AH_FAILED;
+       !o->agent->base.hooks.now_ms||!ah_tool_reservation_valid(reservation))return AH_FAILED;
     ah_async_run *job=calloc(1,sizeof *job);
     if(!job)return AH_FAILED;
     job->options=*o;
+    job->reservation=reservation;
     job->adapter=*o->agent;
     job->hooks=job->adapter.base.hooks;
     job->adapter.base.hooks=(ah_hooks){job,async_cancelled,job->hooks.approve?async_approve:NULL,
@@ -2252,9 +2400,17 @@ mutex:
 fail:
     free(job->id);free(job->input);free(job);
 #else
-    (void)o;(void)id;(void)input;
+    (void)o;(void)id;(void)input;(void)reservation;
 #endif
     return AH_FAILED;
+}
+ah_status ah_async_start(const ah_async_options *options,const char *id,const char *input,ah_async_run **out) {
+    return async_start_core(options,id,input,out,NULL);
+}
+ah_status ah_async_start_reserved(const ah_reserved_options_v1 *options,const char *id,const char *input,ah_async_run **out) {
+    if(out)*out=NULL;
+    if(!valid_reserved_options(options))return AH_FAILED;
+    return async_start_core(&options->run,id,input,out,options->reservation);
 }
 
 ah_async_phase ah_async_poll(ah_async_run *job,ah_result *result){

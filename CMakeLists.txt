@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(dunlin_c_kernel VERSION 0.2.5 LANGUAGES C)
 
+# Explicit independent validation targets; no production core/API changes.
+option(DUNLIN_TEST_TARGET_METER "Build C/C++ target meter contract hosts" OFF)
+option(DUNLIN_TEST_TARGET_ENVELOPE "Run owned macOS production envelope host" OFF)
+option(DUNLIN_TEST_RESERVATION "Run owned POSIX agent/runtime reservation hosts through Make" OFF)
+
 # Optional facts/serialization component; no kernel, desktop, network or vault.
 option(DUNLIN_BUILD_MODEL_CAPABILITIES "Build independent versioned capability facts" OFF)
 if(DUNLIN_BUILD_MODEL_CAPABILITIES)
@@ -223,6 +228,51 @@ else()
 endif()
 
 include(CTest)
+if(BUILD_TESTING AND DUNLIN_TEST_TARGET_METER)
+    enable_language(CXX)
+    add_library(dunlin_target_meter STATIC modules/context/target_meter.c modules/context/budget.c)
+    target_include_directories(dunlin_target_meter PUBLIC include)
+    target_compile_features(dunlin_target_meter PUBLIC c_std_11)
+    add_executable(dunlin_target_meter_test tests/target_meter.c)
+    add_executable(dunlin_target_meter_host tests/target_meter_host.cpp)
+    target_compile_features(dunlin_target_meter_host PRIVATE cxx_std_11)
+    foreach(host dunlin_target_meter_test dunlin_target_meter_host)
+        target_link_libraries(${host} PRIVATE dunlin_target_meter)
+        if(MSVC)
+            target_compile_options(${host} PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(${host} PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
+    add_test(NAME dunlin.target-meter.c COMMAND dunlin_target_meter_test)
+    add_test(NAME dunlin.target-meter.cpp COMMAND dunlin_target_meter_host)
+endif()
+if(BUILD_TESTING AND DUNLIN_TEST_TARGET_ENVELOPE)
+    if(NOT APPLE)
+        message(FATAL_ERROR "Target envelope host currently requires native macOS")
+    endif()
+    find_package(Python3 3.7 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME dunlin.target-envelope.production
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_target_envelope.py
+        --build ${CMAKE_CURRENT_BINARY_DIR}/target-envelope
+        --report ${CMAKE_CURRENT_BINARY_DIR}/target-envelope-report)
+endif()
+if(BUILD_TESTING AND DUNLIN_TEST_RESERVATION)
+    if(NOT UNIX)
+        message(FATAL_ERROR "Reservation hosts require POSIX sessions and pthreads")
+    endif()
+    find_program(DUNLIN_RESERVATION_MAKE NAMES gmake make REQUIRED)
+    # POSIX Runtime is assembled by Make in this tree. Reuse those real targets,
+    # including their unique0700 scratch/work creation and unconditional cleanup.
+    foreach(host agent runtime)
+        add_test(NAME dunlin.${host}-reservation
+            COMMAND ${DUNLIN_RESERVATION_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+            BUILD=${CMAKE_CURRENT_BINARY_DIR}/reservation-tests
+            CC=${CMAKE_C_COMPILER} test-${host}-reservation)
+        set_tests_properties(dunlin.${host}-reservation PROPERTIES
+            RESOURCE_LOCK dunlin_posix_reservation_core)
+    endforeach()
+endif()
 if(BUILD_TESTING)
     add_executable(dunlin_context_budget_recommendation_test
         tests/context_budget_recommendation.c modules/context/budget.c)

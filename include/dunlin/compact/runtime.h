@@ -2,6 +2,7 @@
 #define DUNLIN_RUNTIME_H
 #include "kernel.h"
 #include "agent.h"
+#include "agent_reservation.h"
 #include "protocol.h"
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,14 @@ typedef struct { ah_result (*run)(const ah_agent_v2 *,const ah_tool_result_pipel
 typedef struct { ah_result (*run)(const ah_agent_v2 *,const ah_tool_result_pipeline_v2 *,
     const ah_parallel_tools_v1 *,const ah_step_input_v1 *,const ah_approved_effects_v1 *,
     const char *,const char *,const ah_png *,const ah_model_retry_v1 *,int); } dunlin_effect_loop_v1;
+/* Optional custom-engine service "loop.reservation" version1. Builtin Loop
+ * supports the same entries without publishing another default kernel slot. */
+typedef struct {
+    unsigned abi_version;
+    size_t struct_size;
+    ah_result (*run)(const ah_reserved_options_v1 *,const char *,const char *,const ah_png *);
+    ah_status (*start)(const ah_reserved_options_v1 *,const char *,const char *,ah_async_run **);
+} dunlin_reservation_loop_v1;
 typedef struct { ah_session_service service; struct json_object *(*list)(const ah_session_service *); } dunlin_sessions_v1;
 typedef struct { void *user; int (*approve)(void *,const char *,const char *); } dunlin_permission_v1;
 typedef enum {
@@ -116,6 +125,11 @@ int dunlin_set_step_input(dunlin_runtime *,const ah_step_input_v1 *);
  * tools.approved_effects@1 scope service. A configured adapter requires
  * loop.approved_effects@1 and never falls back to dispatch without a context. */
 int dunlin_set_approved_effects(dunlin_runtime *,const ah_approved_effects_v1 *);
+/* Idle-only, borrowed until replaced or runtime close; NULL disables. Requires a valid
+ * service and builtin or explicit compatible loop.reservation@1 capability.
+ * Failure leaves the old binding unchanged; callers must check the result.
+ * Never falls back to an unreserved run when configured. */
+int dunlin_set_tool_reservation(dunlin_runtime *,const ah_tool_reservation_v1 *);
 /* On an idle desktop preset require this registered tool on the first proposal of each new turn. NULL restores automatic choice. */
 int dunlin_require_tool(dunlin_runtime *, const char *name);
 /* Idle-only. The adapter is borrowed until replaced or runtime close; NULL
