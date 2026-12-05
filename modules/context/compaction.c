@@ -5,6 +5,7 @@
 #include "../../desktop/knowledge_projection.h"
 #include "../../desktop/preparation.h"
 #include "dunlin/context_budget.h"
+#include "dunlin/context_strategy.h"
 #include "dunlin/context_checkpoint_candidate.h"
 #include "dunlin/context_excerpt.h"
 #include "dunlin/context_originals.h"
@@ -45,6 +46,7 @@ struct dc_compactor {
  size_t admitted_rows;
  char admitted_source[65];
  J *admitted_input,*projection_checkpoint;
+ J *validated_summary_view;
 };
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
@@ -721,8 +723,9 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
  }
  /* Below the threshold the full canonical history (including selected sources)
   * is sent verbatim. The quotation is needed only for a reduced projection. */
- if(input<c->budget*c->threshold){*out=json_object_get(history);return DUNLIN_MODEL_OK;}
- if(!c->automatic){if(input<c->budget){*out=json_object_get(history);return DUNLIN_MODEL_OK;}return error(err,size,"上下文已超过所设预算，自动压缩已关闭。请调整模型预算或启用整理策略。");}
+ dc_context_sufficiency sufficient=dc_context_sufficiency_v1(input,c->budget,c->threshold,c->automatic);
+ if(sufficient==DC_SUFFICIENCY_BELOW_TRIGGER||sufficient==DC_SUFFICIENCY_WITHIN_HARD_ONLY){*out=json_object_get(history);return DUNLIN_MODEL_OK;}
+ if(!c->automatic)return error(err,size,"上下文已超过所设预算，自动压缩已关闭。请调整模型预算或启用整理策略。");
  if(!capture_source_basis(c))return stale_source(c,err,size);
  recent_turn_history source_history={history,n,c->hooks};
  dc_recent_turn_reader reader={&source_history,read_recent_turn,
@@ -879,6 +882,7 @@ static dunlin_model_status project_text_locked(void *ctx,const dunlin_model_conf
   return keep_fitting_history(c,history,input,out,status,err,size);
  }
  if(pending)cache_recovery(c,pending);
+ json_object_put(c->validated_summary_view);c->validated_summary_view=json_object_get(result);
  event(c,"context.compacted",reused?"已复用带来源校验的摘要。":"已整理较早回合，完整原文仍保留在本地。");free(summary);json_object_put(source);*out=result;return DUNLIN_MODEL_OK;
 }
 static dunlin_model_status project_text(dc_compactor *c,const dunlin_model_config *cfg,
@@ -1790,34 +1794,20 @@ dc_compactor *dc_compactor_open(dc_store *s,const char *chat,J *settings,int rec
  c->recover_context=recover;
  c->service=(dunlin_context_projector_v1){c,project};return c;
 }
-J *dc_compactor_preview_measure(dc_store *s,const char *chat,J *policy,J *history,J *tools,
-    char *err,size_t size){
- if(!s||!chat||!json_object_is_type(policy,json_type_object)||
-    !json_object_is_type(history,json_type_array)||!json_object_is_type(tools,json_type_array)){
-  error(err,size,"预算预览的请求快照无效。");return NULL;
+dc_compactor_view_status dc_compactor_request_views(dc_compactor *c,J *original,dc_compactor_views *views,char *err,size_t size){
+ if(!views)return DC_COMPACTOR_VIEW_FAILED;
+ *views=(dc_compactor_views){0};
+ if(!c)return DC_COMPACTOR_VIEW_UNSUPPORTED;
+ if(c->source_changed||!json_object_is_type(original,json_type_array))return DC_COMPACTOR_VIEW_FAILED;
+ if(!text_cost_supported(original))return DC_COMPACTOR_VIEW_UNSUPPORTED;
+ J *history=original,*required=NULL,*source=NULL,*prepared=NULL;
+ dc_compactor_view_status ok=DC_COMPACTOR_VIEW_FAILED;const char *strategy=c->strategy;
+ if(c->external)return DC_COMPACTOR_VIEW_UNSUPPORTED;
+ /* A real validated summary is already the request produced by view() from
+  * its protected suffix, pins and actual summary. Do not substitute a stub. */
+ if(c->validated_summary_view&&json_object_equal(original,c->validated_summary_view)){
+  views->full=json_object_get(original);views->protected_view=json_object_get(original);return 1;
  }
- const char *strategy=str(policy,"strategy");
- if(!strategy||!strcmp(strategy,"external")){
-  error(err,size,"外部策略尚未提供无执行的计量能力，当前预览不可用。");return NULL;
- }
- if(!text_cost_supported(history)){
-  error(err,size,"当前请求含尚未定价的媒体内容，不能提供可用预算范围。");return NULL;
- }
- J *selected=get(policy,"selectedLimit");
- if(!json_object_is_type(selected,json_type_int)||json_object_get_int64(selected)<0||
-    json_object_get_uint64(selected)>INT64_MAX){
-  error(err,size,"所选上下文窗口必须是非负整数。");return NULL;
- }
- J *settings=NULL;
- if(json_object_deep_copy(policy,&settings,NULL)||!settings)return NULL;
- /* Planning must discover the floor even when the saved selection is stale.
-  * All capability/output/policy checks still use the production constructor. */
- json_object_object_add(settings,"selectedLimit",json_object_new_int(0));
- dc_compactor *c=dc_compactor_open(s,chat,settings,0,NULL,err,size);
- json_object_put(settings);
- if(!c)return NULL;
- J *required=NULL,*source=NULL,*out=NULL,*prepared=NULL;
- size_t original_cost=dc_context_text_tokens(history);
  if(c->shorten_tools){
   if(excerpt_tool_history(c,history,&prepared,err,size)!=DUNLIN_MODEL_OK)goto done;
   history=prepared;
@@ -1844,13 +1834,56 @@ J *dc_compactor_preview_measure(dc_store *s,const char *chat,J *policy,J *histor
   }
  }else required=json_object_get(history);
  if(!required)goto done;
- size_t schemas=dc_context_tool_tokens(tools),full=original_cost,prepared_cost=dc_context_text_tokens(history),protected=dc_context_text_tokens(required);
- if(full>SIZE_MAX-schemas||prepared_cost>SIZE_MAX-schemas||protected>SIZE_MAX-schemas){
+ size_t prepared_cost=dc_context_text_tokens(history),protected=dc_context_text_tokens(required);
+ int reduced=cut&&protected<prepared_cost;
+ views->full=json_object_get(original);
+ views->protected_view=json_object_get(reduced?required:history);
+ views->lower_bound_only=reduced&&strcmp(strategy,"recent");
+ ok=1;
+ done:json_object_put(prepared);json_object_put(source);json_object_put(required);return ok;
+}
+void dc_compactor_views_release(dc_compactor_views *v){
+ if(v){json_object_put(v->full);json_object_put(v->protected_view);*v=(dc_compactor_views){0};}
+}
+J *dc_compactor_preview_measure(dc_store *s,const char *chat,J *policy,J *history,J *tools,
+    char *err,size_t size){
+ return dc_compactor_preview_views(s,chat,policy,history,tools,NULL,err,size);
+}
+J *dc_compactor_preview_views(dc_store *s,const char *chat,J *policy,J *history,J *tools,
+    dc_compactor_views *views,char *err,size_t size){
+ if(views)*views=(dc_compactor_views){0};
+ if(!s||!chat||!json_object_is_type(policy,json_type_object)||
+    !json_object_is_type(history,json_type_array)||!json_object_is_type(tools,json_type_array)){
+  error(err,size,"预算预览的请求快照无效。");return NULL;
+ }
+ const char *strategy=str(policy,"strategy");
+ if(!strategy||!strcmp(strategy,"external")){
+  error(err,size,"外部策略尚未提供无执行的计量能力，当前预览不可用。");return NULL;
+ }
+ if(!text_cost_supported(history)){
+  error(err,size,"当前请求含尚未定价的媒体内容，不能提供可用预算范围。");return NULL;
+ }
+ J *selected=get(policy,"selectedLimit");
+ if(!json_object_is_type(selected,json_type_int)||json_object_get_int64(selected)<0||
+    json_object_get_uint64(selected)>INT64_MAX){
+  error(err,size,"所选上下文窗口必须是非负整数。");return NULL;
+ }
+ J *settings=NULL;
+ if(json_object_deep_copy(policy,&settings,NULL)||!settings)return NULL;
+ /* Planning must discover the floor even when the saved selection is stale.
+  * All capability/output/policy checks still use the production constructor. */
+ json_object_object_add(settings,"selectedLimit",json_object_new_int(0));
+ dc_compactor *c=dc_compactor_open(s,chat,settings,0,NULL,err,size);
+ json_object_put(settings);
+ if(!c)return NULL;
+ dc_compactor_views selected_views={0};J *out=NULL;
+ if(dc_compactor_request_views(c,history,&selected_views,err,size)!=DC_COMPACTOR_VIEW_READY)goto done;
+ size_t schemas=dc_context_tool_tokens(tools),full=dc_context_text_tokens(selected_views.full),
+  protected=dc_context_text_tokens(selected_views.protected_view);
+ if(full>SIZE_MAX-schemas||protected>SIZE_MAX-schemas){
   error(err,size,"预算预览计量溢出，未提供范围。");goto done;
  }
  full+=schemas;protected+=schemas;
- int reduced=cut&&protected<prepared_cost+schemas;
- if(!reduced)protected=prepared_cost+schemas;
  dc_context_capabilities caps=c->capabilities;
  caps.selected_limit=(uint64_t)json_object_get_int64(get(policy,"selectedLimit"));
  dc_context_range range;
@@ -1872,8 +1905,9 @@ J *dc_compactor_preview_measure(dc_store *s,const char *chat,J *policy,J *histor
  json_object_object_add(out,"toolCount",json_object_new_int64((int64_t)json_object_array_length(tools)));
  json_object_object_add(out,"canFit",json_object_new_boolean(status==DC_CONTEXT_VALID&&range.minimum<=range.maximum&&
      (!c->input_limit||(c->input_limit>caps.overhead_reserve&&protected<c->input_limit-caps.overhead_reserve))));
- json_object_object_add(out,"requiresSummary",json_object_new_boolean(reduced&&strcmp(strategy,"recent")));
- done:json_object_put(prepared);json_object_put(source);json_object_put(required);dc_compactor_close(c);return out;
+ json_object_object_add(out,"requiresSummary",json_object_new_boolean(selected_views.lower_bound_only));
+ if(views){*views=selected_views;selected_views=(dc_compactor_views){0};}
+ done:dc_compactor_views_release(&selected_views);dc_compactor_close(c);return out;
 }
 dc_compactor *dc_compactor_open_recovery(dc_store *s,const char *chat,const dc_hooks *hooks){
  dc_compactor *c=calloc(1,sizeof *c);
@@ -1900,6 +1934,7 @@ void dc_compactor_journal(dc_compactor *c,J *messages){
 }
 void dc_compactor_close(dc_compactor *c){
  if(!c)return;
+ json_object_put(c->validated_summary_view);
  json_object_put(c->journal);
  json_object_put(c->admitted_view);
  json_object_put(c->admitted_input);

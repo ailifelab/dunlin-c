@@ -329,8 +329,15 @@ J *dc_budget_preview_request(dc_store *s,J *request){
    json_object_put(wire);wire=augmented;
   }
  }
- data=dc_compactor_preview_measure(s,chat,policy,wire,tools,detail,sizeof detail);
+ dc_compactor_views target_views={0};
+ data=dc_compactor_preview_views(s,chat,policy,wire,tools,&target_views,detail,sizeof detail);
  if(!data)goto done;
+ dc_context_assembly target={0};
+ dc_context_assembly_observe(cfg,policy,target_views.full,target_views.protected_view,
+  target_views.lower_bound_only,tools,s->directory,json_object_get_uint64(revision),NULL,NULL,NULL,&target);
+ J *target_metadata=dc_context_assembly_metadata(&target);
+ if(target_metadata)json_object_object_add(data,"targetView",target_metadata);
+ dc_context_assembly_release(&target);dc_compactor_views_release(&target_views);
  fingerprint=json_object_new_object();if(!fingerprint){json_object_put(data);data=NULL;goto done;}
  json_object_object_add(fingerprint,"request",json_object_get(request));
  json_object_object_add(fingerprint,"profile",json_object_get(cfg));

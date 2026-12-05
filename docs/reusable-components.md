@@ -32,6 +32,8 @@
 | `dunlin-copilot/linux/native_vault.c` / `native_vault_linux.h` | Linux Secret Service、libsecret/GLib 适配 | service 命名空间与数据域；不能当作无 libsecret 的通用库 |
 | `modules/context/recent_turns.c` / `context_recent_turns.h` | C11 标准库；按最近普通提问及其相邻排队附件选定保留起点，无堆分配 | 宿主注入稳定的行元数据读取、读取次数预算及可选取消回调。Desktop 用该起点生成模型投影，负责附件校验、来源哈希与原文保管。 |
 | `modules/context/checkpoint_candidate.c` / `context_checkpoint_candidate.h` | C11 标准库；验证派生投影确有缩减、严格低于输入上限且未取消，无堆分配 | 宿主提供缩减前后同单位的测量值、输入与工具 schema 成本及取消状态。Desktop 负责验证原文来源，并在同一保存点提交来源清单和摘要。 |
+| `modules/context/strategy.c` / `context_strategy.h` | C11 标准库；与生产压缩器共用完整请求的触发阈值和关闭自动压缩时的严格输入判断 | 同单位输入成本、输入预算、已验证的阈值和自动开关；选择历史、实际摘要与恢复仍由压缩器负责 |
+| `modules/context/advice.c` / `context_advice.h` | C11 标准库及 budget/target_meter；精确比较满足策略的窗口与最大有效窗口的参考输入费用，无分配或 I/O | 完整且同目标的 full/protected 测量、可信能力、稳定单调的实际策略谓词、公开价格与计费线路/版本/有效期、时钟。规划额度是含协议余量的输入上限；缺价不是零价 |
 | `modules/content/window.c` / `content_window.h` | json-c、通用 SHA256 和 Compact 独立 UTF8 校验；纯文本分页，不访问文件、环境或应用状态 | 显式文本、显示路径、字节范围和编码结果预算；返回完整内容 SHA256，文件安全与输入大小由宿主负责 |
 | `modules/terminal_display` / `terminal_display.h` | POSIX 终端展示适配；转义终端控制数据 | 输出流；不是权限层，也不是 GUI 渲染器 |
 
@@ -43,6 +45,12 @@ GUI 与 Command 不能同时打开同一数据域作为写入者，也不能用�
 POSIX 队列、系统钥匙串和桌面 SQLite 服务各有平台要求；不能因此声称 ESP32、Windows
 或完整望仔已集成。望仔如果不需要桌面 IPC，可直接嵌入核心和所需组件，提供自己的
 工具/审批/凭据/传输接口，不必移植 Dunlin 桌面窗口。
+
+参考费用组件计算的是输入容量对应的公开价格情景，未使用的容量不会因此计费，
+结果也不代表当前草稿账单或自动费用上限。估算输入保留不确定性；必要信息缺失、
+过期或不匹配时不产生建议。组件和独立 C++ 宿主验证不等于原生设置已接入：
+实际价格适配、Apply/恢复建议、普通保存与下一请求使用仍需宿主验收；本地模型资源
+建议需要真实部署观测，不能用远端单价或主机剩余内存替代。
 
 ## 插件层边界
 
