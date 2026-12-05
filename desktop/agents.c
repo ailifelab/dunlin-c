@@ -934,10 +934,10 @@ static void report_claims(delivery *d,const dc_hooks *hooks)
     hooks->event(hooks->user,"agent.inbox.claimed",count);
 }
 
-static int clear_delivery(delivery *d)
+static int clear_delivery(delivery *d,int release_claims)
 {
-    int clean=1;
-    if(!d->committed)for(size_t i=0;i<d->claimed;i++)
+    int clean=release_claims||d->committed||!d->claimed;
+    if(release_claims&&!d->committed)for(size_t i=0;i<d->claimed;i++)
         if(dl_agent_mailbox_release(d->mail,d->project,d->chat,d->messages[i].sequence,d->claim)!=DL_MAIL_OK)
             clean=0;
     dl_agent_messages_free(d->messages,d->count);
@@ -979,7 +979,7 @@ static ah_status prepare_delivery(dc_store *s,const char *chat,const char *input
         return AH_DONE;
     }
     free(prepared);
-    int clean=clear_delivery(d);
+    int clean=clear_delivery(d,1);
     free(project);
     free(d);
     return !clean?AH_UNKNOWN:ready?AH_DONE:AH_FAILED;
@@ -1040,7 +1040,7 @@ int dc_agents_chat_finish(dc_store *s,void *context)
     delivery *d=context;
     if(!d)return 1;
     if(s->agent_delivery==d)s->agent_delivery=NULL;
-    int clean=clear_delivery(d);
+    int clean=clear_delivery(d,!s->source_writer_failed);
     free((void*)d->project);
     free(d);
     return clean;
@@ -1297,7 +1297,7 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
         json_object_put(prepared);
         json_object_put(wake_settings);
     }
-    if(!clear_delivery(&d)){
+    if(!clear_delivery(&d,1)){
         free(result);
         result=strdup("{\"status\":\"unknown\",\"text\":\"协作消息认领待恢复。\"}");
     }

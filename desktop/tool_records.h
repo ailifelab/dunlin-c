@@ -30,6 +30,6 @@ typedef enum {
  DC_TOOL_APPROVAL_GRANTED, DC_TOOL_APPROVAL_INTERRUPTED
 } dc_tool_approval;
 int dc_tool_records_approval(dc_tool_record_run *,long long,dc_tool_approval,unsigned long long);
-void dc_tool_records_finish(dc_tool_record_run *,ah_status);
+void dc_tool_records_finish(dc_tool_record_run *,ah_status,int persist);
 struct json_object *dc_tool_records_request(dc_store *,struct json_object *);
 #endif

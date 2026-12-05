@@ -21,6 +21,7 @@ struct dc_store {
     int lock;
     int index_fault;
     int agent_worker;
+    int source_writer_failed; /* Terminal foreground worker, with no further SQL admission. */
     void *extensions;
     char *platform_bundle;
     void *agent_delivery;
