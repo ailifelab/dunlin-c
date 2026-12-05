@@ -105,7 +105,9 @@ dc_store *dc_open_agent_worker(dc_store *owner);
  * owner's queue, before closing the worker. Handoff copies only a current
  * armed goal. A stale or disarmed revision is a successful no-op. Both
  * functions leave durable goal history and the runtime's recovery policy
- * unchanged. Close with dc_close as for other workers. */
+ * unchanged. Close with dc_close as for other workers. On macOS an unresolved
+ * foreground writer makes the worker terminal. Close it after the unknown
+ * turn outcome and use the owner to inspect the committed state. */
 dc_store *dc_open_chat_worker(dc_store *owner,const char *chat);
 int dc_chat_worker_handoff_goal(dc_store *owner,dc_store *worker);
 /* Execute one text-only optional-plugin helper on its own worker connection.

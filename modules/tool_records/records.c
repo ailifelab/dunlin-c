@@ -277,11 +277,11 @@ int dc_tool_records_approval(dc_tool_record_run *r,long long grant,dc_tool_appro
  }
  return done(q)&&sqlite3_changes(r->store->db)==1;
 }
-void dc_tool_records_finish(dc_tool_record_run *r,ah_status outcome){
+void dc_tool_records_finish(dc_tool_record_run *r,ah_status outcome,int persist){
  if(!r)return;
  while(r->calls){
   dc_tool_record_call *call=r->calls;
-  if(call->record){
+  if(persist&&call->record){
    sqlite3_stmt *q=prep(r->store,"UPDATE tool_records SET stage=? WHERE id=? AND result_sequence IS NULL AND stage NOT IN('denied','unknown')");
    if(q){bind(q,1,outcome==AH_UNKNOWN&&!call->parallel?"unknown":"interrupted");sqlite3_bind_int64(q,2,call->record);}
    done(q);
