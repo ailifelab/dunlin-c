@@ -87,7 +87,7 @@ test-context-advice: $(BUILD)/context-advice-test
 test-agent-contracts: test-context-advice
 
 ifeq ($(shell uname -s),Darwin)
-.PHONY: result-capture test-result-capture test-public-pricing
+.PHONY: result-capture test-result-capture test-result-capture-bridge test-public-pricing
 result-capture: $(BUILD)/libdunlin-result-capture.a
 $(BUILD)/result-capture/capture.o: modules/result_capture/capture.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h
 	@mkdir -p $(@D)
@@ -122,7 +122,18 @@ test-result-capture: $(BUILD)/result-capture-unit $(BUILD)/result-capture-fault 
 	  "$(abspath $(BUILD))/result-capture-loop" "$$data/loop-$$mode/project" "$$data/loop-$$mode/sessions" "$$data/loop-$$mode/capture" "$$mode"; \
 	done; \
 	mkdir -m 700 "$$data/cpp"; "$(abspath $(BUILD))/result-capture-cpp" "$$data/cpp"
-test-agent-contracts: test-result-capture test-public-pricing
+$(BUILD)/result-capture/storage-bridge-test.o: modules/result_capture/storage_macos.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -pthread -Dpwrite=dc_capture_test_pwrite -c $< -o $@
+$(BUILD)/result-capture-bridge-test: tests/result_capture_bridge.c desktop/result_capture_bridge.c desktop/result_capture_bridge.h include/dunlin/result_capture.h $(BUILD)/result-capture/capture.o $(BUILD)/result-capture/storage-bridge-test.o $(BUILD)/modules/content/hash.o $(ARCHIVES)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Idesktop -UNDEBUG $(filter %.c %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -lsqlite3 -pthread -o $@
+test-result-capture-bridge: $(BUILD)/result-capture-bridge-test
+	@data=$$(mktemp -d "$(abspath $(BUILD))/capture-bridge.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; set -e; \
+	for mode in legacy-forward loop-mixed exact no-pending-commit rollback uncertain source-mismatch route-at-ack route-at-dispatch arguments-changed tools-changed missing-table pending-metadata-error pair-rollback pair-update-error pair-metadata-error cold-proposal-args cold-proposal-name cold-sequence cold-source-nul incompatible-schema missing-route-proof ack-inside-transaction pending-canonical-name pending-loop-name pending-canonical-args; do \
+	  mkdir -m 700 "$$data/$$mode"; "$(abspath $(BUILD))/result-capture-bridge-test" "$$data/$$mode" "$$mode"; \
+	done
+test-agent-contracts: test-result-capture test-result-capture-bridge test-public-pricing
 $(BUILD)/public-pricing-test: dunlin-copilot/macos/Sources/DunlinApp/Providers/PublicModelPricing.swift dunlin-copilot/macos/Sources/DunlinApp/Providers/ReferencePriceNumber.swift tests/public_model_pricing.swift
 	@mkdir -p $(@D)
 	swiftc -parse-as-library -module-cache-path "$(BUILD)/swift-module-cache" $^ -o $@
