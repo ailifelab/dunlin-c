@@ -64,6 +64,9 @@ struct dunlin_runtime {
     const ah_parallel_tools_v1 *parallel_tools;
     const ah_step_input_v1 *step_input;
     const ah_approved_effects_v1 *approved_effects;
+    const ah_tool_reservation_v1 *reservation;
+    const dunlin_reservation_loop_v1 *reservation_loop_identity;
+    dunlin_reservation_loop_v1 reservation_loop;
 };
 static void *allocate(void *user,size_t size) { (void)user; return malloc(size); }
 static void release(void *user,void *memory) { (void)user; free(memory); }
@@ -795,6 +798,23 @@ int dunlin_set_approved_effects(dunlin_runtime *r,const ah_approved_effects_v1 *
     r->approved_effects=effects;
     return 1;
 }
+int dunlin_set_tool_reservation(dunlin_runtime *r,const ah_tool_reservation_v1 *reservation) {
+    if(!r||r->busy||r->model_busy||!ah_tool_reservation_valid(reservation))return 0;
+    if(!reservation){r->reservation=NULL;r->reservation_loop_identity=NULL;return 1;}
+    static const dunlin_reservation_loop_v1 builtin={AH_TOOL_RESERVATION_ABI,sizeof builtin,
+        ah_agent_run_reserved,ah_async_start_reserved};
+    const dunlin_reservation_loop_v1 *entry=ak_get(ak_root(r->kernel),"loop.reservation",1);
+    const dunlin_reservation_loop_v1 *identity=entry;
+    if(!entry) {
+        const dunlin_loop_v1 *loop=ak_get(ak_root(r->kernel),"loop",1);
+        if(!loop||loop->run!=ah_agent_run)return 0;
+        entry=&builtin;
+    }
+    if(entry->abi_version!=AH_TOOL_RESERVATION_ABI||
+       entry->struct_size<offsetof(dunlin_reservation_loop_v1,start)+sizeof entry->start||
+       !entry->run||!entry->start)return 0;
+    r->reservation=reservation;r->reservation_loop=*entry;r->reservation_loop_identity=identity;return 1;
+}
 int dunlin_set_permission_mode(dunlin_runtime *r,dunlin_permission_mode mode) {
     if(!r||r->busy||!dunlin_permission_mode_name(mode))return 0;
     r->permission_v2.mode=mode;return 1;
@@ -1189,6 +1209,29 @@ static ah_result dunlin_turn_with_session_adapter(ak_scope *scope,const ah_limit
     if(!effects&&((step&&!step_loop)||(!step&&!scheduled&&((results&&!result_loop)||
        (!results&&retry&&!retry_loop)||(!results&&!retry&&round_slicing&&!round_slice)))))
         return (ah_result){AH_FAILED,NULL};
+    const dunlin_reservation_loop_v1 *reserved=runtime&&runtime->reservation?&runtime->reservation_loop:NULL;
+    if(reserved&&runtime->reservation_loop_identity) {
+        /* Resolve before dereferencing: a plugin may have withdrawn and freed
+         * its table while idle. Replacement requires an explicit new binding. */
+        const dunlin_reservation_loop_v1 *current=ak_get(scope,"loop.reservation",1);
+        if(current!=runtime->reservation_loop_identity||!current||
+           current->abi_version!=AH_TOOL_RESERVATION_ABI||
+           current->struct_size<offsetof(dunlin_reservation_loop_v1,start)+sizeof current->start||
+           current->run!=reserved->run||current->start!=reserved->start)
+            return (ah_result){AH_FAILED,NULL};
+    }
+    if(reserved&&reserved->run==ah_agent_run_reserved) {
+        int builtin=effect_loop?effect_loop->run==ah_agent_run_with_effects:
+            step_loop?step_loop->run==ah_agent_run_steps:
+            scheduled?scheduled->run==ah_agent_run_scheduled:
+            result_loop?result_loop->run==ah_agent_run_result_pipeline:
+            retry_loop?retry_loop->run==ah_agent_run_with_retry:
+            round_slice?round_slice->run==ah_agent_run_round_slice:
+            pipeline&&loop_v2&&(!image||vision_v2)?
+                (image?vision_v2->run==ah_agent_run_png_v2:loop_v2->run==ah_agent_run_v2):
+                (image?vision&&vision->run==ah_agent_run_png:loop&&loop->run==ah_agent_run);
+        if(!builtin)return (ah_result){AH_FAILED,NULL};
+    }
     struct delivery d={ak_context_of(scope),runtime && *runtime->public_session?runtime->public_session:session,
         observer,ak_get(scope,"permission",1),ak_get(scope,"permission",2),ak_get(scope,"clock",1)};
     if(clock && !clock->now_ms) return (ah_result){AH_FAILED,NULL};
@@ -1201,6 +1244,21 @@ static ah_result dunlin_turn_with_session_adapter(ak_scope *scope,const ah_limit
     event(&d,"turn.start",input?"input":"resume",input?5:6);
     ah_agent_v2 agent_v2={agent,pipeline};
     ah_result result;
+    if(reserved) {
+        const ah_reserved_options_v1 options={.abi_version=AH_TOOL_RESERVATION_ABI,.struct_size=sizeof options,
+            .run={.agent=&agent_v2,.results=results,.parallel=scheduled?parallel:NULL,
+                .step=step,.effects=effects,.retry=retry,.round_slicing=round_slicing},
+            .reservation=runtime->reservation};
+#ifdef DUNLIN_POSIX_TOOL_WORKERS
+        if(coordinator&&!image) {
+            ah_async_run *run=NULL;
+            ah_status started=reserved->start(&options,session,input,&run);
+            result=started==AH_DONE?ah_async_wait(run):(ah_result){started,NULL};
+            ah_async_free(run);
+        } else
+#endif
+        result=reserved->run(&options,session,input,image);
+    } else {
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
     if(coordinator&&!image) {
         const ah_async_options options={.agent=&agent_v2,.results=results,.parallel=scheduled?parallel:NULL,
@@ -1221,6 +1279,7 @@ static ah_result dunlin_turn_with_session_adapter(ak_scope *scope,const ah_limit
         round_slice?round_slice->run(&agent_v2,session,input):
         pipeline&&loop_v2&&(!image||vision_v2)?(image?vision_v2->run(&agent_v2,session,input,image):loop_v2->run(&agent_v2,session,input)):
         (image?vision->run(&agent,session,input,image):loop->run(&agent,session,input));
+    }
     const char *status=ah_status_name(result.status);
     event(&d,"turn.end",status,strlen(status));
     if(runtime) {runtime->delivery=NULL;runtime->busy=0;}

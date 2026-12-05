@@ -79,6 +79,23 @@ test-context-budget-recommendation: $(BUILD)/context-budget-recommendation-test
 test-agent-contracts: test-context-budget-recommendation
 
 # Independent versioned capability facts; host adapters establish provenance.
+# Target-bound measurement contracts; estimates remain explicitly conditional.
+.PHONY: test-target-meter test-target-envelope
+$(BUILD)/target-meter-test: tests/target_meter.c modules/context/target_meter.c modules/context/budget.c include/dunlin/target_meter.h include/dunlin/context_budget.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c,$^) -o $@
+$(BUILD)/target-meter-host: tests/target_meter_host.cpp $(BUILD)/modules/context/target_meter.o $(BUILD)/modules/context/budget.o include/dunlin/target_meter.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 -Wall -Wextra -Wpedantic -UNDEBUG $(filter %.cpp %.o,$^) $(LDFLAGS) -o $@
+test-target-meter: $(BUILD)/target-meter-test $(BUILD)/target-meter-host
+	$(BUILD)/target-meter-test
+	$(BUILD)/target-meter-host
+test-agent-contracts: test-target-meter
+# Explicit native macOS host. Use fresh caller-owned BUILD/report paths; the
+# runner archives sources/hosts then removes only its own nested build stage.
+TARGET_ENVELOPE_REPORT ?= $(BUILD)/target-envelope-report
+test-target-envelope:
+	python3 -B tests/desktop_target_envelope.py --build $(abspath $(BUILD))/target-envelope --report $(abspath $(TARGET_ENVELOPE_REPORT))
+
 .PHONY: model-capabilities test-model-capabilities
 model-capabilities: $(BUILD)/libdunlin-model-capabilities.a
 $(BUILD)/libdunlin-model-capabilities.a: $(BUILD)/modules/context/model_capabilities.o $(BUILD)/modules/content/hash.o
@@ -301,6 +318,26 @@ test-agent-contracts: $(BUILD)/agent-contracts-test
 test-runtime-profiles: $(BUILD)/runtime-profiles-test $(BUILD)/runtime-profiles-faults-test
 	$(BUILD)/runtime-profiles-test
 	$(BUILD)/runtime-profiles-faults-test
+# Optional reservation ABI behavior uses actual POSIX sessions and pthreads.
+# Both hosts require an explicit private scratch root; never run in user CWD.
+ifneq ($(OS),Windows_NT)
+.PHONY: test-agent-reservation test-runtime-reservation
+$(BUILD)/agent-reservation-test: tests/agent_reservation.c $(ARCHIVES) include/dunlin/compact/agent_reservation.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(LDFLAGS) $(filter %.c %.o %.a,$^) $(DESKTOP_LIBS) -pthread -o $@
+$(BUILD)/runtime-reservation-test: tests/runtime_reservation.c $(ARCHIVES) include/dunlin/compact/agent_reservation.h include/dunlin/compact/runtime.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(LDFLAGS) $(filter %.c %.o %.a,$^) $(DESKTOP_LIBS) -pthread -o $@
+test-agent-reservation: $(BUILD)/agent-reservation-test
+	@data=$$(mktemp -d "$(abspath $(BUILD))/agent-reservation.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; \
+	$(abspath $(BUILD))/agent-reservation-test "$$data"
+test-runtime-reservation: $(BUILD)/runtime-reservation-test
+	@data=$$(mktemp -d "$(abspath $(BUILD))/runtime-reservation.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; mkdir -m 700 "$$data/work"; \
+	$(abspath $(BUILD))/runtime-reservation-test "$$data"
+test-agent-contracts: test-agent-reservation test-runtime-reservation
+endif
 test-protocol: all $(BUILD)/protocol-test
 	$(BUILD)/protocol-test
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/protocol_e2e.py $(BUILD)/dunlin
