@@ -19,6 +19,7 @@
 | `modules/catalog/plan.c` / `catalog_plan.h` | C11 标准库；从调用方快照解析精确依赖，输出依赖优先的序列 | 调用方提供版本查询、依赖枚举和结果内存。签名、平台兼容、安装状态和下载安装由 Desktop 适配。 |
 | `modules/agent_policy` / `agent_policy.h` | C 标准库；取宿主与工作区工具权限中更严格的策略 | 显式策略；未知值拒绝，结果不是单次工具审批 |
 | `modules/tool_batch` / `tool_batch.h` | C11 标准库；滚动补位、独占屏障、按调用顺序提交及取消后收尾 | 工具分类、批准和持久 guard、线程票据、结果存储与提交。独立 POSIX 宿主、Compact 和桌面调用级审计已验 |
+| `modules/result_capture` / `result_capture.h` | C11、json-c、SHA256 和 Compact 结果预留接口。macOS 后端为完整原始工具回执预分配物理存储，并保留绑定、确认及恢复状态。 | 宿主注入私有目录、配额、可信来源与作用域、结果容量及事务回调。独立宿主和 Loop 已验证此组件。桌面工具路由和下一模型请求的接入仍待验证。 |
 | `modules/agent_schema` / `agent_schema.h` | C11、json-c；匹配 Agent 结构化输出的对象 schema 子集 | 宿主提供不可变 JSON 树，负责结果的审批边界、终止和持久提交 |
 | `modules/process_jobs` / `process_jobs.h` | POSIX 线程与 SQLite；后台作业范围、可读输出游标、终态持久化和 owner 丢失恢复 | 独立数据库连接、排他 owner、作用域和已经授权的 worker。工作区适配器复用 Compact 进程监管，桌面 owner 在共享宿主工具层接入 |
 | `modules/identity` / `identity.h` | POSIX、SQLite JSON1、json-c；身份目录、单写租约、只读快照及 epoch 切换 | 当前系统用户私有目录；宿主负责认证、打开目标数据域和撤销旧投影 |
