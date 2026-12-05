@@ -262,6 +262,9 @@ if(BUILD_TESTING AND DUNLIN_TEST_RESULT_CAPTURE)
     add_test(NAME dunlin.result-capture
         COMMAND ${DUNLIN_CAPTURE_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
         BUILD=${CMAKE_CURRENT_BINARY_DIR}/result-capture test-result-capture)
+    add_test(NAME dunlin.result-capture-bridge
+        COMMAND ${DUNLIN_CAPTURE_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+        BUILD=${CMAKE_CURRENT_BINARY_DIR}/result-capture-bridge test-result-capture-bridge)
 endif()
 if(BUILD_TESTING AND DUNLIN_TEST_TARGET_METER)
     enable_language(CXX)
