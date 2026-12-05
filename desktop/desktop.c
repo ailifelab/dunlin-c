@@ -1847,6 +1847,55 @@ static const char *synthesis_answer(const char *text)
     if(*body++!='\n')return NULL;
     return body[strspn(body," \t\r\n")]?body:NULL;
 }
+static int put_source_field(J *row,const char *name,J *value){
+    if(!value)return 0;
+    if(json_object_object_add(row,name,value)){
+        json_object_put(value);
+        return 0;
+    }
+    return 1;
+}
+static int stamp_source_row(J *row,const char *profile,int64_t time){
+    return put_source_field(row,"_dunlin_profile",json_object_new_string(profile))&&
+           put_source_field(row,"_dunlin_time",json_object_new_int64(time));
+}
+#ifdef __APPLE__
+static int source_text_is(J *value,const char *expected){
+    return json_object_is_type(value,json_type_string)&&
+        (size_t)json_object_get_string_len(value)==strlen(expected)&&
+        !strcmp(json_object_get_string(value),expected);
+}
+size_t dc_desktop_mkdir_pair_bound(const ah_tool_reservation_view_v1 *view,
+                                  const char *profile,size_t raw_bytes){
+    char escaped[255];
+    if(!view||view->abi_version!=AH_TOOL_RESERVATION_ABI||view->struct_size<sizeof *view||
+       !view->name||strcmp(view->name,"mkdir_workspace")||!view->call_id||!*view->call_id||
+       view->parallel||view->parallel_attempt||!view->approval||!view->effect||
+       !profile||strnlen(profile,sizeof ((lease *)0)->profile)==sizeof ((lease *)0)->profile||
+       !raw_bytes||raw_bytes>sizeof escaped)return 0;
+    J *pair=(J *)view->paired_envelope;
+    if(!json_object_is_type(pair,json_type_object)||json_object_object_length(pair)!=3||
+       !source_text_is(get(pair,"role"),"tool")||!source_text_is(get(pair,"tool_call_id"),view->call_id)||
+       !source_text_is(get(pair,"content"),""))return 0;
+    J *witness=NULL;
+    if(json_object_deep_copy(pair,&witness,NULL)||!witness){
+        json_object_put(witness);
+        return 0;
+    }
+    /* JSON-C escapes each byte of this control string to six bytes. The
+     * timestamp witness uses the longest possible signed int64 encoding. */
+    memset(escaped,1,raw_bytes);
+    size_t bytes=0;
+    if(put_source_field(witness,"content",json_object_new_string_len(escaped,(int)raw_bytes))&&
+       put_source_field(witness,"_dunlin_observation",json_object_new_string("cancelled_after_return"))&&
+       stamp_source_row(witness,profile,INT64_MIN)){
+        const char *encoded=json_object_to_json_string_ext(witness,JSON_C_TO_STRING_PLAIN);
+        if(encoded)bytes=strlen(encoded);
+    }
+    json_object_put(witness);
+    return bytes;
+}
+#endif
 static int session_save(void *ctx,J *value){
     lease *l=ctx;
     if(dc_compactor_source_changed(l->compactor))return -1;
@@ -1976,8 +2025,9 @@ static int session_save(void *ctx,J *value){
             json_object_object_del(m,DC_TOOL_ATTACHMENTS);
             json_object_object_del(m,DC_TOOL_ATTACHMENT_LAYOUT);
             json_object_object_del(m,DC_TOOL_ATTACHMENT_CHILDREN);
-            json_object_object_add(m,"_dunlin_profile",json_object_new_string(l->profile));
-            json_object_object_add(m,"_dunlin_time",json_object_new_int64(source_time_ms()));
+            if(!stamp_source_row(m,l->profile,source_time_ms())){
+                json_object_put(saved);return -1;
+            }
             if(native_resume_protocol(l->trace_protocol)&&native_tool_proposal(m)){
                 char digest[65];
                 if(!native_capsule_digest(m,l->trace_protocol,digest)){
@@ -3197,8 +3247,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     int wants_shell=frozen_shell?json_object_get_boolean(frozen_shell):
         shell_option?(json_object_is_type(shell_option,json_type_boolean)&&json_object_get_boolean(shell_option)):
         (!prior_active&&s->shell_pool&&dc_permissions_shell_enabled(s,id));
-    int persistent_shell=background_enabled&&s->shell_pool&&!strcmp(effective_policy,"ask")&&
-        wants_shell;
+    int persistent_shell=background_enabled&&s->shell_pool&&wants_shell;
     if(persistent_shell&&(!prior_active||frozen_shell))
         json_object_object_add(cfg,"_persistent_shell_enabled",json_object_new_boolean(1));
     else json_object_object_del(cfg,"_persistent_shell_enabled");

@@ -1,4 +1,5 @@
 import CDesktop
+import CryptoKit
 import Foundation
 
 struct ChatFollowup: Decodable, Sendable {
@@ -10,6 +11,8 @@ struct QueuedMessage: Decodable, Identifiable {
   let id: String
   let receipt: String
   let preview: String
+  let text: String?
+  let version: String?
   let attachmentCount: Int
 }
 
@@ -150,8 +153,56 @@ extension WorkspaceStore {
     }
   }
 
+  func isEditingFollowup(in chat: String) -> Bool {
+    followupEdits[chat]?.epoch == identityEpoch
+  }
+
+  func editFollowup(_ item: QueuedMessage, chat: String, epoch: Int64, text: String,
+                    completion: @escaping (String?) -> Void) {
+    guard selected == chat, identityEpoch == epoch, !terminating, pendingIdentitySwitch == nil,
+          !isEditingFollowup(in: chat), item.text != nil,
+          let version = item.version, version.utf8.count == 64,
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          text.utf8.count <= 65536, !text.utf8.contains(0) else {
+      completion("无法编辑这条待发消息，请重新读取队列。编辑内容未丢弃。")
+      return
+    }
+    let token = UUID()
+    let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    followupEdits[chat] = (epoch, token)
+    let finish: (String?) -> Void = { error in
+      guard self.identityEpoch == epoch, self.followupEdits[chat]?.token == token else { return }
+      self.followupEdits.removeValue(forKey: chat)
+      completion(error)
+    }
+    followupRequest(["op": "chat.followups.edit", "chat": chat, "id": item.id,
+                     "receipt": item.receipt, "version": version, "text": text]) { reply in
+      guard self.followupEdits[chat]?.token == token else { return }
+      if reply?.ok == true, let queue = reply?.data {
+        self.followupQueues[chat] = (epoch, queue)
+        finish(nil)
+      } else if reply == nil || reply?.ok == true {
+        // A lost acknowledgment is not permission to withdraw/re-enqueue.
+        // Resolve against the exact pending row and target content digest.
+        self.readFollowups(chat) { queue in
+          if let current = queue?.items.first(where: { $0.id == item.id && $0.receipt == item.receipt }),
+             current.version == digest, current.text == text {
+            finish(nil)
+          } else {
+            finish("未能确认编辑回执，消息可能已送达或发生变化。请核对会话和队列；当前编辑内容已保留。")
+          }
+        }
+      } else {
+        self.readFollowups(chat)
+        finish(reply?.error == "followup_changed"
+          ? "这条消息已变化、已送达或已撤回，未覆盖原内容。请核对队列；当前编辑内容已保留。"
+          : "编辑未保存，请重试。当前编辑内容已保留。")
+      }
+    }
+  }
+
   func withdrawFollowup(_ item: QueuedMessage, chat: String) {
-    guard selected == chat, !terminating, pendingIdentitySwitch == nil else { return }
+    guard selected == chat, !terminating, pendingIdentitySwitch == nil, !isEditingFollowup(in: chat) else { return }
     followupRequest(["op": "chat.followups.withdraw", "chat": chat, "id": item.id,
                      "receipt": item.receipt]) { reply in
       if let queue = reply?.data, reply?.ok == true {

@@ -82,7 +82,6 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         sdk.get(owner, "chats.update", id=chat.decode(), field="model", value="fixture")
     server.requests = []
     http = Thread(target=server.serve_forever)
-    http.start()
     settings = wire(dict(base_url=f"http://127.0.0.1:{server.server_port}/v1", model="fixture",
                          protocol="chat", stream=False, desktop_auth="none", desktop_tools="ask"))
 
@@ -105,6 +104,7 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
             return result["status"], committed.value
         finally:
             lib.dc_close(worker)
+
 
     cold_chat = b"cold-empty-snapshot"
     assert lib.dc_add_chat(owner, cold_chat, cold_chat, bytes(work))
@@ -180,6 +180,66 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
     assert not lib.dc_transcript_restore(owner, private_owner.encode(), b"fixture-owner", archive)
     assert lib.dc_transcript_restore(owner, b"ordinary-restored", b"fixture-owner", archive)
 
+    edit_chat = "editable-queue"
+    assert lib.dc_add_chat(owner, edit_chat.encode(), b"Editable queue", bytes(work))
+    original = dict(id=str(uuid4()), text="Original pending text.")
+    later = dict(id=str(uuid4()), text="Long pending body. " * 40)
+    assert request("chat.followups.enqueue", chat=edit_chat, **original)["ok"]
+    queued = request("chat.followups.enqueue", chat=edit_chat, **later)["data"]
+    item = queued["items"][1]
+    assert item["text"] == later["text"] and len(item["preview"]) == 256
+    assert item["version"] == sha256(later["text"].encode()).hexdigest()
+    edit = dict(id=item["id"], receipt=item["receipt"], version=item["version"], text="Edited tail.")
+    edited = request("chat.followups.edit", chat=edit_chat, **edit)
+    assert edited["ok"], edited
+    assert edited["data"]["head"] == original
+    assert [row["id"] for row in edited["data"]["items"]] == [original["id"], later["id"]]
+    assert edited["data"]["items"][1]["receipt"] == item["receipt"]
+    assert edited["data"]["items"][1]["text"] == edit["text"]
+    assert request("chat.followups.edit", chat=edit_chat, **edit)["ok"]
+    assert request("chat.followups.edit", chat=edit_chat, **dict(edit, text="Stale replacement"))["error"] == "followup_changed"
+    retried = request("chat.followups.enqueue", chat=edit_chat, **later)
+    assert retried["ok"] and retried["data"]["items"][1]["text"] == edit["text"]
+    assert request("chat.followups.edit", chat="other", **edit)["error"] == "followup_changed"
+    assert request("chat.followups.withdraw", chat=edit_chat, id=item["id"], receipt=item["receipt"])["ok"]
+    assert request("chat.followups.edit", chat=edit_chat, **edit)["error"] == "followup_changed"
+    queued_file = work / "editable-attachment.txt"
+    queued_file.write_text("Keep the exact attachment while editing.")
+    sdk.get(owner, "attachments.queueFile", chat=edit_chat, path=str(queued_file), format="text")
+    selected = sdk.get(owner, "attachments.pendingList", chat=edit_chat)
+    attached_edit = dict(id=str(uuid4()), text="Original attachment caption.",
+                        attachmentRevision=selected["revision"],
+                        attachmentIDs=[entry["id"] for entry in selected["items"]])
+    attached_row = request("chat.followups.enqueue", chat=edit_chat, **attached_edit)["data"]["items"][-1]
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        query = "SELECT seq,steer_run,attachment_revision,attachment_count,submission_digest FROM chat_followups WHERE chat=? AND id=?"
+        before = db.execute(query, (edit_chat, attached_edit["id"])).fetchone()
+        caption = dict(id=attached_row["id"], receipt=attached_row["receipt"], version=attached_row["version"],
+                       text="Edited attachment caption.")
+        assert request("chat.followups.edit", chat=edit_chat, **caption)["ok"]
+        assert db.execute(query, (edit_chat, attached_edit["id"])).fetchone() == before
+        assert before[3] == 1
+    assert request("chat.followups.withdraw", chat=edit_chat, id=attached_row["id"], receipt=attached_row["receipt"])["ok"]
+    legacy = dict(id=str(uuid4()), text="Original migrated pending row.", steerRun="a" * 64)
+    legacy_row = request("chat.followups.enqueue", chat=edit_chat, **legacy)["data"]["items"][-1]
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        db.execute("UPDATE chat_followups SET submission_digest=NULL WHERE chat=? AND id=?", (edit_chat, legacy["id"]))
+        db.commit()
+    legacy_edit = dict(id=legacy_row["id"], receipt=legacy_row["receipt"],
+                       version=legacy_row["version"], text="Edited migrated row.")
+    assert request("chat.followups.edit", chat=edit_chat, **legacy_edit)["ok"]
+    retry = request("chat.followups.enqueue", chat=edit_chat, **legacy)
+    assert retry["ok"] and retry["data"]["items"][-1]["text"] == legacy_edit["text"]
+    with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+        assert db.execute("SELECT steer_run FROM chat_followups WHERE chat=? AND id=?", (edit_chat, legacy["id"])).fetchone() == (legacy["steerRun"],)
+    print("PASS pending edit preserves FIFO/receipt and original enqueue retries, rejects stale, wrong-chat and withdrawn rows")
+    print("PASS editing preserves actual frozen attachment selection and submission identity")
+    print("PASS migrated unsigned queue row retains original enqueue retry identity and steering run")
+    if "--queue-edit-only" in sys.argv[2:]:
+        lib.dc_close(owner)
+        sys.exit(0)
+    http.start()
+
     entered, release = Event(), Event()
     source_runs = []
 
@@ -205,7 +265,7 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         None, None, None, None, control))))
     try:
         turn.start()
-        assert entered.wait(8) and source_runs
+        assert entered.wait(8) and source_runs, (outcomes, entered.is_set(), source_runs)
         assert lib.dc_live_permissions_set(control, b"full-access")
         assert not (work / "must-not-exist.txt").exists()
         first = dict(id=str(uuid4()), text="First retained.")

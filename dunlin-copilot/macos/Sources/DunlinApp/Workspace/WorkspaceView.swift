@@ -570,6 +570,7 @@ struct MainView: View {
           } else if showsFailedReply {
             failedReplyCard
           }
+          QueuedMessagesView().id(store.selected)
           Color.clear.frame(height: 1).id("end")
         }.chatContentColumn().padding(.vertical, 24)
       }
@@ -603,6 +604,9 @@ struct MainView: View {
         }
         .onChange(of: isCompacting) { _, visible in
           if visible && followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
+        }
+        .onChange(of: store.selectedFollowupQueue?.count) { _, _ in
+          if followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
         }
         .onChange(of: store.turnOutcomes) { _, _ in
           if followsChatTail { proxy.scrollTo("end", anchor: .bottom) }
@@ -674,7 +678,6 @@ struct MainView: View {
           }.padding(.top, 8)
         }.font(.caption).accessibilityIdentifier("chat.projectReferences")
       }
-      QueuedMessagesView().id(store.selected)
       composerAttachments
       composerTools
       ComposerTextView(
@@ -691,6 +694,13 @@ struct MainView: View {
       .onDrop(of: [FileDropReader.type], isTargeted: nil) { store.receiveFileDrop($0, asPaths: true) }
       Divider()
       composerFooter
+      if store.selectedChatBusy {
+        Text(store.canSendMessage
+          ? "发送会加入队列；如需影响当前回合，请在「＋ 添加与工具」中选择引导。"
+          : store.sendMessageHelp)
+          .font(.caption).foregroundStyle(.secondary)
+          .accessibilityIdentifier("chat.send.queueHint")
+      }
       if let chat = store.selected, let changes = store.selectedChatChanges {
         ComposerControlsLayout {
           if let model = changes.model {
@@ -748,6 +758,16 @@ struct MainView: View {
           if let id = store.selected { store.skillScope = SkillScope(scope: "chat", scopeID: id) }
         }.disabled(store.selected == nil || store.busy || store.attachmentInteraction)
         Divider()
+        if store.selectedChatBusy {
+          Button("引导当前回合（下一次安全请求）", systemImage: "arrow.turn.up.right") {
+            store.steerMessage()
+          }
+          .disabled(!store.canSteerMessage)
+          .accessibilityLabel("引导当前回合")
+          .accessibilityIdentifier("chat.steer")
+          .help("仅发送输入框中的文字，在当前回合下一次安全请求前尝试送达；未送达时保留在队列中。")
+          Divider()
+        }
         Button("聊天目标…", systemImage: "target") { composerGoalRequest = UUID() }
           .disabled(store.selected == nil || store.workspaceTransitioning || store.pendingIdentitySwitch != nil)
           .accessibilityIdentifier("goal.open")
@@ -892,17 +912,10 @@ struct MainView: View {
             .disabled(store.selectedChatStopping)
             .accessibilityIdentifier("chat.stop")
         }
-        if store.selectedChatBusy {
-          Button("引导") { store.steerMessage() }
-            .accessibilityLabel("引导当前回合")
-            .disabled(!store.canSteerMessage)
-            .accessibilityIdentifier("chat.steer")
-            .help("在当前回合的下一次安全请求前送达。未送达时保留在队列中。")
-        }
         Button(store.selectedChatBusy ? "排队发送" : "发送", action: store.send)
           .buttonStyle(.borderedProminent)
           .disabled(!store.canSendMessage || (!store.selectedChatBusy && store.selectedChatChanges != nil))
-          .help(store.generalPreferences.sendKey.hint)
+          .help(store.sendMessageHelp + "\n" + store.generalPreferences.sendKey.hint)
           .accessibilityIdentifier("chat.send")
       }.controlSize(.large).fixedSize(horizontal: true, vertical: true)
         .frame(minHeight: 44, alignment: .trailing)
