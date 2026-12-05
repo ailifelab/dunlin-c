@@ -323,6 +323,20 @@ struct ModelEditor: View {
   @State private var budgetPreviewLoading = false
   @State private var budgetPreviewIssue = ""
   @State private var budgetPreviewVisible = false
+  @State private var budgetPreviewRawRequest: String?
+  @State private var budgetPreviewPlanningInput: Int?
+  @State private var referencePrice: ModelReferencePrice?
+  @State private var referencePriceTask: Task<Void, Never>?
+  @State private var referencePriceRequest = UUID()
+  @State private var referencePriceLoading = false
+  @State private var referencePriceIssue = ""
+  @State private var referenceApplyWorking = false
+  @State private var referenceApplyRequest = UUID()
+  @State private var appliedReferenceAdvice: ContextAdviceApplication?
+  @State private var appliedReferenceKey: ChatBudgetPreviewKey?
+  @State private var appliedReferencePlanningInput: Int?
+  @State private var usedReferenceAdvice = false
+  @State private var referenceApplicationNeedsRefresh = false
   init(profile: ModelProfile, page: Binding<String>, onClose: @escaping () -> Void) {
     original = profile
     _page = page
@@ -598,6 +612,7 @@ struct ModelEditor: View {
                 Text("\(range.minimum)")
                 Spacer()
                 Button("使用能力上限 \(range.maximum)") {
+                  clearReferenceApplication(manualEdit: true)
                   draft.contextBudget = nil
                   budgetInput = nil
                   budgetNotice = ""
@@ -680,12 +695,12 @@ struct ModelEditor: View {
         if saveRequiresAuthorization {
           Button("授权并保存") { save(allowInteraction: true) }
             .accessibilityIdentifier("model.authorizeSave")
-            .disabled(credentialSave != nil || credentialRead != nil || invalidBudgetInput)
+            .disabled(credentialSave != nil || credentialRead != nil || invalidBudgetInput || referenceApplyWorking || referencePriceLoading)
         }
         Button("保存") { save(allowInteraction: false) }.buttonStyle(.borderedProminent).accessibilityIdentifier(
           "model.save"
         ).disabled(credentialRead != nil || credentialSave != nil || store.checkingConnection
-          || draft.maxOutput <= 0 || draft.hasContextBudgetConflict || invalidBudgetInput)
+          || draft.maxOutput <= 0 || draft.hasContextBudgetConflict || invalidBudgetInput || referenceApplyWorking || referencePriceLoading)
         if credentialSave != nil {
           ProgressView("正在保存密钥…").controlSize(.small)
         }
@@ -711,6 +726,8 @@ struct ModelEditor: View {
       onClose()
     }
     .onDisappear {
+      referencePriceTask?.cancel()
+      referencePriceRequest = UUID()
       budgetPreviewVisible = false
       invalidateBudgetPreview()
       credentialRead = nil
@@ -720,6 +737,11 @@ struct ModelEditor: View {
     .onChange(of: draft) { before, after in
       saveRequiresAuthorization = false
       if !after.hasSameDeploymentRoute(as: before) {
+        referencePriceTask?.cancel()
+        referencePriceRequest = UUID()
+        referencePriceLoading = false
+        referencePrice = nil
+        clearReferenceApplication()
         draft.capabilitiesRecord = nil
         draft.capabilitiesRevision = nil
         draft.capabilityIssue = nil
@@ -736,7 +758,18 @@ struct ModelEditor: View {
       if next == "connection" && !credentialLoaded { loadSecret() }
       scheduleBudgetPreview()
     }
-    .onChange(of: budgetPreviewKey) { _, _ in scheduleBudgetPreview() }
+    .onChange(of: budgetPreviewKey) { _, key in
+      if let appliedReferenceKey, !appliedReferenceKey.hasSameAdviceSource(as: key) {
+        clearReferenceApplication()
+      }
+      scheduleBudgetPreview()
+    }
+    .onChange(of: draft.contextPlanningInputLimit) { _, _ in
+      clearReferenceApplication()
+      // Planning metadata never invalidates the already measured draft floor;
+      // only reference advice is recomputed with its separate input ceiling.
+      scheduleBudgetPreview(keepMeasurement: true)
+    }
     .onChange(of: chatBudgetEnabled) { _, _ in normalizeBudget() }
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       scheduleBudgetPreview(immediate: true)
@@ -949,27 +982,35 @@ struct ModelEditor: View {
         .font(.caption).foregroundStyle(.secondary)
     }
   }
-  private func invalidateBudgetPreview() {
-    budgetNotice = ""
+  private func invalidateBudgetPreview(keepMeasurement: Bool = false) {
+    referenceApplyRequest = UUID()
+    referenceApplyWorking = false
+    if appliedReferenceAdvice == nil { budgetNotice = "" }
     budgetPreviewRequest = UUID()
     budgetPreviewWork?.cancel()
     budgetPreviewWork = nil
-    budgetPreview = nil
-    budgetPreviewResultKey = nil
+    if !keepMeasurement {
+      budgetPreview = nil
+      budgetPreviewResultKey = nil
+    }
+    budgetPreviewRawRequest = nil
+    budgetPreviewPlanningInput = nil
     budgetPreviewLoading = false
     budgetPreviewIssue = ""
   }
-  private func scheduleBudgetPreview(immediate: Bool = false) {
-    invalidateBudgetPreview()
+  private func scheduleBudgetPreview(immediate: Bool = false, keepMeasurement: Bool = false) {
+    invalidateBudgetPreview(keepMeasurement: keepMeasurement)
     guard budgetPreviewVisible, page == "budget" else { return }
     let key = budgetPreviewKey
     guard key.unavailableReason == nil else { return }
     let request = budgetPreviewRequest
+    let price = referencePrice?.isFresh == true ? referencePrice?.id : nil
+    let planning = draft.contextPlanningInputLimit
     budgetPreviewLoading = true
     let work = DispatchWorkItem {
       guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
         store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
-      store.previewChatBudget(key) { reply in
+      store.previewChatBudget(key, referencePrice: price, referencePlanningInput: planning) { reply, raw in
         guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
           store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
         budgetPreviewWork = nil
@@ -988,6 +1029,8 @@ struct ModelEditor: View {
         }
         budgetPreview = preview
         budgetPreviewResultKey = key
+        budgetPreviewRawRequest = raw
+        budgetPreviewPlanningInput = planning
         normalizeBudget()
       }
     }
@@ -996,6 +1039,8 @@ struct ModelEditor: View {
   }
   private var contextRecommendationSection: some View {
     VStack(alignment: .leading, spacing: 8) {
+      referenceCostRecommendationSection
+      Divider()
       TextField("单次输入规划上限（0 为未设置）", text: Binding(
         get: { planningInput ?? String(draft.contextPlanningInputLimit ?? 0) },
         set: { text in
@@ -1027,10 +1072,201 @@ struct ModelEditor: View {
       }
     }
   }
-  private func setBudget(_ value: Int) {
+  private var currentReferenceAdvice: ModelReferenceAdvice? {
+    guard let quote = referencePrice, quote.isFresh,
+      budgetPreviewPlanningInput == draft.contextPlanningInputLimit,
+      budgetPreviewRawRequest != nil, let advice = matchingBudgetPreview?.referenceAdvice,
+      advice.usable, advice.quote?.id == quote.id else { return nil }
+    return advice
+  }
+  private var referencePriceCanRefresh: Bool {
+    capabilityConnectionMatchesSaved && !hasActiveChat && !store.hasChatRuns
+      && !store.busy && !store.configSaving && !store.checkingConnection
+      && credentialRead == nil && credentialSave == nil && !referencePriceLoading
+  }
+  private var referenceCostRecommendationSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("当前草稿的费用建议").font(.headline)
+      HStack {
+        Button("刷新公开价格") { refreshReferencePrice() }
+          .accessibilityIdentifier("model.referencePrice.refresh")
+          .disabled(!referencePriceCanRefresh || referenceApplyWorking)
+        if referencePriceLoading { ProgressView("读取公开模型目录…").controlSize(.small) }
+      }
+      if let quote = referencePrice {
+        LabeledContent("目录列示输入参考价", value: "\(quote.inputRate) \(quote.currency) / 百万 tokens")
+          .accessibilityIdentifier("model.referencePrice.rate")
+        Text("\(quote.provider) · \(quote.model) · \(Date(timeIntervalSince1970: Double(quote.observedAt)).formatted())")
+          .font(.caption).textSelection(.enabled)
+        if let url = URL(string: quote.sourceURL) { Link("查看公开价格来源", destination: url).font(.caption) }
+        if !quote.isFresh {
+          Text("这份参考记录已超过本应用的六小时更新周期，请刷新。")
+            .foregroundStyle(.secondary)
+        }
+      } else {
+        Text("刷新公开价格后，结合当前完整请求、策略与已确认能力计算建议。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      if let advice = currentReferenceAdvice {
+        referenceAdviceDetails(advice)
+      } else if let reason = matchingBudgetPreview?.referenceAdvice?.reasonDescription {
+        Text(reason).font(.callout).foregroundStyle(.secondary)
+          .accessibilityIdentifier("model.referenceAdvice.unavailable")
+      }
+      if !referencePriceIssue.isEmpty {
+        Text(referencePriceIssue).font(.callout).textSelection(.enabled)
+          .accessibilityIdentifier("model.referencePrice.status")
+      }
+      if referenceApplicationNeedsRefresh {
+        Text("建议快照已变化。请重新应用费用建议，或手动调整窗口后保存。")
+          .font(.callout).foregroundStyle(.secondary)
+          .accessibilityIdentifier("model.referenceAdvice.stale")
+      }
+      Text("比较的是输入容量填满时的公开目录参考费用；未使用的容量不会计费。这不是当前草稿账单或当前分时价，也不含输出、缓存、折扣和其他费用。")
+        .font(.caption).foregroundStyle(.secondary)
+      if let applied = draft.contextAdviceReceipt {
+        Text("上次保存的费用建议：\(applied.selectedWindow) tokens · \(Date(timeIntervalSince1970: Double(applied.appliedAt)).formatted())")
+          .font(.caption).foregroundStyle(.secondary)
+          .accessibilityIdentifier("model.referenceAdvice.saved")
+      }
+    }.fixedSize(horizontal: false, vertical: true)
+  }
+  private func referenceAdviceDetails(_ advice: ModelReferenceAdvice) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      LabeledContent("建议窗口", value: "\(advice.selectedWindow ?? 0) tokens")
+        .accessibilityIdentifier("model.referenceAdvice.window")
+      if let small = advice.minimumCharge?.presentation, let large = advice.maximumCharge?.presentation {
+        Text("满足当前策略的窗口 \(advice.minimumCandidate ?? 0)：\(small) USD；可用最大窗口 \(advice.maximumCandidate ?? 0)：\(large) USD。")
+          .font(.caption).textSelection(.enabled)
+      }
+      Text(advice.equalCharge == true
+        ? "参考费用相同，建议保留较大的有效窗口。"
+        : "在当前完整请求满足策略的条件下，建议参考输入费用较低的窗口。")
+        .font(.caption).foregroundStyle(.secondary)
+      if let receipt = advice.receipt, receipt.measurementQuality == "estimate" {
+        Text("请求用量为条件估算，另保留 \(receipt.marginTokens) tokens 协议余量；建议不代表精确 token 或容量保证。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      HStack {
+        Button("应用费用建议") { applyReferenceAdvice() }
+          .accessibilityIdentifier("model.referenceAdvice.apply")
+        Button("恢复建议值") { applyReferenceAdvice() }
+          .accessibilityIdentifier("model.referenceAdvice.restore")
+          .disabled(!usedReferenceAdvice)
+        if referenceApplyWorking { ProgressView("核对来源…").controlSize(.small) }
+      }.disabled(referenceApplyWorking || referencePriceLoading || invalidBudgetInput)
+    }
+  }
+  private func clearReferenceApplication(manualEdit: Bool = false) {
+    if manualEdit { referenceApplicationNeedsRefresh = false }
+    else if appliedReferenceAdvice != nil { referenceApplicationNeedsRefresh = true }
+    appliedReferenceAdvice = nil
+    appliedReferenceKey = nil
+    appliedReferencePlanningInput = nil
+  }
+  private func refreshReferencePrice() {
+    guard referencePriceCanRefresh else { return }
+    let request = UUID(), instance = editorInstance, epoch = store.identityEpoch
+    let revision = store.configRevision, id = draft.id
+    let route = ReferencePriceRoute(endpoint: draft.endpoint, model: draft.model,
+      protocolName: draft.protocolName, authentication: draft.authentication)
+    referencePriceTask?.cancel()
+    referencePriceRequest = request
+    referencePriceLoading = true
+    referencePriceIssue = ""
+    clearReferenceApplication()
+    referencePriceTask = Task { @MainActor in
+      do {
+        let observation = try await PublicModelPricing.fetch(route: route)
+        try Task.checkCancellation()
+        guard referencePriceRequest == request, editorInstance == instance,
+          store.identityEpoch == epoch, store.configRevision == revision,
+          draft.id == id, ReferencePriceRoute(endpoint: draft.endpoint, model: draft.model,
+            protocolName: draft.protocolName, authentication: draft.authentication) == route else {
+          if referencePriceRequest == request, editorInstance == instance, store.identityEpoch == epoch {
+            referencePriceLoading = false
+            referencePriceTask = nil
+            referencePriceIssue = "配置已变化，公开价格未应用；请重新刷新。"
+          }
+          return
+        }
+        store.observeReferencePrice(observation, model: id, revision: revision) { quote, issue in
+          guard referencePriceRequest == request, editorInstance == instance,
+            store.identityEpoch == epoch else { return }
+          referencePriceLoading = false
+          referencePriceTask = nil
+          if let quote {
+            referencePrice = quote
+            referencePriceIssue = "已更新公开参考记录，尚未修改或保存窗口。"
+            scheduleBudgetPreview(immediate: true, keepMeasurement: true)
+          } else { referencePriceIssue = issue }
+        }
+      } catch {
+        guard referencePriceRequest == request, editorInstance == instance,
+          store.identityEpoch == epoch else { return }
+        referencePriceLoading = false
+        referencePriceTask = nil
+        referencePriceIssue = error is CancellationError ? "" : error.localizedDescription
+      }
+    }
+  }
+  private func applyReferenceAdvice() {
+    guard budgetPreviewVisible, page == "budget", NSApp.isActive else { return }
+    guard let price = referencePrice, price.isFresh else {
+      referencePriceIssue = "公开参考记录已过期或不可用，请刷新公开价格。"
+      clearReferenceApplication()
+      invalidateBudgetPreview(keepMeasurement: true)
+      return
+    }
+    guard !referenceApplyWorking, !invalidBudgetInput, let advice = currentReferenceAdvice,
+      let fingerprint = advice.fingerprint else { return }
+    let key = budgetPreviewKey, instance = editorInstance, planning = draft.contextPlanningInputLimit
+    let request = UUID()
+    referenceApplyRequest = request
+    referenceApplyWorking = true
+    referencePriceIssue = ""
+    store.previewChatBudget(key, referencePrice: price.id, referencePlanningInput: planning) { reply, raw in
+      guard editorInstance == instance, referenceApplyRequest == request else { return }
+      referenceApplyWorking = false
+      guard budgetPreviewVisible, page == "budget", NSApp.isActive,
+        budgetPreviewKey == key, referencePrice?.id == price.id,
+        draft.contextPlanningInputLimit == planning else {
+        referencePriceIssue = "草稿、价格或配置已变化，请核对新预览后应用。"
+        return
+      }
+      guard reply.ok, let refreshed = reply.data, refreshed.hasMeasurement, let raw,
+        let next = refreshed.referenceAdvice, next.usable, let nextFingerprint = next.fingerprint,
+        let selected = next.selectedWindow, next.quote?.id == price.id else {
+        referencePriceIssue = reply.data?.referenceAdvice?.reasonDescription ?? "未取得有效的新费用建议，请刷新。"
+        return
+      }
+      budgetPreview = refreshed
+      budgetPreviewResultKey = key
+      budgetPreviewRawRequest = raw
+      budgetPreviewPlanningInput = planning
+      guard fingerprint == nextFingerprint else {
+        referencePriceIssue = "来源已变化，建议已更新；请核对后再次应用。"
+        return
+      }
+      setBudget(Int(selected), usingReferenceAdvice: true)
+      guard draft.contextBudget == Int(selected) else {
+        referencePriceIssue = "当前编辑范围不能应用这份建议，请刷新能力与草稿。"
+        return
+      }
+      appliedReferenceAdvice = ContextAdviceApplication(model: draft.id, previewRequest: raw,
+        expectedFingerprint: nextFingerprint, selectedWindow: selected)
+      appliedReferenceKey = key
+      appliedReferencePlanningInput = planning
+      referenceApplicationNeedsRefresh = false
+      usedReferenceAdvice = true
+      budgetNotice = "已应用费用建议，尚未保存；保存时会再次核对来源。"
+    }
+  }
+  private func setBudget(_ value: Int, usingReferenceAdvice: Bool = false, manualEdit: Bool = true) {
     guard !chatBudgetRangeConflict,
       let range = draft.editorContextRange(choice: value, protectedInput: currentProtectedInput),
       draft.setEditorContextBudget(value, protectedInput: currentProtectedInput) else { return }
+    if !usingReferenceAdvice { clearReferenceApplication(manualEdit: manualEdit) }
     budgetInput = nil
     budgetNotice = draft.contextBudget == value ? "" : "预算已调整到有效范围 \(range.minimum)…\(range.maximum) 内；尚未保存。"
   }
@@ -1039,7 +1275,7 @@ struct ModelEditor: View {
     guard !chatBudgetRangeConflict, let choice = draft.contextBudget, choice != 0,
       let range = draft.editorContextRange(choice: choice, protectedInput: currentProtectedInput),
       Int(range.selected) != choice else { return }
-    setBudget(choice)
+    setBudget(choice, manualEdit: false)
   }
   private func capability(_ title: String, id: String) -> some View {
     Toggle(
@@ -1136,6 +1372,10 @@ struct ModelEditor: View {
       error = "上下文预算无效：输出预留和协议余量必须符合总窗口及输入上限。"
       return
     }
+    if let issue = referenceApplicationSaveIssue(for: draft) {
+      error = issue
+      return
+    }
     let keyChanged = draft.providerID == nil && credentialLoaded && secret != (originalSecret ?? "")
     var comparable = draft
     comparable.name = original.name
@@ -1188,7 +1428,25 @@ struct ModelEditor: View {
       }
     }
   }
+  private func referenceApplicationSaveIssue(for profile: ModelProfile) -> String? {
+    if referenceApplicationNeedsRefresh {
+      return "费用建议的快照已变化。请重新应用建议，或手动编辑窗口后保存。"
+    }
+    if let application = appliedReferenceAdvice {
+      guard let key = appliedReferenceKey, key.hasSameAdviceSource(as: budgetPreviewKey),
+        appliedReferencePlanningInput == draft.contextPlanningInputLimit,
+        referencePrice?.isFresh == true, profile.contextBudget == Int(application.selectedWindow) else {
+        return "费用建议的快照已变化。请刷新并重新应用，或手动调整预算后保存。"
+      }
+    }
+    return nil
+  }
   private func commit(_ profile: ModelProfile, credentialID: String?) {
+    if let issue = referenceApplicationSaveIssue(for: profile) {
+      error = issue
+      if let credentialID { discardStagedCredential(credentialID, instance: editorInstance) }
+      return
+    }
     let epoch = store.identityEpoch
     let instance = editorInstance
     var models = store.profiles
@@ -1198,7 +1456,8 @@ struct ModelEditor: View {
       models.append(profile)
     }
     store.saveConfiguration(models: models, providers: store.providers,
-      reportCommittedOnOwnerChange: credentialID != nil) { [self] ok, message in
+      reportCommittedOnOwnerChange: credentialID != nil,
+      contextAdviceApplication: appliedReferenceAdvice) { [self] ok, message in
       let current = store.identityEpoch == epoch && editorInstance == instance
       if !ok, let credentialID { discardStagedCredential(credentialID, instance: current ? instance : nil) }
       guard current else { return }

@@ -1,5 +1,6 @@
 /* Native draft preparation. This file is included after the production runner
  * so it uses its exact prompt/plan builders and facade schema implementations. */
+#include "context_advice.h"
 static const char *budget_preview_string(J *o,const char *key){
  J *v=get(o,key);
  if(!json_object_is_type(v,json_type_string))return NULL;
@@ -114,6 +115,7 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  J *cfg=NULL,*checkpoint=NULL,*binding=NULL,*project=NULL,*skills=NULL,*enabled=NULL,*data=NULL;
  J *documents=NULL,*knowledge=NULL,*history=NULL,*tools=NULL,*wire=NULL,*model_request=NULL;
  J *profile_system=NULL,*followup=NULL,*fingerprint=NULL;
+ dc_compactor_views target_views={0};dc_context_assembly target={0};
  char *workspace=NULL,*expanded=NULL,*settings_raw=NULL;
  char detail[512]="当前请求暂不可计量，请刷新预览。";
  ah_tool_service file_tools={0},agent_tools={0},progress_tools={0},background_tools={0},persistent_tools={0};
@@ -329,15 +331,13 @@ J *dc_budget_preview_request(dc_store *s,J *request){
    json_object_put(wire);wire=augmented;
   }
  }
- dc_compactor_views target_views={0};
  data=dc_compactor_preview_views(s,chat,policy,wire,tools,&target_views,detail,sizeof detail);
  if(!data)goto done;
- dc_context_assembly target={0};
  dc_context_assembly_observe(cfg,policy,target_views.full,target_views.protected_view,
   target_views.lower_bound_only,tools,s->directory,json_object_get_uint64(revision),NULL,NULL,NULL,&target);
  J *target_metadata=dc_context_assembly_metadata(&target);
  if(target_metadata)json_object_object_add(data,"targetView",target_metadata);
- dc_context_assembly_release(&target);dc_compactor_views_release(&target_views);
+ dc_compactor_views_release(&target_views);
  fingerprint=json_object_new_object();if(!fingerprint){json_object_put(data);data=NULL;goto done;}
  json_object_object_add(fingerprint,"request",json_object_get(request));
  json_object_object_add(fingerprint,"profile",json_object_get(cfg));
@@ -353,11 +353,17 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  char digest[65];const char *raw=json_object_to_json_string_ext(fingerprint,JSON_C_TO_STRING_PLAIN);
  if(!raw){json_object_put(data);data=NULL;goto done;}
  dc_sha256(raw,strlen(raw),digest);json_object_object_add(data,"fingerprint",json_object_new_string(digest));
+ if(get(request,"referencePrice")){
+  J *advice=dc_reference_advice_preview(s,request,&target,digest);
+  if(!advice){json_object_put(data);data=NULL;goto done;}
+  json_object_object_add(data,"referenceAdvice",advice);
+ }
  if(profile_system){
   const char *text=budget_preview_string(profile_system,"content");
   if(text){dc_sha256(text,strlen(text),digest);json_object_object_add(data,"systemPromptHash",json_object_new_string(digest));}
  }
  done:
+ dc_context_assembly_release(&target);dc_compactor_views_release(&target_views);
  dl_agent_progress_close(&progress_tools);
  dc_agents_tools_close(&agent_tools);
  dc_project_tools_close(&file_tools);
@@ -374,5 +380,15 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(sqlite3_total_changes(s->db)!=changes){
   json_object_put(data);data=NULL;snprintf(detail,sizeof detail,"预算快照的只读约束未得到确认。");
  }
- return budget_preview_reply(data,detail);
+ J *reply=budget_preview_reply(data,detail);
+ J *reply_data=get(reply,"data");
+ if(get(request,"referencePrice")&&reply_data&&!get(reply_data,"referenceAdvice")){
+  J *unavailable=json_object_new_object();
+  if(unavailable){
+   json_object_object_add(unavailable,"available",json_object_new_boolean(0));
+   json_object_object_add(unavailable,"reason",json_object_new_string(detail));
+   json_object_object_add(reply_data,"referenceAdvice",unavailable);
+  }
+ }
+ return reply;
 }

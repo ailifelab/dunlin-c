@@ -248,6 +248,12 @@ else()
 endif()
 
 include(CTest)
+if(BUILD_TESTING AND APPLE)
+    find_program(DUNLIN_PRICING_MAKE NAMES gmake make REQUIRED)
+    add_test(NAME dunlin.public-model-pricing
+        COMMAND ${DUNLIN_PRICING_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+        BUILD=${CMAKE_CURRENT_BINARY_DIR}/public-pricing test-public-pricing)
+endif()
 if(BUILD_TESTING AND DUNLIN_TEST_RESULT_CAPTURE)
     if(NOT APPLE)
         message(FATAL_ERROR "Result capture physical storage tests require native macOS")
@@ -301,6 +307,10 @@ if(BUILD_TESTING AND DUNLIN_TEST_CONTEXT_ASSEMBLY)
             BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-views CC=${CMAKE_C_COMPILER}
             CONTEXT_DESKTOP_SDK=${DUNLIN_CONTEXT_DESKTOP_SDK} test-context-views)
         if(APPLE)
+            add_test(NAME dunlin.context-reference-advice
+                COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+                BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-reference-advice CC=${CMAKE_C_COMPILER}
+                CONTEXT_DESKTOP_SDK=${DUNLIN_CONTEXT_DESKTOP_SDK} test-context-reference-advice)
             add_test(NAME dunlin.context-trace
                 COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
                 BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-trace CC=${CMAKE_C_COMPILER}

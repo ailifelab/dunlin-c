@@ -87,7 +87,7 @@ test-context-advice: $(BUILD)/context-advice-test
 test-agent-contracts: test-context-advice
 
 ifeq ($(shell uname -s),Darwin)
-.PHONY: result-capture test-result-capture
+.PHONY: result-capture test-result-capture test-public-pricing
 result-capture: $(BUILD)/libdunlin-result-capture.a
 $(BUILD)/result-capture/capture.o: modules/result_capture/capture.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h
 	@mkdir -p $(@D)
@@ -122,7 +122,12 @@ test-result-capture: $(BUILD)/result-capture-unit $(BUILD)/result-capture-fault 
 	  "$(abspath $(BUILD))/result-capture-loop" "$$data/loop-$$mode/project" "$$data/loop-$$mode/sessions" "$$data/loop-$$mode/capture" "$$mode"; \
 	done; \
 	mkdir -m 700 "$$data/cpp"; "$(abspath $(BUILD))/result-capture-cpp" "$$data/cpp"
-test-agent-contracts: test-result-capture
+test-agent-contracts: test-result-capture test-public-pricing
+$(BUILD)/public-pricing-test: dunlin-copilot/macos/Sources/DunlinApp/Providers/PublicModelPricing.swift dunlin-copilot/macos/Sources/DunlinApp/Providers/ReferencePriceNumber.swift tests/public_model_pricing.swift
+	@mkdir -p $(@D)
+	swiftc -parse-as-library -module-cache-path "$(BUILD)/swift-module-cache" $^ -o $@
+test-public-pricing: $(BUILD)/public-pricing-test
+	$(BUILD)/public-pricing-test
 endif
 
 # Independent versioned capability facts; host adapters establish provenance.
@@ -164,6 +169,17 @@ test-context-views:
 	trap 'rm -r -- "$$data"' EXIT; mkdir -m 700 "$$data/data" "$$data/scratch"; \
 	$(abspath $(BUILD))/context-views-test "$$data/data" "$$data/scratch"
 ifeq ($(shell uname -s),Darwin)
+.PHONY: test-context-reference-advice
+test-context-reference-advice:
+	@test -f "$(CONTEXT_DESKTOP_SDK)" || { echo 'Set CONTEXT_DESKTOP_SDK to an owned frozen desktop test library'; exit 2; }
+	@mkdir -p "$(BUILD)"
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG tests/desktop_context_advice_measurement.c "$(CONTEXT_DESKTOP_SDK)" $(LDFLAGS) -o "$(BUILD)/context-advice-measurement-test"
+	@data=$$(mktemp -d "$(abspath $(BUILD))/context-reference-advice.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; mkdir -m 700 "$$data/measurement"; set -e; \
+	"$(abspath $(BUILD))/context-advice-measurement-test" "$$data/measurement"; \
+	for mode in roundtrip strategy input; do \
+	  python3 -B tests/desktop_context_reference_advice.py "$(CONTEXT_DESKTOP_SDK)" "$$data/$$mode" "$$mode"; \
+	done
 .PHONY: test-context-final-admission
 .PHONY: test-context-trace
 test-context-trace:

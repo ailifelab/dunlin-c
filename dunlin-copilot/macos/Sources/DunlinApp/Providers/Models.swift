@@ -48,6 +48,7 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   }
   var contextBudget: Int?
   var contextPlanningInputLimit: Int?
+  var contextAdviceReceipt: ModelAppliedContextAdvice?
   var contextSource: String?
   var contextReserve: Int?
   var compactionStrategy: String?
@@ -69,6 +70,7 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     deploymentCapabilityIssue = nil
     contextBudget = nil
     contextPlanningInputLimit = nil
+    contextAdviceReceipt = nil
     deploymentLimit = nil
     outputLimit = nil
     inputModalities = nil
