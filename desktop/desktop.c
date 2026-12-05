@@ -171,6 +171,13 @@ typedef struct {
     dc_context_assembly target_view;
     dc_assembly_status target_admission;
     uint64_t target_generation;
+#ifdef __APPLE__
+    /* Optional owner-supplied coordinator bridge. Its loan/attempt must live
+     * through Loop finish and coordinator-owned source retirement. */
+    dc_result_capture_bridge *source_capture;
+    dc_result_capture_attempt *source_capture_attempt;
+    uint64_t source_capture_transaction;
+#endif
 }
 lease;
 static J *get(J *o,const char *k){
@@ -1845,6 +1852,9 @@ static int session_save(void *ctx,J *value){
     if(dc_compactor_source_changed(l->compactor))return -1;
     dc_store *s=l->store;
     if(s->source_writer_failed)return -1;
+#ifdef __APPLE__
+    if(l->source_capture_attempt)return -1;
+#endif
     const char *synthesized=NULL;
     if(l->synthesize_output){
         size_t before=message_count(l->original),n=message_count(value);
@@ -2120,6 +2130,14 @@ static int session_save(void *ctx,J *value){
     if(ok)ok=set_host_deferred_tool_context(value,messages);
     char *text=ok?copyjson(saved):NULL;
     ok=ok&&text;
+#ifdef __APPLE__
+    if(ok&&l->source_capture){
+        ok=l->source_capture_transaction<INT64_MAX&&
+            dc_result_capture_bridge_stage_source(l->source_capture,s->db,
+                ++l->source_capture_transaction,value,saved,before,text,strlen(text),
+                &l->source_capture_attempt)==AH_DONE;
+    }
+#endif
     if(ok&&input_sequence>=0&&l->goal_round)
         ok=dc_goal_admit(s,l->id,l->run,l->goal_round,input_sequence+1);
     if(ok&&input_sequence>=0&&l->schedule)
@@ -2208,11 +2226,19 @@ static int session_save(void *ctx,J *value){
         json_object_get_string(get(saved,"detail")));
     else if(ok&&l->cap_provisional)ok=dc_turn_feedback_clear_output_cap(s,l->id,l->run);
 #endif
+    int capture_acknowledged=1;
 #ifdef __APPLE__
     if(began){
         dc_capture_source_outcome outcome=dc_result_capture_source_end(s->db,ok);
         ok=outcome==DC_CAPTURE_SOURCE_COMMITTED;
-        if(outcome==DC_CAPTURE_SOURCE_UNCERTAIN&&!sqlite3_get_autocommit(s->db)&&
+        int writer_released=sqlite3_get_autocommit(s->db);
+        if(l->source_capture_attempt){
+            dc_capture_source_ack ack=dc_result_capture_bridge_complete(l->source_capture,
+                l->source_capture_attempt,outcome);
+            capture_acknowledged=ack==DC_CAPTURE_ACK_OK;
+            if(writer_released)l->source_capture_attempt=NULL;
+        }
+        if(outcome==DC_CAPTURE_SOURCE_UNCERTAIN&&!writer_released&&
            s->goal_owner&&!strcmp(s->goal_chat,l->id))
             s->source_writer_failed=1;
     }
@@ -2268,7 +2294,7 @@ static int session_save(void *ctx,J *value){
         }
     }
     else json_object_put(saved);
-    return ok?0:-1;
+    return ok&&capture_acknowledged?0:-1;
 }
 static void session_close(void *ctx){
     (void)ctx;
