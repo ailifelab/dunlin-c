@@ -314,6 +314,26 @@ static int committed_source(dc_result_capture_bridge *b,dc_result_capture_attemp
  }
  return 1;
 }
+ah_status dc_result_capture_bridge_stage_source(dc_result_capture_bridge *b,sqlite3 *db,uint64_t tx,
+ const J *loop,const J *canonical,size_t before,const char *serialized,size_t bytes,
+ dc_result_capture_attempt **attempt){
+ if(!attempt)return AH_FAILED;
+ *attempt=NULL;
+ if(!active(b)||db!=b->options.db||b->attempt||sqlite3_get_autocommit(db))return AH_FAILED;
+ if(!b->ticket)return AH_DONE;
+ int loop_pending=text_is(loop,"pending",b->call);
+ int canonical_pending=text_is(canonical,"pending",b->call);
+ if(loop_pending!=canonical_pending)return AH_FAILED;
+ int selected=loop_pending;
+ J *messages=field(loop,"messages");
+ size_t count=json_object_is_type(messages,json_type_array)?json_object_array_length(messages):0;
+ for(size_t i=before;!selected&&i<count;i++){
+  J *row=json_object_array_get_idx(messages,i);
+  selected=text_is(row,"role","tool")&&text_is(row,"tool_call_id",b->call);
+ }
+ if(!selected)return AH_DONE;
+ return dc_result_capture_bridge_stage(b,tx,loop,canonical,before,serialized,bytes,attempt);
+}
 dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge *b,dc_result_capture_attempt *a,dc_capture_source_outcome outcome){
  if(!active(b))return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;
  if(!a||b->attempt!=a||a->owner!=b){b->closed=1;if(sqlite3_get_autocommit(b->options.db))poison(b);return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;}

@@ -52,6 +52,12 @@ const ah_approved_effects_v1 *dc_result_capture_bridge_effects(dc_result_capture
 ah_status dc_result_capture_bridge_stage(dc_result_capture_bridge *,uint64_t tx,
  const struct json_object *loop_state,const struct json_object *canonical_state,
  size_t before,const char *serialized,size_t bytes,dc_result_capture_attempt **);
+/* Native saver adapter. Uses the exact borrowed writer and stages only a
+ * pending save or a new paired row for the active captured call. An
+ * unrelated source save succeeds with no attempt. */
+ah_status dc_result_capture_bridge_stage_source(dc_result_capture_bridge *,sqlite3 *,uint64_t,
+ const struct json_object *loop_state,const struct json_object *canonical_state,
+ size_t before,const char *serialized,size_t bytes,dc_result_capture_attempt **);
 typedef enum { DC_CAPTURE_SOURCE_NOT_COMMITTED,DC_CAPTURE_SOURCE_COMMITTED,
  DC_CAPTURE_SOURCE_UNCERTAIN } dc_capture_source_outcome;
 /* End the caller's active source transaction on its coordinator connection.
