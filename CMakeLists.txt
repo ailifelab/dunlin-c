@@ -224,6 +224,18 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(dunlin_context_budget_recommendation_test
+        tests/context_budget_recommendation.c modules/context/budget.c)
+    target_include_directories(dunlin_context_budget_recommendation_test PRIVATE include)
+    target_compile_features(dunlin_context_budget_recommendation_test PRIVATE c_std_11)
+    if(MSVC)
+        target_compile_options(dunlin_context_budget_recommendation_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(dunlin_context_budget_recommendation_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME dunlin.context-budget.recommendation
+        COMMAND dunlin_context_budget_recommendation_test)
+
     add_executable(dunlin_kernel_test tests/kernel.c)
     target_link_libraries(dunlin_kernel_test PRIVATE DunlinC::Kernel)
     target_compile_features(dunlin_kernel_test PRIVATE c_std_11)

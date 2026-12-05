@@ -1,3 +1,4 @@
+import CDesktop
 import AppKit
 import SwiftUI
 
@@ -305,6 +306,15 @@ struct ModelEditor: View {
   @State private var deploymentConfirmationWorking = false
   @State private var deploymentConfirmationStatus = ""
   @State private var budgetNotice = ""
+  @State private var budgetInput: String?
+  @State private var planningInput: String?
+  private var invalidBudgetInput: Bool {
+    (budgetInput.map { Int($0) == nil } ?? false)
+      || (planningInput.map { value in
+        guard let number = Int(value) else { return true }
+        return !(0...Int(Int32.max)).contains(number)
+      } ?? false)
+  }
   @State private var chatBudgetEnabled = true
   @State private var budgetPreview: ChatBudgetPreview?
   @State private var budgetPreviewResultKey: ChatBudgetPreviewKey?
@@ -589,6 +599,7 @@ struct ModelEditor: View {
                 Spacer()
                 Button("使用能力上限 \(range.maximum)") {
                   draft.contextBudget = nil
+                  budgetInput = nil
                   budgetNotice = ""
                 }
                 Spacer()
@@ -596,13 +607,22 @@ struct ModelEditor: View {
               }.font(.caption)
               TextField(
                 "精确预算值",
-                value: Binding(
-                  get: { Int(range.selected) },
-                  set: { setBudget($0) }), format: .number)
+                text: Binding(
+                  get: { budgetInput ?? String(range.selected) },
+                  set: { value in
+                    if let number = Int(value) { setBudget(number) }
+                    budgetInput = value
+                  }))
                 .accessibilityIdentifier("model.contextBudget.precise")
+              if invalidBudgetInput {
+                Text("请输入有效的整数；规划上限须在 0 到 \(Int32.max) 之间。保存前请修正无效输入。")
+                  .font(.caption).foregroundStyle(.red)
+                  .accessibilityIdentifier("model.contextBudget.invalidInput")
+              }
               if !budgetNotice.isEmpty { Text(budgetNotice).font(.caption).foregroundStyle(.secondary) }
+              contextRecommendationSection
               Text(
-                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。能力上限取模型、部署和客户端限制的交集。资源推荐尚未验证；上限不是资源推荐值。聊天下限仅在匹配的当前草稿预览有效时应用，发送前仍会重新检查请求。"
+                "已预留 \(range.output) 输出与 \(draft.contextReserve ?? 512) 协议余量。能力上限取模型、部署和客户端限制的交集。聊天下限仅在匹配的当前草稿预览有效时应用，发送前仍会重新检查请求。"
               ).font(.caption).foregroundStyle(.secondary)
               LabeledContent(
                 "预算分配",
@@ -646,6 +666,11 @@ struct ModelEditor: View {
       }.formStyle(.grouped)
       if !warning.isEmpty { Text(warning).font(.callout).foregroundStyle(.orange) }
       if !error.isEmpty { Text(error).foregroundStyle(.red) }
+      if invalidBudgetInput {
+        Text("上下文预算有无效整数。请返回「上下文预算」修正输入后保存。")
+          .font(.caption).foregroundStyle(.red)
+          .accessibilityIdentifier("model.contextBudget.saveBlocked")
+      }
       HStack {
         if store.profiles.contains(where: { $0.id == draft.id }) {
           Button("删除模型…", role: .destructive) { remove() }.disabled(hasActiveChat || credentialSave != nil)
@@ -655,12 +680,12 @@ struct ModelEditor: View {
         if saveRequiresAuthorization {
           Button("授权并保存") { save(allowInteraction: true) }
             .accessibilityIdentifier("model.authorizeSave")
-            .disabled(credentialSave != nil || credentialRead != nil)
+            .disabled(credentialSave != nil || credentialRead != nil || invalidBudgetInput)
         }
         Button("保存") { save(allowInteraction: false) }.buttonStyle(.borderedProminent).accessibilityIdentifier(
           "model.save"
         ).disabled(credentialRead != nil || credentialSave != nil || store.checkingConnection
-          || draft.maxOutput <= 0 || draft.hasContextBudgetConflict)
+          || draft.maxOutput <= 0 || draft.hasContextBudgetConflict || invalidBudgetInput)
         if credentialSave != nil {
           ProgressView("正在保存密钥…").controlSize(.small)
         }
@@ -701,6 +726,8 @@ struct ModelEditor: View {
         draft.deploymentCapabilitiesRecord = nil
         draft.deploymentCapabilitiesRevision = nil
         draft.deploymentCapabilityIssue = nil
+        draft.contextPlanningInputLimit = nil
+        planningInput = nil
       }
     }
     .onChange(of: secret) { _, _ in saveRequiresAuthorization = false }
@@ -856,9 +883,10 @@ struct ModelEditor: View {
     return draft.hasSameDeploymentRoute(as: saved)
   }
   private var budgetPreviewKey: ChatBudgetPreviewKey {
-    store.chatBudgetPreviewKey(edited: draft,
+    let preview = draft.budgetPreviewProfile(matching: original)
+    return store.chatBudgetPreviewKey(edited: preview,
       unsavedCredential: secret != (originalSecret ?? "")
-        || !ChatBudgetPreview.matchesPersistedConnection(draft, original))
+        || !ChatBudgetPreview.matchesPersistedConnection(preview, original))
   }
   private var matchingBudgetPreview: ChatBudgetPreview? {
     guard budgetPreviewVisible, page == "budget", budgetPreviewResultKey == budgetPreviewKey,
@@ -922,6 +950,7 @@ struct ModelEditor: View {
     }
   }
   private func invalidateBudgetPreview() {
+    budgetNotice = ""
     budgetPreviewRequest = UUID()
     budgetPreviewWork?.cancel()
     budgetPreviewWork = nil
@@ -965,13 +994,48 @@ struct ModelEditor: View {
     budgetPreviewWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + (immediate ? 0 : 0.35), execute: work)
   }
+  private var contextRecommendationSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      TextField("单次输入规划上限（0 为未设置）", text: Binding(
+        get: { planningInput ?? String(draft.contextPlanningInputLimit ?? 0) },
+        set: { text in
+          planningInput = text
+          guard let value = Int(text), (0...Int(Int32.max)).contains(value) else { return }
+          draft.contextPlanningInputLimit = value == 0 ? nil : value
+          budgetNotice = ""
+        }))
+        .accessibilityIdentifier("model.contextBudget.planningInput")
+      Text("可按部署容量或单次费用计划填写，单位为输入 token，包含协议余量。")
+        .font(.caption).foregroundStyle(.secondary)
+      if draft.contextPlanningInputLimit != nil {
+        if !capabilityConnectionMatchesSaved {
+          Text("请先保存连接并重新检查能力。")
+        } else if chatBudgetEnabled && currentProtectedInput == nil {
+          Text("请刷新当前草稿的保护下限，或关闭聊天下限以预览全局建议。")
+        } else {
+          let (status, range) = draft.contextRecommendation(protectedInput: currentProtectedInput ?? 0)
+          if status == DC_CONTEXT_VALID {
+            Button("应用建议 \(range.recommended) tokens") {
+              setBudget(Int(range.recommended))
+            }.accessibilityIdentifier("model.contextBudget.applyRecommendation")
+          } else if status == DC_CONTEXT_UNKNOWN {
+            Text("需要服务报告或用户确认的总窗口才能给出建议。")
+          } else {
+            Text("当前输入规划上限无法容纳保护内容与预留。")
+          }
+        }
+      }
+    }
+  }
   private func setBudget(_ value: Int) {
     guard !chatBudgetRangeConflict,
       let range = draft.editorContextRange(choice: value, protectedInput: currentProtectedInput),
       draft.setEditorContextBudget(value, protectedInput: currentProtectedInput) else { return }
+    budgetInput = nil
     budgetNotice = draft.contextBudget == value ? "" : "预算已调整到有效范围 \(range.minimum)…\(range.maximum) 内；尚未保存。"
   }
   private func normalizeBudget() {
+    budgetNotice = ""
     guard !chatBudgetRangeConflict, let choice = draft.contextBudget, choice != 0,
       let range = draft.editorContextRange(choice: choice, protectedInput: currentProtectedInput),
       Int(range.selected) != choice else { return }
@@ -1043,6 +1107,12 @@ struct ModelEditor: View {
     }
   }
   private func save(allowInteraction: Bool) {
+    guard !invalidBudgetInput else {
+      error = "请先修正上下文预算中的无效整数。"
+      return
+    }
+    budgetInput = nil
+    planningInput = nil
     guard credentialSave == nil, !allowInteraction || saveRequiresAuthorization else { return }
     guard credentialRead == nil, ownerEpoch == store.identityEpoch, !store.busy, !store.configSaving else {
       error = "身份已变化或配置正在使用，请重新打开后操作。"

@@ -1,8 +1,26 @@
 # Dunlin Copilot 桌面客户端
 
-当前确认稿位于 `dunlin-copilot/macos/design/2026-11-07-v5.1/`。总体项目为
-Dunlin C，轻量运行核心为 Dunlin Compact，命令行外壳为 Dunlin Command，
-各端客户端为 Dunlin Copilot。当前实现和验收仍在进行中，完整产品验收以
+当前确认稿位于 `dunlin-copilot/macos/design/2026-11-07-v5.1/`。
+
+## 整体架构层次
+
+Dunlin C 的整体结构分三层：
+
+**Dunlin Compact**（核心，所有平台共用）：C11 微内核、Agent Loop、工具执行、
+会话存储、模型协议适配。可轻量化部署到 ESP32；Ubuntu 18.04 Jetson Nano 宿主
+（望仔）使用同一份核心。
+
+**Dunlin Command**（命令行外壳，跨平台）：终端交互、精美排版、中英日多语言支持、
+审批策略。macOS、Ubuntu 通过同一份 Command 实现 CLI 操作；ESP32 使用独立串口外壳，不装配完整 CLI。
+
+**Dunlin Copilot**（原生客户端，各平台独立）：macOS 使用 SwiftUI/AppKit；
+Ubuntu 18.04/24.04 使用 GTK3；ESP32 使用串口外壳。各端共用 Dunlin Compact 核心。
+
+**插件层**（可选，按平台和用户配置装载）：Node/DSH 兼容插件（需 Node 运行时）、
+Python 插件（需 Python 3）、C/C++ 原生插件（蓝牙 Mesh、ROS2、望仔人偶等，
+无需 Node/Python；能否用于内存受限平台取决于插件自身依赖与目标平台验收）。
+
+当前实现和验收仍在进行中，完整产品验收以
 `validation/requirements.json` 为准；当前证据在 `reports/v51-current/`。
 
 ## 目录与边界

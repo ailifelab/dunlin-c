@@ -42,6 +42,18 @@ dc_context_status dc_context_budget_with_protected_input(const dc_context_capabi
  * or select the recommendation when there is no explicit input. */
 dc_context_status dc_context_editor_budget(const dc_context_capabilities *,
     int has_choice, int64_t choice, dc_context_range *);
+/* Recommend a total window from an explicit input allowance (including reserve).
+ * The caller must supply an independently established total window in caps.
+ * Zero allowance or no total window means UNKNOWN. Ignore saved selection.
+ * Return INVALID when the allowance cannot fit protected input and reserves.
+ * On success, selected and recommended are the same valid suggested window.
+ * This is an explicit planning allowance, not measured resource/cost policy.
+ * caps is borrowed for this call; range is caller-owned and must not overlap
+ * caps. No allocations or retained pointers; reentrant with independent output.
+ * NULL caps/range is INVALID. Non-VALID output is diagnostic, never admissible. */
+dc_context_status dc_context_budget_recommend(const dc_context_capabilities *,
+    uint64_t input_limit, uint64_t protected_input, uint64_t input_allowance,
+    dc_context_range *);
 #ifdef __cplusplus
 }
 #endif
