@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "package_store.h"
 #include "project_files.h"
+#include "remote_ssh.h"
 #include "../dunlin-compact/platform/macos/workspace_guest_host_execute.h"
 #include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
 #include "dunlin/compact/json.h"
@@ -111,13 +112,32 @@ static ah_status execute(void *user, const ah_tool_service *tools, const char *o
     if (strcmp(name, "exec") && strcmp(name, "shell"))
         return tools->call(tools->ctx, name, args, hooks, cap, timeout, out);
     if (!route->guest && route->project && route->local_state) {
+        int ssh = dc_remote_ssh_request(name, args);
+        if (ssh < 0) {
+            *out = strndup("SSH request not executed: unsupported literal command/options. No local helper fallback.", cap);
+            return *out ? AH_DENIED : AH_FAILED;
+        }
+        if (ssh) {
+            workspace_local_bundle authenticated;
+            if (!workspace_local_bundle_resolve(&authenticated)) {
+                const char *reason = "Local project command helper failed code signature validation. 可通过 设置 → 命令执行环境 启用本机执行器";
+                size_t length = strlen(reason);
+                if (length > cap) {
+                    length = cap;
+                    while (length && ((unsigned char)reason[length] & 0xc0) == 0x80) --length;
+                }
+                *out = strndup(reason, length);
+                return *out ? AH_DENIED : AH_FAILED;
+            }
+        }
         workspace_guest_host_store local;
         if (!workspace_local_host_store_open(&local, route->local_state)) {
             *out = strndup("Could not open private local command storage", cap);
             return *out ? AH_FAILED : AH_UNKNOWN;
         }
         ah_status status = dc_project_tools_approved_process(route->project, operation, name, args,
-            hooks, cap, timeout, workspace_local_host_execute, &local, out);
+            hooks, cap, timeout, ssh ? dc_remote_ssh_execute : workspace_local_host_execute,
+            ssh ? NULL : &local, out);
         workspace_guest_host_store_close(&local);
         return status;
     }
