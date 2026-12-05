@@ -385,6 +385,22 @@ char *dc_probe_model(const char *settings_json,const char *secret,const dc_hooks
  * deployment guarantee or host resource recommendation. */
 char *dc_probe_model_capabilities(dc_store *,const char *id,int64_t registry_revision,
     const char *secret,const dc_hooks *);
+/* Host-only deployment declaration confirmation, separate from service facts.
+ * Call only after the user reviewed the saved profile/route and exact W/O.
+ * declaration_json has exactly contextLimit/outputLimit integer keys; 0 means
+ * unknown, at least one is positive, and values must equal the saved profile's
+ * deploymentLimit/outputLimit. Config/import JSON cannot establish this origin.
+ * Borrows all arguments synchronously on an idle serialized connection, with no
+ * caller transaction or active/recoverable use of the target model. No network,
+ * vault/model/tool/OS authorization. Revision, declaration, route and known
+ * service model/tokenizer revisions are checked; saves are atomic and do not
+ * replace service observations. Later changes invalidate the confirmation.
+ * Returns dc_free-owned WorkspaceReply<ConfigRegistry> JSON, NULL on allocation
+ * failure. Failure/NULL is not confirmation; reload before any retry. User
+ * confirmation is not measured capacity, verified service output or a tokenizer
+ * or resource guarantee. Existing declaration arithmetic remains authoritative. */
+char *dc_confirm_model_deployment(dc_store *,const char *id,int64_t registry_revision,
+    const char *declaration_json);
 /* Explicit minimal text generation, separate from inventory, chat and tools.
  * Public provider DTO includes testModel and versioned credential reference;
  * borrowed key is never persisted. Same serialized-store rule as dc_run.
