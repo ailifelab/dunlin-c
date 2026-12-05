@@ -71,6 +71,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #ifdef __APPLE__
+#include "result_capture_bridge.h"
 #include "workspace_guest.h"
 #endif
 typedef struct json_object J;
@@ -2192,10 +2193,14 @@ static int session_save(void *ctx,J *value){
         json_object_get_string(get(saved,"detail")));
     else if(ok&&l->cap_provisional)ok=dc_turn_feedback_clear_output_cap(s,l->id,l->run);
 #endif
+#ifdef __APPLE__
+    if(began)ok=dc_result_capture_source_end(s->db,ok)==DC_CAPTURE_SOURCE_COMMITTED;
+#else
     if(began&&!exec(s,ok?"COMMIT":"ROLLBACK")){
         exec(s,"ROLLBACK");
         ok=0;
     }
+#endif
     if(ok){
         l->cap_provisional=provisional;
         if(tool_image_sequence>=0){free(l->tool_image_bytes);l->tool_image_bytes=NULL;}

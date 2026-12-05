@@ -76,6 +76,18 @@ static void poison(dc_result_capture_bridge *b){
 static int bind_text(sqlite3_stmt *q,int i,const char *s){return sqlite3_bind_text(q,i,s,-1,SQLITE_TRANSIENT)==SQLITE_OK;}
 static sqlite3_stmt *query(sqlite3 *db,const char *sql){sqlite3_stmt *q=NULL;if(sqlite3_prepare_v2(db,sql,-1,&q,NULL)!=SQLITE_OK){sqlite3_finalize(q);return NULL;}return q;}
 static int column_is(sqlite3_stmt *q,int i,const char *s){const char *p=(const char *)sqlite3_column_text(q,i);return p&&sqlite3_column_type(q,i)==SQLITE_TEXT&&sqlite3_column_bytes(q,i)==(int)strlen(s)&&!strcmp(p,s);}
+dc_capture_source_outcome dc_result_capture_source_end(sqlite3 *db,int commit){
+ if(!db||sqlite3_get_autocommit(db))return DC_CAPTURE_SOURCE_UNCERTAIN;
+ if(commit){
+  int rc=sqlite3_exec(db,"COMMIT",NULL,NULL,NULL);
+  if(sqlite3_get_autocommit(db))
+   return rc==SQLITE_OK?DC_CAPTURE_SOURCE_COMMITTED:DC_CAPTURE_SOURCE_UNCERTAIN;
+ }
+ int rc=sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+ if(rc==SQLITE_OK&&sqlite3_get_autocommit(db))return DC_CAPTURE_SOURCE_NOT_COMMITTED;
+ return DC_CAPTURE_SOURCE_UNCERTAIN;
+}
+
 int dc_result_capture_bridge_schema(sqlite3 *db){
  if(!db||sqlite3_get_autocommit(db))return 0;
  static const char schema_sql[]="CREATE TABLE result_capture_bindings_v1("

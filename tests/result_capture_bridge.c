@@ -77,6 +77,55 @@ static J *clone(J *j){J *c=NULL;assert(!json_object_deep_copy(j,&c,NULL)&&c);ret
 static void sql(sqlite3 *db,const char *s){char *error=NULL;int rc=sqlite3_exec(db,s,NULL,NULL,&error);if(rc)fprintf(stderr,"fixture SQL rc=%d\n",rc);sqlite3_free(error);assert(rc==SQLITE_OK);}
 static int write_source(sqlite3 *db,const char *text){sqlite3_stmt *q=NULL;assert(sqlite3_prepare_v2(db,"UPDATE chats SET state=? WHERE id='chat-B'",-1,&q,NULL)==SQLITE_OK);assert(sqlite3_bind_text(q,1,text,-1,SQLITE_TRANSIENT)==SQLITE_OK);int rc=sqlite3_step(q);sqlite3_finalize(q);return rc==SQLITE_DONE;}
 static int scalar(sqlite3 *db,const char *query){sqlite3_stmt *q=NULL;assert(sqlite3_prepare_v2(db,query,-1,&q,NULL)==SQLITE_OK&&sqlite3_step(q)==SQLITE_ROW);int n=sqlite3_column_int(q,0);sqlite3_finalize(q);return n;}
+static int deny_source_end(void *user,int action,const char *verb,
+                           const char *detail,const char *db,const char *trigger){
+ (void)detail;(void)db;(void)trigger;
+ int deny_rollback=*(const int *)user;
+ if(action==SQLITE_TRANSACTION&&
+    (!strcmp(verb,"COMMIT")||(deny_rollback&&!strcmp(verb,"ROLLBACK"))))
+  return SQLITE_DENY;
+ return SQLITE_OK;
+}
+static int reject_commit(void *user){
+ (*(int *)user)++;
+ return 1;
+}
+static void source_outcome(sqlite3 *db){
+ assert(dc_result_capture_source_end(db,1)==DC_CAPTURE_SOURCE_UNCERTAIN);
+ sql(db,"BEGIN IMMEDIATE");
+ assert(write_source(db,"committed"));
+ assert(dc_result_capture_source_end(db,1)==DC_CAPTURE_SOURCE_COMMITTED);
+ assert(sqlite3_get_autocommit(db));
+
+ sql(db,"BEGIN IMMEDIATE");
+ assert(write_source(db,"explicit rollback"));
+ assert(dc_result_capture_source_end(db,0)==DC_CAPTURE_SOURCE_NOT_COMMITTED);
+ assert(sqlite3_get_autocommit(db));
+
+ int deny_rollback=0;
+ sql(db,"BEGIN IMMEDIATE");
+ assert(write_source(db,"commit denied"));
+ assert(sqlite3_set_authorizer(db,deny_source_end,&deny_rollback)==SQLITE_OK);
+ assert(dc_result_capture_source_end(db,1)==DC_CAPTURE_SOURCE_NOT_COMMITTED);
+ assert(sqlite3_get_autocommit(db));
+
+ deny_rollback=1;
+ sql(db,"BEGIN IMMEDIATE");
+ assert(write_source(db,"commit and rollback denied"));
+ assert(dc_result_capture_source_end(db,1)==DC_CAPTURE_SOURCE_UNCERTAIN);
+ assert(!sqlite3_get_autocommit(db));
+ assert(sqlite3_set_authorizer(db,NULL,NULL)==SQLITE_OK);
+ assert(dc_result_capture_source_end(db,0)==DC_CAPTURE_SOURCE_NOT_COMMITTED);
+
+ int hooks=0;
+ sql(db,"BEGIN IMMEDIATE");
+ assert(write_source(db,"rejected by commit hook"));
+ sqlite3_commit_hook(db,reject_commit,&hooks);
+ assert(dc_result_capture_source_end(db,1)==DC_CAPTURE_SOURCE_UNCERTAIN);
+ assert(hooks==1&&sqlite3_get_autocommit(db));
+ sqlite3_commit_hook(db,NULL,NULL);
+ assert(scalar(db,"SELECT state='committed' FROM chats WHERE id='chat-B'")==1);
+}
 static void legacy_paths(host *h,dc_result_capture_bridge *bridge,
                          const ah_tool_service *tools,const ah_tool_reservation_v1 *reservation,
                          const ah_approved_effects_v1 *effects){
@@ -133,9 +182,10 @@ static int loop_save(void *u,J *state){
   assert(dc_result_capture_bridge_stage(h->loop_bridge,++h->source_transactions,
     state,canonical,before,text,strlen(text),&attempt)==AH_DONE&&attempt);
  assert(write_source(h->loop_db,text));
- sql(h->loop_db,"COMMIT");
+ dc_capture_source_outcome outcome=dc_result_capture_source_end(h->loop_db,1);
+ assert(outcome==DC_CAPTURE_SOURCE_COMMITTED);
  if(attempt)
-  assert(dc_result_capture_bridge_complete(h->loop_bridge,attempt,DC_CAPTURE_SOURCE_COMMITTED)==DC_CAPTURE_ACK_OK);
+  assert(dc_result_capture_bridge_complete(h->loop_bridge,attempt,outcome)==DC_CAPTURE_ACK_OK);
  if(settle)h->pair_committed=1;
  json_object_put(canonical);return 0;
 }
@@ -182,6 +232,13 @@ int main(int argc,char **argv){
  assert(snprintf(dbpath,sizeof dbpath,"%s/source.sqlite",argv[1])<(int)sizeof dbpath);assert(snprintf(project,sizeof project,"%s/project",argv[1])<(int)sizeof project);assert(snprintf(spool,sizeof spool,"%s/spool",argv[1])<(int)sizeof spool);
  assert(!mkdir(project,0700)&&!mkdir(spool,0700));h.project=open(project,O_RDONLY|O_DIRECTORY);int root=open(spool,O_RDONLY|O_DIRECTORY);assert(root>=0&&h.project>=0);
  sqlite3 *db=NULL;assert(sqlite3_open(dbpath,&db)==SQLITE_OK);sql(db,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE chats(id TEXT PRIMARY KEY,state TEXT); INSERT INTO chats VALUES('chat-B',NULL)");
+ if(!strcmp(mode,"sql-source-outcome")){
+  source_outcome(db);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  close(root);close(h.project);
+  puts("actual SQLite commit, rollback, retained writer and outcome uncertainty PASS");
+  return 0;
+ }
  if(!strcmp(mode,"incompatible-schema")){sql(db,"CREATE TABLE result_capture_bindings_v1(unrelated TEXT); BEGIN IMMEDIATE");assert(!dc_result_capture_bridge_schema(db));sql(db,"ROLLBACK");assert(sqlite3_close(db)==SQLITE_OK);close(root);close(h.project);puts("incompatible private schema refused/no effect PASS");return 0;}
  if(strcmp(mode,"missing-table")){sql(db,"BEGIN IMMEDIATE");assert(dc_result_capture_bridge_schema(db));assert(dc_result_capture_bridge_schema(db));sql(db,"COMMIT");}
  ah_tool_service tools={&h,schema,check,call};dc_result_capture_bridge_options o={.db=db,.chat="chat-B",.run="run-B",.tools=&tools,.effects={&h,entropy,execute},.max_source_bytes=65536,.route_user=&h,.route_valid=valid};
