@@ -36,6 +36,8 @@ static int launch(char *const args[], int handshake, pid_t *pid) {
         if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
         for (int fd = STDOUT_FILENO; !error && fd <= dc_command_lifetime_fd; ++fd)
             error = posix_spawn_file_actions_addinherit_np(&actions, fd);
+        if (!error && !strcmp(args[1], DC_COMMAND_PERSISTENT_SHELL))
+            error = posix_spawn_file_actions_addinherit_np(&actions, dc_command_shell_fd);
         if (!error) error = posix_spawn_file_actions_adddup2(&actions, handshake, dc_command_settlement_fd);
         char *environment[] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
         if (!error) error = posix_spawn(pid, args[0], &actions, &attributes, args, environment);
@@ -143,7 +145,8 @@ int main(int argc, char **argv) {
     if (sigaction(SIGPIPE, &ignore, NULL) || sigaction(SIGCHLD, &defaults, NULL) ||
         !is_pipe(dc_command_settlement_fd)) return 126;
     int handshake[2];
-    if (argc < 3 || argv[1][0] != '/' || argv[2][0] != '/' ||
+    if (argc < 3 || argv[1][0] != '/' ||
+        (argv[2][0] != '/' && !(argc == 3 && !strcmp(argv[2], DC_COMMAND_PERSISTENT_SHELL))) ||
         !is_pipe(dc_command_bookmark_fd) || !is_pipe(dc_command_lifetime_fd) ||
         pipe(handshake)) {
         reply(dc_command_refused, 126);

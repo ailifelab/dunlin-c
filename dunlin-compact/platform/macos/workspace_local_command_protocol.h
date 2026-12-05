@@ -10,6 +10,7 @@ enum {
     dc_command_workspace_fd = 4,
     dc_command_lifetime_fd = 5,
     dc_command_settlement_fd = 6,
+    dc_command_shell_fd = 7,
     dc_command_bookmark_limit = 65536,
     dc_command_arg_limit = 65,
     dc_command_frame_size = 5,
@@ -18,5 +19,6 @@ enum {
     dc_command_interrupted = 3,
     dc_command_refused = 4
 };
+#define DC_COMMAND_PERSISTENT_SHELL "--dunlin-persistent-shell"
 
 #endif

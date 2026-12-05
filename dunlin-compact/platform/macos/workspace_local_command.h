@@ -2,6 +2,8 @@
 #define DUNLIN_MACOS_WORKSPACE_LOCAL_COMMAND_H
 
 #include <stddef.h>
+#include "workspace_local_bundle.h"
+#include "dunlin/persistent_shell.h"
 
 typedef struct {
     const char *supervisor, *runner;
@@ -20,5 +22,15 @@ typedef struct {
  * Return 0 and the real exit code on verified settlement. On failure use
  * errno (ECANCELED, ETIMEDOUT, or protocol/launch error); exit_code is -1. */
 int workspace_local_command_run(const workspace_local_command *, int stage, int *exit_code);
+
+typedef struct workspace_local_shell workspace_local_shell;
+/* Explicit authenticated helper and pinned directory, no default paths or
+ * environment lookup. Copies paths and duplicates directory. The transport
+ * context is owned by the returned handle; close after the borrowing generic
+ * session, on its coordinator. Reset confirms the existing supervisor's
+ * process-group settlement, not detached descendants. No cold replay. */
+workspace_local_shell *workspace_local_shell_open(const workspace_local_bundle *,int directory,
+                                                 dl_shell_transport_v1 *);
+int workspace_local_shell_close(workspace_local_shell *);
 
 #endif

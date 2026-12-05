@@ -73,6 +73,9 @@
 #ifdef __APPLE__
 #include "result_capture_bridge.h"
 #include "workspace_guest.h"
+#include "dunlin/context_strategy.h"
+#include "../modules/context/token_estimate.h"
+#include <pthread.h>
 #endif
 typedef struct json_object J;
 
@@ -125,6 +128,7 @@ typedef struct {
     char hash[65];
     int resource_metadata_only;
 } extension_attachment_batch;
+typedef struct dc_native_capture dc_native_capture;
 typedef struct {
     dc_store *store;
     const char *id;
@@ -177,9 +181,15 @@ typedef struct {
     dc_result_capture_bridge *source_capture;
     dc_result_capture_attempt *source_capture_attempt;
     uint64_t source_capture_transaction;
+    dc_native_capture *native_capture;
 #endif
 }
 lease;
+#ifdef __APPLE__
+static void native_capture_session_close(lease *);
+static void native_capture_committed(lease *,J *);
+static int native_capture_session_open(lease *);
+#endif
 static J *get(J *o,const char *k){
     J *v=NULL;
     if(o)json_object_object_get_ex(o,k,&v);
@@ -1375,6 +1385,9 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
             }
         }
         if(!l->media)dc_compactor_journal(l->compactor,get(*value,"messages"));
+#ifdef __APPLE__
+        if(!native_capture_session_open(l)){json_object_put(*value);*value=NULL;return AH_FAILED;}
+#endif
         *out=l;
         return AH_DONE;
     }
@@ -1396,6 +1409,9 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
         return AH_CANCELLED;
     }
     if(!l->media)dc_compactor_journal(l->compactor,get(*value,"messages"));
+#ifdef __APPLE__
+    if(!native_capture_session_open(l)){json_object_put(*value);*value=NULL;return AH_FAILED;}
+#endif
     *out=l;
     return AH_DONE;
 }
@@ -2168,7 +2184,14 @@ static int session_save(void *ctx,J *value){
         json_object_get_string(get(l->original,"detail")))){
         json_object_put(saved);return -1;
     }
-    int ok=exec(s,"BEGIN IMMEDIATE");
+    int borrowers=0;
+#ifdef __APPLE__
+    /* This source connection is exclusively coordinator-owned. Refuse a new
+     * protected writer while a statement has escaped its synchronous owner;
+     * never finalize a caller's statement or adopt its transaction. */
+    borrowers=l->source_capture&&sqlite3_next_stmt(s->db,NULL)!=NULL;
+#endif
+    int ok=!borrowers&&exec(s,"BEGIN IMMEDIATE");
     int began=ok;
     if(ok&&l->synthesize_output){
         J *current=state(s,l->id);
@@ -2299,6 +2322,9 @@ static int session_save(void *ctx,J *value){
     }
 #endif
     if(ok){
+#ifdef __APPLE__
+        if(capture_acknowledged)native_capture_committed(l,value);
+#endif
         l->cap_provisional=provisional;
         if(tool_image_sequence>=0){free(l->tool_image_bytes);l->tool_image_bytes=NULL;}
         if(tool_search_sequence>=0){free(l->tool_search_bytes);l->tool_search_bytes=NULL;}
@@ -2347,7 +2373,11 @@ static int session_save(void *ctx,J *value){
     return ok&&capture_acknowledged?0:-1;
 }
 static void session_close(void *ctx){
+#ifdef __APPLE__
+    native_capture_session_close(ctx);
+#else
     (void)ctx;
+#endif
 }
 typedef struct dc_observer_grant {
     dl_grant_registration *registration;
@@ -2798,6 +2828,375 @@ static int cap_post_available(dc_cap_transport *gate,long *status){
     return 0;
 }
 
+#ifdef __APPLE__
+typedef struct {
+    unsigned references;
+    J *base,*next,*schemas;
+    char call[257];
+    size_t proposal_sequence;
+    dc_context_assembly upper,actual;
+    int committed,projected,consumed;
+} dc_capture_successor;
+struct dc_native_capture {
+    lease *session;
+    dc_observer *observer;
+    const ah_tool_service *tools,*leaf;
+    ah_tool_service issued_tools;
+    struct { const ah_tool_service *table;ah_tool_service issued; } chain[12];
+    size_t chain_count;
+    ah_approved_effects_v1 original_effects,effects;
+    ah_tool_reservation_v1 reservation;
+    dc_tool_record_run *records;
+    J *configuration,*policy,*input,*projected,*schemas;
+    dc_capture_successor *successor;
+    ah_limits limits;
+    pthread_t coordinator;
+    char device[32],inode[32],generation[65];
+    char legacy;
+    size_t legacy_tickets;
+    uint64_t started;
+    int opened,failed;
+    const char *refusal;
+    ah_tool_service *progress_cleanup,*extension_cleanup,*agent_cleanup,*file_cleanup;
+    dc_mcp_session **mcp_cleanup;
+    dc_ptc_run *ptc_cleanup;
+    dc_compactor **compactor_cleanup;
+};
+static J *capture_copy(const J *source){
+    J *copy=NULL;
+    if(!source||json_object_deep_copy((J *)source,&copy,NULL)){json_object_put(copy);return NULL;}
+    return copy;
+}
+static void capture_successor_release(dc_capture_successor *hold){
+    if(!hold||--hold->references)return;
+    json_object_put(hold->base);json_object_put(hold->next);json_object_put(hold->schemas);
+    dc_context_assembly_release(&hold->upper);dc_context_assembly_release(&hold->actual);free(hold);
+}
+static int capture_coordinator(void *user){
+    dc_native_capture *c=user;
+    return c->opened&&pthread_equal(c->coordinator,pthread_self());
+}
+static ah_status capture_stop(void *user){
+    dc_native_capture *c=user;
+    if(cancelled(c->observer))return AH_CANCELLED;
+    uint64_t now=desktop_now(c->observer);
+    if(c->limits.task_timeout_ms&&now>=c->started&&now-c->started>=c->limits.task_timeout_ms)return AH_TIMEOUT;
+    return AH_DONE;
+}
+static int capture_empty_catalog(J *catalog){
+    return !catalog||(json_object_is_type(catalog,json_type_array)&&!json_object_array_length(catalog));
+}
+static ah_status capture_route_valid(void *user,const ah_tool_service *tools,const char *key,
+                                     const char *operation,const J *arguments){
+    dc_native_capture *c=user;lease *l=c->session;
+    (void)key;(void)operation;
+    if(!l||c->failed||capture_stop(c)!=AH_DONE||l->store->source_writer_failed||
+       tools!=c->tools||tools->ctx!=c->issued_tools.ctx||tools->schema!=c->issued_tools.schema||
+       tools->check!=c->issued_tools.check||tools->call!=c->issued_tools.call||
+       c->records->inner||!capture_empty_catalog(c->records->extension_catalog)||
+       !capture_empty_catalog(c->records->mcp_catalog)||l->store->agent_delivery||
+       l->media||l->tool_image_bytes||l->tool_search_bytes||l->extension_batch.parts||
+       l->nested_batch.parts||l->ptc_batch.context||l->ptc_batch.call||l->ptc_batch.layout||
+       dc_compactor_source_changed(l->compactor)||
+       !dc_project_tools_mkdir_receipt_bound(c->leaf,c->device,c->inode,arguments))return AH_DENIED;
+    for(size_t i=0;i<c->chain_count;i++){
+        const ah_tool_service *now=c->chain[i].table,*issued=&c->chain[i].issued;
+        if(now->ctx!=issued->ctx||now->schema!=issued->schema||
+           now->check!=issued->check||now->call!=issued->call)return AH_DENIED;
+    }
+    return AH_DONE;
+}
+static ah_status capture_route_acquire(void *user,const ah_tool_reservation_view_v1 *view,
+                                       dl_result_capture_route_bound *bound){
+    dc_native_capture *c=user;
+    if(!view||!view->name||strcmp(view->name,"mkdir_workspace")||
+       capture_route_valid(c,view->tools,NULL,NULL,view->arguments)!=AH_DONE)return AH_DENIED;
+    /* A current final-name path issued beside the constructors below. The
+     * wrappers stay installed; this proof never calls the leaf directly. */
+    size_t raw=dc_project_tools_mkdir_receipt_bound(c->leaf,c->device,c->inode,view->arguments);
+    size_t pair=dc_desktop_mkdir_pair_bound(view,c->session->profile,raw);
+    if(!pair||raw>c->limits.max_output_bytes)return AH_BUDGET;
+    J *proposal=json_object_array_get_idx((J *)view->journal,view->proposal_sequence);
+    J *calls=get(proposal,"tool_calls");
+    if(!json_object_is_type(calls,json_type_array)||json_object_array_length(calls)!=1)return AH_DENIED;
+    *bound=(dl_result_capture_route_bound){.raw_bytes=raw,.paired_json_bytes=pair,
+        .complete_enforced=1,.pending_operation_enforced=1,
+        .text_only_no_external_artifacts=1,.hold=c};
+    memcpy(bound->generation,c->generation,65);
+    return AH_DONE;
+}
+static void capture_route_release(void *user,void *hold){(void)user;(void)hold;}
+static int capture_history_prefix(const J *history,const J *prefix,size_t suffix){
+    if(!json_object_is_type(history,json_type_array)||!json_object_is_type(prefix,json_type_array)||
+       json_object_array_length(history)!=json_object_array_length(prefix)+suffix)return 0;
+    for(size_t i=0;i<json_object_array_length(prefix);i++)
+        if(!json_object_equal(json_object_array_get_idx((J *)history,i),
+                              json_object_array_get_idx((J *)prefix,i)))return 0;
+    return 1;
+}
+static ah_status capture_next_acquire(void *user,const ah_tool_reservation_view_v1 *view,
+    const dl_result_capture_route_bound *bound,const char *key,void **out,char descriptor[65]){
+    dc_native_capture *c=user;lease *l=c->session;*out=NULL;
+    c->refusal="native successor history changed";
+    if(!view->call_id||!view->call_id[0]||strnlen(view->call_id,257)>256)return AH_DENIED;
+    if(c->successor&&!c->successor->consumed)return AH_DENIED;
+    if(!c->input||!c->projected)return AH_DENIED;
+    c->refusal="native successor projection requires a different history";
+    if(!json_object_equal(c->input,c->projected))return AH_DENIED;
+    c->refusal="native successor proposal does not extend its admitted history";
+    J *prompted=NULL,*system=NULL,*followup=NULL;char prompt_error[128];
+    if(dunlin_request_prompt(json_object_get_string(get(c->configuration,"system_prompt")),
+        NULL,NULL,(J *)view->history,(J *)view->schemas,&prompted,&system,&followup,
+        prompt_error,sizeof prompt_error)!=DUNLIN_MODEL_OK)return AH_FAILED;
+    int extends=capture_history_prefix(prompted,c->input,1);
+    if(!extends){json_object_put(prompted);return AH_DENIED;}
+    c->refusal="native successor schemas changed";
+    if(!json_object_equal(c->schemas,(J *)view->schemas)){json_object_put(prompted);return AH_DENIED;}
+    dc_capture_successor *hold=calloc(1,sizeof *hold);J *candidate=NULL,*row=NULL;
+    if(!hold){json_object_put(prompted);return AH_FAILED;}
+    hold->references=1;hold->base=prompted;hold->schemas=capture_copy(view->schemas);
+    candidate=capture_copy(prompted);row=capture_copy(view->paired_envelope);
+    char raw[255];memset(raw,1,sizeof raw);
+    if(!hold->base||!hold->schemas||!candidate||!row||bound->raw_bytes>sizeof raw||
+       !put_source_field(row,"content",json_object_new_string_len(raw,(int)bound->raw_bytes))||
+       json_object_array_add(candidate,row))goto failed;
+    row=NULL;
+    dc_assembly_status status=dc_context_assembly_observe(c->configuration,c->policy,
+        candidate,candidate,0,hold->schemas,l->store->directory,l->target_generation,
+        NULL,cancelled,c->observer,&hold->upper);
+    c->refusal="native successor could not be measured";
+    if(status!=DC_ASSEMBLY_MEASURED)goto refused;
+    /* Reuse the production compactor gate. This only admits a continuation
+     * proven to retain the full request, never a speculative summary. */
+    dc_context_sufficiency sufficiency=dc_context_sufficiency_v1(hold->upper.result.full_tokens,
+        hold->upper.result.range.input_budget,json_object_get_double(get(c->policy,"threshold")),
+        json_object_get_boolean(get(c->policy,"automatic")));
+    c->refusal="native successor needs compaction before its effect";
+    if(sufficiency!=DC_SUFFICIENCY_BELOW_TRIGGER&&sufficiency!=DC_SUFFICIENCY_WITHIN_HARD_ONLY){
+        status=DC_ASSEMBLY_OVER_BUDGET;goto refused;
+    }
+    snprintf(hold->call,sizeof hold->call,"%s",view->call_id);
+    hold->proposal_sequence=view->proposal_sequence;
+    capture_successor_release(c->successor);c->successor=hold;
+    hold->references++;*out=hold;memcpy(descriptor,hold->upper.source,65);
+    json_object_put(candidate);
+    if(l->hooks&&l->hooks->event)l->hooks->event(l->hooks->user,"capture.next.held",key);
+    return AH_DONE;
+refused:
+    if(l->hooks&&l->hooks->event){
+        J *metadata=dc_context_assembly_metadata(&hold->upper);
+        const char *encoded=metadata?json_object_to_json_string_ext(metadata,JSON_C_TO_STRING_PLAIN):NULL;
+        if(encoded)l->hooks->event(l->hooks->user,"capture.next.refused",encoded);
+        json_object_put(metadata);
+    }
+    json_object_put(candidate);json_object_put(row);capture_successor_release(hold);
+    return status==DC_ASSEMBLY_OVER_BUDGET?AH_BUDGET:AH_DENIED;
+failed:
+    json_object_put(candidate);json_object_put(row);capture_successor_release(hold);return AH_FAILED;
+}
+static void capture_next_release(void *user,void *hold){
+    (void)user;capture_successor_release(hold); /* lease retains its independent reference */
+}
+static int capture_private_root(dc_native_capture *c){
+    int parent=open(c->session->store->directory,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(parent<0)return -1;
+    int root=-1,runs=-1;
+    if(mkdirat(parent,"tool-receipts",0700)&&errno!=EEXIST)goto done;
+    runs=openat(parent,"tool-receipts",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(runs<0)goto done;
+    if(mkdirat(runs,c->session->run,0700)&&errno!=EEXIST)goto done;
+    root=openat(runs,c->session->run,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+done:
+    if(runs>=0)close(runs);close(parent);return root;
+}
+static int capture_bridge_open(dc_native_capture *c){
+    lease *l=c->session;
+    if(!capture_coordinator(c)||c->failed)return 0;
+    if(l->source_capture)return 1;
+    if(l->store->agent_delivery||sqlite3_next_stmt(l->store->db,NULL)||
+       !sqlite3_get_autocommit(l->store->db))return 0;
+    int root=capture_private_root(c);if(root<0)return 0;
+    unsigned files=c->limits.max_messages>4096?4096:c->limits.max_messages;
+    if(!files){close(root);return 0;}
+    int source_limit=sqlite3_limit(l->store->db,SQLITE_LIMIT_LENGTH,-1);
+    if(source_limit<=0){close(root);return 0;}
+    dc_result_capture_bridge_options options={.db=l->store->db,.chat=l->id,.run=l->run,
+        .tools=c->tools,.effects=c->original_effects,.route_user=c,.route_valid=capture_route_valid,
+        /* Source storage follows this actual SQLite connection's unchanged
+         * host limit; the selected model request budget is unrelated. */
+        .max_source_bytes=(size_t)source_limit,
+        .capture={.rootfd=root,.quota_bytes=(uint64_t)files*(DL_RESULT_CAPTURE_DATA_OFFSET+4096u),
+            .quota_files=files,.host={c,capture_coordinator,capture_stop,capture_route_acquire,
+                capture_route_release,capture_next_acquire,capture_next_release}}};
+    dc_sha256(l->id,strlen(l->id),options.capture.scope);
+    dc_sha256(l->run,strlen(l->run),options.capture.run);
+    /* The directory lease and authenticated Desktop store own this identity;
+     * no model/config identity is accepted as a principal capability. */
+    struct stat identity;
+    if(fstat(root,&identity)){close(root);return 0;}
+    char principal[128];snprintf(principal,sizeof principal,"%ju:%ju",
+        (uintmax_t)identity.st_uid,(uintmax_t)identity.st_dev);
+    dc_sha256(principal,strlen(principal),options.capture.principal);
+    memcpy(options.project_epoch,c->generation,65);
+    int ok=exec(l->store,"BEGIN IMMEDIATE");
+    if(ok){
+        ok=dc_result_capture_bridge_schema(l->store->db);
+        dc_capture_source_outcome ended=dc_result_capture_source_end(l->store->db,ok);
+        ok=ended==DC_CAPTURE_SOURCE_COMMITTED;
+        if(ended==DC_CAPTURE_SOURCE_UNCERTAIN&&!sqlite3_get_autocommit(l->store->db))
+            l->store->source_writer_failed=1;
+    }
+    if(ok)ok=dc_result_capture_bridge_open(&options,&l->source_capture)==AH_DONE;
+    close(root);
+    return ok;
+}
+static ah_status capture_prepare(void *user,const ah_tool_reservation_view_v1 *view,
+                                 void **ticket,char *error,size_t cap){
+    dc_native_capture *c=user;*ticket=NULL;
+    if(!view||!view->name)return AH_DENIED;
+    if(strcmp(view->name,"mkdir_workspace")&&!c->session->source_capture){
+        if(c->legacy_tickets==SIZE_MAX)return AH_FAILED;
+        c->legacy_tickets++;*ticket=&c->legacy;return AH_DONE;
+    }
+    /* The real session coordinator opens capture-only storage only when a
+     * protected native operation is actually proposed. Unrelated turns do
+     * not depend on this spool; protected operations never fall back. */
+    if(!c->session->source_capture&&!capture_bridge_open(c)){
+        c->failed=1;if(cap)snprintf(error,cap,"native result capture could not establish its owned source");
+        ah_status stopped=capture_stop(c);
+        return stopped==AH_DONE?AH_FAILED:stopped;
+    }
+    const ah_tool_reservation_v1 *service=dc_result_capture_bridge_reservation(c->session->source_capture);
+    c->refusal=NULL;
+    ah_status status=service->prepare(service->user,view,ticket,error,cap);
+    if(status!=AH_DONE&&c->refusal&&cap)snprintf(error,cap,"%s",c->refusal);
+    return status;
+}
+static void capture_returned(void *user,void *ticket,const ah_tool_reservation_return_v1 *view){
+    dc_native_capture *c=user;if(ticket==&c->legacy)return;
+    const ah_tool_reservation_v1 *s=dc_result_capture_bridge_reservation(c->session->source_capture);
+    if(s)s->returned(s->user,ticket,view);
+}
+static void capture_finish(void *user,void *ticket,const ah_tool_reservation_finish_v1 *view){
+    dc_native_capture *c=user;
+    if(ticket==&c->legacy){if(c->legacy_tickets)c->legacy_tickets--;return;}
+    const ah_tool_reservation_v1 *s=dc_result_capture_bridge_reservation(c->session->source_capture);
+    if(s)s->finish(s->user,ticket,view);
+}
+static int capture_entropy(void *user,void *bytes,size_t size){
+    dc_native_capture *c=user;
+    const ah_approved_effects_v1 *s=c->session->source_capture?
+        dc_result_capture_bridge_effects(c->session->source_capture):&c->original_effects;
+    return s->fill_random(s->user,bytes,size);
+}
+static ah_status capture_execute(void *user,const ah_tool_service *tools,const char *operation,
+    const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+    dc_native_capture *c=user;
+    if(name&&!strcmp(name,"mkdir_workspace")&&!c->session->source_capture){
+        *out=NULL;return AH_DENIED;
+    }
+    const ah_approved_effects_v1 *s=c->session->source_capture?
+        dc_result_capture_bridge_effects(c->session->source_capture):&c->original_effects;
+    return s->execute(s->user,tools,operation,name,args,hooks,cap,timeout,out);
+}
+static void native_capture_committed(lease *l,J *value){
+    dc_native_capture *c=l->native_capture;dc_capture_successor *hold=c?c->successor:NULL;
+    if(!hold||hold->committed)return;
+    J *messages=get(value,"messages");J *row=NULL;
+    for(size_t i=hold->proposal_sequence+1;i<json_object_array_length(messages);i++){
+        J *candidate=json_object_array_get_idx(messages,i);
+        if(source_text_is(get(candidate,"role"),"tool")&&source_text_is(get(candidate,"tool_call_id"),hold->call)){
+            if(row){c->failed=1;return;}row=candidate;
+        }
+    }
+    if(!row)return;
+    J *next=capture_copy(hold->base),*copy=capture_copy(row);
+    if(!next||!copy||json_object_array_add(next,copy)){
+        json_object_put(next);json_object_put(copy);c->failed=1;return;
+    }
+    hold->next=next;hold->committed=1;
+}
+static int native_capture_session_open(lease *l){
+    dc_native_capture *c=l->native_capture;
+    if(!c)return 1;
+    c->coordinator=pthread_self();c->opened=1;
+    return 1;
+}
+static void native_capture_session_close(lease *l){
+    dc_native_capture *c=l?l->native_capture:NULL;
+    if(!c||!l->source_capture)return;
+    if(l->source_capture_attempt||l->store->source_writer_failed){
+        /* Loop has joined its tool workers before session-close. Retire
+         * actual run-owned borrowers here, on their source coordinator, before
+         * strict SQLite destruction. The caller's later cleanup is idempotent. */
+        c->failed=1;
+        if(c->progress_cleanup)dl_agent_progress_close(c->progress_cleanup);
+        if(c->mcp_cleanup){dc_mcp_session_close(*c->mcp_cleanup);*c->mcp_cleanup=NULL;}
+        if(c->extension_cleanup)dc_extension_tools_close(c->extension_cleanup);
+        if(c->ptc_cleanup){dc_ptc_close(c->ptc_cleanup);c->ptc_cleanup->definitions=NULL;}
+        if(c->agent_cleanup)dc_agents_tools_close(c->agent_cleanup);
+        if(c->file_cleanup)dc_project_tools_close(c->file_cleanup);
+        if(c->compactor_cleanup){
+            dc_compactor_close(*c->compactor_cleanup);*c->compactor_cleanup=NULL;l->compactor=NULL;
+        }
+        int rc=dc_result_capture_bridge_retire_writer(l->source_capture,&l->store->db,&l->source_capture_attempt);
+        if(rc!=SQLITE_OK){c->failed=1;return;}
+        dl_attachments_close(l->store->attachments);l->store->attachments=NULL;
+    }
+    if(dc_result_capture_bridge_close(l->source_capture))l->source_capture=NULL;
+    else c->failed=1;
+}
+static dc_native_capture *capture_install(lease *l,dc_observer *observer,
+    const ah_tool_service *tools,const ah_tool_service *leaf,
+    const ah_approved_effects_v1 *effects,dc_tool_record_run *records,
+    J *configuration,const ah_limits *limits,const char *device,const char *inode,
+    const ah_tool_service *const *chain,size_t chain_count){
+    dc_native_capture *c=calloc(1,sizeof *c);
+    if(!c)return NULL;
+    c->session=l;c->observer=observer;c->tools=tools;c->leaf=leaf;c->issued_tools=*tools;
+    c->original_effects=*effects;c->records=records;c->limits=*limits;c->started=desktop_now(observer);
+    if(chain_count>sizeof c->chain/sizeof *c->chain)goto failed;
+    for(size_t i=0;i<chain_count;i++)if(chain[i]->ctx){
+        c->chain[c->chain_count].table=chain[i];
+        c->chain[c->chain_count++].issued=*chain[i];
+    }
+    c->configuration=dc_context_public_profile(configuration);
+    c->policy=capture_copy(get(configuration,"_context_policy"));
+    if(!c->configuration||!c->policy)goto failed;
+    const char *keys[]={"desktop_provider_id","desktop_profile_id","deployment_revision","capabilities_revision"};
+    for(size_t i=0;i<sizeof keys/sizeof *keys;i++){
+        J *value=get(configuration,keys[i]);
+        if(value&&!put_source_field(c->configuration,keys[i],capture_copy(value)))goto failed;
+    }
+    snprintf(c->device,sizeof c->device,"%s",device);snprintf(c->inode,sizeof c->inode,"%s",inode);
+    char issued[512];
+    int n=snprintf(issued,sizeof issued,"native-mkdir-constructed-v1:%s:%s:%s:%s",
+        l->run,l->profile,device,inode);
+    if(n<0||(size_t)n>=sizeof issued)goto failed;
+    dc_sha256(issued,(size_t)n,c->generation);
+    c->reservation=(ah_tool_reservation_v1){AH_TOOL_RESERVATION_ABI,sizeof c->reservation,
+        c,capture_prepare,capture_returned,capture_finish};
+    c->effects=(ah_approved_effects_v1){c,capture_entropy,capture_execute};
+    l->native_capture=c;return c;
+failed:
+    json_object_put(c->configuration);json_object_put(c->policy);free(c);return NULL;
+}
+static void capture_dispose(lease *l){
+    dc_native_capture *c=l->native_capture;if(!c)return;
+    if(l->source_capture){
+        /* No cross-thread bridge calls or fake release after a failed strict
+         * retirement. Keep durable UNKNOWN resources instead of dereferencing
+         * the departed coordinator's borrowed host state. */
+        c->session=NULL;c->observer=NULL;
+        l->native_capture=NULL;return;
+    }
+    capture_successor_release(c->successor);
+    json_object_put(c->configuration);json_object_put(c->policy);
+    json_object_put(c->input);json_object_put(c->projected);json_object_put(c->schemas);
+    free(c);l->native_capture=NULL;
+}
+#endif
+
 /* An outer projector observes exactly the authoritative plan/web/knowledge/
  * compactor result. Required-tool/private/media gaps remain typed unsupported;
  * this cannot authorize an effect or change existing modality policy. */
@@ -2847,6 +3246,38 @@ static dunlin_model_status context_assembly_project(void *ctx,const dunlin_model
                 status==DC_ASSEMBLY_CANCELLED?"已取消上下文计量。":"无法取得完整目标请求描述，未发送请求。");
             return status==DC_ASSEMBLY_CANCELLED?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_LIMIT;
         }
+        dc_native_capture *capture=p->session->native_capture;
+        if(capture){
+            dc_capture_successor *hold=capture->successor;
+            if(hold&&hold->committed&&!hold->consumed){
+                if(capture->failed||options->required_tool||!hold->next||
+                   !json_object_equal(history,hold->next)||!json_object_equal(*out,hold->next)||
+                   !json_object_equal(tools,hold->schemas)){
+                    json_object_put(*out);*out=NULL;
+                    if(size)snprintf(error,size,"Held native result successor changed before projection");
+                    return DUNLIN_MODEL_LIMIT;
+                }
+                dc_context_assembly_release(&hold->actual);
+                dc_assembly_status held=dc_context_assembly_observe(capture->configuration,capture->policy,
+                    *out,*out,0,tools,p->session->store->directory,p->session->target_generation,
+                    NULL,events?events->cancelled:NULL,events?events->user:NULL,&hold->actual);
+                if(held!=DC_ASSEMBLY_MEASURED||
+                   strcmp(hold->actual.request.binding.target,hold->upper.request.binding.target)||
+                   hold->actual.result.full_tokens>hold->upper.result.full_tokens){
+                    json_object_put(*out);*out=NULL;
+                    if(size)snprintf(error,size,"Held native result successor exceeded its admitted target");
+                    return held==DC_ASSEMBLY_CANCELLED?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_LIMIT;
+                }
+                hold->projected=1;
+            }
+            J *input=capture_copy(history),*output=capture_copy(*out),*schemas=capture_copy(tools);
+            if(!input||!output||!schemas){
+                json_object_put(input);json_object_put(output);json_object_put(schemas);
+                json_object_put(*out);*out=NULL;return DUNLIN_MODEL_LIMIT;
+            }
+            json_object_put(capture->input);json_object_put(capture->projected);json_object_put(capture->schemas);
+            capture->input=input;capture->projected=output;capture->schemas=schemas;
+        }
     }
     return result;
 }
@@ -2874,7 +3305,23 @@ static int context_final_admission(dc_cap_transport *gate,const dunlin_http_requ
     /* FAILED is operational failure, never absence of a meter capability.
      * Only explicit compatibility scopes and a valid measurement may pass. */
     if(admitted==DC_ASSEMBLY_MEASURED||admitted==DC_ASSEMBLY_UNMEASURED||
-       admitted==DC_ASSEMBLY_UNSUPPORTED)return 1;
+       admitted==DC_ASSEMBLY_UNSUPPORTED){
+        dc_native_capture *c=gate->session->native_capture;
+        dc_capture_successor *hold=c?c->successor:NULL;
+        if(hold&&hold->committed&&!hold->consumed){
+            if(!hold->projected||c->failed){*status=0;return 0;}
+            dc_assembly_status held=v2?
+                dc_context_assembly_admit2(&hold->actual,hold->actual.source,
+                    gate->session->target_generation,v2,v2->request.cancelled,v2->request.user):
+                dc_context_assembly_admit(&hold->actual,hold->actual.source,
+                    gate->session->target_generation,request,request->cancelled,request->user);
+            if(held!=DC_ASSEMBLY_MEASURED){*status=0;return 0;}
+            hold->consumed=1;
+            if(gate->session->hooks&&gate->session->hooks->event)
+                gate->session->hooks->event(gate->session->hooks->user,"capture.next.consumed",c->generation);
+        }
+        return 1;
+    }
     *status=0;return 0;
 }
 
@@ -3583,7 +4030,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     int background_ok=!background_enabled||!r||dc_background_tools(&background,&background_tools);
     if(background_tools.ctx)run_tools=&background_tools;
     ah_tool_service persistent_tools={0};
-    dc_shell_tools_run shell_run={run_tools,&file_history,background.root,background.device,background.inode};
+    dc_shell_tools_run shell_run={.base=run_tools,.turn=&file_history,.root=background.root,
+        .device=background.device,.inode=background.inode};
+#ifdef __APPLE__
+    workspace_local_bundle shell_helper;
+    if(persistent_shell&&local_command&&workspace_local_bundle_resolve(&shell_helper))
+        shell_run.local_helper=&shell_helper;
+#endif
     int shell_ok=!persistent_shell||!r||dc_shell_tools(&shell_run,&persistent_tools);
     if(persistent_tools.ctx)run_tools=&persistent_tools;
     int file_handles=(binary_attachment||extension_attachments)&&delegation_allowed&&!ptc_only&&run_tools;
@@ -3707,14 +4160,50 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
 #endif
         ah_step_input_v1 step={&l,step_prepare,step_finish};
         if(l.agent_step_input||l.native_steering)dunlin_set_step_input(r,&step);
+#ifdef __APPLE__
+        /* Attest the actual final construction, not an alternate tool table.
+         * Each installed node above delegates this exact native name. Catalog
+         * owners and result hooks must be authoritatively absent. */
+        int capture_eligible=host_secret&&s->goal_owner&&!strcmp(s->goal_chat,id)&&
+            use_adapter&&!no_work_root&&!unavailable&&!unbound&&!strcmp(effective_policy,"ask")&&
+            !goal_round&&!schedule&&!round_slicing&&!ptc_only&&!ptc_pipeline&&!native_followup&&
+            !s->agent_delivery&&!agent_tools.ctx&&!media&&
+            (!get(trace_config,"tool_result_prompt")||
+             !*json_object_get_string(get(trace_config,"tool_result_prompt")))&&
+            (guest_route.guest||local_command)&&run_tools&&
+            !tool_records.inner&&!ak_get(dunlin_scope(r),"tool.pipeline",2)&&
+            !extension_results.project&&!extension_results.post&&!extension_results.finalize_content&&
+            !extension_results.committed&&
+            capture_empty_catalog(tool_records.extension_catalog)&&capture_empty_catalog(tool_records.mcp_catalog)&&
+            get(trace_config,"_context_policy")&&dunlin_limits(r)->max_output_bytes>=255;
+        if(capture_eligible){
+            const ah_tool_service *chain[]={&file_tools,&extension_tools,&mcp_tools,&progress_tools,
+                &background_tools,&persistent_tools,&attachment_adapter,&plan_tools,&goal_adapter,
+                &ptc_adapter,&exec_batch_adapter};
+            dc_native_capture *capture=capture_install(&l,&host,run_tools,&file_tools,&guest_effects,
+                &tool_records,trace_config,dunlin_limits(r),workspace_device,workspace_inode,
+                chain,sizeof chain/sizeof *chain);
+            if(capture){
+                capture->progress_cleanup=&progress_tools;capture->extension_cleanup=&extension_tools;
+                capture->agent_cleanup=&agent_tools;capture->file_cleanup=&file_tools;
+                capture->mcp_cleanup=&mcp_session;capture->ptc_cleanup=&ptc;
+                capture->compactor_cleanup=&compactor;
+            }
+            if(!capture||!dunlin_set_tool_reservation(r,&capture->reservation)||
+               !dunlin_set_approved_effects(r,&capture->effects)){
+                snprintf(error,sizeof error,"Could not install native capture capability");
+                dunlin_close(r);r=NULL;
+            }
+        }
+#endif
         /* Native followups need their own authorization and draft handling even
          * if the caller has not opted into a model round cap. */
 #ifdef __APPLE__
         turn_started=desktop_now(&host);
-        turn_timeout_ms=limits->task_timeout_ms;
+        turn_timeout_ms=r?limits->task_timeout_ms:0;
 #endif
 #ifdef __APPLE__
-        if(desktop_slices){
+        if(r&&desktop_slices){
             enum { DESKTOP_SLICE_ROUNDS=8 };
             int soft=!limits->max_rounds;
             ah_limits slice_limits=*limits;
@@ -3771,7 +4260,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             dunlin_set_context_projector(r,&context_projector);
         }else
 #endif
-        result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
+        if(r)result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
             run_tools,&store,&clock,policy,round_slicing&&limits->max_rounds!=0);
         if(l.native_resume_invalid){
             free(result.text);
@@ -3782,12 +4271,12 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             if(hooks&&hooks->event)hooks->event(hooks->user,"permissions.live","");
         }
 #ifdef __APPLE__
-        if(!s->source_writer_failed&&!desktop_slices&&host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
+        if(r&&!s->source_writer_failed&&!desktop_slices&&host_secret&&goal_human_input&&!prior_active&&s->goal_owner&&!strcmp(id,s->goal_chat)&&
            l.trace_protocol&&!strcmp(l.trace_protocol,"chat"))
             synthesize_settled_output(r,&host,&transport,&observer,&store,&clock,
                 plan.next,*limits,turn_started,&result);
 #endif
-        dunlin_close(r);
+        if(r)dunlin_close(r);
         dc_compactor_knowledge_authority(compactor,NULL);
         json_object_put(audit);
     }
@@ -3881,6 +4370,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(source_available)dc_file_history_cleanup(s,8);
     free(expanded);
     free(run_snapshot);
+#ifdef __APPLE__
+    capture_dispose(&l);
+#endif
     dc_compactor_close(compactor);
     json_object_put(l.original);json_object_put(l.queued);
     retire_chat_source_writer(s);

@@ -1,6 +1,9 @@
 #ifndef DUNLIN_DESKTOP_PERSISTENT_SHELL_H
 #define DUNLIN_DESKTOP_PERSISTENT_SHELL_H
 #include "background_jobs.h"
+#ifdef __APPLE__
+#include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
+#endif
 
 typedef struct dc_shell_pool dc_shell_pool;
 typedef struct {
@@ -8,8 +11,13 @@ typedef struct {
     dc_file_history_run *turn;
     const char *root;
     uint64_t device,inode;
+#ifdef __APPLE__
+    /* Borrowed during this turn; start copies authenticated helper paths.
+     * NULL keeps the tools available for typed executor-unavailable guidance. */
+    const workspace_local_bundle *local_helper;
+#endif
 } dc_shell_tools_run;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 dc_shell_pool *dc_shell_pool_open(void);
 dc_shell_pool *dc_shell_pool_retain(dc_shell_pool *);
 void dc_shell_pool_close(dc_shell_pool *);

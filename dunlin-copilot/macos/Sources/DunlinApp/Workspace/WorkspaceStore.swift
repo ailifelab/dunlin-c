@@ -36,6 +36,11 @@ final class NativeLivePermissions: @unchecked Sendable {
   deinit { dc_live_permissions_close(raw) }
 }
 
+struct PersistentBashPreference: Decodable {
+  let supported: Bool
+  let enabled: Bool
+}
+
 struct LivePermissionSelection {
   let chat: String
   let epoch: Int64
@@ -454,6 +459,12 @@ private struct ChatRunIssue {
     didSet { deferredFollowupResumes = deferredFollowupResumes.filter { followupChecks[$0.key] == $0.value.attempt } }
   }
   private var deferredFollowupResumes: [String: (epoch: Int64, attempt: UUID, resume: () -> Void)] = [:]
+  @Published private(set) var persistentBashPreference: PersistentBashPreference?
+  @Published private(set) var persistentBashLoading = false
+  @Published private(set) var persistentBashError: String?
+  private var persistentBashScope: (chat: String, epoch: Int64)?
+  private var persistentBashRequest = UUID()
+  private var persistentBashSaving = false
   @Published var futureChatPermissions: [String: FutureChatPermission] = [:]
   @Published var deferredChatChanges: [String: DeferredChatChanges] = [:]
   var deferredChatChangesDidResolve: ((String, Int64) -> Void)?
@@ -568,6 +579,95 @@ private struct ChatRunIssue {
     guard canContinueFollowups, let chat = selected, let head = selectedFollowupQueue?.head else { return }
     run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
   }
+  var selectedPersistentBashPreference: PersistentBashPreference? {
+    guard persistentBashScope?.chat == selected, persistentBashScope?.epoch == identityEpoch else { return nil }
+    return persistentBashPreference
+  }
+
+  var canChangePersistentBashPreference: Bool {
+    selectedPersistentBashPreference?.supported == true && !persistentBashLoading
+      && selectedChat?.active == false && !selectedChatBusy && !needsUnknownEffectReview
+      && !selectedFollowupsChecking && selectedChatChanges == nil && !workspaceTransitioning
+      && !creatingChat && !switchingModel && !configSaving && configurationReady
+      && pendingIdentitySwitch == nil && !terminating && handle != nil
+  }
+
+  func refreshPersistentBashPreference(keepError: Bool = false) {
+    // Automatic refresh must not discard a pending mutation's failure reply.
+    if persistentBashSaving, persistentBashScope?.chat == selected,
+       persistentBashScope?.epoch == identityEpoch, configurationReady,
+       pendingIdentitySwitch == nil, !terminating { return }
+    let request = UUID()
+    persistentBashRequest = request
+    guard configurationReady, pendingIdentitySwitch == nil, !terminating,
+          let chat = selected, let handle else {
+      persistentBashScope = nil
+      persistentBashSaving = false
+      persistentBashPreference = nil
+      persistentBashLoading = false
+      persistentBashError = nil
+      return
+    }
+    let epoch = identityEpoch
+    if persistentBashScope?.chat != chat || persistentBashScope?.epoch != epoch {
+      persistentBashSaving = false
+      persistentBashPreference = nil
+    }
+    persistentBashScope = (chat, epoch)
+    persistentBashLoading = true
+    if !keepError { persistentBashError = nil }
+    workspaceRequest(["op": "permissions.shell.get", "chat": chat], as: PersistentBashPreference.self) { reply in
+      guard self.selected == chat, self.identityEpoch == epoch, self.handle === handle,
+            self.persistentBashRequest == request else { return }
+      self.persistentBashLoading = false
+      if reply.ok, let preference = reply.data {
+        self.persistentBashPreference = preference
+      } else {
+        self.persistentBashPreference = nil
+        let message = self.persistentBashFailure(reply.error)
+        self.persistentBashError = message
+        self.error = message
+      }
+    }
+  }
+
+  func setPersistentBashPreference(_ enabled: Bool, chat: String, epoch: Int64) {
+    guard selected == chat, identityEpoch == epoch, canChangePersistentBashPreference,
+          let handle else { return }
+    let request = UUID()
+    persistentBashRequest = request
+    persistentBashLoading = true
+    persistentBashSaving = true
+    persistentBashError = nil
+    // Only the shared service changes the preference; no optimistic toggle,
+    // config override, UserDefaults or mutation retry after an uncertain reply.
+    workspaceRequest(["op": "permissions.shell.set", "chat": chat, "enabled": enabled],
+                     as: PersistentBashPreference.self) { reply in
+      guard self.selected == chat, self.identityEpoch == epoch, self.handle === handle,
+            self.persistentBashRequest == request else { return }
+      self.persistentBashLoading = false
+      self.persistentBashSaving = false
+      if reply.ok, let preference = reply.data {
+        self.persistentBashPreference = preference
+      } else {
+        let message = self.persistentBashFailure(reply.error)
+        self.persistentBashError = message
+        self.error = message
+        self.refreshPersistentBashPreference(keepError: true)
+      }
+    }
+  }
+
+  private func persistentBashFailure(_ code: String?) -> String {
+    switch code {
+    case "active_turn": return "当前回合尚未结束，不能更改持久 Bash。请先处理原回合，再重试。"
+    case "persistent_shell_busy": return "持久 Bash 仍在使用，设置未保存。请等待本聊天的命令结束。"
+    case "persistent_shell_unavailable": return "当前命令环境不支持持久 Bash，设置未保存。"
+    case "chat_missing": return "聊天已变化，无法读取或保存持久 Bash 设置。"
+    default: return "无法确认持久 Bash 设置，请核对已保存的状态后重试。"
+    }
+  }
+
   private var selectedChatReadyToSend: Bool {
     guard let chat = selectedChat else { return false }
     return chat.active != true && preparedSelection?.chat == chat.id && chat.model == profileID

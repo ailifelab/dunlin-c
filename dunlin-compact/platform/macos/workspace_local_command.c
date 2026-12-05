@@ -28,10 +28,10 @@ static void close_end(int *fd) {
 static int command_pipe_open(command_pipe *channel) {
     int ends[2];
     if (pipe(ends)) return errno;
-    channel->read = fcntl(ends[0], F_DUPFD_CLOEXEC, dc_command_settlement_fd + 1);
+    channel->read = fcntl(ends[0], F_DUPFD_CLOEXEC, dc_command_shell_fd + 1);
     int error = channel->read < 0 ? errno : 0;
     if (!error) {
-        channel->write = fcntl(ends[1], F_DUPFD_CLOEXEC, dc_command_settlement_fd + 1);
+        channel->write = fcntl(ends[1], F_DUPFD_CLOEXEC, dc_command_shell_fd + 1);
         if (channel->write < 0) error = errno;
     }
     close(ends[0]);
@@ -53,8 +53,8 @@ static CFDataRef stage_bookmark(int stage) {
     return bookmark;
 }
 
-static int start_supervisor(const workspace_local_command *command, int stage,
-    command_pipe grant, command_pipe lifetime, command_pipe state, command_pipe output, pid_t *pid) {
+static int start_supervisor_input(const workspace_local_command *command, int stage,
+    command_pipe grant, command_pipe lifetime, command_pipe state, command_pipe output, int input, pid_t *pid) {
     char *argv[dc_command_arg_limit + 3] = {(char *)command->supervisor, (char *)command->runner};
     for (size_t i = 0; command->argv[i]; ++i) {
         if (i >= dc_command_arg_limit) return E2BIG;
@@ -69,6 +69,8 @@ static int start_supervisor(const workspace_local_command *command, int stage,
         const int sources[] = {output.write, output.write, grant.read, stage, lifetime.read, state.write};
         for (size_t i = 0; !error && i < sizeof targets / sizeof targets[0]; ++i)
             error = posix_spawn_file_actions_adddup2(&actions, sources[i], targets[i]);
+        if (!error && input >= 0)
+            error = posix_spawn_file_actions_adddup2(&actions, input, dc_command_shell_fd);
         posix_spawnattr_t attributes;
         if (!error) error = posix_spawnattr_init(&attributes);
         if (!error) {
@@ -84,6 +86,10 @@ static int start_supervisor(const workspace_local_command *command, int stage,
         posix_spawn_file_actions_destroy(&actions);
     }
     return error;
+}
+static int start_supervisor(const workspace_local_command *command, int stage,
+    command_pipe grant, command_pipe lifetime, command_pipe state, command_pipe output, pid_t *pid) {
+    return start_supervisor_input(command,stage,grant,lifetime,state,output,-1,pid);
 }
 
 static uint64_t uptime_ms(void) {
@@ -245,4 +251,237 @@ int workspace_local_command_run(const workspace_local_command *command, int stag
     if (!error) return 0;
     errno = error;
     return -1;
+}
+
+/* Stateful transport through the same signed, sandboxed runner and supervisor.
+ * The generic session supplies nonce framing; this layer never retries bytes. */
+#include <libproc.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct workspace_local_shell {
+    workspace_local_bundle helpers;
+    int directory;
+    pid_t supervisor,group;
+    command_pipe input,output,lifetime,state;
+    command_streams streams;
+    int unsafe;
+    int group_pending; /* Valid reaped settlement; group absence not confirmed. */
+    char root_path[PATH_MAX];
+};
+static void shell_channels(workspace_local_shell *s) {
+    close_end(&s->input.read);close_end(&s->input.write);
+    close_end(&s->output.read);close_end(&s->output.write);
+    close_end(&s->lifetime.read);close_end(&s->lifetime.write);
+    close_end(&s->state.read);close_end(&s->state.write);
+}
+static int shell_group(workspace_local_shell *s) {
+    if(s->group>0)return 1;
+    pid_t children[2]={0};
+    int n=proc_listchildpids(s->supervisor,children,sizeof children);
+    if(n!=1||children[0]<=0)return 0;
+    s->group=children[0];return 1;
+}
+static int shell_group_empty(workspace_local_shell *s,int idle) {
+    if(!s->group)return 0;
+    pid_t members[64];errno=0;
+    int n=proc_listpids(PROC_PGRP_ONLY,(uint32_t)s->group,members,sizeof members);
+    if(n<0||(!n&&errno)||n>=(int)sizeof members||n%(int)sizeof(pid_t))return 0;
+    int leader=0;
+    for(int i=0;i<n/(int)sizeof(pid_t);i++)if(members[i]>0){
+        if(!idle||members[i]!=s->group)return 0;
+        leader++;
+    }
+    return idle?leader==1:1;
+}
+static int shell_reset(void *user) {
+    workspace_local_shell *s=user;
+    if(s->group_pending){
+        if(!shell_group_empty(s,0))return 0;
+        s->group_pending=0;s->group=0;s->unsafe=0;
+        return 1;
+    }
+    if(!s->supervisor)return !s->unsafe;
+    (void)shell_group(s);
+    close_end(&s->lifetime.write);close_end(&s->input.write);
+    uint64_t deadline=uptime_ms()+2000;
+    int status=0;
+    for(;;){
+        if(s->state.read>=0&&drain_frames(s->state.read,&s->streams))s->unsafe=1;
+        pid_t got=waitpid(s->supervisor,&status,WNOHANG);
+        if(got==s->supervisor)break;
+        if(got<0&&errno!=EINTR){s->unsafe=1;return 0;}
+        if(uptime_ms()>=deadline)return 0;
+        struct pollfd p={s->state.read,POLLIN,0};poll(&p,1,10);
+    }
+    /* After wait, all fixed frames are available; do not equate a killed
+     * supervisor alone with successful group cleanup. */
+    if(s->state.read>=0&&drain_frames(s->state.read,&s->streams))s->unsafe=1;
+    const unsigned char *f=s->streams.frames;
+    int refused=s->streams.frame_bytes==dc_command_frame_size&&frame_is(f,dc_command_refused);
+    int settled=s->streams.frame_bytes==2*dc_command_frame_size&&frame_is(f,dc_command_started)&&
+        (frame_is(f+dc_command_frame_size,dc_command_exited)||frame_is(f+dc_command_frame_size,dc_command_interrupted));
+    int verified=!s->unsafe&&WIFEXITED(status);
+    int rejected=verified&&refused&&WEXITSTATUS(status)==126;
+    s->group_pending=verified&&settled&&(WEXITSTATUS(status)==0||WEXITSTATUS(status)==125);
+    s->supervisor=0;s->unsafe=!rejected;
+    shell_channels(s);
+    if(s->group_pending){
+        if(!shell_group_empty(s,0))return 0;
+        s->group_pending=0;s->group=0;s->unsafe=0;
+        return 1;
+    }
+    s->group=0;
+    return rejected;
+}
+static int shell_entropy(void *user,void *bytes,size_t length) {
+    (void)user;arc4random_buf(bytes,length);return 1;
+}
+static int shell_start(workspace_local_shell *s,unsigned timeout,dl_shell_cancelled cancel,void *u) {
+    command_pipe grant={-1,-1};
+    s->streams=(command_streams){0};s->group=0;
+    if(command_pipe_open(&grant)||command_pipe_open(&s->input)||command_pipe_open(&s->output)||
+       command_pipe_open(&s->lifetime)||command_pipe_open(&s->state))goto failed;
+    for(int i=0;i<2;i++){
+        int fd=i?s->state.read:s->output.read;
+        if(fcntl(fd,F_SETFL,O_NONBLOCK))goto failed;
+    }
+    if(fcntl(s->input.write,F_SETFL,O_NONBLOCK)||fcntl(grant.write,F_SETFL,O_NONBLOCK))goto failed;
+    CFDataRef bookmark=stage_bookmark(s->directory);
+    if(!bookmark)goto failed;
+    const char *argv[]={DC_COMMAND_PERSISTENT_SHELL,NULL};
+    workspace_local_command command={.supervisor=s->helpers.supervisor,.runner=s->helpers.runner,.argv=argv};
+    int error=start_supervisor_input(&command,s->directory,grant,s->lifetime,s->state,s->output,s->input.read,&s->supervisor);
+    close_end(&grant.read);close_end(&s->input.read);close_end(&s->output.write);
+    close_end(&s->lifetime.read);close_end(&s->state.write);
+    if(error){CFRelease(bookmark);goto failed;}
+    size_t sent=0,length=(size_t)CFDataGetLength(bookmark);
+    uint64_t deadline=uptime_ms()+timeout;
+    int ready=0;
+    while(uptime_ms()<deadline&&!(cancel&&cancel(u))){
+        (void)shell_group(s);
+        if(sent<length){
+            ssize_t n=write(grant.write,CFDataGetBytePtr(bookmark)+sent,length-sent);
+            if(n>0)sent+=(size_t)n;
+            else if(n<0&&errno!=EINTR&&errno!=EAGAIN)break;
+        }
+        if(sent==length)close_end(&grant.write);
+        if(drain_frames(s->state.read,&s->streams))break;
+        if(s->streams.frame_bytes){
+            if(s->streams.frame_bytes==dc_command_frame_size&&frame_is(s->streams.frames,dc_command_started)&&
+               !s->streams.frames[4]&&shell_group(s)){ready=1;break;}
+            if(s->streams.frame_bytes>=dc_command_frame_size)break;
+        }
+        struct pollfd p={s->state.read,POLLIN,0};poll(&p,1,10);
+    }
+    close_end(&grant.write);CFRelease(bookmark);
+    return ready;
+failed:
+    close_end(&grant.read);close_end(&grant.write);
+    if(!s->supervisor)shell_channels(s);
+    return 0;
+}
+static dl_shell_wire_status shell_exchange_inner(void *user,const char *script,size_t length,unsigned timeout,
+    dl_shell_cancelled cancelled,void *cancel_user,dl_shell_receive receive,void *receive_user,int *code) {
+    workspace_local_shell *s=user;*code=-1;
+    if(s->unsafe)return DL_SHELL_WIRE_REFUSED;
+    struct stat pinned,named;
+    if(fstat(s->directory,&pinned)||lstat(s->root_path,&named)||!S_ISDIR(named.st_mode)||
+       pinned.st_dev!=named.st_dev||pinned.st_ino!=named.st_ino)return DL_SHELL_WIRE_ERROR;
+    uint64_t deadline=uptime_ms()+timeout;
+    if(cancelled&&cancelled(cancel_user))return DL_SHELL_WIRE_CANCELLED_BEFORE_DISPATCH;
+    if(!timeout)return DL_SHELL_WIRE_TIMEOUT_BEFORE_DISPATCH;
+    if(!s->supervisor&&!shell_start(s,timeout,cancelled,cancel_user)){
+        if(!shell_reset(s))return DL_SHELL_WIRE_ERROR;
+        if(cancelled&&cancelled(cancel_user))return DL_SHELL_WIRE_CANCELLED_BEFORE_DISPATCH;
+        if(uptime_ms()>=deadline)return DL_SHELL_WIRE_TIMEOUT_BEFORE_DISPATCH;
+        return DL_SHELL_WIRE_REFUSED;
+    }
+    /* Unattributed idle output or live group descendants cannot be assigned
+     * to the next command; refuse rather than replay or silently drain it. */
+    struct pollfd idle={s->output.read,POLLIN,0};
+    if(poll(&idle,1,0)<0||idle.revents||!shell_group_empty(s,1))return DL_SHELL_WIRE_ERROR;
+    size_t sent=0;
+    int output_closed=0;
+    for(;;){
+        if(cancelled&&cancelled(cancel_user))return sent?DL_SHELL_WIRE_CANCELLED:DL_SHELL_WIRE_CANCELLED_BEFORE_DISPATCH;
+        if(uptime_ms()>=deadline)return sent?DL_SHELL_WIRE_TIMEOUT:DL_SHELL_WIRE_TIMEOUT_BEFORE_DISPATCH;
+        struct pollfd p[3]={{s->input.write,sent<length?POLLOUT:0,0},{output_closed?-1:s->output.read,POLLIN,0},{s->state.read,POLLIN,0}};
+        if(poll(p,3,10)<0){if(errno==EINTR)continue;return DL_SHELL_WIRE_ERROR;}
+        if(p[0].revents&POLLOUT){
+            ssize_t n=write(s->input.write,script+sent,length-sent);
+            if(n>0)sent+=(size_t)n;
+            else if(n<0&&errno!=EINTR&&errno!=EAGAIN)return DL_SHELL_WIRE_ERROR;
+        }
+        if(p[1].revents){
+            unsigned char bytes[8192];ssize_t n=read(s->output.read,bytes,sizeof bytes);
+            if(n>0&&!receive(receive_user,bytes,(size_t)n)){
+                if(sent!=length)return DL_SHELL_WIRE_ERROR;
+                /* Ordinary foreground children can be in final exit briefly
+                 * after Bash writes its completion marker. */
+                uint64_t quiet=uptime_ms()+100;
+                do{
+                    if(shell_group_empty(s,1)){
+                        /* END has completed the parser. A short child may
+                         * have queued output before leaving the group; do
+                         * not discard it or feed the completed parser. */
+                        struct pollfd tail={s->output.read,POLLIN,0};
+                        return poll(&tail,1,0)==0&&!tail.revents?
+                            DL_SHELL_WIRE_RECEIVED:DL_SHELL_WIRE_ERROR;
+                    }
+                    struct timespec pause={0,1000000};nanosleep(&pause,NULL);
+                }while(uptime_ms()<quiet);
+                return DL_SHELL_WIRE_ERROR;
+            }
+            if(n==0){
+                output_closed=1;
+            }
+            if(n<0&&errno!=EINTR&&errno!=EAGAIN)return DL_SHELL_WIRE_ERROR;
+        }
+        if(p[2].revents){
+            if(drain_frames(s->state.read,&s->streams))return DL_SHELL_WIRE_ERROR;
+            if(s->streams.frame_bytes>dc_command_frame_size){
+                if(s->streams.frame_bytes==2*dc_command_frame_size&&
+                   frame_is(s->streams.frames+dc_command_frame_size,dc_command_exited)){
+                    if(output_closed){*code=s->streams.frames[2*dc_command_frame_size-1];return DL_SHELL_WIRE_EXITED;}
+                }else{
+                    return DL_SHELL_WIRE_ERROR;
+                }
+            }
+        }
+        if(output_closed&&s->streams.frame_bytes==2*dc_command_frame_size&&
+           frame_is(s->streams.frames+dc_command_frame_size,dc_command_exited)){
+            *code=s->streams.frames[2*dc_command_frame_size-1];return DL_SHELL_WIRE_EXITED;
+        }
+        if(p[0].revents&(POLLERR|POLLHUP|POLLNVAL))return DL_SHELL_WIRE_ERROR;
+    }
+}
+static dl_shell_wire_status shell_exchange(void *user,const char *script,size_t length,unsigned timeout,
+    dl_shell_cancelled cancelled,void *cancel_user,dl_shell_receive receive,void *receive_user,int *code) {
+    /* Block SIGPIPE only on this caller, consuming only a newly pending signal. */
+    sigset_t set,old,pending;sigemptyset(&set);sigaddset(&set,SIGPIPE);
+    if(pthread_sigmask(SIG_BLOCK,&set,&old))return DL_SHELL_WIRE_REFUSED;
+    sigpending(&pending);int had=sigismember(&pending,SIGPIPE);
+    dl_shell_wire_status result=shell_exchange_inner(user,script,length,timeout,cancelled,cancel_user,receive,receive_user,code);
+    sigpending(&pending);
+    if(!had&&!sigismember(&old,SIGPIPE)&&sigismember(&pending,SIGPIPE)){int caught;sigwait(&set,&caught);}
+    pthread_sigmask(SIG_SETMASK,&old,NULL);return result;
+}
+workspace_local_shell *workspace_local_shell_open(const workspace_local_bundle *helpers,int directory,dl_shell_transport_v1 *out) {
+    struct stat info;
+    if(!helpers||!out||helpers->supervisor[0]!='/'||helpers->runner[0]!='/'||fstat(directory,&info)||!S_ISDIR(info.st_mode))return NULL;
+    workspace_local_shell *s=calloc(1,sizeof *s);if(!s)return NULL;
+    s->helpers=*helpers;s->directory=fcntl(directory,F_DUPFD_CLOEXEC,dc_command_shell_fd+1);
+    s->input=s->output=s->lifetime=s->state=(command_pipe){-1,-1};
+    if(s->directory<0||fcntl(s->directory,F_GETPATH,s->root_path)<0){
+        if(s->directory>=0)close(s->directory);
+        free(s);return NULL;
+    }
+    *out=(dl_shell_transport_v1){s,shell_entropy,shell_exchange,shell_reset};return s;
+}
+int workspace_local_shell_close(workspace_local_shell *s) {
+    if(!s)return 1;
+    if(!shell_reset(s))return 0;
+    close(s->directory);free(s);return 1;
 }

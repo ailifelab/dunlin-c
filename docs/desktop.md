@@ -595,7 +595,7 @@ URI、类型、字节数和附件说明。直接读取每次最多保存 63 个�
 每个桌面数据目录默认保留最多 8 个同时活动的作业和 512 条持久作业记录，
 每个作业保留最近 64 KiB 输出。聊天删除时清理其已结算作业记录。
 
-### Linux 持久 Bash
+### 桌面持久 Bash
 
 在 GTK 聊天的「添加附件与上下文」菜单中，勾选「为当前聊天启用持久 Bash」。
 设置按聊天保存，关闭开关会结束该聊天现有的空闲 Bash。Command 可对单次
@@ -611,6 +611,13 @@ URI、类型、字节数和附件说明。直接读取每次最多保存 63 个�
 与 `shell_session_close` 都要求逐次批准。解释器退出、超时、取消或
 工作区身份变化会触发重置。取消后的已执行效果可能未知，并沿用桌面恢复
 流程。关闭、删除聊天或重启 owner 后，旧 ID 失效。
+
+macOS 的本机传输层复用应用内现有签名 helper，向固定 Bash 解释器传递
+命令，并复用上述共享会话与逐次审批逻辑。权限模式不决定会话是否持久。
+它需要可用的本机 helper；缺失时返回执行器不可用指引。配置了 Workspace
+Guest 时仍保留 Guest 的路由优先级，不以本机持久会话绕过该选择。
+当前本机后端确认已有 supervisor 的进程组结算；脱离该组的子进程回收限制
+见[权限说明](permissions.md)，不能由会话复用或普通命令完成状态推断其已结束。
 
 Ubuntu model refresh reads an existing connection in place. Account-mode catalogs
 use the native account services and an identity-bound credential reference, never
