@@ -71,6 +71,14 @@ typedef ah_status (*dc_project_image_reader)(void *,const char *path,unsigned ch
 void dc_project_tools_images(ah_tool_service *,void *,dc_project_image_reader);
 /* Checks both held file and command roots; no reopening/dispatch. */
 int dc_project_tools_identity(const ah_tool_service *,const char *device,const char *inode);
+#ifdef __APPLE__
+/* Native direct mkdir raw receipt capacity, excluding NUL, or zero when the
+ * exact service, pinned workspace and current arguments lack that proof.
+ * Synchronous, no I/O beyond checking held root identities. It does not grant
+ * permission, attest a wrapping service or measure the paired model input. */
+size_t dc_project_tools_mkdir_receipt_bound(const ah_tool_service *,const char *device,
+    const char *inode,const struct json_object *arguments);
+#endif
 /* Route an approved process from this project service after its policy check.
  * Executor arguments are borrowed as in ah_posix_approved_process. */
 ah_status dc_project_tools_approved_process(const ah_tool_service *,const char *operation_id,
