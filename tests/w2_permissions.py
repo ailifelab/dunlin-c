@@ -148,14 +148,14 @@ def main():
     result = dict(rows=rows, count=len(rows), failures=len(failures),
                   macos_persistent_pool_supported=bool(supported), inputs_unchanged=unchanged,
                   library_sha256=sha(library),
-                  persistent_acceptance="unverified: non-Linux stub, no shell process started",
+                  persistent_acceptance="unverified by this focused matrix: registration is checked; stateful shell behavior needs the separate signed-host integration tests",
                   native_model_acceptance="unverified: no native/model requests in W2")
     (report / "results.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     assert unchanged, "Source drift during run; retain this run and coordinate revalidation"
     assert not (work / "w2-forbidden").exists()
     assert not failures, json.dumps(failures, indent=2)
-    assert supported == 0, "Backend changed; add real persistence coverage before accepting"
-    print(f"PASS {len(rows)} current native C admission/observation cases; macOS persistent backend absent; no App/model acceptance")
+    assert supported == 1, "Current macOS SDK must register the native persistent shell backend"
+    print(f"PASS {len(rows)} current native C admission/observation cases; macOS persistent backend registered; no stateful shell/App/model acceptance from this matrix")
     # Keep SDK dependency alive until after the tested library's calls.
     assert dependency
 
