@@ -21,6 +21,9 @@ static void capability_strip_view(J *model){
  json_object_object_del(model,"capabilitiesRecord");
  json_object_object_del(model,"capabilitiesRevision");
  json_object_object_del(model,"capabilityIssue");
+ json_object_object_del(model,"deploymentCapabilitiesRecord");
+ json_object_object_del(model,"deploymentCapabilitiesRevision");
+ json_object_object_del(model,"deploymentCapabilityIssue");
 }
 static int capability_binding(J *model,dc_model_capabilities_binding *binding,char deployment[65],char protocol_revision[96]){
  const char *wire=text(model,"protocolName"),*api_model=text(model,"model");

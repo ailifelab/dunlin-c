@@ -72,6 +72,9 @@ static void capability_strip_view(J *model);
 static const char *capability_normalize_models(J *old_models,J *models);
 static int capability_remove_orphans(dc_store *,J *models);
 static int capability_stage_limits(J *,const dc_model_capabilities_facts *);
+static int deployment_schema(dc_store *);
+static int deployment_views(dc_store *,J *);
+static int deployment_remove_orphans(dc_store *,J *);
 static int optional_text(J *o,const char *k,size_t cap){J *v=get(o,k);return !v||valid_text(text(o,k),cap,1);}
 static int optional_int(J *o,const char *k,int64_t min,int64_t max){J *v=get(o,k);return !v||integer(v,min,max);}
 static int connection(J *v){const char *mode=text(v,"authentication");if(dc_plan_account_mode(mode)&&(!dc_plan_account_target(mode,text(v,"endpoint"),1)||!ident(text(v,"credentialID"))||json_object_get_int64(get(v,"credentialRevision"))<1||(eq(mode,"chatgpt-account")&&!eq(text(v,"protocolName"),"responses"))))return 0;if(eq(text(v,"authentication"),"deepseek-account")&&(!dc_deepseek_account_target(text(v,"endpoint"))||!eq(text(v,"protocolName"),"anthropic")||!ident(text(v,"credentialID"))||json_object_get_int64(get(v,"credentialRevision"))<1))return 0;return ident(text(v,"id"))&&valid_text(text(v,"name"),256,0)&&endpoint(text(v,"endpoint"))&&protocol(text(v,"protocolName"))&&(!get(v,"credentialID")||ident(text(v,"credentialID")))&&(!get(v,"authentication")||eq(text(v,"authentication"),"auto")||eq(text(v,"authentication"),"bearer")||eq(text(v,"authentication"),"none")||eq(text(v,"authentication"),"deepseek-account")||dc_plan_account_mode(text(v,"authentication")))&&optional_int(v,"credentialRevision",0,INT64_MAX);}
@@ -167,7 +170,7 @@ int dc_config_schema(dc_store *s){return sql(s,
  "INSERT OR IGNORE INTO configuration_registry VALUES(1,0,'[]','[]');"
  "CREATE TABLE IF NOT EXISTS configuration_model_visibility(model TEXT PRIMARY KEY,visible INTEGER NOT NULL CHECK(visible IN(0,1)));"
  "CREATE TABLE IF NOT EXISTS configuration_model_input_limits(id TEXT PRIMARY KEY,endpoint TEXT NOT NULL,wire_model TEXT NOT NULL,protocol TEXT NOT NULL,limit_tokens INTEGER NOT NULL CHECK(limit_tokens BETWEEN 1 AND 4194304));"
- "CREATE TABLE IF NOT EXISTS configuration_imports(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,models TEXT NOT NULL,providers TEXT NOT NULL,warnings TEXT NOT NULL,expires INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);")&&dc_connection_test_schema(s)&&capability_schema(s);}
+ "CREATE TABLE IF NOT EXISTS configuration_imports(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,models TEXT NOT NULL,providers TEXT NOT NULL,warnings TEXT NOT NULL,expires INTEGER NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);")&&dc_connection_test_schema(s)&&capability_schema(s)&&deployment_schema(s);}
 /* UI presentation stays outside the strict model JSON understood by older
  * frozen clients. Their existing routes/history remain readable on rollback. */
 static int presentation(dc_store *s,J *models){
@@ -205,7 +208,7 @@ static int input_limits(dc_store *s,J *models){
 }
 static J *list(dc_store *s){
  sqlite3_stmt *q=prep(s,"SELECT revision,models,providers FROM configuration_registry WHERE singleton=1");J *v=NULL;
- if(q&&sqlite3_step(q)==SQLITE_ROW){J *m=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*p=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));if(validate_mode(m,p,1)&&presentation(s,m)&&input_limits(s,m)&&capability_views(s,m)){v=json_object_new_object();json_object_object_add(v,"revision",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"models",m);json_object_object_add(v,"providers",p);J *issues=json_object_new_array();for(size_t i=0;i<json_object_array_length(m);i++){J *model=json_object_array_get_idx(m,i);if(!request_options(model)){J *issue=json_object_new_object();add(issue,"id",text(model,"id"));add(issue,"error","unsupported_request_options");json_object_array_add(issues,issue);}}json_object_object_add(v,"modelIssues",issues);J *tests=dc_connection_tests(s,p);if(tests)json_object_object_add(v,"connectionTests",tests);else{json_object_put(v);v=NULL;}}else{json_object_put(m);json_object_put(p);}}sqlite3_finalize(q);return v;
+ if(q&&sqlite3_step(q)==SQLITE_ROW){J *m=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*p=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));if(validate_mode(m,p,1)&&presentation(s,m)&&input_limits(s,m)&&capability_views(s,m)&&deployment_views(s,m)){v=json_object_new_object();json_object_object_add(v,"revision",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"models",m);json_object_object_add(v,"providers",p);J *issues=json_object_new_array();for(size_t i=0;i<json_object_array_length(m);i++){J *model=json_object_array_get_idx(m,i);if(!request_options(model)){J *issue=json_object_new_object();add(issue,"id",text(model,"id"));add(issue,"error","unsupported_request_options");json_object_array_add(issues,issue);}}json_object_object_add(v,"modelIssues",issues);J *tests=dc_connection_tests(s,p);if(tests)json_object_object_add(v,"connectionTests",tests);else{json_object_put(v);v=NULL;}}else{json_object_put(m);json_object_put(p);}}sqlite3_finalize(q);return v;
 }
 static int same_runtime(J *a,J *b){
  if(!a||!b)return 0;J *x=NULL,*y=NULL;if(json_object_deep_copy(a,&x,NULL)||json_object_deep_copy(b,&y,NULL)){json_object_put(x);json_object_put(y);return 0;}
@@ -244,7 +247,7 @@ static int publish(dc_store *s,J *models,J *providers,int64_t revision){
   if(q){bind_text(q,1,text(model,"id"));bind_text(q,2,text(model,"endpoint"));bind_text(q,3,text(model,"model"));bind_text(q,4,text(model,"protocolName"));sqlite3_bind_int64(q,5,json_object_get_int64(input));}
   ok=done(q);
  }
- if(ok)ok=capability_remove_orphans(s,models);
+ if(ok)ok=capability_remove_orphans(s,models)&&deployment_remove_orphans(s,models);
  if(ok)ok=sql(s,"RELEASE configuration_presentation_publish");
  if(!ok){sql(s,"ROLLBACK TO configuration_presentation_publish");sql(s,"RELEASE configuration_presentation_publish");}return ok;
 }
@@ -404,6 +407,7 @@ static J *apply(dc_store *s,J *r){
  if(!ok||!sql(s,"COMMIT")){sql(s,"ROLLBACK");ok=0;}json_object_put(m);json_object_put(p);json_object_put(current);return ok?reply(1,NULL,list(s)):fail("configuration_plan_stale_or_storage_error");
 }
 #include "capability_records.inc"
+#include "deployment_records.inc"
 J *dc_config_request(dc_store *s,J *r){
  const char *op=text(r,"op");if(eq(op,"config.list")){J *v=list(s);return v?reply(1,NULL,v):fail("configuration_storage_error");}
  if(eq(op,"config.model"))return model_settings(s,r);
