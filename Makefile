@@ -69,6 +69,15 @@ test-grant-cancellation: $(BUILD)/grant-cancellation-test $(BUILD)/grant-cancell
 	$(BUILD)/grant-cancellation-fault-test
 test-agent-contracts: test-grant-cancellation
 
+# Independent explicit context planning; no desktop/model dependencies.
+.PHONY: test-context-budget-recommendation
+$(BUILD)/context-budget-recommendation-test: tests/context_budget_recommendation.c modules/context/budget.c include/dunlin/context_budget.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c,$^) -o $@
+test-context-budget-recommendation: $(BUILD)/context-budget-recommendation-test
+	$(BUILD)/context-budget-recommendation-test
+test-agent-contracts: test-context-budget-recommendation
+
 # Independent versioned capability facts; host adapters establish provenance.
 .PHONY: model-capabilities test-model-capabilities
 model-capabilities: $(BUILD)/libdunlin-model-capabilities.a

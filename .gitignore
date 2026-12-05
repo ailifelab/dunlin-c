@@ -1,5 +1,6 @@
 # Local state and generated artifacts
 /build/
+/out/
 /dist/
 /reports/
 /validation/

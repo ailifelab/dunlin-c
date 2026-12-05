@@ -58,7 +58,7 @@ static int fields(J *v,const char *const *keys){
 }
 static J *find(J *a,const char *id){for(size_t i=0;i<json_object_array_length(a);i++){J *v=json_object_array_get_idx(a,i);if(eq(text(v,"id"),id))return v;}return NULL;}
 static const char *const provider_keys[]={"id","name","routeID","keyEnvironment","endpoint","protocolName","authentication","credentialRevision","credentialID","testModel","retryPolicy",NULL};
-static const char *const model_keys[]={"id","name","endpoint","model","protocolName","maxOutput","providerID","credentialID","keyEnvironment","enableThinking","reasoningSupported","thinkingToggleSupported","reasoningCapabilities","reasoningEffort","temperature","inputModalities","systemPrompt","chatTemplate","authentication","credentialRevision","contextLimit","inputLimit","deploymentLimit","outputLimit","advertisedOutputLimit","contextBudget","contextSource","contextReserve","compactionStrategy","chatVisible","maxRounds","taskTimeoutMs","requestTimeoutMs","toolTimeoutMs",NULL};
+static const char *const model_keys[]={"id","name","endpoint","model","protocolName","maxOutput","providerID","credentialID","keyEnvironment","enableThinking","reasoningSupported","thinkingToggleSupported","reasoningCapabilities","reasoningEffort","temperature","inputModalities","systemPrompt","chatTemplate","authentication","credentialRevision","contextLimit","inputLimit","deploymentLimit","outputLimit","advertisedOutputLimit","contextBudget","contextPlanningInputLimit","contextSource","contextReserve","compactionStrategy","chatVisible","maxRounds","taskTimeoutMs","requestTimeoutMs","toolTimeoutMs",NULL};
 /* Optional per-model limits; absence leaves the runtime default intact. */
 static const struct {const char *profile,*runtime;int64_t min,max;} model_limits[]={
  {"maxRounds","max_rounds",1,UINT_MAX},
@@ -143,7 +143,7 @@ static int validate_mode(J *models,J *providers,int legacy){
   J *v=json_object_array_get_idx(models,i);if(!fields(v,model_keys)||!connection(v)||!valid_text(text(v,"model"),512,0)||!integer(get(v,"maxOutput"),1,65536))return 0;
   for(size_t j=0;j<i;j++)if(eq(text(v,"id"),text(json_object_array_get_idx(models,j),"id")))return 0;
   if(!optional_text(v,"providerID",64)||!optional_text(v,"keyEnvironment",256)||!optional_text(v,"systemPrompt",65536)||!optional_text(v,"chatTemplate",4096)||!optional_text(v,"contextSource",512))return 0;
-  const char *ints[]={"contextLimit","deploymentLimit","outputLimit","advertisedOutputLimit","contextBudget",NULL};for(int j=0;ints[j];j++)if(!optional_int(v,ints[j],1,INT32_MAX))return 0;
+  const char *ints[]={"contextLimit","deploymentLimit","outputLimit","advertisedOutputLimit","contextBudget","contextPlanningInputLimit",NULL};for(int j=0;ints[j];j++)if(!optional_int(v,ints[j],1,INT32_MAX))return 0;
   for(size_t j=0;j<sizeof model_limits/sizeof *model_limits;j++){
    J *limit=NULL;
    if(json_object_object_get_ex(v,model_limits[j].profile,&limit)&&
@@ -212,6 +212,7 @@ static J *list(dc_store *s){
 }
 static int same_runtime(J *a,J *b){
  if(!a||!b)return 0;J *x=NULL,*y=NULL;if(json_object_deep_copy(a,&x,NULL)||json_object_deep_copy(b,&y,NULL)){json_object_put(x);json_object_put(y);return 0;}
+ json_object_object_del(x,"contextPlanningInputLimit");json_object_object_del(y,"contextPlanningInputLimit");
  json_object_object_del(x,"name");json_object_object_del(y,"name");json_object_object_del(x,"chatVisible");json_object_object_del(y,"chatVisible");capability_strip_view(x);capability_strip_view(y);int equal=json_object_equal(x,y);json_object_put(x);json_object_put(y);return equal;
 }
 static int valid_update(J *models,J *providers,J *old_models){

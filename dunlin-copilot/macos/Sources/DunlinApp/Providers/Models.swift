@@ -47,6 +47,7 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     min(65536, [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? 65536)
   }
   var contextBudget: Int?
+  var contextPlanningInputLimit: Int?
   var contextSource: String?
   var contextReserve: Int?
   var compactionStrategy: String?
@@ -67,6 +68,7 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     deploymentCapabilitiesRevision = nil
     deploymentCapabilityIssue = nil
     contextBudget = nil
+    contextPlanningInputLimit = nil
     deploymentLimit = nil
     outputLimit = nil
     inputModalities = nil
@@ -109,6 +111,33 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   func editorContextRange(choice: Int?, protectedInput: UInt64? = nil) -> dc_context_range? {
     ModelContextBudget.preview(contextCapabilities, inputLimit: UInt64(knownInputLimit ?? 0),
       choice: choice, protectedInput: protectedInput)
+  }
+  // Planning is editor metadata, absent from the assembled model request. Keep
+  // its edits from invalidating the saved-connection protected-input preview.
+  func budgetPreviewProfile(matching saved: ModelProfile) -> ModelProfile {
+    var preview = self
+    preview.contextPlanningInputLimit = saved.contextPlanningInputLimit
+    return preview
+  }
+  func contextRecommendation(protectedInput: UInt64) -> (dc_context_status, dc_context_range) {
+    var caps = contextCapabilities
+    var result = dc_context_range()
+    let serviceWindow = capabilitiesRecord?.source.kind == "service_reported"
+      ? capabilitiesRecord?.contextLimit ?? 0 : 0
+    let confirmedWindow = confirmedDeploymentRecord?.contextLimit ?? 0
+    guard serviceWindow > 0 || confirmedWindow > 0 else { return (DC_CONTEXT_UNKNOWN, result) }
+    // The independent authority grants a ceiling. Earlier declared bounds can
+    // only reduce the suggestion, including on a profile with a confirmed deployment.
+    if serviceWindow > 0 {
+      caps.model_limit = caps.model_limit == 0 ? serviceWindow : min(caps.model_limit, serviceWindow)
+    }
+    if confirmedWindow > 0 {
+      caps.deployment_limit = caps.deployment_limit == 0
+        ? confirmedWindow : min(caps.deployment_limit, confirmedWindow)
+    }
+    let status = dc_context_budget_recommend(&caps, UInt64(knownInputLimit ?? 0),
+      protectedInput, UInt64(max(0, contextPlanningInputLimit ?? 0)), &result)
+    return (status, result)
   }
   @discardableResult mutating func setEditorContextBudget(_ value: Int, protectedInput: UInt64? = nil) -> Bool {
     guard let range = editorContextRange(choice: value, protectedInput: protectedInput) else { return false }

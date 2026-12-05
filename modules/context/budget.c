@@ -58,3 +58,26 @@ dc_context_status dc_context_editor_budget(const dc_context_capabilities *caps,
     draft.selected_limit = selected;
     return dc_context_budget(&draft, range);
 }
+
+dc_context_status dc_context_budget_recommend(const dc_context_capabilities *caps,
+    uint64_t input_limit, uint64_t protected_input, uint64_t input_allowance,
+    dc_context_range *range) {
+    if (!range) return DC_CONTEXT_INVALID;
+    *range = (dc_context_range){0};
+    if (!caps) return DC_CONTEXT_INVALID;
+    if (!input_allowance || (!caps->model_limit && !caps->deployment_limit))
+        return DC_CONTEXT_UNKNOWN;
+
+    dc_context_capabilities draft = *caps;
+    draft.selected_limit = 0;
+    uint64_t allowed_input = input_limit ? min(input_limit, input_allowance) : input_allowance;
+    dc_context_status status = dc_context_budget_with_protected_input(
+        &draft, allowed_input, protected_input, range);
+    if (status != DC_CONTEXT_VALID) return status;
+
+    /* Subtraction bounds the addition even if the caller supplied UINT64_MAX. */
+    draft.selected_limit = range->output + min(allowed_input, range->maximum - range->output);
+    status = dc_context_budget_with_protected_input(&draft, allowed_input, protected_input, range);
+    if (status == DC_CONTEXT_VALID) range->recommended = range->selected;
+    return status;
+}
