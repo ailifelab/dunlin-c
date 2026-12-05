@@ -306,38 +306,64 @@ with tempfile.TemporaryDirectory(prefix='dunlin-context-') as td:
    sql.commit()
   finally:sql.close()
  (work/'reference-trigger.txt').write_text('owned receipt trigger')
- for chat in (b'file-ref',b'file-control',b'foreign-ref'):
+ for chat in (b'file-ref',b'file-control',b'file-tight',b'foreign-ref'):
   assert lib.dc_add_chat(db,chat,chat,str(work).encode())
  exact='Verbatim line 一\r\nSecond line\r\n'.encode()+b'x'*8200
  ident=attach_file(b'file-ref',exact)
  control_ident=attach_file(b'file-control',exact)
+ tight_ident=attach_file(b'file-tight',exact)
  other=attach_file(b'foreign-ref',b'private in other chat')
  def file_run(prompt, chat=b'file-ref'):
   return val(lib.dc_run(db,chat,json.dumps(file_cfg).encode(),prompt,None))
  # Keep the two histories equivalent. The extra quotation, rather than
  # another turn or the large clipping fixture, must exhaust this budget.
  baseline_requests=[]
- for chat in (b'file-ref',b'file-control'):
+ for chat in (b'file-ref',b'file-control',b'file-tight'):
   before=len(requests)
   assert file_run(b'read reference fixture',chat)['status']=='completed'
   assert len(requests)==before+2
   baseline_requests.append(requests[before:])
- reference_requests,control_requests=map(json.dumps,baseline_requests)
+ reference_requests,control_requests,tight_requests=map(json.dumps,baseline_requests)
  assert len(ident)==len(control_ident) and ident!=control_ident
  assert reference_requests.count(ident)==control_requests.count(control_ident)==2
  assert reference_requests==control_requests.replace(control_ident,ident)
+ assert len(tight_ident)==len(control_ident) and tight_ident!=control_ident
+ assert tight_requests==control_requests.replace(control_ident,tight_ident)
  full_context=file_cfg['desktop_context']
- file_cfg['desktop_context']=dict(full_context,modelLimit=6000,selectedLimit=6000,automatic=False)
+ # Derive the strict boundary from the observed control request, including
+ # the schemas that are actually enabled. This keeps the quotation as the
+ # only difference even when the shipped system prompt or schemas change.
+ for name,args,result_type in [('json_tokener_parse',[S],P),('json_object_put',[P],C.c_int),
+   ('dc_context_text_tokens',[P],C.c_size_t),('dc_context_tool_tokens',[P],C.c_size_t)]:
+  function=getattr(lib,name);function.argtypes=args;function.restype=result_type
+ def estimate(value,measure):
+  node=lib.json_tokener_parse(json.dumps(value,ensure_ascii=False,separators=(',',':')).encode())
+  assert node
+  try:return measure(node)
+  finally:lib.json_object_put(node)
+ request=baseline_requests[1][-1]
+ prompt=b'check quote budget'
+ messages=request['messages']+[
+  dict(role='assistant',content='fixture response from '+request['model']),
+  dict(role='user',content=prompt.decode())]
+ exact_control=estimate(messages,lib.dc_context_text_tokens)+estimate(request['tools'],lib.dc_context_tool_tokens)
+ exact_window=exact_control+full_context['requestedOutput']+full_context['reserve']
+ file_cfg['desktop_context']=dict(full_context,modelLimit=exact_window,selectedLimit=exact_window,automatic=False)
  before=len(requests)
- control=file_run(b'check quote budget',b'file-control')
+ tight=file_run(prompt,b'file-tight')
+ assert tight['status']=='budget' and len(requests)==before,tight
+ first_fitting=exact_window+1
+ file_cfg['desktop_context']=dict(full_context,modelLimit=first_fitting,selectedLimit=first_fitting,automatic=False)
+ before=len(requests)
+ control=file_run(prompt,b'file-control')
  assert control['status']=='completed' and len(requests)==before+1,control
  write_reference(ident,0)
  lib.dc_close(db)
  db=lib.dc_open(str(private).encode());assert db
  before=len(requests)
- budget_result=file_run(b'check quote budget')
+ budget_result=file_run(prompt)
  assert budget_result['status']=='budget' and '上下文已超过所设预算' in budget_result['text'] and len(requests)==before,budget_result
- print('PASS identical budget and prompt admit the control and reject the extra durable quotation before transport')
+ print(f'PASS strict control boundary {exact_window}/{first_fitting}; identical fitting window and prompt reject the extra durable quotation before transport')
  file_cfg['desktop_context']=full_context
  result=file_run(b'restore referenced source')
  assert result['status']=='completed',result
