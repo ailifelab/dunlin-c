@@ -30,6 +30,15 @@ typedef struct {
  uint64_t input_limit;
  char source[65];
  char revisions[4][257];
+ /* Actual callback result, retained even when only the saved selection is
+  * over budget. All measurement revision/basis pointers refer to owned arrays
+  * below, never callback/UI storage. Revalidate against current authoritative
+  * caps before using this raw measurement for advice. */
+ dc_tm_measurement measurement;
+ char measurement_revisions[4][257], basis_revisions[2][257];
+ int measurement_available;
+ char historical_fingerprint[65], historical_quote[65];
+ uint64_t historical_window;
  int stream;
 } dc_context_assembly;
 /* Private POSIX desktop adapter. All arguments borrowed synchronously, outputs

@@ -406,4 +406,15 @@ char *dc_confirm_model_deployment(dc_store *,const char *id,int64_t registry_rev
  * borrowed key is never persisted. Same serialized-store rule as dc_run.
  * Reply {ok,data:{status,...}} distinguishes test outcome from storage failure. */
 char *dc_test_connection(dc_store *,const char *provider_json,const char *secret,const dc_hooks *);
+/* Direct serialized native-HOST observation of public models.dev reference
+ * data; no RPC/import operation establishes origin. Existing idle store only,
+ * no caller transaction. Borrow all inputs synchronously; no retained pointers,
+ * network/model/vault/credential access. Backend validates saved public route,
+ * exact decimal/source schema, assigns its own clock/6h freshness and stores a
+ * public quote separately without bumping registry revision or editing C.
+ * Returns malloc-owned WorkspaceReply<ModelReferencePrice> JSON (dc_free).
+ * This named input-capacity reference is not current tariff/invoice/all-fees
+ * authority or a personal spend limit. Ordinary manual Save stays independent. */
+char *dc_observe_model_reference_price(dc_store *,const char *id,int64_t registry_revision,
+    const char *observation_json);
 #endif

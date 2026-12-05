@@ -83,6 +83,24 @@ static int identities(const dc_assembly_options *o,J *p,dc_context_assembly *a){
  if(ok){const char *encoded=raw(v);if(encoded)dc_sha256(encoded,strlen(encoded),a->source);else ok=0;}
  json_object_put(v);return ok;
 }
+typedef struct {dc_tm_measure_fn fn;void *user;dc_context_assembly *assembly;} retained_meter;
+static int retain_measure(void *user,const dc_tm_request *r,dc_tm_measurement *m){
+ retained_meter *capture=user;dc_context_assembly *a=capture->assembly;
+ if(!capture->fn(capture->user,r,m))return 0;
+ const char *revisions[]={m->binding.protocol_revision,m->binding.tokenizer_revision,
+  m->binding.template_revision,m->binding.meter_revision};
+ for(unsigned i=0;i<4;i++)if(!rev(a->measurement_revisions[i],revisions[i]))return 0;
+ if(!rev(a->basis_revisions[0],m->full.basis_revision)||
+    !rev(a->basis_revisions[1],m->protected_view.basis_revision))return 0;
+ a->measurement=*m;
+ a->measurement.binding.protocol_revision=revisions[0]?a->measurement_revisions[0]:NULL;
+ a->measurement.binding.tokenizer_revision=revisions[1]?a->measurement_revisions[1]:NULL;
+ a->measurement.binding.template_revision=revisions[2]?a->measurement_revisions[2]:NULL;
+ a->measurement.binding.meter_revision=revisions[3]?a->measurement_revisions[3]:NULL;
+ a->measurement.full.basis_revision=m->full.basis_revision?a->basis_revisions[0]:NULL;
+ a->measurement.protected_view.basis_revision=m->protected_view.basis_revision?a->basis_revisions[1]:NULL;
+ return 1;
+}
 dc_assembly_status dc_context_assembly_prepare(const dc_assembly_options *o,J *p,J *h,J *protected,J *s,dc_context_assembly *a){
  if(!a)return DC_ASSEMBLY_FAILED;
  memset(a,0,sizeof *a);a->status=DC_ASSEMBLY_FAILED;a->result.status=DC_TM_UNKNOWN;
@@ -118,9 +136,12 @@ dc_assembly_status dc_context_assembly_prepare(const dc_assembly_options *o,J *p
   a->request.cancelled=NULL;a->request.cancel_user=NULL;
   return a->status=DC_ASSEMBLY_UNMEASURED;
  }
- dc_tm_status measured=dc_target_meter_evaluate(&a->request,o->measure,o->measure_user,
+ retained_meter capture_measure={o->measure,o->measure_user,a};
+ dc_tm_status measured=dc_target_meter_evaluate(&a->request,retain_measure,&capture_measure,
   &a->capabilities,a->input_limit,&a->result);
  a->request.cancelled=NULL;a->request.cancel_user=NULL;
+ a->measurement_available=measured==DC_TM_VALID_COUNT||measured==DC_TM_VALID_BOUND||
+  measured==DC_TM_VALID_ESTIMATE||measured==DC_TM_UNSATISFIABLE;
  if(measured==DC_TM_VALID_COUNT||measured==DC_TM_VALID_BOUND||measured==DC_TM_VALID_ESTIMATE)
   return a->status=DC_ASSEMBLY_MEASURED;
  if(measured==DC_TM_CANCELLED)return a->status=DC_ASSEMBLY_CANCELLED;
@@ -221,12 +242,31 @@ J *dc_context_assembly_metadata(const dc_context_assembly *a){
  if(ok&&a->status==DC_ASSEMBLY_MEASURED)
   ok=add(o,"fullInput",json_object_new_uint64(a->result.full_tokens))&&
    add(o,"protectedInput",json_object_new_uint64(a->result.protected_tokens));
+ if(ok&&a->historical_window){
+  J *history=json_object_new_object();
+  if(!history)ok=0;
+  else{
+   int complete=add(history,"historical",json_object_new_boolean(1))&&
+    add(history,"fingerprint",json_object_new_string(a->historical_fingerprint))&&
+    add(history,"quoteID",json_object_new_string(a->historical_quote))&&
+    add(history,"selectedWindow",json_object_new_uint64(a->historical_window));
+   if(!complete){json_object_put(history);ok=0;}
+   else ok=add(o,"historicalAdvice",history);
+  }
+ }
  if(!ok){json_object_put(o);return NULL;}return o;
 }
 static uint64_t number(J *o,const char *key){
  J *v=get(o,key);
  return json_object_is_type(v,json_type_int)&&json_object_get_int64(v)>=0?
   json_object_get_uint64(v):0;
+}
+static int historical_digest(J *o,const char *key,char out[65]){
+ J *v=get(o,key);
+ if(!json_object_is_type(v,json_type_string)||json_object_get_string_len(v)!=64)return 0;
+ const char *s=json_object_get_string(v);
+ if(!s||strlen(s)!=64||strspn(s,"0123456789abcdef")!=64)return 0;
+ memcpy(out,s,65);return 1;
 }
 typedef struct {J *full,*protected_view,*schemas;} estimate_source;
 static int estimate(void *user,const dc_tm_request *r,dc_tm_measurement *m){
@@ -290,5 +330,12 @@ dc_assembly_status dc_context_assembly_observe(J *cfg,J *policy,J *history,J *pr
  }
  o.identity=identity;
  dc_assembly_status status=dc_context_assembly_prepare(&o,identity_ok?profile:NULL,full_input,protected_input,schemas,a);
+ /* Public historical identity only. Never refresh/reprice this record, feed it
+  * into the model prompt or use it as capability/measurement authority. */
+ J *historical=get(cfg,"desktop_context_advice");
+ uint64_t saved=number(historical,"selectedWindow");
+ if(a&&saved&&saved==number(policy,"selectedLimit")&&
+    historical_digest(historical,"fingerprint",a->historical_fingerprint)&&
+    historical_digest(historical,"quoteID",a->historical_quote))a->historical_window=saved;
  json_object_put(identity);json_object_put(profile);json_object_put(full_input);json_object_put(protected_input);return status;
 }

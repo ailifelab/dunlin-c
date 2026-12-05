@@ -1,4 +1,5 @@
 import Foundation
+import CDesktop
 
 // Estimates describe one backend source snapshot, never a tokenizer guarantee.
 // No prompt, source text, credential or configuration is returned by this RPC.
@@ -17,6 +18,7 @@ struct ChatBudgetPreview: Decodable {
   let toolCount: Int?
   let canFit: Bool?
   let requiresSummary: Bool?
+  let referenceAdvice: ModelReferenceAdvice?
 
   var hasMeasurement: Bool {
     guard available, measure == "heuristic-token-estimate",
@@ -66,7 +68,7 @@ struct ChatBudgetPreviewKey: Equatable {
   let selectedModel: String
   let input: String
   let draftRevision: UUID?
-  let edited: ModelProfile
+  var edited: ModelProfile
   let persisted: ModelProfile?
   let revision: Int64
   let context: ContextPreferences
@@ -115,14 +117,15 @@ extension WorkspaceStore {
       unsavedCredential: unsavedCredential)
   }
 
-  func previewChatBudget(_ key: ChatBudgetPreviewKey,
-                         completion: @escaping (WorkspaceReply<ChatBudgetPreview>) -> Void) {
+  func previewChatBudget(_ key: ChatBudgetPreviewKey, referencePrice: String? = nil,
+                         referencePlanningInput: Int? = nil,
+                         completion: @escaping (WorkspaceReply<ChatBudgetPreview>, String?) -> Void) {
     // The ModelEditor owns UUID/disappearance guards. Recheck at the actual
     // production call boundary as well; no readLocalView or new store is used.
     guard key == chatBudgetPreviewKey(edited: key.edited, unsavedCredential: key.unsavedCredential),
-      let chat = key.chat, key.unavailableReason == nil,
+      let h = handle, let chat = key.chat, key.unavailableReason == nil,
       let range = key.edited.contextEditorRange else {
-      completion(WorkspaceReply(ok: false, error: "聊天或模型已变化，请重新预览。", data: nil))
+      completion(WorkspaceReply(ok: false, error: "聊天或模型已变化，请重新预览。", data: nil), nil)
       return
     }
     let refs: [[String: String]] = chat.project.isEmpty ? [] : key.references.keys.sorted().map {
@@ -132,7 +135,7 @@ extension WorkspaceStore {
     if let record = key.sourceRecord {
       context["reinclude"] = ["record": record, "digests": key.sourceDigests]
     }
-    workspaceRequest([
+    var payload: [String: Any] = [
       "op": "context.preview", "chat": chat.id, "model": key.edited.id,
       "revision": key.revision, "input": key.input,
       "context": context,
@@ -140,11 +143,36 @@ extension WorkspaceStore {
       "ptcOnly": !chat.project.isEmpty && key.general.projectPTCOnly,
       "inboxAutoTurn": !chat.project.isEmpty && key.general.projectInboxAutoTurn,
       "knowledge": ["memory": key.knowledge.memory, "rag": key.knowledge.rag],
-    ], as: ChatBudgetPreview.self, completion: completion)
+    ]
+    if let referencePrice { payload["referencePrice"] = referencePrice }
+    if let allowance = referencePlanningInput {
+      payload["referencePlanningInput"] = allowance
+    }
+    guard let bytes = try? JSONSerialization.data(withJSONObject: payload, options: .sortedKeys),
+      let raw = String(data: bytes, encoding: .utf8) else {
+      completion(WorkspaceReply(ok: false, error: "预算快照编码失败。", data: nil), nil)
+      return
+    }
+    let epoch = identityEpoch
+    queue.async {
+      let reply = self.decode(dc_workspace_request(h.raw, raw), as: WorkspaceReply<ChatBudgetPreview>.self)
+        ?? WorkspaceReply(ok: false, error: "本地服务返回了无效预算结果。", data: nil)
+      DispatchQueue.main.async {
+        guard self.identityEpoch == epoch, self.handle === h else { return }
+        completion(reply, raw)
+      }
+    }
   }
 }
 
 extension ChatBudgetPreviewKey {
+  // Applying a recommendation edits only C. Other source/strategy/quote/config
+  // changes invalidate its original transient Save application.
+  func hasSameAdviceSource(as other: ChatBudgetPreviewKey) -> Bool {
+    var before = self
+    before.edited.contextBudget = other.edited.contextBudget
+    return before == other
+  }
   var unavailableReason: String? {
     guard ready, !transitioning else { return "配置或聊天正在切换，请稍后刷新预览。" }
     guard let chat, selected == chat.id, chat.model == edited.id, selectedModel == edited.id else {

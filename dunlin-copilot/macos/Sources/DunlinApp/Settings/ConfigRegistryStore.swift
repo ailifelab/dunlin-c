@@ -266,6 +266,7 @@ extension WorkspaceStore {
   }
   func saveConfiguration(
     models: [ModelProfile], providers: [ProviderProfile], reportCommittedOnOwnerChange: Bool = false,
+    contextAdviceApplication: ContextAdviceApplication? = nil,
     completion: @escaping (Bool, String) -> Void
   ) {
     guard configurationReady, !configSaving, !busy, !creatingChat, !switchingModel,
@@ -277,9 +278,14 @@ extension WorkspaceStore {
     do {
       let m = try JSONSerialization.jsonObject(with: JSONEncoder().encode(models))
       let p = try JSONSerialization.jsonObject(with: JSONEncoder().encode(providers))
-      let bytes = try JSONSerialization.data(withJSONObject: [
+      var payload: [String: Any] = [
         "op": "config.save", "revision": configRevision, "models": m, "providers": p,
-      ])
+      ]
+      if let contextAdviceApplication {
+        payload["contextAdviceApplication"] = try JSONSerialization.jsonObject(
+          with: JSONEncoder().encode(contextAdviceApplication))
+      }
+      let bytes = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
       guard let raw = String(data: bytes, encoding: .utf8) else {
         completion(false, "配置编码失败。")
         return
@@ -383,6 +389,11 @@ extension WorkspaceStore {
     case "configuration_model_options_unsupported": return "这个模型含有与协议不兼容的旧参数，请在模型设置中修复后保存。"
     case "configuration_capability_conflict": return "服务窗口无法容纳当前协议余量，请核对部署能力与预留后重新检查。"
     case "configuration_capabilities_readonly": return "服务观察是只读记录。请重新检查服务；手动限制请填写部署能力，不能改写服务报告。"
+    case "configuration_advice_invalid", "configuration_advice_stale", "configuration_advice_unavailable":
+      return "费用建议的来源、价格或配置快照已失效，尚未保存。请刷新草稿与公开价格，核对后重新应用建议。"
+    case "reference_price_invalid": return "公开价格数据格式或精度不受支持，未更新价格。"
+    case "reference_price_route_unavailable": return "当前模型线路尚未建立这份公开价格的适用关系，未更新价格。"
+    case "configuration_busy": return "本地配置正在使用，公开价格未更新，请稍后刷新。"
     case "configuration_revision_conflict", "configuration_revision_or_storage_error":
       return "配置版本已变化或保存失败，请关闭后重新打开此页面。"
     case "configuration_unsupported_or_invalid":
