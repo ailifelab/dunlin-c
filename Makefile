@@ -86,6 +86,45 @@ test-context-advice: $(BUILD)/context-advice-test
 	$(BUILD)/context-advice-test
 test-agent-contracts: test-context-advice
 
+ifeq ($(shell uname -s),Darwin)
+.PHONY: result-capture test-result-capture
+result-capture: $(BUILD)/libdunlin-result-capture.a
+$(BUILD)/result-capture/capture.o: modules/result_capture/capture.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -pthread -c $< -o $@
+$(BUILD)/result-capture/storage.o: modules/result_capture/storage_macos.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -pthread -c $< -o $@
+$(BUILD)/result-capture/storage-fault.o: modules/result_capture/storage_macos.c modules/result_capture/capture_internal.h include/dunlin/result_capture.h tests/result_capture_faults.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -pthread -include tests/result_capture_faults.h -Dpwrite=result_capture_test_pwrite -Dfcntl=result_capture_test_fcntl -c $< -o $@
+$(BUILD)/libdunlin-result-capture.a: $(BUILD)/result-capture/capture.o $(BUILD)/result-capture/storage.o $(BUILD)/modules/content/hash.o
+	$(AR) rcs $@ $^
+$(BUILD)/result-capture-unit: tests/result_capture.c $(BUILD)/libdunlin-result-capture.a $(ARCHIVES)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -pthread -o $@
+$(BUILD)/result-capture-fault: tests/result_capture.c $(BUILD)/result-capture/capture.o $(BUILD)/result-capture/storage-fault.o $(BUILD)/modules/content/hash.o $(ARCHIVES)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG -DRESULT_CAPTURE_FAULT_HOST $(filter %.c %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -pthread -o $@
+$(BUILD)/result-capture-loop: tests/result_capture_loop.c tests/result_capture_loop_fixture.h $(BUILD)/result-capture/capture.o $(BUILD)/result-capture/storage-fault.o $(BUILD)/modules/content/hash.o $(ARCHIVES)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -pthread -o $@
+$(BUILD)/result-capture-cpp: tests/result_capture_cpp.cpp $(BUILD)/libdunlin-result-capture.a $(ARCHIVES)
+	$(CXX) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CXXFLAGS) -std=c++17 -UNDEBUG $(filter %.cpp %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -pthread -o $@
+test-result-capture: $(BUILD)/result-capture-unit $(BUILD)/result-capture-fault $(BUILD)/result-capture-loop $(BUILD)/result-capture-cpp
+	@data=$$(mktemp -d "$(abspath $(BUILD))/capture-run.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; set -e; \
+	for mode in abort artifacts bad-root batch-change batch-subset cancel-after-allocate cancel cold-corrupt coordinator exact invalid-utf8 loop-budget missing-pending-proof missing-provider missing-route-hold missing-target-hold multi-revoke null quota rebind-args rebind-failed rebind-op rebind-source rebind-tx rebind-uncertain route target timeout unknown-bound; do \
+	  mkdir -m 700 "$$data/unit-$$mode"; "$(abspath $(BUILD))/result-capture-unit" "$$data/unit-$$mode" "$$mode"; \
+	done; \
+	for mode in allocation-enospc commit-metadata-eio raw-enospc; do \
+	  mkdir -m 700 "$$data/fault-$$mode"; "$(abspath $(BUILD))/result-capture-fault" "$$data/fault-$$mode" "$$mode"; \
+	done; \
+	for mode in args async-exact exact failed large-budget operation revoke-sync-fault revoke-write-fault source transaction uncertain; do \
+	  mkdir -m 700 "$$data/loop-$$mode" "$$data/loop-$$mode/project" "$$data/loop-$$mode/sessions" "$$data/loop-$$mode/capture"; \
+	  "$(abspath $(BUILD))/result-capture-loop" "$$data/loop-$$mode/project" "$$data/loop-$$mode/sessions" "$$data/loop-$$mode/capture" "$$mode"; \
+	done; \
+	mkdir -m 700 "$$data/cpp"; "$(abspath $(BUILD))/result-capture-cpp" "$$data/cpp"
+test-agent-contracts: test-result-capture
+endif
+
 # Independent versioned capability facts; host adapters establish provenance.
 # Target-bound measurement contracts; estimates remain explicitly conditional.
 .PHONY: test-target-meter test-target-envelope

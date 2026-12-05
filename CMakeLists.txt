@@ -6,7 +6,25 @@ option(DUNLIN_TEST_TARGET_METER "Build C/C++ target meter contract hosts" OFF)
 option(DUNLIN_TEST_TARGET_ENVELOPE "Run owned macOS production envelope host" OFF)
 option(DUNLIN_TEST_RESERVATION "Run owned POSIX agent/runtime reservation hosts through Make" OFF)
 option(DUNLIN_TEST_CONTEXT_ASSEMBLY "Run owned POSIX production context assembly host through Make" OFF)
+option(DUNLIN_TEST_RESULT_CAPTURE "Run owned native macOS result capture hosts through Make" OFF)
 set(DUNLIN_CONTEXT_DESKTOP_SDK "" CACHE FILEPATH "Caller-owned frozen desktop test library for context views")
+
+# Independent state/physical-storage component; currently the storage adapter
+# requires macOS. It never discovers application paths or supplies host proofs.
+option(DUNLIN_BUILD_RESULT_CAPTURE "Build independent macOS durable result capture" OFF)
+if(DUNLIN_BUILD_RESULT_CAPTURE)
+    if(NOT APPLE)
+        message(FATAL_ERROR "Result capture currently supplies only a macOS storage adapter")
+    endif()
+    find_package(json-c CONFIG REQUIRED)
+    find_package(Threads REQUIRED)
+    add_library(dunlin_result_capture STATIC modules/result_capture/capture.c
+        modules/result_capture/storage_macos.c modules/content/hash.c)
+    add_library(DunlinC::ResultCapture ALIAS dunlin_result_capture)
+    target_include_directories(dunlin_result_capture PUBLIC include)
+    target_compile_features(dunlin_result_capture PUBLIC c_std_11)
+    target_link_libraries(dunlin_result_capture PUBLIC json-c::json-c Threads::Threads)
+endif()
 
 # Optional facts/serialization component; no kernel, desktop, network or vault.
 option(DUNLIN_BUILD_MODEL_CAPABILITIES "Build independent versioned capability facts" OFF)
@@ -230,6 +248,15 @@ else()
 endif()
 
 include(CTest)
+if(BUILD_TESTING AND DUNLIN_TEST_RESULT_CAPTURE)
+    if(NOT APPLE)
+        message(FATAL_ERROR "Result capture physical storage tests require native macOS")
+    endif()
+    find_program(DUNLIN_CAPTURE_MAKE NAMES gmake make REQUIRED)
+    add_test(NAME dunlin.result-capture
+        COMMAND ${DUNLIN_CAPTURE_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+        BUILD=${CMAKE_CURRENT_BINARY_DIR}/result-capture test-result-capture)
+endif()
 if(BUILD_TESTING AND DUNLIN_TEST_TARGET_METER)
     enable_language(CXX)
     add_library(dunlin_target_meter STATIC modules/context/target_meter.c modules/context/budget.c)
