@@ -84,6 +84,17 @@ def main():
         receipt = json.loads(o["receipt"])
         return len(receipt["hostObservations"]) >= 2
 
+    def python_unavailable(o):
+        # Contract correction: zero-approval recognition does not manufacture a
+        # version observation. This bridge injects NO authenticated runner.
+        if (o["status"], o["approval"], o["effect"], o.get("call_status")) != (0, 0, 0, 14):
+            return False
+        receipt = json.loads(o["receipt"])
+        return (receipt["error"] == "executor_unavailable" and
+                receipt["effectApplied"] is False and
+                receipt["unexecutedSegment"] == 0 and
+                receipt["hostObservations"] == [])
+
     for route in (1, 0, -1):
         for command in ("command -v sh; command -v dunlin_w2_missing_7625; pwd",
                         "ls; pwd -P; test -d .",
@@ -91,7 +102,8 @@ def main():
                         "command -v dunlin_w2_missing_7625 && pwd; echo probe-end"):
             for name, arguments in (("shell", dict(command=command)),
                                     ("exec", dict(executable="/bin/sh", argv=["-c", command]))):
-                check("compound observation", route, "ask", name, arguments, readonly, True)
+                check("compound observation", route, "ask", name, arguments,
+                      python_unavailable if command.startswith("python --version;") else readonly, True)
         for command in ("pwd; echo data > w2-forbidden", "pwd; printf forbidden",
                         "pwd; echo $(id)", "pwd; python3 -c 'print(1)'",
                         "command -v sh; ssh fixture-host mkdir /srv/app"):
