@@ -29,6 +29,7 @@ struct dc_result_capture_bridge {
  J *arguments;
  uint64_t last_tx;
  int closed;
+ int finish_deferred;
  char legacy_ticket;
  size_t legacy_tickets;
  dc_result_capture_attempt *attempt;
@@ -135,8 +136,25 @@ static ah_status prepare(void *u,const ah_tool_reservation_view_v1 *v,void **tic
  return status;
 }
 static void returned(void *u,void *ticket,const ah_tool_reservation_return_v1 *v){
- dc_result_capture_bridge *b=u;if(!owner(b)||!ticket||b->ticket!=ticket)return;
+ dc_result_capture_bridge *b=u;if(!owner(b)||!ticket||b->ticket!=ticket||b->finish_deferred)return;
  const ah_tool_reservation_v1 *s=dl_result_capture_service(b->capture);s->returned(s->user,ticket,v);
+}
+static void finish_protected(dc_result_capture_bridge *b,const ah_tool_reservation_finish_v1 *view){
+ if(b->closed)poison(b);
+ const ah_tool_reservation_v1 *s=dl_result_capture_service(b->capture);
+ s->finish(s->user,b->ticket,view);
+ b->ticket=NULL;b->finish_deferred=0;
+ json_object_put(b->arguments);b->arguments=NULL;
+ memset(&b->identity,0,sizeof b->identity);b->call[0]=0;
+}
+static void retire_deferred(dc_result_capture_bridge *b){
+ if(!b->finish_deferred)return;
+ /* The Loop already released its view. A deferred ticket is quarantined,
+  * regardless of any tentative success information in that borrowed view. */
+ const ah_tool_reservation_finish_v1 view={
+  .disposition=AH_RESERVATION_DISPATCHED_UNPAIRED,.loop_status=AH_UNKNOWN
+ };
+ finish_protected(b,&view);
 }
 static void finish(void *u,void *ticket,const ah_tool_reservation_finish_v1 *v){
  dc_result_capture_bridge *b=u;
@@ -145,10 +163,13 @@ static void finish(void *u,void *ticket,const ah_tool_reservation_finish_v1 *v){
   if(b->legacy_tickets)b->legacy_tickets--;
   return;
  }
- if(b->ticket!=ticket)return;
- if(b->closed)poison(b); /* Loop finish is outside the source writer transaction. */
- const ah_tool_reservation_v1 *s=dl_result_capture_service(b->capture);s->finish(s->user,ticket,v);
- b->ticket=NULL;json_object_put(b->arguments);b->arguments=NULL;memset(&b->identity,0,sizeof b->identity);b->call[0]=0;
+ if(b->ticket!=ticket||b->finish_deferred)return;
+ if(!sqlite3_get_autocommit(b->options.db)){
+  b->closed=1;
+  b->finish_deferred=1;
+  return;
+ }
+ finish_protected(b,v);
 }
 static int entropy(void *u,void *out,size_t bytes){
  dc_result_capture_bridge *b=u;
@@ -182,7 +203,12 @@ ah_status dc_result_capture_bridge_open(const dc_result_capture_bridge_options *
  b->effects=(ah_approved_effects_v1){b,entropy,execute};*out=b;return AH_DONE;
 }
 int dc_result_capture_bridge_close(dc_result_capture_bridge *b){
- if(!owner(b)||b->ticket||b->legacy_tickets||b->attempt||!dl_result_capture_close(b->capture))return 0;
+ if(!owner(b)||b->legacy_tickets||b->attempt)return 0;
+ if(b->finish_deferred){
+  if(!sqlite3_get_autocommit(b->options.db))return 0;
+  retire_deferred(b);
+ }
+ if(b->ticket||!dl_result_capture_close(b->capture))return 0;
  free(b);
  return 1;
 }
@@ -278,7 +304,9 @@ dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge
   if(ok)ok=dl_result_capture_save_ack(b->capture,a->tx,a->pairs,a->count,1);
   if(ok)result=DC_CAPTURE_ACK_OK;else{poison(b);result=DC_CAPTURE_ACK_COMMITTED_RETAINED_UNKNOWN;}
  }else{poison(b);(void)dl_result_capture_save_abort(b->capture,a->tx);}
- dispose_attempt(b,a);return result;
+ dispose_attempt(b,a);
+ retire_deferred(b);
+ return result;
 }
 ah_status dc_result_capture_bridge_cold(dc_result_capture_bridge *b,const char *run,size_t proposal,const char *call,const char key[65],dl_result_capture_cold_record *out,dc_capture_cold_match *match){
  if(!owner(b)||!desktop_id(run)||!call||!*call||strnlen(call,257)>256||!hex(key)||!out||!match)return AH_FAILED;*match=DC_CAPTURE_COLD_RETAIN_UNKNOWN;
