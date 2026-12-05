@@ -175,12 +175,14 @@ private struct ChatRunIssue {
   var hasChatRuns: Bool { !chatRuns.isEmpty }
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
 
-  var livePlanCheckpoint: String? {
+  var currentRunCheckpoint: String? {
     guard route == "chat", conversationPage == "chat", pendingIdentitySwitch == nil, !terminating,
           let chat = selected, let run = chatRuns[chat], run.foreground, run.epoch == identityEpoch,
           !run.callbacks.isCancelled() else { return nil }
     return run.checkpointRun
   }
+
+  var livePlanCheckpoint: String? { currentRunCheckpoint }
 
   var livePermissionSelection: LivePermissionSelection? {
     guard route == "chat", conversationPage == "chat",
@@ -447,6 +449,7 @@ private struct ChatRunIssue {
   @Published var followupQueues: [String: (epoch: Int64, queue: ChatFollowupQueue)] = [:]
   @Published var followupSubmissions: [String: ChatFollowupSubmission] = [:]
   @Published var followupRetrySubmissions: [String: ChatFollowupSubmission] = [:]
+  @Published var followupEdits: [String: (epoch: Int64, token: UUID)] = [:]
   @Published var followupChecks: [String: UUID] = [:] {
     didSet { deferredFollowupResumes = deferredFollowupResumes.filter { followupChecks[$0.key] == $0.value.attempt } }
   }
@@ -470,33 +473,60 @@ private struct ChatRunIssue {
   private var composerAvailable: Bool {
     !creatingChat && !switchingModel && !checkingConnection && !configSaving
       && !workspaceTransitioning && pendingIdentitySwitch == nil && !terminating
-      && configurationReady && handle != nil && !requiresModelSelection
+      && configurationReady && handle != nil
+  }
+
+  private var canSubmitFollowupText: Bool {
+    composerAvailable && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
+      && selected.map { followupSubmission(for: $0) == nil && !needsFollowupAcknowledgment($0) } == true
+  }
+
+  var canQueueMessage: Bool {
+    guard composerAvailable, let chat = selected, let run = chatRuns[chat],
+          run.epoch == identityEpoch, !run.callbacks.isCancelled(),
+          route == "chat", conversationPage == "chat", !attachmentInteraction,
+          attachmentsLoaded, attachmentQueueRevision != nil,
+          followupSubmission(for: chat) == nil, !needsFollowupAcknowledgment(chat) else { return false }
+    return (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+      pendingAttachment != nil || !queuedAttachments.isEmpty)
+      && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
   }
 
   var canSendMessage: Bool {
     guard composerAvailable, let chat = selected,
           followupSubmission(for: chat) == nil, !needsFollowupAcknowledgment(chat) else { return false }
-    if selectedChatBusy {
-      guard let run = chatRuns[chat], run.epoch == identityEpoch,
-            !run.callbacks.isCancelled(), route == "chat", conversationPage == "chat",
-            !attachmentInteraction, attachmentsLoaded, attachmentQueueRevision != nil else { return false }
-      return (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-        pendingAttachment != nil || !queuedAttachments.isEmpty)
-        && draft.utf8.count <= 65536 && GoalComposerRequest.objective(in: draft) == nil
-    }
-    return !selectedFollowupsChecking && selectedFollowupQueue?.count == 0
+    // A tracked running chat queues input. Its active checkpoint and model
+    // selection need not satisfy the admission rules for a new idle turn.
+    if chatRuns[chat] != nil { return canQueueMessage }
+    guard !selectedChatBusy else { return false }
+    return !requiresModelSelection && !selectedFollowupsChecking && selectedFollowupQueue?.count == 0
       && selectedChatReadyToSend && profiles.contains(where: { $0.id == profileID })
       && !messagesLoading && messageReadError == nil && attachmentsLoaded && !attachmentInteraction
       && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingAttachment != nil || !queuedAttachments.isEmpty)
   }
 
   var canSteerMessage: Bool {
-    selectedChatBusy && canSendMessage && livePlanCheckpoint != nil && livePermissionSelection != nil
+    // The durable chat.commit run identity is authoritative. Live permission
+    // controls and plan mode are separate capabilities, not steering identity.
+    currentRunCheckpoint != nil && canSubmitFollowupText && !attachmentInteraction
       && pendingAttachment == nil && queuedAttachments.isEmpty
   }
 
+  var sendMessageHelp: String {
+    guard selectedChatBusy else { return "发送输入框中的消息。" }
+    if let chat = selected, needsFollowupAcknowledgment(chat) { return "请先核对上次排队的回执；草稿已保留。" }
+    if let chat = selected, followupSubmission(for: chat) != nil { return "正在保存待发消息，请等待排队回执。" }
+    if selectedChatStopping { return "正在停止当前回合；草稿保留，停止后可重新发送。" }
+    if attachmentInteraction || !attachmentsLoaded || attachmentQueueRevision == nil {
+      return "正在核对待发附件，完成后可排队发送；输入框文字会保留。"
+    }
+    if draft.utf8.count > 65536 { return "待发消息超过 65536 字节，请缩短正文后排队发送。" }
+    return "保存到当前聊天的发送队列；本轮结算后按顺序发送，不打断正在执行的操作。"
+  }
+
   func steerMessage() {
-    guard canSteerMessage, let chat = selected, let checkpoint = livePlanCheckpoint else { return }
+    guard canSteerMessage, let chat = selected, let checkpoint = currentRunCheckpoint else { return }
     enqueueFollowup(chat, steerRun: checkpoint)
   }
 
@@ -507,9 +537,31 @@ private struct ChatRunIssue {
       || needsUnknownEffectReview
   }
 
+  var followupPauseReason: String? {
+    guard !selectedChatBusy, let chat = selectedChat else { return nil }
+    if needsUnknownEffectReview { return "上一轮效果尚未确认，队列已保留。请先核对工具记录并恢复原回合，避免重复执行。" }
+    if followupsAwaitRecovery {
+      if ["budget_exhausted", "budget"].contains(chat.lastStatus ?? "") {
+        return "上一轮因预算暂停，队列已保留。请先调整预算或继续原回合，再发送队列。"
+      }
+      if chat.lastStatus == "round_paused" { return "上一轮达到本段轮次上限，队列已保留。请先继续当前任务。" }
+      return "上一轮尚待恢复，队列已保留。请先处理会话中的重试或恢复操作；已完成的工具不会重放。"
+    }
+    if let issue = chatRunIssues[chat.id]?.message, !issue.isEmpty {
+      return issue + " 队列已保留，可继续发送队列。"
+    }
+    if chat.lastStatus == "cancelled" { return "上一轮已停止，队列已保留。仅在你点击继续发送队列后恢复发送。" }
+    if ["failed", "timeout", "denied"].contains(chat.lastStatus ?? "") {
+      return "上一轮未完成，队列已保留。核对已有结果后，可继续发送队列。"
+    }
+    return nil
+  }
+
   var canContinueFollowups: Bool {
-    !followupsAwaitRecovery && composerAvailable && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
+    !followupsAwaitRecovery && composerAvailable && !requiresModelSelection
+      && !selectedChatBusy && !selectedFollowupsChecking && selectedChatReadyToSend
       && selectedFollowupQueue?.head != nil && selectedChatChanges == nil && attachmentsLoaded && !attachmentInteraction
+      && selected.map { !isEditingFollowup(in: $0) } == true
   }
 
   func continueQueuedFollowups() {

@@ -10,6 +10,15 @@ extern "C" {
 #endif
 typedef struct dc_result_capture_bridge dc_result_capture_bridge;
 typedef struct dc_result_capture_attempt dc_result_capture_attempt;
+#ifdef __APPLE__
+/* Bytes of the complete serialized pair, or zero on failure. Only for a
+ * serial native mkdir route already proven to have no argument rewriting,
+ * output transformations, extra context/artifacts or additional row fields.
+ * Covers the Loop observation and canonical Desktop profile/time stamps.
+ * Does not establish backend identity or a target request/token bound. */
+size_t dc_desktop_mkdir_pair_bound(const ah_tool_reservation_view_v1 *,
+                                  const char *profile,size_t raw_bytes);
+#endif
 typedef struct {
  dl_result_capture_options capture;
  sqlite3 *db; /* Borrowed exclusive coordinator connection until bridge close or strict retirement. */

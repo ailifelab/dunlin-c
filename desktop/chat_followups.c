@@ -138,13 +138,14 @@ static J *pending(dc_store *s,const char *chat)
     return out;
 }
 
-/* Called on the same SQLite snapshot as pending(). Keep full text only in head. */
+/* Called on the same SQLite snapshot as pending(). Full text and digest allow
+ * editing any pending row without reconstructing it from a truncated preview. */
 static J *listed(dc_store *s,const char *chat)
 {
     J *out=pending(s,chat);
     if(!out)return NULL;
     sqlite3_stmt *stmt=query(s,
-        "SELECT id,CAST(seq AS TEXT),substr(body,1,256),attachment_count FROM chat_followups WHERE chat=?"
+        "SELECT id,CAST(seq AS TEXT),substr(body,1,256),attachment_count,body,digest FROM chat_followups WHERE chat=?"
         " AND canonical_seq IS NULL AND body IS NOT NULL ORDER BY seq");
     J *rows=json_object_new_array();
     int rc=SQLITE_ERROR;
@@ -155,6 +156,8 @@ static J *listed(dc_store *s,const char *chat)
             json_object_object_add(item,"receipt",json_object_new_string((const char *)sqlite3_column_text(stmt,1)));
             json_object_object_add(item,"preview",json_object_new_string((const char *)sqlite3_column_text(stmt,2)));
             json_object_object_add(item,"attachmentCount",json_object_new_int(sqlite3_column_int(stmt,3)));
+            json_object_object_add(item,"text",json_object_new_string((const char *)sqlite3_column_text(stmt,4)));
+            json_object_object_add(item,"version",json_object_new_string((const char *)sqlite3_column_text(stmt,5)));
             if(json_object_array_add(rows,item)){
                 json_object_put(item);
                 rc=SQLITE_ERROR;
@@ -247,6 +250,46 @@ static void submission_signature(const char *body_digest,const char *run,char ou
     dc_sha256(input,strlen(input),out);
 }
 
+
+static J *edit_followup(dc_store *s,const char *chat,const char *id,const char *receipt,
+                       const char *version,const char *body)
+{
+    char digest[65];
+    dc_sha256(body,strlen(body),digest);
+    if(sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)
+        return reply(NULL,"followup_storage_busy");
+    char original_signature[65]="";
+    sqlite3_stmt *stmt=query(s,
+        "SELECT digest,steer_run FROM chat_followups WHERE chat=?1 AND id=?2"
+        " AND CAST(seq AS TEXT)=?3 AND submission_digest IS NULL");
+    int rc=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)?sqlite3_step(stmt):SQLITE_ERROR;
+    if(rc==SQLITE_ROW)submission_signature((const char *)sqlite3_column_text(stmt,0),
+        (const char *)sqlite3_column_text(stmt,1),original_signature);
+    sqlite3_finalize(stmt);
+    if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE){
+        sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
+        return reply(NULL,"followup_storage_error");
+    }
+    stmt=query(s,
+        "UPDATE chat_followups SET body=?4,digest=?5,submission_digest=COALESCE(submission_digest,?7)"
+        " WHERE chat=?1 AND id=?2 AND CAST(seq AS TEXT)=?3"
+        " AND canonical_seq IS NULL AND body IS NOT NULL AND (digest=?6 OR digest=?5)"
+        " AND EXISTS(SELECT 1 FROM chats c JOIN chat_properties p ON p.chat=c.id"
+        " WHERE c.id=?1 AND p.archived=0)");
+    int ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)&&
+        bind(stmt,4,body)&&bind(stmt,5,digest)&&bind(stmt,6,version)&&bind(stmt,7,original_signature)&&
+        sqlite3_step(stmt)==SQLITE_DONE;
+    int changed=ok&&sqlite3_changes(s->db)==1;
+    sqlite3_finalize(stmt);
+    const char *error=ok?"followup_changed":"followup_storage_error";
+    J *out=changed?listed(s,chat):NULL;
+    if(out&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return reply(out,NULL);
+    json_object_put(out);
+    sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
+    return reply(NULL,changed?"followup_storage_error":error);
+}
+
+
 static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body,const char *run,
     const char *attachment_revision,J *ids)
 {
@@ -323,11 +366,15 @@ J *dc_chat_followups_request(dc_store *s,J *request)
     if(!op||!chat||!*chat||strlen(chat)>64)return reply(NULL,"followup_invalid_chat");
     if(!strcmp(op,"chat.followups.list"))return list_followups(s,chat);
     const char *id=field(request,"id"),*body=field(request,"text");
-    if(!strcmp(op,"chat.followups.withdraw")){
+    if(!strcmp(op,"chat.followups.withdraw")||!strcmp(op,"chat.followups.edit")){
         const char *r=field(request,"receipt");
         if(!submission_id(id)||!r||!*r||strlen(r)>19||strspn(r,"0123456789")!=strlen(r))
             return reply(NULL,"followup_invalid_receipt");
-        return withdraw(s,chat,id,r);
+        if(!strcmp(op,"chat.followups.withdraw"))return withdraw(s,chat,id,r);
+        const char *version=field(request,"version");
+        if(!run_hash(version)||!body||!*body||strlen(body)>65536||!ah_utf8_text(body,strlen(body)))
+            return reply(NULL,"followup_invalid_text");
+        return edit_followup(s,chat,id,r,version,body);
     }
     const char *run=field(request,"steerRun"),*revision=field(request,"attachmentRevision");
     J *ids=NULL;
