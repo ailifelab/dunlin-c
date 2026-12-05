@@ -3550,6 +3550,10 @@ static J *workspace_inventory_plan(const files *s,const char *name,J *args){
    J *canonical=dc_literal_command_argv("shell",python);
    json_object_put(python);
    if(!canonical){json_object_put(plan);return NULL;}
+   J *original=json_object_get(argv);
+   if(json_object_object_add(segment,"pythonOriginalArgv",original)){
+    json_object_put(original);json_object_put(canonical);json_object_put(plan);return NULL;
+   }
    if(json_object_object_add(segment,"argv",canonical)){
     json_object_put(canonical);json_object_put(plan);return NULL;
    }
@@ -3944,8 +3948,9 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
   int extras=(!listing||inventory_add(row,"listing",listing));
   if(paths&&!inventory_add(row,"paths",paths))extras=0;
   if(execution&&!inventory_add(row,"execution",execution))extras=0;
+  J *observation_argv=kind==probe_python_version?get(segment,"pythonOriginalArgv"):argv;
   if(!extras||
-     !inventory_add(row,"argv",json_object_get(argv))||
+     !inventory_add(row,"argv",json_object_get(observation_argv))||
      !inventory_add(row,"status",json_object_new_string(status))||
      !inventory_add(row,"exit_code",json_object_new_int(code))||
      !inventory_add(row,"value",json_object_new_string(observed_value))){
