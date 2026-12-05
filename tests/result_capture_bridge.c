@@ -23,7 +23,14 @@ typedef struct {
  int pair_committed;
 } host;
 static int metadata_fault;
-ssize_t dc_capture_test_pwrite(int fd,const void *p,size_t n,off_t at){if(metadata_fault&&at<DL_RESULT_CAPTURE_DATA_OFFSET){errno=EIO;return -1;}return pwrite(fd,p,n,at);}
+static unsigned metadata_writes;
+ssize_t dc_capture_test_pwrite(int fd,const void *p,size_t n,off_t at){
+ if(at<DL_RESULT_CAPTURE_DATA_OFFSET){
+  metadata_writes++;
+  if(metadata_fault){errno=EIO;return -1;}
+ }
+ return pwrite(fd,p,n,at);
+}
 static J *field(J *j,const char *name){J *v=NULL;json_object_object_get_ex(j,name,&v);return v;}
 static void id(const char *s,char out[65]){dc_sha256(s,strlen(s),out);}
 static int coordinator(void *u){(void)u;return 1;}
@@ -125,6 +132,51 @@ static void source_outcome(sqlite3 *db){
  assert(hooks==1&&sqlite3_get_autocommit(db));
  sqlite3_commit_hook(db,NULL,NULL);
  assert(scalar(db,"SELECT state='committed' FROM chats WHERE id='chat-B'")==1);
+}
+static void finish_under_writer(host *h,sqlite3 *db,dc_result_capture_bridge *bridge,
+                                const ah_tool_service *tools,void *ticket,
+                                J *source,J *args,const char *operation,int stage){
+ const ah_tool_reservation_v1 *reservation=dc_result_capture_bridge_reservation(bridge);
+ const ah_approved_effects_v1 *effects=dc_result_capture_bridge_effects(bridge);
+ sql(db,"BEGIN IMMEDIATE");
+ const char *text=json_object_to_json_string_ext(source,JSON_C_TO_STRING_PLAIN);
+ dc_result_capture_attempt *attempt=NULL;
+ ah_status prepared=dc_result_capture_bridge_stage(bridge,1,source,source,1,
+                                                    text,strlen(text),&attempt);
+ if(stage){
+  assert(prepared==AH_DONE&&attempt&&write_source(db,text));
+ }else{
+  assert(prepared==AH_FAILED&&!attempt);
+ }
+ int deny_rollback=1;
+ assert(sqlite3_set_authorizer(db,deny_source_end,&deny_rollback)==SQLITE_OK);
+ assert(dc_result_capture_source_end(db,0)==DC_CAPTURE_SOURCE_UNCERTAIN);
+ assert(!sqlite3_get_autocommit(db));
+
+ unsigned before=metadata_writes;
+ if(attempt)assert(dc_result_capture_bridge_complete(bridge,attempt,
+    DC_CAPTURE_SOURCE_UNCERTAIN)==DC_CAPTURE_ACK_UNCERTAIN_RETAINED);
+ const ah_tool_reservation_finish_v1 finish={.disposition=AH_RESERVATION_NOT_DISPATCHED,
+    .loop_status=AH_FAILED};
+ reservation->finish(reservation->user,ticket,&finish);
+ assert(metadata_writes==before&&h->releases==0);
+ assert(!dc_result_capture_bridge_close(bridge));
+ char *output=NULL;
+ assert(effects->execute(effects->user,tools,operation,"mkdir_workspace",args,
+                         NULL,255,1000,&output)==AH_DENIED&&!output&&h->body==0);
+
+ assert(sqlite3_set_authorizer(db,NULL,NULL)==SQLITE_OK);
+ dc_capture_source_outcome outcome=dc_result_capture_source_end(db,0);
+ assert(outcome==DC_CAPTURE_SOURCE_NOT_COMMITTED);
+ assert(scalar(db,"SELECT state IS NULL FROM chats WHERE id='chat-B'")==1);
+ if(attempt){
+  assert(scalar(db,"SELECT count(*) FROM result_capture_bindings_v1")==0);
+  assert(dc_result_capture_bridge_complete(bridge,attempt,outcome)==DC_CAPTURE_ACK_ABORTED);
+  assert(h->releases==2);
+ }
+ assert(dc_result_capture_bridge_close(bridge));
+ assert(metadata_writes>before&&h->releases==2);
+ assert(faccessat(h->project,"owned",F_OK,0)<0&&errno==ENOENT);
 }
 static void legacy_paths(host *h,dc_result_capture_bridge *bridge,
                          const ah_tool_service *tools,const ah_tool_reservation_v1 *reservation,
@@ -240,7 +292,9 @@ int main(int argc,char **argv){
   return 0;
  }
  if(!strcmp(mode,"incompatible-schema")){sql(db,"CREATE TABLE result_capture_bindings_v1(unrelated TEXT); BEGIN IMMEDIATE");assert(!dc_result_capture_bridge_schema(db));sql(db,"ROLLBACK");assert(sqlite3_close(db)==SQLITE_OK);close(root);close(h.project);puts("incompatible private schema refused/no effect PASS");return 0;}
- if(strcmp(mode,"missing-table")){sql(db,"BEGIN IMMEDIATE");assert(dc_result_capture_bridge_schema(db));assert(dc_result_capture_bridge_schema(db));sql(db,"COMMIT");}
+ if(strcmp(mode,"missing-table")&&strcmp(mode,"finish-without-attempt")){
+  sql(db,"BEGIN IMMEDIATE");assert(dc_result_capture_bridge_schema(db));assert(dc_result_capture_bridge_schema(db));sql(db,"COMMIT");
+ }
  ah_tool_service tools={&h,schema,check,call};dc_result_capture_bridge_options o={.db=db,.chat="chat-B",.run="run-B",.tools=&tools,.effects={&h,entropy,execute},.max_source_bytes=65536,.route_user=&h,.route_valid=valid};
  o.capture=(dl_result_capture_options){.rootfd=root,.quota_bytes=1024*1024,.quota_files=32,.host={.user=&h,.is_coordinator=coordinator,.stop=stop,.route_acquire=route,.route_release=release,.next_request_acquire=next,.next_request_release=release}};
  id("B-scope",o.capture.scope);id("B-run",o.capture.run);id("B-principal",o.capture.principal);id("B-project-epoch",o.project_epoch);
@@ -282,6 +336,15 @@ int main(int argc,char **argv){
  ah_tool_reservation_view_v1 v={.abi_version=1,.struct_size=sizeof v,.session_id="chat-B",.call_id="call-B",.name="mkdir_workspace",.exact_arguments="{\"path\":\"owned\"}",.arguments=args,.journal=field(source,"messages"),.tools=&tools,.approval=1,.effect=1,.proposal_sequence_known=1,.paired_envelope=row,.evaluate=evaluate,.limits=ah_default_limits()};
  void *ticket=NULL;char error[128];assert(reservation->prepare(reservation->user,&v,&ticket,error,sizeof error)==AH_DONE&&ticket);unsigned char nonce[32];assert(effects->fill_random(effects->user,nonce,sizeof nonce));char op[65];const char *hex="0123456789abcdef";for(unsigned i=0;i<32;i++){op[2*i]=hex[nonce[i]>>4];op[2*i+1]=hex[nonce[i]&15];}op[64]=0;
  json_object_object_add(source,"pending",json_object_new_string("call-B"));json_object_object_add(source,"pending_arguments",json_object_new_string(v.exact_arguments));json_object_object_add(source,AH_PENDING_OPERATION_KEY,json_object_new_string(op));
+ int staged_finish=!strcmp(mode,"finish-during-source");
+ if(staged_finish||!strcmp(mode,"finish-without-attempt")){
+  finish_under_writer(&h,db,b,&tools,ticket,source,args,op,staged_finish);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  json_object_put(source);json_object_put(row);json_object_put(args);
+  close(root);close(h.project);
+  printf("case=%s SQLite writer released before any spool finish or hold release PASS\n",mode);
+  return 0;
+ }
  int rejected=!strcmp(mode,"no-pending-commit");dc_capture_source_ack ack=DC_CAPTURE_ACK_ABORTED;
  if(!rejected){
   int wrong_canonical_name=!strcmp(mode,"pending-canonical-name");

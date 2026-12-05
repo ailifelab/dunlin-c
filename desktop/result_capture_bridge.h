@@ -32,7 +32,10 @@ typedef struct {
 int dc_result_capture_bridge_schema(sqlite3 *);
 /* Open/close on actual coordinator, including async session-open/session-close.
  * Host callback contexts and supplied services survive close, or async join if
- * longer. close0 retains ownership when a ticket/source attempt is outstanding. */
+ * longer. A protected finish during a writer transaction defers quarantine and
+ * hold release. After the source attempt is completed, or close is retried after
+ * writer release when there was no attempt, the bridge can retire the ticket.
+ * close0 retains ownership when a ticket/source attempt is outstanding. */
 ah_status dc_result_capture_bridge_open(const dc_result_capture_bridge_options *,dc_result_capture_bridge **);
 int dc_result_capture_bridge_close(dc_result_capture_bridge *);
 /* Borrow the tables through bridge close. Unrelated calls get a lease-owned
@@ -62,7 +65,8 @@ typedef enum { DC_CAPTURE_ACK_ABORTED,DC_CAPTURE_ACK_OK,
  * Successful SQL plus spool error is explicitly COMMITTED_RETAINED_UNKNOWN;
  * never return/claim SQL rollback. Consumes attempt exactly once when outside SQL transaction. A call made
  * while SQL is still active closes bridge admission, retains the attempt for
- * caller rollback/resolution, and performs no spool I/O. UNKNOWN closes
+ * caller rollback/resolution, and performs no spool I/O. Completion outside SQL
+ * also retires a protected ticket whose Loop finish was deferred. UNKNOWN closes
  * future effect admission; unrelated empty source saves still remain possible. */
 dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge *,
  dc_result_capture_attempt *,dc_capture_source_outcome);
