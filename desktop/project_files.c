@@ -499,52 +499,89 @@ static int writable_parent(int root,int dir,const workspace_peers *peers,int *ve
  return 0;
 }
 #ifdef __APPLE__
-static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks,unsigned timeout,char **out){
+static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks,
+                                size_t cap,unsigned timeout,char **out){
+ enum {
+  PARENT_REQUIRED, OPERATION_WAIT, PARENT_RESOURCE, PEERS_UNAVAILABLE,
+  SCOPE_RESOURCE, CANCELLED_MKDIR, CREATED, DURABILITY_UNKNOWN,
+  ALREADY_EXISTS, OPEN_DENIED, EXISTING_RESOURCE, CREATE_RESOURCE
+ };
+ static const char *const receipts[]={
+  [PARENT_REQUIRED]="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.",
+  [OPERATION_WAIT]="workspace operation could not acquire its turn",
+  [PARENT_RESOURCE]="Cannot open the parent directory due to a filesystem or resource failure.",
+  [PEERS_UNAVAILABLE]="Cannot load the workspace registry (workspace_peers_load); no directory was created.",
+  [SCOPE_RESOURCE]="Cannot verify parent directory scope due to a filesystem or resource failure.",
+  [CANCELLED_MKDIR]="cancelled before creating the directory",
+  [CREATED]="Directory created in the bound workspace.",
+  [DURABILITY_UNKNOWN]="Directory creation may have applied. Inspect the path before proceeding.",
+  [ALREADY_EXISTS]="Directory already exists in the bound workspace.",
+  [OPEN_DENIED]="Permission denied while opening the existing directory; no directory was created.",
+  [EXISTING_RESOURCE]="Cannot verify the existing directory due to a filesystem or resource failure.",
+  [CREATE_RESOURCE]="Directory creation failed due to a filesystem or storage failure; no directory was created."
+ };
+ size_t bound=0;
+ for(size_t i=0;i<sizeof receipts/sizeof *receipts;i++){
+  size_t bytes=strlen(receipts[i]);
+  if(bytes>bound)bound=bytes;
+ }
+ /* Keep room for all authoritative outcomes, including a failed durability
+  * check after mkdirat. Transfer this owned buffer on every operation path. */
+ static const char budget[]="Directory receipt exceeds the output budget";
+ if(cap<bound){
+  *out=cap>=sizeof budget-1?strdup(budget):NULL;
+  return AH_BUDGET;
+ }
+ *out=malloc(bound+1);
+ if(!*out)return AH_FAILED;
  workspace_operation operation={0};
  workspace_peers peers={.gate=-1};
  ah_status status=workspace_operation_begin(s->root,hooks,timeout,&operation);
- if(status!=AH_DONE)return result(out,status,"workspace operation could not acquire its turn");
+ if(status!=AH_DONE){
+  strlcpy(*out,receipts[OPERATION_WAIT],bound+1);
+  return status;
+ }
  char leaf[NAME_MAX+1];
  int dir=parent(s->root,path,leaf);
- const char *message="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.";
+ int receipt=PARENT_REQUIRED;
  status=AH_TOOL_REPORTED_FAILURE;
  int scope_error=0;
  if(dir<0){
   if(errno!=ENOENT&&errno!=ELOOP&&errno!=ENOTDIR&&errno!=EINVAL&&errno!=EACCES&&errno!=EPERM){
-   status=AH_FAILED;message="Cannot open the parent directory due to a filesystem or resource failure.";
+   status=AH_FAILED;receipt=PARENT_RESOURCE;
   }
  }else if(workspace_peers_load(s->root,&peers)){
-  status=AH_FAILED;message="Cannot load the workspace registry (workspace_peers_load); no directory was created.";
+  status=AH_FAILED;receipt=PEERS_UNAVAILABLE;
  }else if(!writable_parent(s->root,dir,&peers,&scope_error)){
-  if(scope_error){status=AH_FAILED;message="Cannot verify parent directory scope due to a filesystem or resource failure.";}
+  if(scope_error){status=AH_FAILED;receipt=SCOPE_RESOURCE;}
  }else{
   struct stat state;
   if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
-   status=AH_CANCELLED;message="cancelled before creating the directory";
+   status=AH_CANCELLED;receipt=CANCELLED_MKDIR;
   }else if(mkdirat(dir,leaf,0700)==0){
    int checked=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
    status=checked>=0&&fsync(dir)==0?AH_DONE:AH_UNKNOWN;
    if(checked>=0)close(checked);
-   message=status==AH_DONE?"Directory created in the bound workspace.":"Directory creation may have applied. Inspect the path before proceeding.";
+   receipt=status==AH_DONE?CREATED:DURABILITY_UNKNOWN;
   }else if(errno==EEXIST&&!fstatat(dir,leaf,&state,AT_SYMLINK_NOFOLLOW)&&S_ISDIR(state.st_mode)){
    int existing=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
    if(existing>=0&&writable_parent(s->root,existing,&peers,&scope_error)){
-    status=AH_DONE;message="Directory already exists in the bound workspace.";
+    status=AH_DONE;receipt=ALREADY_EXISTS;
    }else if(existing<0&&(errno==EACCES||errno==EPERM)){
-    message="Permission denied while opening the existing directory; no directory was created.";
+    receipt=OPEN_DENIED;
    }else if(existing<0||scope_error){
-    status=AH_FAILED;message="Cannot verify the existing directory due to a filesystem or resource failure.";
+    status=AH_FAILED;receipt=EXISTING_RESOURCE;
    }
    if(existing>=0)close(existing);
   }else if(errno!=EEXIST&&errno!=ENOENT&&errno!=EACCES&&errno!=EPERM&&errno!=EROFS&&errno!=ENOTDIR&&errno!=ELOOP){
-   status=AH_FAILED;message="Directory creation failed due to a filesystem or storage failure; no directory was created.";
+   status=AH_FAILED;receipt=CREATE_RESOURCE;
   }
  }
  if(dir>=0)close(dir);
  workspace_peers_free(&peers);
  workspace_operation_end(&operation);
- ah_status returned=result(out,status,message);
- return status==AH_UNKNOWN||(status==AH_DONE&&returned!=AH_DONE)?AH_UNKNOWN:returned;
+ strlcpy(*out,receipts[receipt],bound+1);
+ return status;
 }
 #endif
 static ah_status replace_text(const char *before,const char *old,const char *replacement,int all,char **out){
@@ -4213,7 +4250,7 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   int approval,effect;
   ah_status checked=check_arguments(s,name,args,&approval,&effect,error,sizeof error);
   if(checked!=AH_DONE)return result(out,checked,error);
-  return workspace_mkdir(s,str(args,"path"),hooks,timeout,out);
+  return workspace_mkdir(s,str(args,"path"),hooks,cap,timeout,out);
  }
 #endif
  if(!strcmp(name,"inspect_environment")){
