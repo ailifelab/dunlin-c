@@ -176,7 +176,7 @@ int dc_config_reference_quote(dc_store *s,const char *id,const char *quote_id,
  dc_context_input_quote *quote,J **public_quote,int64_t *quote_revision){
  if(!quote||!public_quote||!quote_revision)return -1;
  *quote=(dc_context_input_quote){0};*public_quote=NULL;*quote_revision=0;
- if(!s||!ident(id)||!advice_hex(quote_id))return 0;
+ if(!s||!ident(id)||(quote_id&&!advice_hex(quote_id)))return 0;
  int exists=advice_table(s,"configuration_reference_quotes");if(exists<1)return exists;
  J *registry=list(s);if(!registry)return -1;J *model=find(get(registry,"models"),id);char route[65];
  int applicable=model?advice_route(model,route):0;
@@ -191,8 +191,8 @@ int dc_config_reference_quote(dc_store *s,const char *id,const char *quote_id,
   int64_t serial=sqlite3_column_int64(q,3);uint64_t numerator=0,denominator=0;char rate[65],digest[65];
   const char *normalized=binding?raw(binding):NULL;if(normalized)dc_sha256(normalized,strlen(normalized),digest);
   if(normalized&&record&&saved_route&&!strcmp(saved_route,route)&&
-   eq(text(binding,"route"),route)&&eq(text(record,"id"),quote_id)&&eq(text(record,"sourceHash"),digest)&&
-   eq(quote_id,digest)&&integer(get(binding,"quoteRevision"),serial,serial)&&serial>0&&
+   eq(text(binding,"route"),route)&&eq(text(record,"id"),digest)&&eq(text(record,"sourceHash"),digest)&&
+   (!quote_id||eq(quote_id,digest))&&integer(get(binding,"quoteRevision"),serial,serial)&&serial>0&&
    eq(text(record,"provider"),"deepseek")&&eq(text(record,"model"),text(model,"model"))&&
    eq(text(binding,"model"),text(model,"model"))&&eq(text(record,"inputRate"),text(binding,"inputRate"))&&
    eq(text(record,"sourceURL"),"https://models.dev/api.json")&&eq(text(record,"catalogAPI"),"https://api.deepseek.com")&&
@@ -208,6 +208,33 @@ int dc_config_reference_quote(dc_store *s,const char *id,const char *quote_id,
   }
  }else if(rc!=SQLITE_DONE&&rc!=SQLITE_ROW)answer=-1;
  sqlite3_finalize(q);json_object_put(record);json_object_put(binding);json_object_put(registry);return answer;
+}
+char *dc_read_model_reference_price(dc_store *s,const char *id,int64_t revision){
+ if(!s||!ident(id)||revision<0)return advice_error("reference_price_invalid");
+ if(!sqlite3_get_autocommit(s->db))return advice_error("configuration_busy");
+ if(!sql(s,"SAVEPOINT configuration_reference_read"))return advice_error("configuration_storage_error");
+ J *registry=list(s),*public_quote=NULL;
+ const char *error=registry?NULL:"configuration_storage_error";
+ if(!error&&json_object_get_int64(get(registry,"revision"))!=revision)error="configuration_revision_conflict";
+ if(!error){
+  dc_context_input_quote quote;int64_t serial=0,now=(int64_t)time(NULL);
+  int found=dc_config_reference_quote(s,id,NULL,&quote,&public_quote,&serial);
+  if(found<0||now<=0)error="configuration_storage_error";
+  else if(!found||(uint64_t)now<quote.valid_from||(uint64_t)now>=quote.valid_until)error="reference_price_unavailable";
+ }
+ json_object_put(registry);
+ if(!sql(s,"RELEASE configuration_reference_read")){
+  sql(s,"ROLLBACK TO configuration_reference_read");sql(s,"RELEASE configuration_reference_read");
+  error="configuration_storage_error";
+ }
+ if(error){json_object_put(public_quote);return advice_error(error);}
+ J *out=json_object_new_object();
+ if(!out){json_object_put(public_quote);return NULL;}
+ int ok=advice_put(out,"ok",json_object_new_boolean(1))&&advice_put(out,"data",json_object_get(public_quote));
+ const char *encoded=ok?raw(out):NULL;
+ char *result=encoded?strdup(encoded):NULL;
+ json_object_put(out);json_object_put(public_quote);
+ return result;
 }
 static uint64_t advice_minimum(uint64_t a,uint64_t b){return !a?b:!b?a:a<b?a:b;}
 int dc_config_reference_policy(dc_store *s,const char *id,int64_t revision,J *draft,

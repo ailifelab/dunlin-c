@@ -2,6 +2,27 @@ import CDesktop
 import Foundation
 
 extension WorkspaceStore {
+  func readReferencePrice(model: String, revision: Int64,
+    completion: @escaping (ModelReferencePrice?) -> Void) {
+    guard configurationReady, let h = handle, configRevision == revision else {
+      completion(nil)
+      return
+    }
+    let epoch = identityEpoch
+    queue.async {
+      let reply = self.decode(dc_read_model_reference_price(h.raw, model, revision),
+        as: WorkspaceReply<ModelReferencePrice>.self)
+      DispatchQueue.main.async {
+        guard self.identityEpoch == epoch, self.handle === h, self.configRevision == revision,
+          reply?.ok == true, let quote = reply?.data, quote.isFresh else {
+          completion(nil)
+          return
+        }
+        completion(quote)
+      }
+    }
+  }
+
   // Actual public network retrieval has already completed in the native host.
   // This direct ABI, rather than config/import JSON, establishes its origin.
   func observeReferencePrice(_ observation: ReferencePriceObservation, model: String,

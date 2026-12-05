@@ -417,4 +417,8 @@ char *dc_test_connection(dc_store *,const char *provider_json,const char *secret
  * authority or a personal spend limit. Ordinary manual Save stays independent. */
 char *dc_observe_model_reference_price(dc_store *,const char *id,int64_t registry_revision,
     const char *observation_json);
+/* Read an unexpired public price for the saved route and exact registry
+ * revision. Uses the store's serialized queue and performs no observation or
+ * writes. Result uses the configuration reply format and is freed by dc_free. */
+char *dc_read_model_reference_price(dc_store *,const char *id,int64_t registry_revision);
 #endif
