@@ -1914,7 +1914,7 @@ dc_compactor *dc_compactor_open_recovery(dc_store *s,const char *chat,const dc_h
  if(!c)return NULL;
  c->chat=strdup(chat);
  if(!c->chat){free(c);return NULL;}
- c->store=s;c->hooks=hooks;c->automatic=1;c->summary_output=1024;
+ c->store=s;c->hooks=hooks;c->automatic=1;c->retain=2;c->summary_output=1024;
  snprintf(c->strategy,sizeof c->strategy,"semantic");
  c->service=(dunlin_context_projector_v1){c,project};
  return c;
