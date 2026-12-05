@@ -38,4 +38,27 @@ struct json_object *dc_compaction_request(dc_store *,struct json_object *);
 struct json_object *dc_compactor_preview_measure(dc_store *,const char *chat,
     struct json_object *policy,struct json_object *history,struct json_object *tools,
     char *error,size_t);
+typedef struct {
+ struct json_object *full, *protected_view;
+ /* Semantic preview contains only a necessary summary wrapper, not an actual
+  * validated summary. Never admit this as complete or execute a model here. */
+ int lower_bound_only;
+} dc_compactor_views;
+/* Same production selector/excerpt/quotation path as legacy numeric preview.
+ * Return owned numeric JSON and retain immutable owned views until release.
+ * Fresh zeroed output; caller must not mutate shared JSON during use. */
+struct json_object *dc_compactor_preview_views(dc_store *,const char *chat,
+ struct json_object *policy,struct json_object *history,struct json_object *tools,
+ dc_compactor_views *,char *error,size_t);
+void dc_compactor_views_release(dc_compactor_views *);
+/* Live accessor over this invocation's authoritative projected request. Reuses
+ * the SAME selector/excerpt/quotation builder as preview. A matching validated
+ * summary candidate is retained verbatim; a new semantic stub remains partial.
+ * No model, source save or shadow projection. Owned views; no retained caller
+ * references after release. Reentrant across separate compactor instances. */
+typedef enum { DC_COMPACTOR_VIEW_FAILED=-1, DC_COMPACTOR_VIEW_UNSUPPORTED=0,
+ DC_COMPACTOR_VIEW_READY=1 } dc_compactor_view_status;
+/* UNSUPPORTED means no applicable compactor/representation. Construction or
+ * stale-source errors are FAILED and must never authorize as absent coverage. */
+dc_compactor_view_status dc_compactor_request_views(dc_compactor *,struct json_object *,dc_compactor_views *,char *,size_t);
 #endif

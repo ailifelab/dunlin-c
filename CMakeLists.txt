@@ -5,6 +5,8 @@ project(dunlin_c_kernel VERSION 0.2.5 LANGUAGES C)
 option(DUNLIN_TEST_TARGET_METER "Build C/C++ target meter contract hosts" OFF)
 option(DUNLIN_TEST_TARGET_ENVELOPE "Run owned macOS production envelope host" OFF)
 option(DUNLIN_TEST_RESERVATION "Run owned POSIX agent/runtime reservation hosts through Make" OFF)
+option(DUNLIN_TEST_CONTEXT_ASSEMBLY "Run owned POSIX production context assembly host through Make" OFF)
+set(DUNLIN_CONTEXT_DESKTOP_SDK "" CACHE FILEPATH "Caller-owned frozen desktop test library for context views")
 
 # Optional facts/serialization component; no kernel, desktop, network or vault.
 option(DUNLIN_BUILD_MODEL_CAPABILITIES "Build independent versioned capability facts" OFF)
@@ -257,6 +259,32 @@ if(BUILD_TESTING AND DUNLIN_TEST_TARGET_ENVELOPE)
         --build ${CMAKE_CURRENT_BINARY_DIR}/target-envelope
         --report ${CMAKE_CURRENT_BINARY_DIR}/target-envelope-report)
 endif()
+if(BUILD_TESTING AND DUNLIN_TEST_CONTEXT_ASSEMBLY)
+    if(NOT UNIX)
+        message(FATAL_ERROR "Context assembly host requires POSIX Runtime")
+    endif()
+    find_program(DUNLIN_CONTEXT_MAKE NAMES gmake make REQUIRED)
+    add_test(NAME dunlin.context-assembly
+        COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+        BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-assembly CC=${CMAKE_C_COMPILER}
+        test-context-assembly)
+    if(DUNLIN_CONTEXT_DESKTOP_SDK)
+        add_test(NAME dunlin.context-views
+            COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+            BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-views CC=${CMAKE_C_COMPILER}
+            CONTEXT_DESKTOP_SDK=${DUNLIN_CONTEXT_DESKTOP_SDK} test-context-views)
+        if(APPLE)
+            add_test(NAME dunlin.context-trace
+                COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+                BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-trace CC=${CMAKE_C_COMPILER}
+                CONTEXT_DESKTOP_SDK=${DUNLIN_CONTEXT_DESKTOP_SDK} test-context-trace)
+            add_test(NAME dunlin.context-final-admission
+                COMMAND ${DUNLIN_CONTEXT_MAKE} -C ${CMAKE_CURRENT_SOURCE_DIR}
+                BUILD=${CMAKE_CURRENT_BINARY_DIR}/context-final-admission CC=${CMAKE_C_COMPILER}
+                CONTEXT_DESKTOP_SDK=${DUNLIN_CONTEXT_DESKTOP_SDK} test-context-final-admission)
+        endif()
+    endif()
+endif()
 if(BUILD_TESTING AND DUNLIN_TEST_RESERVATION)
     if(NOT UNIX)
         message(FATAL_ERROR "Reservation hosts require POSIX sessions and pthreads")
@@ -274,6 +302,17 @@ if(BUILD_TESTING AND DUNLIN_TEST_RESERVATION)
     endforeach()
 endif()
 if(BUILD_TESTING)
+    add_executable(dunlin_context_advice_test tests/context_advice.c
+        modules/context/advice.c modules/context/strategy.c
+        modules/context/target_meter.c modules/context/budget.c)
+    target_include_directories(dunlin_context_advice_test PRIVATE include)
+    target_compile_features(dunlin_context_advice_test PRIVATE c_std_11)
+    if(MSVC)
+        target_compile_options(dunlin_context_advice_test PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(dunlin_context_advice_test PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME dunlin.context-budget.advice COMMAND dunlin_context_advice_test)
     add_executable(dunlin_context_budget_recommendation_test
         tests/context_budget_recommendation.c modules/context/budget.c)
     target_include_directories(dunlin_context_budget_recommendation_test PRIVATE include)

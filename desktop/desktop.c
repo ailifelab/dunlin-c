@@ -48,6 +48,7 @@
 #include "preparation.h"
 #include "request_snapshot.h"
 #include "budget_preview.h"
+#include "context_assembly.h"
 #include "dunlin/compact/request_prompt.h"
 #include "index_control.h"
 #include "agents.h"
@@ -166,6 +167,9 @@ typedef struct {
     unsigned slice_notice;
     J *slice_workspace;
     int media,input_committed,preserve_draft,live_permission_recovery;
+    dc_context_assembly target_view;
+    dc_assembly_status target_admission;
+    uint64_t target_generation;
 }
 lease;
 static J *get(J *o,const char *k){
@@ -2637,10 +2641,13 @@ static void synthesize_settled_output(dunlin_runtime *r,dc_observer *host,dc_sec
     dunlin_set_tool_pipeline(r,NULL);
     dunlin_set_tool_result_pipeline(r,NULL);
     l->synthesize_output=1;
+    /* This separate synthesis projection has no shared target-view adapter. */
+    dc_context_assembly_out_of_scope(&l->target_view);
     transport->single_post_instruction=synthesis_instruction;
     dl_trajectory_event(l->trace,"model.output_synthesis","start",5);
     ah_result recovery=dunlin_turn_with_coordinator(dunlin_scope(r),&limits,observer,l->id,NULL,
         &tools,store,clock,NULL,0);
+    dc_context_assembly_release(&l->target_view);
     const char *status=ah_status_name(recovery.status);
     dl_trajectory_event(l->trace,"model.output_synthesis.end",status,strlen(status));
     const char *answer=recovery.status==AH_DONE?synthesis_answer(recovery.text):NULL;
@@ -2689,16 +2696,102 @@ static int cap_post_available(dc_cap_transport *gate,long *status){
     return 0;
 }
 
+/* An outer projector observes exactly the authoritative plan/web/knowledge/
+ * compactor result. Required-tool/private/media gaps remain typed unsupported;
+ * this cannot authorize an effect or change existing modality policy. */
+typedef struct {
+    const dunlin_context_projector_v1 *next;
+    lease *session;
+    J *configuration;
+} dc_context_projection;
+static dunlin_model_status context_assembly_project(void *ctx,const dunlin_model_config *cfg,
+    const dunlin_protocol_options *options,J *history,J *tools,const dunlin_model_events *events,
+    J **out,char *error,size_t size){
+    dc_context_projection *p=ctx;
+    /* Only synchronous auxiliary calls made inside this projector are outside
+     * the primary target meter. End that scope before returning a failure or
+     * preparing the authoritative primary descriptor. */
+    dc_context_assembly_out_of_scope(&p->session->target_view);
+    dunlin_model_status result=p->next->project(p->next->user,cfg,options,history,tools,events,out,error,size);
+    if(result!=DUNLIN_MODEL_OK||!*out){
+        dc_context_assembly_release(&p->session->target_view);
+        if(result==DUNLIN_MODEL_CANCELLED)p->session->target_view.status=DC_ASSEMBLY_CANCELLED;
+        return result;
+    }
+    if(result==DUNLIN_MODEL_OK&&*out){
+        ++p->session->target_generation;
+        dc_compactor_views required={0};
+        char view_error[256]={0};
+        dc_compactor_view_status complete=dc_compactor_request_views(p->session->compactor,*out,&required,view_error,sizeof view_error);
+        if(complete==DC_COMPACTOR_VIEW_FAILED){
+            dc_context_assembly_release(&p->session->target_view);
+            dc_compactor_views_release(&required);
+            json_object_put(*out);*out=NULL;
+            if(size)snprintf(error,size,"%s",*view_error?view_error:"无法构造目标请求的保护内容，未发送请求。");
+            return DUNLIN_MODEL_LIMIT;
+        }
+        dc_context_assembly_observe(p->configuration,get(p->configuration,"_context_policy"),
+            *out,complete?required.protected_view:NULL,complete?required.lower_bound_only:0,
+            tools,p->session->store->directory,p->session->target_generation,
+            options->required_tool,events?events->cancelled:NULL,events?events->user:NULL,
+            &p->session->target_view);
+        dc_compactor_views_release(&required);
+        dc_assembly_status status=p->session->target_view.status;
+        if(status==DC_ASSEMBLY_OVER_BUDGET||status==DC_ASSEMBLY_CANCELLED||
+           (status==DC_ASSEMBLY_FAILED&&get(p->configuration,"_context_policy"))){
+            json_object_put(*out);*out=NULL;
+            if(size)snprintf(error,size,status==DC_ASSEMBLY_OVER_BUDGET?
+                "目标请求的条件估算超过预算（含已配置余量），未发送请求。":
+                status==DC_ASSEMBLY_CANCELLED?"已取消上下文计量。":"无法取得完整目标请求描述，未发送请求。");
+            return status==DC_ASSEMBLY_CANCELLED?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_LIMIT;
+        }
+    }
+    return result;
+}
+static int context_final_admission(dc_cap_transport *gate,const dunlin_http_request *request,
+    const dunlin_http_request_v2 *v2,long *status){
+    dc_context_assembly *view=&gate->session->target_view;
+    /* Complete supported text uses the explicit conditional estimate policy;
+     * unsupported modality/required-tool paths keep their existing authority.
+     * No missing coverage is interpreted as zero or a successful measurement. */
+    dc_assembly_status admitted=v2?dc_context_assembly_admit2(view,view->source,
+        gate->session->target_generation,v2,request?request->cancelled:NULL,request?request->user:NULL):
+        dc_context_assembly_admit(view,view->source,gate->session->target_generation,
+        request,request?request->cancelled:NULL,request?request->user:NULL);
+    gate->session->target_admission=admitted;
+    J *metadata=dc_context_assembly_metadata(view);
+    if(metadata){
+        json_object_object_add(metadata,"boundaryStatus",json_object_new_int(admitted));
+        if(gate->session->trace){
+            const char *encoded=json_object_to_json_string_ext(metadata,JSON_C_TO_STRING_PLAIN);
+            /* Trajectory is optional derived diagnostics, never authority. */
+            if(encoded)dl_trajectory_event(gate->session->trace,"context.target.final",encoded,strlen(encoded));
+        }
+        json_object_put(metadata);
+    }
+    /* FAILED is operational failure, never absence of a meter capability.
+     * Only explicit compatibility scopes and a valid measurement may pass. */
+    if(admitted==DC_ASSEMBLY_MEASURED||admitted==DC_ASSEMBLY_UNMEASURED||
+       admitted==DC_ASSEMBLY_UNSUPPORTED)return 1;
+    *status=0;return 0;
+}
+
 static dunlin_http_result cap_post(void *ctx,const dunlin_http_request *request,long *status){
     dc_cap_transport *gate=ctx;
     const dunlin_http_v1 *inner=&gate->transport->v1;
-    return cap_post_available(gate,status)?inner->post(inner->user,request,status):DUNLIN_HTTP_FAILED;
+    if(!cap_post_available(gate,status))return DUNLIN_HTTP_FAILED;
+    if(!context_final_admission(gate,request,NULL,status))
+        return gate->session->target_admission==DC_ASSEMBLY_CANCELLED?DUNLIN_HTTP_ABORTED:DUNLIN_HTTP_FAILED;
+    return inner->post(inner->user,request,status);
 }
 
 static dunlin_http_result cap_post2(void *ctx,const dunlin_http_request_v2 *request,long *status){
     dc_cap_transport *gate=ctx;
     const dunlin_http_v2 *inner=&gate->transport->v2;
-    return cap_post_available(gate,status)?inner->post(inner->user,request,status):DUNLIN_HTTP_FAILED;
+    if(!cap_post_available(gate,status))return DUNLIN_HTTP_FAILED;
+    if(!context_final_admission(gate,request?&request->request:NULL,request,status))
+        return gate->session->target_admission==DC_ASSEMBLY_CANCELLED?DUNLIN_HTTP_ABORTED:DUNLIN_HTTP_FAILED;
+    return inner->post(inner->user,request,status);
 }
 
 static const char cap_instruction[]=
@@ -3292,7 +3385,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     lease l={
         .store=s,.id=id,.display_input=dc_agents_original_input(s)?dc_agents_original_input(s):expanded?input:NULL,.expanded_input=expanded?expanded:dc_agents_original_input(s)?(char*)input:NULL,.snapshot=run_snapshot,.hooks=hooks,
         .attachment=pending,.input=input,.goal_round=goal_round,.schedule=schedule,.media=media,.retry_run=retry_run,
-        .compactor=compactor,.preserve_draft=preserve_draft||goal_round||schedule}
+        .compactor=compactor,.preserve_draft=preserve_draft||goal_round||schedule,
+        .target_view={.status=DC_ASSEMBLY_FAILED,.result={.status=DC_TM_UNKNOWN}}}
     ;
     dc_sha256(profile_config?profile_config:settings,strlen(profile_config?profile_config:settings),l.profile);
     unsigned char nonce[16];sqlite3_randomness(sizeof nonce,nonce);dc_sha256(nonce,sizeof nonce,l.run);
@@ -3337,7 +3431,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     dc_cap_transport gate={&l,&transport};
     const dunlin_http_v1 guarded_http={cap_post,&gate};
     const dunlin_http_v2 guarded_http2={cap_post2,&gate};
-    if(desktop_slices){http=&guarded_http;http2=&guarded_http2;}
+    if(desktop_slices||(host_secret&&get(trace_config,"_context_policy"))){http=&guarded_http;http2=&guarded_http2;}
 #endif
     dunlin_runtime *r=dunlin_open_with_transports(tmp,&observer,http,http2,error,sizeof error);
     unlink(tmp);
@@ -3466,9 +3560,21 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         if(web_fetch_display||web_search_display)projection=&web_projector;
         dunlin_context_projector_v1 plan_projector={&plan,dc_plan_project};
         plan.next=projection;
+#ifdef __APPLE__
+        dc_context_projection context_projection={&plan_projector,&l,trace_config};
+        const dunlin_context_projector_v1 context_projector={&context_projection,context_assembly_project};
+        dunlin_set_context_projector(r,&context_projector);
+#else
         dunlin_set_context_projector(r,&plan_projector);
+#endif
         dunlin_context_projector_v1 context_recovery={compactor,dc_compactor_recover};
+#ifdef __APPLE__
+        dc_context_projection recovery_projection={&context_recovery,&l,trace_config};
+        const dunlin_context_projector_v1 recovery_projector={&recovery_projection,context_assembly_project};
+        if(compactor&&recover_context)dunlin_set_context_recovery(r,&recovery_projector);
+#else
         if(compactor&&recover_context)dunlin_set_context_recovery(r,&context_recovery);
+#endif
         ah_session_service store={
             &l,session_open,session_save,session_close}
         ;
@@ -3539,11 +3645,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
                     l.cap_frontier=position;
                     l.cap_post_used=0;
                     l.cap_primary_post=0;
-                    dunlin_set_context_projector(r,&cap_projector);
+                    context_projection.next=&cap_projector;
+                    dunlin_set_context_projector(r,&context_projector);
                     stalls=0;
                 }else if(result.status==AH_ROUND_PAUSED){
                     l.cap_resume=0;
-                    dunlin_set_context_projector(r,&plan_projector);
+                    context_projection.next=&plan_projector;
+                    dunlin_set_context_projector(r,&context_projector);
                     stalls=position==previous?stalls+1:0;
                     if(!stopping&&stalls>=2)break;
                 }else break;
@@ -3558,7 +3666,8 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             l.cap_resume=0;
             l.slice_workspace=NULL;
             if(l.cap_provisional)dc_turn_feedback_clear_output_cap(s,id,l.run);
-            dunlin_set_context_projector(r,&plan_projector);
+            context_projection.next=&plan_projector;
+            dunlin_set_context_projector(r,&context_projector);
         }else
 #endif
         result=dunlin_turn_with_coordinator(dunlin_scope(r),limits,&observer,id,turn_input,
@@ -3613,6 +3722,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             summarize_chat_title(&l,trace_config,&transport,&traced_hooks,title_timeout_ms);
     }
     if(!l.trace){l.trace=dc_trajectory_begin(s,id,l.run,l.trace_model?l.trace_model:"",l.trace_protocol?l.trace_protocol:"",-1,secret);const char *detail=*error?error:"no admitted run or trace unavailable";dl_trajectory_event(l.trace,"admission.result",detail,strlen(detail));}
+    dc_context_assembly_release(&l.target_view);
     dl_trajectory_finish(l.trace,ah_status_name(result.status),(long long)message_count(l.original));l.trace=NULL;json_object_put(trace_config);
     dl_live_stream_end(s->live_stream,id,l.run);
     end_grant_registrations(&host);

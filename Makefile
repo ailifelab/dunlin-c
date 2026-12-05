@@ -78,6 +78,14 @@ test-context-budget-recommendation: $(BUILD)/context-budget-recommendation-test
 	$(BUILD)/context-budget-recommendation-test
 test-agent-contracts: test-context-budget-recommendation
 
+.PHONY: test-context-advice
+$(BUILD)/context-advice-test: tests/context_advice.c modules/context/advice.c modules/context/strategy.c modules/context/target_meter.c modules/context/budget.c include/dunlin/context_advice.h include/dunlin/context_strategy.h include/dunlin/target_meter.h include/dunlin/context_budget.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c,$^) -o $@
+test-context-advice: $(BUILD)/context-advice-test
+	$(BUILD)/context-advice-test
+test-agent-contracts: test-context-advice
+
 # Independent versioned capability facts; host adapters establish provenance.
 # Target-bound measurement contracts; estimates remain explicitly conditional.
 .PHONY: test-target-meter test-target-envelope
@@ -95,6 +103,45 @@ test-agent-contracts: test-target-meter
 TARGET_ENVELOPE_REPORT ?= $(BUILD)/target-envelope-report
 test-target-envelope:
 	python3 -B tests/desktop_target_envelope.py --build $(abspath $(BUILD))/target-envelope --report $(abspath $(TARGET_ENVELOPE_REPORT))
+
+# Shared production envelope assembly; POSIX Runtime, no application or model.
+ifneq ($(OS),Windows_NT)
+.PHONY: test-context-assembly
+$(BUILD)/context-assembly-test: tests/desktop_context_assembly.c desktop/context_assembly.c desktop/target_envelope.c modules/context/target_meter.c modules/context/budget.c modules/context/token_estimate.c modules/content/hash.c $(ARCHIVES) desktop/context_assembly.h desktop/target_envelope.h include/dunlin/target_meter.h modules/context/token_estimate.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(filter %.c %.o %.a,$^) $(LDFLAGS) $(DESKTOP_LIBS) -o $@
+test-context-assembly: $(BUILD)/context-assembly-test
+	@data=$$(mktemp -d "$(abspath $(BUILD))/context-assembly.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; \
+	$(abspath $(BUILD))/context-assembly-test "$$data"
+test-agent-contracts: test-context-assembly
+# Caller supplies a frozen private desktop library; never builds a normal app.
+.PHONY: test-context-views
+test-context-views:
+	@test -f "$(CONTEXT_DESKTOP_SDK)" || { echo 'Set CONTEXT_DESKTOP_SDK to an owned frozen desktop test library'; exit 2; }
+	@mkdir -p "$(BUILD)"
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG tests/desktop_context_views.c "$(CONTEXT_DESKTOP_SDK)" $(LDFLAGS) -o "$(BUILD)/context-views-test"
+	@data=$$(mktemp -d "$(abspath $(BUILD))/context-views.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; mkdir -m 700 "$$data/data" "$$data/scratch"; \
+	$(abspath $(BUILD))/context-views-test "$$data/data" "$$data/scratch"
+ifeq ($(shell uname -s),Darwin)
+.PHONY: test-context-final-admission
+.PHONY: test-context-trace
+test-context-trace:
+	@test -f "$(CONTEXT_DESKTOP_SDK)" || { echo 'Set CONTEXT_DESKTOP_SDK to an owned frozen desktop test library'; exit 2; }
+	@mkdir -p "$(BUILD)"
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG -DDUNLIN_WITH_DSH -Idesktop -Ivendor/libyaml/include -include modules/config_yaml/build_config.h tests/desktop_context_trace.c desktop/context_assembly.c "$(CONTEXT_DESKTOP_SDK)" -lsqlite3 $(LDFLAGS) -o "$(BUILD)/context-trace-test"
+	"$(BUILD)/context-trace-test" 0
+	"$(BUILD)/context-trace-test" 1
+test-context-final-admission:
+	@test -f "$(CONTEXT_DESKTOP_SDK)" || { echo 'Set CONTEXT_DESKTOP_SDK to an owned frozen desktop test library'; exit 2; }
+	@mkdir -p "$(BUILD)"
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG -DDC_CONTEXT_TEST_AFTER -DDUNLIN_WITH_DSH -Idesktop -Ivendor/libyaml/include -include modules/config_yaml/build_config.h tests/desktop_context_final_admission.c desktop/context_assembly.c "$(CONTEXT_DESKTOP_SDK)" -lsqlite3 $(LDFLAGS) -o "$(BUILD)/context-final-admission-test"
+	@data=$$(mktemp -d "$(abspath $(BUILD))/context-final-admission.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; \
+	$(abspath $(BUILD))/context-final-admission-test "$$data"
+endif
+endif
 
 .PHONY: model-capabilities test-model-capabilities
 model-capabilities: $(BUILD)/libdunlin-model-capabilities.a
