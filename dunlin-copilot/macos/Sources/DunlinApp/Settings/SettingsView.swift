@@ -301,6 +301,9 @@ struct ModelEditor: View {
   @State private var warning = ""
   @State private var deploymentVisible = false
   @State private var capabilityDetailsVisible = false
+  @State private var deploymentReview: ModelDeploymentReview?
+  @State private var deploymentConfirmationWorking = false
+  @State private var deploymentConfirmationStatus = ""
   @State private var budgetNotice = ""
   @State private var chatBudgetEnabled = true
   @State private var budgetPreview: ChatBudgetPreview?
@@ -497,7 +500,7 @@ struct ModelEditor: View {
             chatBudgetPreviewSection
           }
           Section("全局模型能力与预算") {
-            if let record = draft.capabilitiesRecord {
+            if capabilityConnectionMatchesSaved, let record = draft.capabilitiesRecord {
               Text(record.sourceDescription).font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("model.capabilities.source")
@@ -560,6 +563,7 @@ struct ModelEditor: View {
                   }), format: .number)
               Text("手动填写的是部署声明，不会标记为已实测的服务能力。").font(.caption).foregroundStyle(.secondary)
             }
+            deploymentConfirmationSection
             Text(chatBudgetEnabled && matchingBudgetPreview != nil
               ? "下方预算使用当前聊天草稿的估算保护下限；保存仍会更新此全局模型配置。"
               : "下方仅校验全局模型能力，不代表当前聊天草稿能放入窗口。")
@@ -688,7 +692,17 @@ struct ModelEditor: View {
       credentialSave = nil
       editorInstance = UUID()
     }
-    .onChange(of: draft) { _, _ in saveRequiresAuthorization = false }
+    .onChange(of: draft) { before, after in
+      saveRequiresAuthorization = false
+      if !after.hasSameDeploymentRoute(as: before) {
+        draft.capabilitiesRecord = nil
+        draft.capabilitiesRevision = nil
+        draft.capabilityIssue = nil
+        draft.deploymentCapabilitiesRecord = nil
+        draft.deploymentCapabilitiesRevision = nil
+        draft.deploymentCapabilityIssue = nil
+      }
+    }
     .onChange(of: secret) { _, _ in saveRequiresAuthorization = false }
     .onChange(of: draft.authentication) { _, _ in loadSecret() }
     .onChange(of: page) { _, next in
@@ -711,7 +725,8 @@ struct ModelEditor: View {
         draft.endpoint == before.endpoint, draft.model == before.model,
         draft.protocolName == before.protocolName, draft.providerID == before.providerID,
         draft.authentication == before.authentication, draft.credentialID == before.credentialID,
-        draft.credentialRevision == before.credentialRevision, draft.keyEnvironment == before.keyEnvironment
+        draft.credentialRevision == before.credentialRevision, draft.keyEnvironment == before.keyEnvironment,
+        draft.hasSameDeploymentRoute(as: after)
       else { return }
       // A fresh bound observation owns these fields. Keeping a dirty manual
       // modality beside its read-only receipt would make the editor unsavable.
@@ -728,14 +743,117 @@ struct ModelEditor: View {
       }
       if draft.maxOutput == before.maxOutput { draft.maxOutput = after.maxOutput }
       if draft.contextBudget == before.contextBudget { draft.contextBudget = after.contextBudget }
+      if draft.deploymentLimit == before.deploymentLimit { draft.deploymentLimit = after.deploymentLimit }
+      if draft.outputLimit == before.outputLimit { draft.outputLimit = after.outputLimit }
+      // Keep authoritative projections separate from editable declarations.
+      // Dirty W/O remain dirty; confirmedDeploymentRecord rejects their old receipt.
+      draft.deploymentCapabilitiesRecord = after.deploymentCapabilitiesRecord
+      draft.deploymentCapabilitiesRevision = after.deploymentCapabilitiesRevision
+      draft.deploymentCapabilityIssue = after.deploymentCapabilityIssue
+    }
+    .sheet(item: $deploymentReview) { review in
+      DeploymentConfirmationView(review: review,
+        issue: deploymentReviewIssue(review), working: deploymentConfirmationWorking,
+        cancel: { deploymentReview = nil }, confirm: { confirmDeployment(review) })
+    }
+  }
+  private var savedDeploymentProfile: ModelProfile? {
+    store.profiles.first(where: { $0.id == draft.id })
+  }
+  private var deploymentDraftIssue: String? {
+    guard ownerEpoch == store.identityEpoch, let saved = savedDeploymentProfile else {
+      return "请先保存模型配置，再审核其部署声明。"
+    }
+    guard credentialRead == nil, credentialSave == nil,
+      secret == (originalSecret ?? ""), draft == saved else {
+      return "本页有未保存的编辑或凭据变化，请先保存，再审核保存版本。"
+    }
+    return nil
+  }
+  private func deploymentReviewIssue(_ review: ModelDeploymentReview) -> String? {
+    if let issue = deploymentDraftIssue { return issue }
+    guard draft == review.profile else { return "审核中的保存版本已变化，请取消后重新审核。" }
+    return store.deploymentConfirmationIssue(review)
+  }
+  @ViewBuilder private var deploymentConfirmationSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("部署声明的用户确认").font(.headline)
+      if capabilityConnectionMatchesSaved, let record = draft.confirmedDeploymentRecord {
+        Text("已记录用户确认 · \(Date(timeIntervalSince1970: Double(record.source.observedAt)).formatted())")
+          .accessibilityIdentifier("model.deployment.confirmed")
+        Text("用户确认与上方服务观察独立保存；这不是实测容量或精确 token 计量。")
+          .font(.caption).foregroundStyle(.secondary)
+        Text("确认记录版本：" + (draft.deploymentCapabilitiesRevision ?? ""))
+          .font(.caption).textSelection(.enabled)
+      } else if draft.deploymentCapabilityIssue != nil {
+        Text("旧部署确认已失效或与当前保存配置不匹配；原声明仍保留，需要重新审核。")
+          .foregroundStyle(.orange).accessibilityIdentifier("model.deployment.stale")
+      } else {
+        Text("当前部署数值仅是配置声明，尚无匹配本页设置的用户确认记录。")
+          .font(.caption).foregroundStyle(.secondary)
+          .accessibilityIdentifier("model.deployment.unconfirmed")
+      }
+      if let issue = deploymentDraftIssue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+      HStack {
+        Button("审核已保存部署声明…") {
+          guard deploymentDraftIssue == nil, let saved = savedDeploymentProfile else { return }
+          let review = ModelDeploymentReview(epoch: store.identityEpoch,
+            revision: store.configRevision, profile: saved)
+          if let issue = store.deploymentConfirmationIssue(review) {
+            deploymentConfirmationStatus = issue
+          } else {
+            deploymentConfirmationStatus = ""
+            deploymentReview = review
+          }
+        }.accessibilityIdentifier("model.deployment.review")
+          .disabled(deploymentDraftIssue != nil || !store.configurationReady || store.busy
+            || store.hasChatRuns || store.configSaving || store.checkingConnection || hasActiveChat)
+        Button("重新读取保存配置") {
+          let epoch = store.identityEpoch, instance = editorInstance
+          store.reloadDeploymentConfiguration { ok, message in
+            guard epoch == store.identityEpoch, instance == editorInstance else { return }
+            if ok, let saved = savedDeploymentProfile, draft.hasSameDeploymentRoute(as: saved) {
+              draft.capabilitiesRecord = saved.capabilitiesRecord
+              draft.capabilitiesRevision = saved.capabilitiesRevision
+              draft.capabilityIssue = saved.capabilityIssue
+              if saved.capabilitiesRecord != nil {
+                draft.contextLimit = saved.contextLimit
+                draft.inputLimit = saved.inputLimit
+                draft.inputModalities = saved.inputModalities
+                draft.advertisedOutputLimit = saved.advertisedOutputLimit
+                draft.contextSource = saved.contextSource
+              }
+              draft.deploymentCapabilitiesRecord = saved.deploymentCapabilitiesRecord
+              draft.deploymentCapabilitiesRevision = saved.deploymentCapabilitiesRevision
+              draft.deploymentCapabilityIssue = saved.deploymentCapabilityIssue
+            }
+            deploymentConfirmationStatus = message
+          }
+        }.accessibilityIdentifier("model.deployment.reload")
+          .disabled(store.busy || store.hasChatRuns || store.configSaving || store.checkingConnection)
+      }
+      if !deploymentConfirmationStatus.isEmpty {
+        Text(deploymentConfirmationStatus).font(.callout).textSelection(.enabled)
+          .accessibilityIdentifier("model.deployment.status")
+      }
+    }.fixedSize(horizontal: false, vertical: true)
+  }
+  private func confirmDeployment(_ review: ModelDeploymentReview) {
+    guard !deploymentConfirmationWorking, deploymentReview?.id == review.id else { return }
+    if let issue = deploymentReviewIssue(review) { deploymentConfirmationStatus = issue; return }
+    let instance = editorInstance
+    deploymentConfirmationWorking = true
+    store.confirmModelDeployment(review) { _, message in
+      guard instance == editorInstance, ownerEpoch == store.identityEpoch,
+        deploymentReview?.id == review.id else { return }
+      deploymentConfirmationWorking = false
+      deploymentReview = nil
+      deploymentConfirmationStatus = message
     }
   }
   private var capabilityConnectionMatchesSaved: Bool {
     guard let saved = store.profiles.first(where: { $0.id == draft.id }) else { return false }
-    return draft.endpoint == saved.endpoint && draft.model == saved.model
-      && draft.protocolName == saved.protocolName && draft.providerID == saved.providerID
-      && draft.authentication == saved.authentication && draft.credentialID == saved.credentialID
-      && draft.credentialRevision == saved.credentialRevision && draft.keyEnvironment == saved.keyEnvironment
+    return draft.hasSameDeploymentRoute(as: saved)
   }
   private var budgetPreviewKey: ChatBudgetPreviewKey {
     store.chatBudgetPreviewKey(edited: draft,

@@ -358,6 +358,7 @@ private struct ChatRunIssue {
   @Published var configSaving = false
   @Published var configurationReady = false
   var configRevision: Int64 = 0
+  var deploymentConfirmationRequest: UUID?
   @Published var profileID = ""
   @Published var modelSwitchPlan: ModelSwitchReview?
   @Published var modelSwitchError = ""
@@ -423,6 +424,10 @@ private struct ChatRunIssue {
   var identityEpoch: Int64 = 0 {
     didSet {
       if oldValue != identityEpoch {
+        if deploymentConfirmationRequest != nil {
+          deploymentConfirmationRequest = nil
+          configSaving = false
+        }
         accountAuthorizationSessions = nil
         commandTemplateError = ""
       }

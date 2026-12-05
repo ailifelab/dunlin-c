@@ -39,6 +39,10 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   var capabilitiesRecord: ModelCapabilityRecord?
   var capabilitiesRevision: String?
   var capabilityIssue: String?
+  // Read-only C registry projections. Saving/importing these cannot confirm a deployment.
+  var deploymentCapabilitiesRecord: ModelCapabilityRecord?
+  var deploymentCapabilitiesRevision: String?
+  var deploymentCapabilityIssue: String?
   var effectiveOutputLimit: Int {
     min(65536, [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? 65536)
   }
@@ -59,6 +63,9 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     capabilitiesRecord = nil
     capabilitiesRevision = nil
     capabilityIssue = nil
+    deploymentCapabilitiesRecord = nil
+    deploymentCapabilitiesRevision = nil
+    deploymentCapabilityIssue = nil
     contextBudget = nil
     deploymentLimit = nil
     outputLimit = nil
@@ -135,6 +142,12 @@ struct ContextPreferences: Codable, Equatable {
        let value = try? JSONSerialization.jsonObject(with: data) {
       policy["capabilitiesRevision"] = revision
       policy["modelCapabilities"] = value
+    }
+    if let record = p.confirmedDeploymentRecord, let revision = p.deploymentCapabilitiesRevision,
+       let data = try? JSONEncoder().encode(record),
+       let value = try? JSONSerialization.jsonObject(with: data) {
+      policy["deploymentCapabilitiesRevision"] = revision
+      policy["deploymentCapabilities"] = value
     }
     if policy["strategy"] as? String == "external" { policy["external"] = self.external }
     return policy
