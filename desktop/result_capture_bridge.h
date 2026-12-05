@@ -51,6 +51,10 @@ ah_status dc_result_capture_bridge_stage(dc_result_capture_bridge *,uint64_t tx,
  size_t before,const char *serialized,size_t bytes,dc_result_capture_attempt **);
 typedef enum { DC_CAPTURE_SOURCE_NOT_COMMITTED,DC_CAPTURE_SOURCE_COMMITTED,
  DC_CAPTURE_SOURCE_UNCERTAIN } dc_capture_source_outcome;
+/* End the caller's active source transaction on its coordinator connection.
+ * If COMMIT fails and the transaction remains active, attempt explicit rollback.
+ * UNCERTAIN can leave the transaction open. The caller still owns the connection. */
+dc_capture_source_outcome dc_result_capture_source_end(sqlite3 *,int commit);
 typedef enum { DC_CAPTURE_ACK_ABORTED,DC_CAPTURE_ACK_OK,
  DC_CAPTURE_ACK_COMMITTED_RETAINED_UNKNOWN,DC_CAPTURE_ACK_UNCERTAIN_RETAINED } dc_capture_source_ack;
 /* AFTER actual caller COMMIT/confirmed rollback, outside transaction. Verify
