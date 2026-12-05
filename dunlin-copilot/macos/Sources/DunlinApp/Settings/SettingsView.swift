@@ -709,6 +709,7 @@ struct ModelEditor: View {
       perform: {
         ownerEpoch = store.identityEpoch
         budgetPreviewVisible = true
+        loadSavedReferencePrice()
         scheduleBudgetPreview()
         normalizeBudget()
         if draft.protocolName != "chat", draft.enableThinking != nil || draft.chatTemplate != nil {
@@ -756,6 +757,7 @@ struct ModelEditor: View {
     .onChange(of: draft.authentication) { _, _ in loadSecret() }
     .onChange(of: page) { _, next in
       if next == "connection" && !credentialLoaded { loadSecret() }
+      if next == "budget" { loadSavedReferencePrice() }
       scheduleBudgetPreview()
     }
     .onChange(of: budgetPreviewKey) { _, key in
@@ -1164,6 +1166,20 @@ struct ModelEditor: View {
     appliedReferenceKey = nil
     appliedReferencePlanningInput = nil
   }
+  private func loadSavedReferencePrice() {
+    guard budgetPreviewVisible, page == "budget", referencePriceCanRefresh,
+      referencePrice?.isFresh != true else { return }
+    let request = UUID(), instance = editorInstance, id = draft.id
+    referencePriceRequest = request
+    store.readReferencePrice(model: id, revision: store.configRevision) { quote in
+      guard referencePriceRequest == request, editorInstance == instance, draft.id == id,
+        budgetPreviewVisible, page == "budget", capabilityConnectionMatchesSaved,
+        let quote else { return }
+      referencePrice = quote
+      referencePriceIssue = "已读取有效期内的公开参考价格。"
+      scheduleBudgetPreview(immediate: true, keepMeasurement: true)
+    }
+  }
   private func refreshReferencePrice() {
     guard referencePriceCanRefresh else { return }
     let request = UUID(), instance = editorInstance, epoch = store.identityEpoch
@@ -1211,7 +1227,7 @@ struct ModelEditor: View {
     }
   }
   private func applyReferenceAdvice() {
-    guard budgetPreviewVisible, page == "budget", NSApp.isActive else { return }
+    guard budgetPreviewVisible, page == "budget" else { return }
     guard let price = referencePrice, price.isFresh else {
       referencePriceIssue = "公开参考记录已过期或不可用，请刷新公开价格。"
       clearReferenceApplication()
@@ -1228,7 +1244,7 @@ struct ModelEditor: View {
     store.previewChatBudget(key, referencePrice: price.id, referencePlanningInput: planning) { reply, raw in
       guard editorInstance == instance, referenceApplyRequest == request else { return }
       referenceApplyWorking = false
-      guard budgetPreviewVisible, page == "budget", NSApp.isActive,
+      guard budgetPreviewVisible, page == "budget",
         budgetPreviewKey == key, referencePrice?.id == price.id,
         draft.contextPlanningInputLimit == planning else {
         referencePriceIssue = "草稿、价格或配置已变化，请核对新预览后应用。"

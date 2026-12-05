@@ -19,6 +19,7 @@ for name, args, result in (
     ("dc_workspace_request", [P, S], P),
     ("dc_confirm_model_deployment", [P, S, I, S], P),
     ("dc_observe_model_reference_price", [P, S, I, S], P),
+    ("dc_read_model_reference_price", [P, S, I], P),
 ):
     function = getattr(lib, name)
     function.argtypes, function.restype = args, result
@@ -170,12 +171,21 @@ try:
         lib.dc_close(store)
         store = lib.dc_open(str(state.resolve()).encode())
         assert store
+        cached = success(decode(lib.dc_read_model_reference_price(store, model_id.encode(), rev)))
+        assert cached == quote
+        assert success(request(op="config.list"))["revision"] == rev
         assert success(request(op="config.list"))["models"][0]["contextAdviceReceipt"] == receipt
         next_config = success(request(op="config.model", id=model_id, revision=rev))
         assert next_config["desktop_context_advice"] == receipt
         manual = success(request(op="config.save", revision=rev, providers=[provider],
                                  models=[dict(candidate, contextBudget=16384, contextAdviceReceipt=receipt)]))
         assert not manual["models"][0].get("contextAdviceReceipt")
+        rebound = success(request(
+            op="config.save", revision=manual["revision"],
+            providers=[dict(provider, credentialRevision=2)],
+            models=[dict(model, credentialRevision=2)]))
+        stale = decode(lib.dc_read_model_reference_price(store, model_id.encode(), rebound["revision"]))
+        assert not stale["ok"] and stale["error"] == "reference_price_unavailable", stale
     print(f"PASS desktop reference advice: {case}")
 finally:
     if store:
