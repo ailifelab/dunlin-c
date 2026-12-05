@@ -15,6 +15,8 @@
 #ifdef __APPLE__
 #include "../dunlin-compact/platform/readonly_command_internal.h"
 #include <sys/sysctl.h>
+#include <Security/Security.h>
+#include <sys/acl.h>
 #endif
 #include <json-c/json.h>
 #include <json-c/printbuf.h>
@@ -3334,10 +3336,88 @@ static int application_probe_path(const char *path){
  return 0;
 }
 
-/* Reuse the exact shared Python argv policy, including trusted system paths.
- * On macOS even a system Python entry can be an installer stub. Validation
- * lets us report this probe as unsupported without launching the executable. */
-static int inventory_python_version(J *argv){
+/* Reuse shared trusted-system normalization, never a PATH or inventory alias.
+ * Only this returned normalized command may enter the private probe helper. */
+/* Explicit macOS host policy: exact normalized /usr/bin/python3 means the
+ * installed Apple CommandLineTools Python, not the /usr/bin installer/xcrun
+ * trampoline, current Xcode selection, PATH or a workspace/inventory alias. */
+static int inventory_python_denial(char *reason,size_t size,const char *text){
+ snprintf(reason,size,"%s",text);return 0;
+}
+/* Do not infer ACL safety from faccessat: a sandbox denial may hide an
+ * otherwise effective allow-write ACL. Conservatively reject every allow ACE
+ * with mutation rights, irrespective of principal, ordering or inheritance.
+ * Read-only allow and deny ACEs (including root's deny-delete) are harmless. */
+static int inventory_python_acl_readonly(acl_t permissions){
+ if(!permissions||acl_valid(permissions))return 0;
+ const acl_permset_mask_t readonly=ACL_READ_DATA|ACL_EXECUTE|ACL_READ_ATTRIBUTES|
+  ACL_READ_EXTATTRIBUTES|ACL_READ_SECURITY|ACL_SYNCHRONIZE;
+ int which=ACL_FIRST_ENTRY;
+ for(;;){
+  acl_entry_t entry;errno=0;
+  if(acl_get_entry(permissions,which,&entry))return errno==EINVAL;
+  which=ACL_NEXT_ENTRY;acl_tag_t tag;acl_permset_mask_t mask;
+  if(acl_get_tag_type(entry,&tag)||acl_get_permset_mask_np(entry,&mask))return 0;
+  if(tag==ACL_EXTENDED_ALLOW){if(mask&~readonly)return 0;}
+  else if(tag!=ACL_EXTENDED_DENY)return 0;
+ }
+}
+static int inventory_python_acl_readonly_fd(int fd){
+ errno=0;acl_t permissions=acl_get_fd_np(fd,ACL_TYPE_EXTENDED);
+ if(!permissions)return errno==ENOENT;
+ int safe=inventory_python_acl_readonly(permissions);acl_free(permissions);return safe;
+}
+static int inventory_not_caller_writable(int parent,const char *name){
+ errno=0;
+ if(!faccessat(parent,name,W_OK,AT_EACCESS))return 0;
+ return errno==EACCES||errno==EPERM||errno==EROFS;
+}
+static int inventory_apple_clt_python(char target[PATH_MAX],char *reason,size_t reason_size){
+ static const char root[]="/Library/Developer/CommandLineTools/";
+ if(!realpath("/Library/Developer/CommandLineTools/usr/bin/python3",target)||
+    strncmp(target,root,sizeof root-1))
+  return inventory_python_denial(reason,reason_size,"Installed Apple CLT Python unavailable or outside the fixed CLT root; Python was not executed.");
+ int parent=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC);struct stat info;
+ if(parent<0)return inventory_python_denial(reason,reason_size,"Could not pin the system root; Python was not executed.");
+ int valid=!fstat(parent,&info)&&info.st_uid==0&&!(info.st_mode&022)&&
+  inventory_python_acl_readonly_fd(parent)&&inventory_not_caller_writable(parent,".");
+ char path[PATH_MAX];snprintf(path,sizeof path,"%s",target);char *at=path+1;
+ while(valid&&*at){
+  char *slash=strchr(at,'/');if(slash)*slash=0;
+  valid=*at&&strcmp(at,".")&&strcmp(at,"..")&&
+   !fstatat(parent,at,&info,AT_SYMLINK_NOFOLLOW)&&info.st_uid==0&&!(info.st_mode&022)&&
+   (slash?S_ISDIR(info.st_mode):S_ISREG(info.st_mode));
+  if(!valid)break;
+  int next=openat(parent,at,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|(slash?O_DIRECTORY:O_NONBLOCK));
+  struct stat pinned;
+  valid=next>=0&&!fstat(next,&pinned)&&pinned.st_dev==info.st_dev&&pinned.st_ino==info.st_ino&&
+   inventory_python_acl_readonly_fd(next)&&inventory_not_caller_writable(parent,at)&&
+   (slash||!faccessat(parent,at,X_OK,AT_EACCESS));
+  if(!valid){if(next>=0)close(next);break;}
+  close(parent);parent=next;if(!slash)break;at=slash+1;
+ }
+ close(parent);
+ if(!valid)return inventory_python_denial(reason,reason_size,"CLT interpreter or an ancestor is untrusted or caller-writable; Python was not executed.");
+ CFURLRef url=CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8 *)target,(CFIndex)strlen(target),false);
+ SecStaticCodeRef code=NULL;SecRequirementRef requirement=NULL;
+ valid=url&&SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code)==errSecSuccess&&
+  SecRequirementCreateWithString(CFSTR("anchor apple and identifier \"com.apple.python3\""),kSecCSDefaultFlags,&requirement)==errSecSuccess&&
+  SecStaticCodeCheckValidity(code,kSecCSStrictValidate,requirement)==errSecSuccess;
+ if(requirement)CFRelease(requirement);if(code)CFRelease(code);if(url)CFRelease(url);
+ return valid?1:inventory_python_denial(reason,reason_size,"CLT Python Apple code identity is invalid; Python was not executed.");
+}
+
+static int inventory_python_name(const char *program){
+ const char *name=strrchr(program,'/');name=name?name+1:program;
+ if(strncmp(name,"python",6))return 0;
+ const char *p=name+6;if(!*p)return 1;
+ for(unsigned part=0;part<3;part++){
+  unsigned digits=0;while(*p>='0'&&*p<='9'){p++;if(++digits>3)return 0;}
+  if(!digits)return 0;if(!*p)return 1;if(*p++!='.')return 0;
+ }
+ return 0;
+}
+static J *inventory_python_command(J *argv){
  size_t n=json_object_array_length(argv);
  if(n!=2&&n!=3)return 0;
  const char *program=probe_arg(argv,0);
@@ -3360,9 +3440,8 @@ static int inventory_python_version(J *argv){
   json_object_put(values);json_object_put(args);return 0;
  }
  J *normalized=dc_readonly_command("exec",args);
- int accepted=normalized!=NULL;
- json_object_put(normalized);json_object_put(args);
- return accepted;
+ json_object_put(args);
+ return normalized;
 }
 
 static inventory_probe probe_kind(const files *s,J *argv){
@@ -3396,7 +3475,8 @@ static inventory_probe probe_kind(const files *s,J *argv){
    (n==1||(n==2&&(!strcmp(last,"-productVersion")||!strcmp(last,"-buildVersion"))))){
   return probe_macos_version;
  }
- if(inventory_python_version(argv))return probe_python_version;
+ /* Python is normalized before host-inventory aliases are considered. */
+ if(inventory_python_name(program))return probe_unknown;
  if(!strcmp(program,"echo")||!strcmp(program,"/bin/echo")||!strcmp(program,"/usr/bin/echo"))return probe_echo;
  {
   int kind=dc_inventory_program_probe(argv,s->observed_programs);
@@ -3464,8 +3544,24 @@ static J *workspace_inventory_plan(const files *s,const char *name,J *args){
  if(!plan)return NULL;
  for(size_t i=0;i<json_object_array_length(plan);i++){
   J *segment=json_object_array_get_idx(plan,i);
-  if(!probe_observed_program(s,get(segment,"argv"))){json_object_put(plan);return NULL;}
-  inventory_probe kind=probe_kind(s,get(segment,"argv"));
+  J *argv=get(segment,"argv"),*python=inventory_python_command(argv);
+  inventory_probe kind;
+  if(python){
+   J *canonical=dc_literal_command_argv("shell",python);
+   json_object_put(python);
+   if(!canonical){json_object_put(plan);return NULL;}
+   if(json_object_object_add(segment,"argv",canonical)){
+    json_object_put(canonical);json_object_put(plan);return NULL;
+   }
+   kind=probe_python_version;
+  }else{
+   const char *program=probe_arg(argv,0);
+   /* A host-observed custom Python path must not widen this exact policy. */
+   if(inventory_python_name(program)||!probe_observed_program(s,argv)){
+    json_object_put(plan);return NULL;
+   }
+   kind=probe_kind(s,argv);
+  }
   J *value=kind==probe_unknown?NULL:json_object_new_int(kind);
   if(!value||json_object_object_add(segment,"kind",value)){
    json_object_put(value);json_object_put(plan);
@@ -3625,9 +3721,6 @@ static const char *probe_observation(const files *s,inventory_probe kind,J *argv
    const char *key=!strcmp(target,"-productVersion")?"kern.osproductversion":"kern.osversion";
    if(!inventory_sysctl(key,value,PATH_MAX))return "unavailable";
   }
- }else if(kind==probe_python_version){
-  snprintf(value,PATH_MAX,"Version not queried. Host inventory does not launch Python.");
-  return "unavailable";
  }
  return *value?"found":"not_found";
 }
@@ -3696,6 +3789,23 @@ static ah_status probe_unavailable(char **out,size_t cap,J *rows){
      result(out,AH_TOOL_REPORTED_FAILURE,encoded);
  json_object_put(receipt);return status;
 }
+static ah_status probe_python_unavailable(char **out,size_t cap,J *rows,const char *reason){
+ J *receipt=json_object_new_object();
+ if(!receipt||!inventory_add(receipt,"error",json_object_new_string("python_runtime_unavailable"))||
+    !inventory_add(receipt,"effectApplied",json_object_new_boolean(0))||
+    !inventory_add(receipt,"pythonExecuted",json_object_new_boolean(0))||
+    !inventory_add(receipt,"message",json_object_new_string(reason))||
+    !inventory_add(receipt,"runtimePolicy",json_object_new_string("macos_apple_clt_python3"))||
+    !inventory_add(receipt,"hostObservations",json_object_get(rows))||
+    !inventory_add(receipt,"unexecutedSegment",json_object_new_int((int)json_object_array_length(rows)))){
+  json_object_put(receipt);return result(out,AH_FAILED,"could not retain unavailable Python observation");
+ }
+ const char *encoded=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);
+ ah_status status=!encoded?result(out,AH_FAILED,"could not encode unavailable Python observation"):
+  strlen(encoded)>cap?result(out,AH_BUDGET,"no budget for unavailable Python observation"):
+  result(out,AH_TOOL_REPORTED_FAILURE,encoded);
+ json_object_put(receipt);return status;
+}
 static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  J *rows=json_object_new_array();
  if(!rows)return result(out,AH_FAILED,"could not allocate inventory output");
@@ -3750,16 +3860,51 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
      }
     }
     status=code?"not_found":"found";
-   }else if(kind==probe_program_version||kind==probe_node_syntax){
+   }else if(kind==probe_program_version||kind==probe_node_syntax||kind==probe_python_version){
     if(!s->probe_runner){ah_status unavailable=probe_unavailable(out,cap,rows);json_object_put(rows);return unavailable;}
     uint64_t elapsed=ah_os_now_ms(NULL)-start;
     if(timeout&&elapsed>=timeout){json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out");}
     const char *command[67]={0};
     for(size_t j=0;j<json_object_array_length(argv);j++)command[j]=probe_arg(argv,j);
     const char *input=kind==probe_node_syntax?command[2]:NULL;
+    J *python=kind==probe_python_version?inventory_python_command(argv):NULL;
+    char executed_python[PATH_MAX]="",python_reason[256]="";
+    const char *requested_python=kind==probe_python_version?probe_arg(argv,0):NULL;
+    int clt_python=0;size_t identity_budget=0;
+    if(kind==probe_python_version&&!python){json_object_put(rows);return AH_FAILED;}
+    if(python){
+     if(!strcmp(requested_python,"/usr/bin/python3")){
+      int trusted=inventory_apple_clt_python(executed_python,python_reason,sizeof python_reason);
+      elapsed=ah_os_now_ms(NULL)-start;
+      if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
+       json_object_put(python);json_object_put(rows);return result(out,AH_CANCELLED,"cancelled during Python validation");
+      }
+      if(timeout&&elapsed>=timeout){json_object_put(python);json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out during Python validation");}
+      if(!trusted){
+       json_object_put(python);ah_status unavailable=probe_python_unavailable(out,cap,rows,python_reason);json_object_put(rows);return unavailable;
+      }
+      clt_python=1;command[0]=executed_python;command[1]=probe_arg(argv,1);command[2]=NULL;
+     }else{
+      struct stat entry;
+      if(!lstat(requested_python,&entry)||errno!=ENOENT){
+       json_object_put(python);ah_status unavailable=probe_python_unavailable(out,cap,rows,"This system Python alias has no supported non-installer runtime policy; Python was not executed.");json_object_put(rows);return unavailable;
+      }
+      /* Real exit127 from the exact normalized missing system alias; no PATH,
+       * original env/source or unrelated interpreter fallback is executed. */
+      command[0]="/bin/sh";command[1]="-c";command[2]=str(python,"command");command[3]=NULL;
+     }
+     identity_budget=6*(strlen(requested_python)+strlen(executed_python))+256;
+     if(identity_budget>=cap-bytes){json_object_put(python);json_object_put(rows);return result(out,AH_BUDGET,"no budget for Python execution identity");}
+     elapsed=ah_os_now_ms(NULL)-start;
+     if(timeout&&elapsed>=timeout){json_object_put(python);json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out before Python execution");}
+     if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
+      json_object_put(python);json_object_put(rows);return result(out,AH_CANCELLED,"cancelled before Python execution");
+     }
+    }
     char *raw=NULL;
-    ah_status ran=s->probe_runner(s->probe_context,s->root,command,input,hooks,cap-bytes,
+    ah_status ran=s->probe_runner(s->probe_context,s->root,command,input,hooks,cap-bytes-identity_budget,
                                  timeout?timeout-(unsigned)elapsed:30000,&raw);
+    json_object_put(python);
     if(raw&&strnlen(raw,cap-bytes+1)>cap-bytes){
      free(raw);json_object_put(rows);return result(out,AH_BUDGET,"private probe receipt exceeds output budget");
     }
@@ -3779,6 +3924,13 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
     code=json_object_get_int(exit_value);
     if((ran==AH_DONE)!=(code==0)){
      json_object_put(execution);json_object_put(rows);return result(out,AH_FAILED,"inconsistent private probe exit code");
+    }
+    if(kind==probe_python_version&&
+       (!inventory_add(execution,"normalizedRequestedExecutable",json_object_new_string(requested_python))||
+        !inventory_add(execution,"runtimePolicy",json_object_new_string(clt_python?"macos_apple_clt_python3":"macos_missing_system_alias"))||
+        !(clt_python?inventory_add(execution,"executedExecutable",json_object_new_string(executed_python)):
+                     inventory_add(execution,"probeLauncher",json_object_new_string("/bin/sh"))))){
+     json_object_put(execution);json_object_put(rows);return result(out,AH_FAILED,"could not retain Python execution identity");
     }
     program_execution=1;
     observed_value=str(execution,"output");
