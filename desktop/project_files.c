@@ -499,14 +499,12 @@ static int writable_parent(int root,int dir,const workspace_peers *peers,int *ve
  return 0;
 }
 #ifdef __APPLE__
-static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks,
-                                size_t cap,unsigned timeout,char **out){
- enum {
+enum {
   PARENT_REQUIRED, OPERATION_WAIT, PARENT_RESOURCE, PEERS_UNAVAILABLE,
   SCOPE_RESOURCE, CANCELLED_MKDIR, CREATED, DURABILITY_UNKNOWN,
   ALREADY_EXISTS, OPEN_DENIED, EXISTING_RESOURCE, CREATE_RESOURCE
- };
- static const char *const receipts[]={
+};
+static const char *const mkdir_receipts[]={
   [PARENT_REQUIRED]="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.",
   [OPERATION_WAIT]="workspace operation could not acquire its turn",
   [PARENT_RESOURCE]="Cannot open the parent directory due to a filesystem or resource failure.",
@@ -519,12 +517,25 @@ static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks
   [OPEN_DENIED]="Permission denied while opening the existing directory; no directory was created.",
   [EXISTING_RESOURCE]="Cannot verify the existing directory due to a filesystem or resource failure.",
   [CREATE_RESOURCE]="Directory creation failed due to a filesystem or storage failure; no directory was created."
- };
+};
+static size_t mkdir_receipt_bytes(void){
  size_t bound=0;
- for(size_t i=0;i<sizeof receipts/sizeof *receipts;i++){
-  size_t bytes=strlen(receipts[i]);
+ for(size_t i=0;i<sizeof mkdir_receipts/sizeof *mkdir_receipts;i++){
+  size_t bytes=strlen(mkdir_receipts[i]);
   if(bytes>bound)bound=bytes;
  }
+ return bound;
+}
+static const char *mkdir_workspace_path(const files *s,const J *args){
+ const char *path=str((J *)args,"path");
+ if(s->temporary||s->mode||s->root<0||!s->protect_credentials||
+    !json_object_is_type(args,json_type_object)||json_object_object_length(args)!=1||
+    !path_ok(path,0)||credential_path(path))return NULL;
+ return path;
+}
+static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks,
+                                size_t cap,unsigned timeout,char **out){
+ size_t bound=mkdir_receipt_bytes();
  /* Keep room for all authoritative outcomes, including a failed durability
   * check after mkdirat. Transfer this owned buffer on every operation path. */
  static const char budget[]="Directory receipt exceeds the output budget";
@@ -538,7 +549,7 @@ static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks
  workspace_peers peers={.gate=-1};
  ah_status status=workspace_operation_begin(s->root,hooks,timeout,&operation);
  if(status!=AH_DONE){
-  strlcpy(*out,receipts[OPERATION_WAIT],bound+1);
+  strlcpy(*out,mkdir_receipts[OPERATION_WAIT],bound+1);
   return status;
  }
  char leaf[NAME_MAX+1];
@@ -580,7 +591,7 @@ static ah_status workspace_mkdir(files *s,const char *path,const ah_hooks *hooks
  if(dir>=0)close(dir);
  workspace_peers_free(&peers);
  workspace_operation_end(&operation);
- strlcpy(*out,receipts[receipt],bound+1);
+ strlcpy(*out,mkdir_receipts[receipt],bound+1);
  return status;
 }
 #endif
@@ -4078,9 +4089,7 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  if(s->temporary)return temporary_check(s,name,args,approval,effect,error,cap);
 #ifdef __APPLE__
  if(!strcmp(name,"mkdir_workspace")){
-  const char *path=str(args,"path");
-  if(s->mode||s->root<0||!s->protect_credentials||json_object_object_length(args)!=1||
-     !path_ok(path,0)||credential_path(path)){
+  if(!mkdir_workspace_path(s,args)){
    snprintf(error,cap,"Use mkdir_workspace with one directory path relative to this project, without symlinks.");
    return AH_TOOL_UNAVAILABLE;
   }
@@ -4237,16 +4246,17 @@ static ah_status check(void *ctx,const char *name,J *args,int *approval,int *eff
 /* Scoped to the worker while dispatching through the original tool route.
  * The coordinator owns and releases the original workspace lock. */
 static _Thread_local const files *read_group_root;
+enum { PROJECT_TOOL_ERROR_BYTES=256 };
 static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah_hooks *hooks,
                                      size_t cap,unsigned timeout,char **out,int file_only){
- files *s=ctx;int approval=0,effect=0;char err[256];ah_status checked=check_arguments(ctx,name,args,&approval,&effect,err,sizeof err);if(checked!=AH_DONE)return result(out,checked,err);
+ files *s=ctx;int approval=0,effect=0;char err[PROJECT_TOOL_ERROR_BYTES];ah_status checked=check_arguments(ctx,name,args,&approval,&effect,err,sizeof err);if(checked!=AH_DONE)return result(out,checked,err);
  if(!strcmp(name,"web_search"))return dc_web_search_call(s->web_search,args,hooks,cap,timeout,out);
  if(!strcmp(name,"web_fetch"))return call_web_fetch(str(args,"url"),hooks,cap,timeout,s->web_fetch_http_errors,s->web_fetch_redirect,out);
  if(!strcmp(name,"read_skill_resource")){*out=dc_skill_resource(s->data_directory,s->skills,args,cap);return *out?AH_DONE:result(out,AH_FAILED,"resource not enabled, changed, binary, unsafe or exceeds limit");}
  if(s->temporary)return temporary_call(s,name,args,hooks,cap,timeout,out);
 #ifdef __APPLE__
  if(!strcmp(name,"mkdir_workspace")){
-  char error[256];
+  char error[PROJECT_TOOL_ERROR_BYTES];
   int approval,effect;
   ah_status checked=check_arguments(s,name,args,&approval,&effect,error,sizeof error);
   if(checked!=AH_DONE)return result(out,checked,error);
@@ -4424,6 +4434,14 @@ int dc_project_tools_identity(const ah_tool_service *tools,const char *device,co
  if(!root_matches(s->root,device,inode)||!ah_linux_tools_root_identity(&s->commands,&d,&i))return 0;
  snprintf(dev,sizeof dev,"%" PRIu64,d);snprintf(ino,sizeof ino,"%" PRIu64,i);return !strcmp(device,dev)&&!strcmp(inode,ino);
 }
+#ifdef __APPLE__
+size_t dc_project_tools_mkdir_receipt_bound(const ah_tool_service *tools,const char *device,
+                                          const char *inode,const J *arguments){
+ if(!dc_project_tools_identity(tools,device,inode)||!mkdir_workspace_path(tools->ctx,arguments))return 0;
+ size_t body=mkdir_receipt_bytes();
+ return body>PROJECT_TOOL_ERROR_BYTES-1?body:PROJECT_TOOL_ERROR_BYTES-1;
+}
+#endif
 ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const char *operation,
  const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,
  ah_workspace_command_executor executor,void *user,char **out){

@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,11 +50,48 @@ static ah_status create(ah_tool_service *service,const char *path,size_t cap,
     return status;
 }
 
+static void prove_direct_route(ah_tool_service *tools,const char *root) {
+    struct stat root_stat;
+    assert(stat(root,&root_stat)==0);
+    char device[32],inode[32];
+    snprintf(device,sizeof device,"%ju",(uintmax_t)root_stat.st_dev);
+    snprintf(inode,sizeof inode,"%ju",(uintmax_t)root_stat.st_ino);
+    struct json_object *valid=json_tokener_parse("{\"path\":\"proof-only\"}");
+    struct json_object *wrong_shape=json_tokener_parse("{\"path\":\"proof-only\",\"extra\":1}");
+    struct json_object *wrong_path=json_tokener_parse("{\"path\":\"\"}");
+    assert(dc_project_tools_mkdir_receipt_bound(tools,device,inode,valid)==255);
+    assert(dc_project_tools_mkdir_receipt_bound(tools,device,"0",valid)==0);
+    assert(dc_project_tools_mkdir_receipt_bound(tools,"",inode,valid)==0);
+    assert(dc_project_tools_mkdir_receipt_bound(tools,device,inode,wrong_shape)==0);
+    assert(dc_project_tools_mkdir_receipt_bound(tools,device,inode,wrong_path)==0);
+    assert(dc_project_tools_mkdir_receipt_bound(tools,device,inode,NULL)==0);
+    ah_tool_service wrapped=*tools;
+    wrapped.call=NULL;
+    assert(dc_project_tools_mkdir_receipt_bound(&wrapped,device,inode,valid)==0);
+    const char *const policies[]={"readOnly","noTools"};
+    for(size_t i=0;i<sizeof policies/sizeof *policies;i++){
+        ah_tool_service denied={0};
+        assert(dc_project_tools_open(&denied,root,policies[i]));
+        assert(dc_project_tools_mkdir_receipt_bound(&denied,device,inode,valid)==0);
+        dc_project_tools_close(&denied);
+    }
+    ah_tool_service unbound={0};
+    assert(dc_project_tools_open(&unbound,"","ask"));
+    assert(dc_project_tools_mkdir_receipt_bound(&unbound,device,inode,valid)==0);
+    dc_project_tools_close(&unbound);
+    assert(!directory_exists(root,"proof-only"));
+    json_object_put(wrong_path);
+    json_object_put(wrong_shape);
+    json_object_put(valid);
+    puts("native mkdir receipt proof requires the direct service, valid pinned roots and write policy PASS");
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     const char *root=argv[1];
     ah_tool_service service={0};
     assert(dc_project_tools_open(&service,root,"ask"));
+    prove_direct_route(&service,root);
     /* 91 excludes the terminating NUL. It is the largest original receipt
      * among these fixed body branches, including operational failure. */
     const size_t capacity=91;

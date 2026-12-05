@@ -24,9 +24,24 @@ static ah_status saver_route(void *user,const ah_tool_service *tools,const char 
     save_host *h=user;
     (void)key;
     (void)operation;
-    (void)args;
-    return h->capture.valid&&h->tools==tools&&dc_project_tools_identity(tools,h->device,h->inode)
+    return h->capture.valid&&h->tools==tools&&
+        dc_project_tools_mkdir_receipt_bound(tools,h->device,h->inode,args)
         ? AH_DONE:AH_DENIED;
+}
+static ah_status saver_receipt_route(void *user,const ah_tool_reservation_view_v1 *view,
+                                    dl_result_capture_route_bound *bound){
+    save_host *h=user;
+    size_t capacity=dc_project_tools_mkdir_receipt_bound(
+        view->tools,h->device,h->inode,view->arguments);
+    if(!capacity||view->tools!=h->tools||strcmp(view->name,"mkdir_workspace"))return AH_DENIED;
+    /* The direct raw bound is proven by the real project service. The test
+     * still supplies the paired-row bound, generation and hold callbacks. */
+    ah_status status=route(&h->capture,view,bound);
+    if(status==AH_DONE){
+        bound->raw_bytes=capacity;
+        bound->hold=h;
+    }
+    return status;
 }
 static int invalidate_after_sql_writes(void *user){
     ((save_host *)user)->capture.valid=0;
@@ -153,11 +168,13 @@ int main(int argc,char **argv){
     sql(store.db,"COMMIT");
     assert(sqlite3_open(database,&h.observer)==SQLITE_OK);
 
+    dc_workspace_guest_route approved_route={.project=&tools};
     dc_result_capture_bridge_options options={
         .db=store.db,.chat="chat-B",.run="run-B",.tools=&tools,
-        .effects={&h.capture,entropy,execute},.max_source_bytes=65536,.route_user=&h,.route_valid=saver_route,
+        .effects=dc_workspace_guest_effects(&approved_route),.max_source_bytes=65536,
+        .route_user=&h,.route_valid=saver_route,
         .capture={.rootfd=spool,.quota_bytes=1024*1024,.quota_files=32,.host={
-            .user=&h.capture,.is_coordinator=coordinator,.stop=stop,.route_acquire=route,
+            .user=&h,.is_coordinator=coordinator,.stop=stop,.route_acquire=saver_receipt_route,
             .route_release=release,.next_request_acquire=next,.next_request_release=release}}
     };
     id("desktop-save-scope",options.capture.scope);
