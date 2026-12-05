@@ -4,6 +4,22 @@
 #define DC_DESKTOP_SOURCE "../desktop/desktop.c"
 #endif
 #include <json-c/json.h>
+#include <assert.h>
+#include <dunlin/compact/runtime.h>
+static ah_result capture_test_coordinator(ak_scope *,const ah_limits *,const ah_hooks *,
+    const char *,const char *,const ah_tool_service *,const ah_session_service *,
+    const dunlin_clock_v1 *,const ah_model_retry_v1 *,int);
+#define dunlin_turn_with_coordinator capture_test_coordinator
+#ifndef P3_OLD_DESKTOP
+#include "../desktop/persistent_shell.h"
+static unsigned production_shell_installs;
+static int capture_test_shell_tools(dc_shell_tools_run *run,ah_tool_service *out){
+    int ok=dc_shell_tools(run,out);
+    if(ok&&out->ctx)production_shell_installs++;
+    return ok;
+}
+#define dc_shell_tools capture_test_shell_tools
+#endif
 static int fail_pair_copy, fail_pair_serialize;
 static int saver_deep_copy(struct json_object *src,struct json_object **dst,json_c_shallow_copy_fn *copy){
     if(fail_pair_copy){
@@ -26,6 +42,56 @@ static const char *saver_serialize(struct json_object *row,int flags){
 #undef valid
 #undef json_object_to_json_string_ext
 #undef json_object_deep_copy
+#undef dc_shell_tools
+#undef dunlin_turn_with_coordinator
+
+/* Observation only: original session callbacks and their real lease remain
+ * authoritative. No fixture route, target, save, approval or tool substitutes. */
+static struct {
+    unsigned turns,opens,closes,held_at_close,closed_bridge,reopened_hold,owner_checks;
+    ah_status statuses[2];
+    void (*close)(void *);
+} production_boundary;
+static ah_status boundary_open(void *ctx,const char *id,void **out,J **state){
+    const ah_session_service *original=ctx;
+    ah_status status=original->open(original->ctx,id,out,state);
+    if(status==AH_DONE){
+        lease *l=*out;production_boundary.opens++;
+        if(l->native_capture&&capture_coordinator(l->native_capture))production_boundary.owner_checks++;
+        if(l->native_capture&&l->native_capture->successor&&
+           l->native_capture->successor->committed&&!l->native_capture->successor->consumed){
+            assert(!l->source_capture);production_boundary.reopened_hold++;
+        }
+    }
+    return status;
+}
+static void boundary_close(void *value){
+    lease *l=value;
+    int held=l->native_capture&&l->native_capture->successor&&
+        l->native_capture->successor->committed&&!l->native_capture->successor->consumed;
+    if(held){assert(l->source_capture);production_boundary.held_at_close++;}
+    production_boundary.close(value);production_boundary.closes++;
+    if(held){
+        assert(!l->source_capture&&l->native_capture->successor&&
+            l->native_capture->successor->committed&&!l->native_capture->successor->consumed);
+        production_boundary.closed_bridge++;
+    }
+}
+static ah_result capture_test_coordinator(ak_scope *scope,const ah_limits *limits,const ah_hooks *hooks,
+    const char *id,const char *input,const ah_tool_service *tools,const ah_session_service *storage,
+    const dunlin_clock_v1 *clock,const ah_model_retry_v1 *retry,int slicing){
+    if(!getenv("P3_CAPTURE_SOFT8"))
+        return dunlin_turn_with_coordinator(scope,limits,hooks,id,input,tools,storage,clock,retry,slicing);
+    assert(slicing==1&&limits->max_rounds==8&&production_boundary.turns<2);
+    unsigned turn=production_boundary.turns++;
+    if(turn)assert(!input);
+    production_boundary.close=storage->close;
+    const ah_session_service observed={.ctx=(void *)storage,.open=boundary_open,
+        .save=storage->save,.close=boundary_close};
+    ah_result result=dunlin_turn_with_coordinator(scope,limits,hooks,id,input,tools,&observed,clock,retry,slicing);
+    production_boundary.statuses[turn]=result.status;
+    return result;
+}
 #define main bridge_component_fixture_main
 #include "result_capture_bridge.c"
 #undef main
@@ -260,7 +326,211 @@ static void run_reserved_saver(save_host *h,lease *session,const ah_tool_service
     assert(h->capture.releases==2&&!session->source_capture_attempt);
     free(result.text);
 }
+typedef struct {
+    unsigned approvals,held,consumed,commits;
+    unsigned slices,reads,mkdirs,event_order,held_order,slice_order,consumed_order;
+    char run[65];
+    int deny,cancel,source_fault;
+    dc_store *worker;
+    sqlite3_stmt *borrowed;
+} production_observation;
+static int production_source_fault(void *user,int action,const char *name,
+    const char *detail,const char *database,const char *trigger){
+    production_observation *o=user;(void)detail;(void)database;(void)trigger;
+    if(action==SQLITE_TRANSACTION&&(!strcmp(name,"COMMIT")||!strcmp(name,"ROLLBACK")))
+        return o->source_fault?SQLITE_DENY:SQLITE_OK;
+    return SQLITE_OK;
+}
+static int production_approve(void *user,const char *name,const char *arguments){
+    production_observation *o=user;
+    assert(!strcmp(name,"mkdir_workspace"));
+    J *args=json_tokener_parse(arguments);
+    assert(args&&source_text_is(get(args,"path"),"owned"));
+    json_object_put(args);o->approvals++;return !o->deny;
+}
+static int production_cancelled(void *user){return ((production_observation *)user)->cancel;}
+static void production_event(void *user,const char *name,const char *data){
+    production_observation *o=user;(void)data;
+    if(!strcmp(name,"capture.next.held"))o->held++;
+    if(!strcmp(name,"capture.next.consumed"))o->consumed++;
+    if(!strcmp(name,"chat.commit"))o->commits++;
+    if(!strcmp(name,"capture.next.refused"))printf("successor refused: %s\n",data);
+    if(getenv("P3_CAPTURE_SOFT8")){
+        unsigned order=++o->event_order;
+        if(!strcmp(name,"capture.next.held"))o->held_order=order;
+        if(!strcmp(name,"capture.next.consumed"))o->consumed_order=order;
+        if(!strcmp(name,"chat.commit")){
+            J *notice=json_tokener_parse(data);const char *run=json_object_get_string(get(notice,"run"));
+            assert(run&&strlen(run)==64);
+            if(o->run[0])assert(!strcmp(run,o->run));else memcpy(o->run,run,65);
+            json_object_put(notice);
+        }
+        if(!strcmp(name,"turn.auto_continue")){
+            J *notice=json_tokener_parse(data);
+            assert(source_text_is(get(notice,"reason"),"round_slice")&&json_object_get_int(get(notice,"segment"))==2);
+            json_object_put(notice);o->slices++;o->slice_order=order;
+        }
+        if(!strcmp(name,"tool.post_execute")){
+            if(!strncmp(data,"soft-read-",10))o->reads++;
+            else {assert(!strcmp(data,"call-product"));o->mkdirs++;}
+        }
+    }
+    if(!strcmp(name,"tool.post_execute")&&getenv("P3_CAPTURE_CANCEL"))o->cancel=1;
+    int pending=!strcmp(name,"capture.next.held");
+    int returned=!strcmp(name,"tool.post_execute");
+    const char *phase=getenv("P3_CAPTURE_SAVE_FAULT");
+    if(phase&&((pending&&!strcmp(phase,"pending"))||(returned&&!strcmp(phase,"returned")))){
+        o->source_fault=1;
+        assert(sqlite3_set_authorizer(o->worker->db,production_source_fault,o)==SQLITE_OK);
+    }
+    if(getenv("P3_CAPTURE_BORROWED")&&pending){
+        assert(!o->borrowed&&sqlite3_prepare_v2(o->worker->db,"SELECT 1",-1,&o->borrowed,NULL)==SQLITE_OK);
+    }
+}
+static int run_production_dispatch(const char *root,const char *url){
+    char state_path[4096],project_path[4096],directory[4096];
+    assert(snprintf(state_path,sizeof state_path,"%s/state",root)<(int)sizeof state_path);
+    assert(snprintf(project_path,sizeof project_path,"%s/project",root)<(int)sizeof project_path);
+    assert(mkdir(state_path,0700)==0&&mkdir(project_path,0700)==0);
+    if(getenv("P3_CAPTURE_SPOOL_BLOCKED")){
+        char path[4096];assert(snprintf(path,sizeof path,"%s/tool-receipts",state_path)<(int)sizeof path);
+        int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);
+        assert(write(fd,"owned capture-root obstacle",27)==27);assert(close(fd)==0);
+    }
+    const char *operation=getenv("P3_CAPTURE_OPERATION");
+    int plain=operation&&!strcmp(operation,"text"),read_only=operation&&!strcmp(operation,"read");
+    int soft8=getenv("P3_CAPTURE_SOFT8")!=NULL;
+    if(read_only||soft8){
+        char path[4096];assert(snprintf(path,sizeof path,"%s/seed.txt",project_path)<(int)sizeof path);
+        int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);
+        static const char seed[]="P3 independently owned read content\n";
+        assert(write(fd,seed,sizeof seed-1)==sizeof seed-1);assert(close(fd)==0);
+    }
+    dc_store *owner=dc_open(state_path);assert(owner);
+    J *setup=json_object_new_object();
+    assert(setup&&put_source_field(setup,"op",json_object_new_string("projects.create"))&&
+        put_source_field(setup,"id",json_object_new_string("p3-project"))&&
+        put_source_field(setup,"name",json_object_new_string("P3 owned project"))&&
+        put_source_field(setup,"path",json_object_new_string(project_path))&&
+        put_source_field(setup,"instructions",json_object_new_string(""))&&
+        put_source_field(setup,"model",json_object_new_string(""))&&
+        put_source_field(setup,"policy",json_object_new_string("ask"))&&
+        put_source_field(setup,"context",json_object_new_array()));
+    char *response=dc_workspace_request(owner,json_object_to_json_string_ext(setup,JSON_C_TO_STRING_PLAIN));
+    J *reply=response?json_tokener_parse(response):NULL;assert(json_object_get_boolean(get(reply,"ok")));
+    dc_free(response);json_object_put(reply);json_object_put(setup);
+    assert(dc_add_chat(owner,"p3-chat","P3 actual dispatch",project_path));
+    int helper=dc_workspace_local_command_available();
+    printf("actual native helper authenticated=%d\n",helper);
+    if(!helper){dc_close(owner);return 77;}
+    dc_store *worker=dc_open_chat_worker(owner,"p3-chat");assert(worker);
+    J *configuration=json_tokener_parse(
+        "{\"model\":\"p3-loopback\",\"protocol\":\"chat\",\"stream\":false,"
+        "\"desktop_auth\":\"none\",\"desktop_tools\":\"ask\",\"desktop_persistent_shell\":true,\"max_tokens\":128,"
+        "\"max_rounds\":8,\"task_timeout_ms\":30000,\"timeout_ms\":10000,"
+        "\"desktop_context\":{\"modelLimit\":32768,\"deploymentLimit\":0,"
+        "\"selectedLimit\":32768,\"outputLimit\":1024,\"requestedOutput\":128,"
+        "\"reserve\":128,\"strategy\":\"recent\",\"automatic\":true,"
+        "\"threshold\":0.95,\"retainTurns\":2,\"summaryOutput\":128}}");
+    assert(configuration&&put_source_field(configuration,"base_url",json_object_new_string(url)));
+    if(soft8)json_object_object_del(configuration,"max_rounds"); /* Actual default zero. */
+    if(getenv("P3_CAPTURE_WINDOW")){
+        int window=atoi(getenv("P3_CAPTURE_WINDOW"));assert(window>0);
+        assert(put_source_field(get(configuration,"desktop_context"),"selectedLimit",json_object_new_int(window)));
+    }
+    production_observation observation={.deny=getenv("P3_CAPTURE_DENY")!=NULL,.worker=worker};
+    dc_hooks hooks={.user=&observation,.approve=production_approve,.event=production_event,
+        .cancelled=production_cancelled};
+    int committed=0;
+    char *wire=dc_run_message_with_inbox_knowledge(worker,"p3-chat",
+        json_object_to_json_string_ext(configuration,JSON_C_TO_STRING_PLAIN),
+        soft8?"Read the owned seed file and create the owned directory.":
+        plain?"Reply with the requested text.":read_only?"Read seed.txt.":"Create the owned directory.",
+        &hooks,"",NULL,&committed,NULL,NULL,NULL);
+    J *out=wire?json_tokener_parse(wire):NULL;
+    printf("normal product dispatch result=%s approvals=%u held=%u consumed=%u commits=%u\n",
+        wire?wire:"NULL",observation.approvals,observation.held,observation.consumed,observation.commits);
+    assert(snprintf(directory,sizeof directory,"%s/owned",project_path)<(int)sizeof directory);
+    struct stat result;
+    int effect=stat(directory,&result)==0&&S_ISDIR(result.st_mode);
+    int bindings=scalar(owner->db,"SELECT count(*) FROM sqlite_master WHERE name='result_capture_bindings_v1'");
+    int pairs=bindings?scalar(owner->db,"SELECT count(*) FROM result_capture_bindings_v1 WHERE pair_source IS NOT NULL"):0;
+    printf("normal product owned_mkdir=%d bindings_table=%d paired_source=%d input_committed=%d\n",
+        effect,bindings,pairs,committed);
+    int pass=source_text_is(get(out,"status"),"completed")&&effect&&committed&&
+        observation.approvals==1&&observation.held==1&&observation.consumed==1&&pairs==1;
+    if(getenv("P3_CAPTURE_LONG_ID"))pass=!effect&&observation.approvals==0&&observation.held==0&&pairs==0;
+    if(observation.deny)pass=!effect&&observation.approvals==1&&observation.held==1&&observation.consumed==0&&pairs==0;
+    if(getenv("P3_CAPTURE_CANCEL"))pass=effect&&observation.approvals==1&&observation.held==1&&
+        observation.consumed==0&&pairs==1&&source_text_is(get(out,"status"),"cancelled");
+    if(getenv("P3_CAPTURE_WINDOW"))pass=!effect&&observation.approvals==0&&observation.held==0&&pairs==0&&
+        source_text_is(get(out,"status"),"budget");
+    if(getenv("P3_CAPTURE_SAVE_FAULT")){
+        int returned=!strcmp(getenv("P3_CAPTURE_SAVE_FAULT"),"returned");
+        printf("failed writer retired=%d attempt_phase=%s\n",worker->db==NULL,getenv("P3_CAPTURE_SAVE_FAULT"));
+        pass=effect==returned&&observation.approvals==1&&
+            observation.held==1&&observation.consumed==0&&pairs==0&&worker->db==NULL&&
+            source_text_is(get(out,"status"),"unknown");
+    }
+    if(getenv("P3_CAPTURE_BORROWED")){
+        assert(observation.borrowed&&worker->db&&sqlite3_get_autocommit(worker->db));
+        printf("borrowed SELECT retained and source autocommit=%d\n",sqlite3_get_autocommit(worker->db));
+        pass=!effect&&observation.approvals==1&&observation.held==1&&!observation.consumed&&pairs==0;
+        assert(sqlite3_finalize(observation.borrowed)==SQLITE_OK);observation.borrowed=NULL;
+    }
+    if(plain||read_only)pass=source_text_is(get(out,"status"),"completed")&&committed&&!effect&&
+        !observation.approvals&&!observation.held&&!observation.consumed&&!bindings&&!pairs;
+    else if(getenv("P3_CAPTURE_SPOOL_BLOCKED"))pass=
+        source_text_is(get(out,"status"),"failed")&&!effect&&!observation.approvals&&
+        !observation.held&&!observation.consumed&&!bindings&&!pairs&&committed;
+    if(plain||read_only||getenv("P3_CAPTURE_SPOOL_BLOCKED")){
+        char path[4096];struct stat spool_state;
+        assert(snprintf(path,sizeof path,"%s/tool-receipts",state_path)<(int)sizeof path);
+        if(getenv("P3_CAPTURE_SPOOL_BLOCKED"))
+            assert(lstat(path,&spool_state)==0&&S_ISREG(spool_state.st_mode)&&spool_state.st_size==27);
+        else assert(lstat(path,&spool_state)==-1&&errno==ENOENT);
+    }
+    if(soft8){
+        J *source=state(owner,"p3-chat"),*rows=get(source,"messages");
+        unsigned read_rows=0,mkdir_rows=0;
+        for(size_t i=0;i<json_object_array_length(rows);i++){
+            J *row=json_object_array_get_idx(rows,i);
+            if(!source_text_is(get(row,"role"),"tool"))continue;
+            const char *id=json_object_get_string(get(row,"tool_call_id"));
+            const char *content=json_object_get_string(get(row,"content"));
+            if(!strncmp(id,"soft-read-",10)){
+                assert(content&&strstr(content,"P3 independently owned read content"));read_rows++;
+            }else {assert(!strcmp(id,"call-product"));mkdir_rows++;}
+        }
+        assert(source_text_is(get(source,"_dunlin_run"),observation.run));
+        assert(!get(source,"pending")&&!get(source,AH_PENDING_OPERATION_KEY)&&
+            !json_object_get_boolean(get(source,"active")));
+        printf("soft8: turns=%u opens=%u closes=%u held_close=%u bridge_closed=%u held_reopen=%u owners=%u "
+            "first=%s second=%s slices=%u reads=%u mkdirs=%u source_reads=%u source_mkdirs=%u order=%u/%u/%u same_run=%s\n",
+            production_boundary.turns,production_boundary.opens,production_boundary.closes,
+            production_boundary.held_at_close,production_boundary.closed_bridge,production_boundary.reopened_hold,
+            production_boundary.owner_checks,ah_status_name(production_boundary.statuses[0]),
+            ah_status_name(production_boundary.statuses[1]),observation.slices,observation.reads,observation.mkdirs,
+            read_rows,mkdir_rows,observation.held_order,observation.slice_order,observation.consumed_order,observation.run);
+        pass=pass&&production_boundary.turns==2&&production_boundary.opens==2&&production_boundary.closes==2&&
+            production_boundary.held_at_close==1&&production_boundary.closed_bridge==1&&
+            production_boundary.reopened_hold==1&&production_boundary.owner_checks==2&&
+            production_boundary.statuses[0]==AH_ROUND_PAUSED&&production_boundary.statuses[1]==AH_DONE&&
+            observation.slices==1&&observation.reads==7&&observation.mkdirs==1&&read_rows==7&&mkdir_rows==1&&
+            observation.held_order<observation.slice_order&&observation.slice_order<observation.consumed_order&&
+            scalar(owner->db,"SELECT count(*) FROM result_capture_bindings_v1")==1;
+        json_object_put(source);
+    }
+#ifndef P3_OLD_DESKTOP
+    printf("actual persistent wrapper installs=%u\n",production_shell_installs);
+    pass=pass&&production_shell_installs==1;
+#endif
+    json_object_put(out);dc_free(wire);json_object_put(configuration);
+    dc_close(worker);dc_close(owner);
+    return pass?0:1;
+}
 int main(int argc,char **argv){
+    if(argc==4&&!strcmp(argv[2],"production-dispatch"))return run_production_dispatch(argv[1],argv[3]);
     assert(argc==3);
     check_native_pair_bound();
     check_pair_encoding_bound();

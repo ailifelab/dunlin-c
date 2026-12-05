@@ -1,10 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 #include "persistent_shell.h"
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include "dunlin/compact/json.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/persistent_shell_workspace.h"
+#ifdef __APPLE__
+#include "../dunlin-compact/platform/macos/workspace_local_command.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -18,7 +24,11 @@ typedef struct {
     char *root;
     uint64_t device,inode;
     int busy,unusable;
+#ifdef __APPLE__
+    workspace_local_shell *host;
+#else
     dl_workspace_shell *host;
+#endif
     dl_shell_session *session;
 } shell_slot;
 struct dc_shell_pool {
@@ -46,7 +56,11 @@ static int discard(shell_slot *s)
 {
     if(s->session&&!dl_shell_session_close(s->session))return 0;
     s->session=NULL;
+#ifdef __APPLE__
+    if(s->host&&!workspace_local_shell_close(s->host))return 0;
+#else
     if(s->host&&!dl_workspace_shell_close(s->host))return 0;
+#endif
     free(s->root);
     *s=(shell_slot){0};
     return 1;
@@ -106,6 +120,14 @@ static const char *string(J *value)
     const char *s=json_object_get_string(value);
     return s&&strlen(s)==(size_t)json_object_get_string_len(value)?s:NULL;
 }
+#ifdef __APPLE__
+static int local_available(const dc_shell_tools_run *r) {
+    workspace_local_bundle current;
+    return r->local_helper&&workspace_local_bundle_resolve(&current)&&
+        !strcmp(current.supervisor,r->local_helper->supervisor)&&
+        !strcmp(current.runner,r->local_helper->runner);
+}
+#endif
 
 static J *schema(void *opaque)
 {
@@ -154,6 +176,13 @@ static ah_status check(void *opaque,const char *name,J *args,int *approval,int *
         if(!has_id||json_object_object_length(args)!=1)goto invalid;
         return AH_DONE;
     }
+#ifdef __APPLE__
+    if(!local_available(r)){
+        *approval=*effect=0;
+        snprintf(error,cap,"Command executor unavailable. Enable the local command helper in Settings.");
+        return AH_TOOL_UNAVAILABLE;
+    }
+#endif
     const char *command=string(get(args,"command"));
     if(!command||!*command||strlen(command)>32768||json_object_object_length(args)!=1+has_id)goto invalid;
     J *plain=json_object_new_object();
@@ -214,10 +243,21 @@ static shell_slot *allocate(dc_shell_pool *p,dc_shell_tools_run *r)
     return NULL;
 }
 
-static int start(shell_slot *s)
+static int start(shell_slot *s,dc_shell_tools_run *r)
 {
     dl_shell_transport_v1 transport;
+#ifdef __APPLE__
+    if(!local_available(r))return 0;
+    int fd=open(s->root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat info;
+    if(fd<0)return 0;
+    if(fstat(fd,&info)||(uint64_t)info.st_dev!=s->device||(uint64_t)info.st_ino!=s->inode){close(fd);return 0;}
+    s->host=workspace_local_shell_open(r->local_helper,fd,&transport);
+    close(fd);
+#else
+    (void)r;
     s->host=dl_workspace_shell_open(s->root,s->device,s->inode,&transport);
+#endif
     if(s->host)s->session=dl_shell_session_open(&transport);
     return s->session!=NULL;
 }
@@ -320,7 +360,7 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
     const char *command=string(get(args,"command"));
     size_t limit=(cap-360)/6;
     if(limit>65536)limit=65536;
-    int started=s->session||start(s);
+    int started=s->session||start(s,r);
     dl_shell_status rc=started?dl_shell_session_run(s->session,command,
         strlen(command),timeout,limit,hooks?hooks->cancelled:NULL,hooks?hooks->user:NULL,&observed):
         DL_SHELL_UNAVAILABLE;
@@ -341,6 +381,7 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
         AH_UNKNOWN:AH_DONE;
     if(rc==DL_SHELL_TIMEOUT_BEFORE_DISPATCH)status=AH_TIMEOUT;
     if(rc==DL_SHELL_CANCELLED_BEFORE_DISPATCH)status=AH_CANCELLED;
+    if(rc==DL_SHELL_UNAVAILABLE)status=AH_TOOL_UNAVAILABLE;
     return encode(value,cap,out,status);
 }
 

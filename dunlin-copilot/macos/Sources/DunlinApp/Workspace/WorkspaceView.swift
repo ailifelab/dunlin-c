@@ -356,12 +356,20 @@ struct MainView: View {
     .onChange(of: store.selected, initial: true) { old, new in
       if let old, old != new { closeFilePages() }
       store.selectChat(from: old, to: new)
+      store.refreshPersistentBashPreference()
     }
     .onChange(of: store.route) { _, route in
       closeFilePages()
       if route == "chat", let id = store.selected { store.restoreChatMetadata(id) }
     }
+    .onChange(of: store.configurationReady) { _, _ in
+      store.refreshPersistentBashPreference()
+    }
+    .onChange(of: store.selectedChatBusy) { _, running in
+      if !running { store.refreshPersistentBashPreference() }
+    }
     .onChange(of: store.identityEpoch) { _, _ in
+      store.refreshPersistentBashPreference()
       skillDraft = nil
       refreshSkillSuggestion(skillSuggestionSource)
       grantResultText = nil
@@ -799,6 +807,26 @@ struct MainView: View {
             || ["dsh-pet-live2d", "dsh-pet", "dsh-pet-sayaka", "dsh-pet-dafeiyu"].contains($0.package) }) {
           Button("桌宠…", systemImage: "pawprint") { composerCompanionRequest = UUID() }
             .accessibilityIdentifier("chat.companions")
+        }
+        if let chat = store.selected {
+          let epoch = store.identityEpoch
+          Toggle(isOn: Binding(
+            get: { store.selectedPersistentBashPreference?.enabled ?? false },
+            set: { store.setPersistentBashPreference($0, chat: chat, epoch: epoch) }
+          )) {
+            Text(store.persistentBashLoading ? "持久 Bash（读取中…）"
+              : store.selectedPersistentBashPreference?.supported == false
+                ? "持久 Bash（本聊天，当前不可用）" : "持久 Bash（本聊天）")
+          }
+          .disabled(!store.canChangePersistentBashPreference)
+          .help("显式开启后保留本聊天的 Bash 变量和工作目录，工具审批规则不变。关闭会结束该持久会话；运行中不可更改。")
+          .accessibilityIdentifier("chat.shell.persistent")
+          if store.persistentBashError != nil || store.selectedPersistentBashPreference == nil {
+            Button("重新读取持久 Bash 设置") { store.refreshPersistentBashPreference() }
+              .disabled(store.persistentBashLoading)
+              .accessibilityIdentifier("chat.shell.reload")
+          }
+          Divider()
         }
         Button("查看工具授权…", systemImage: "lock.shield") { grantsVisible = true }
           .disabled(store.attachmentInteraction)

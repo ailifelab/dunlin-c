@@ -79,7 +79,7 @@ static bool command_path(char *value, size_t capacity) {
     return size > 0 && (size_t)size < capacity;
 }
 
-static int execute(char *const command[]) {
+static int execute(char *const command[], bool persistent) {
     char path[PATH_MAX + 80];
     if (!command_path(path, sizeof path)) return EINVAL;
     posix_spawnattr_t attributes;
@@ -96,7 +96,9 @@ static int execute(char *const command[]) {
             POSIX_SPAWN_SETEXEC | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
         if (!error) error = posix_spawnattr_setsigdefault(&attributes, &defaults);
         if (!error) error = posix_spawnattr_setsigmask(&attributes, &mask);
-        if (!error) error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        if (!error) error = persistent ?
+            posix_spawn_file_actions_adddup2(&actions, dc_command_shell_fd, STDIN_FILENO) :
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         for (int fd = STDOUT_FILENO; !error && fd <= STDERR_FILENO; ++fd)
             error = posix_spawn_file_actions_addinherit_np(&actions, fd);
         char *environment[] = {path,
@@ -122,7 +124,9 @@ int main(int argc, char **argv) {
     sigemptyset(&ignore.sa_mask);
     if (sigaction(SIGPIPE, &ignore, NULL) || !is_pipe(dc_command_settlement_fd))
         return 126;
-    if (argc < 2 || argv[1][0] != '/' || !is_pipe(dc_command_bookmark_fd) ||
+    bool persistent = argc == 2 && !strcmp(argv[1], DC_COMMAND_PERSISTENT_SHELL);
+    if (argc < 2 || (!persistent && argv[1][0] != '/') ||
+        (persistent && !is_pipe(dc_command_shell_fd)) || !is_pipe(dc_command_bookmark_fd) ||
         !is_pipe(dc_command_lifetime_fd) || lifetime_ready(0) != 0)
         goto refused;
     CFURLRef grant = read_grant();
@@ -132,7 +136,8 @@ int main(int argc, char **argv) {
     int error = EACCES;
     if (accessed && enter_workspace(grant) && lifetime_ready(0) == 0) {
         close(dc_command_workspace_fd);
-        error = execute(argv + 1);
+        char *shell[] = {"/bin/bash", "--noprofile", "--norc", "-s", NULL};
+        error = execute(persistent ? shell : argv + 1, persistent);
     }
     if (accessed) CFURLStopAccessingSecurityScopedResource(grant);
     CFRelease(grant);

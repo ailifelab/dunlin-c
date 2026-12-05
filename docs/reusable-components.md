@@ -24,7 +24,7 @@
 | `modules/process_jobs` / `process_jobs.h` | POSIX 线程与 SQLite；后台作业范围、可读输出游标、终态持久化和 owner 丢失恢复 | 独立数据库连接、排他 owner、作用域和已经授权的 worker。工作区适配器复用 Compact 进程监管，桌面 owner 在共享宿主工具层接入 |
 | `modules/identity` / `identity.h` | POSIX、SQLite JSON1、json-c；身份目录、单写租约、只读快照及 epoch 切换 | 当前系统用户私有目录；宿主负责认证、打开目标数据域和撤销旧投影 |
 | `modules/knowledge/graph_store.c` / `knowledge_graph.h` | C11、SQLite JSON1、FTS5 和 `unixepoch()`；共享桌面图表、关系修订、证据引用和有界一跳读取 | 宿主确认物理数据域、租约和 principal，序列化 SQLite 连接并校验证据 |
-| `modules/persistent_shell` / `persistent_shell.h` | C11；单会话串行提交、Bash 输出帧、字节预算、终态与重置 | 宿主注入随机源及 Bash 传输层，负责身份和逐次审批。Linux 可通过 `persistent_shell_workspace.h` 接入 Compact 工作区隔离和进程回收 |
+| `modules/persistent_shell` / `persistent_shell.h` | C11；单会话串行提交、Bash 输出帧、字节预算、终态与重置 | 宿主注入随机源及 Bash 传输层，负责身份和逐次审批。Linux 通过 `persistent_shell_workspace.h` 接入 Compact 工作区适配。macOS Desktop 的私有传输层依赖 CoreFoundation、libproc 和现有签名 helper，由宿主显式传入已认证 helper 与目录 FD；通用组件不发现应用路径。 |
 | `modules/native_command` / `native_command.h` | json-c 与服务商查找组件；无状态 Command 协议适配 | 公开 catalog/start/status/cancel 回调；宿主负责执行、身份、审批和脱敏 |
 | `modules/native_task_service` / `native_task_service.h` | POSIX 本地队列与持久日志；不执行模型 | 已持有数据域租约的宿主、私有目录、日志与运行命名空间；显式选择 Command/MCP，二者不互相隐式开启 |
 | `modules/local_transport` / `local_transport.h` | POSIX Unix socket；同用户私有连接与有界请求 | descriptor、预期协议与超时；失败不自动重放请求 |

@@ -26,7 +26,7 @@ for source in dunlin-compact/platform/macos/worker_guest_bundle.c dunlin-compact
   # These translation units contain only Linux implementations. On macOS they
   # produce empty objects and libtool warns when adding them to the archive.
   case "$source" in
-    desktop/persistent_shell.c|compat/dsh/linux_runtime.c) continue ;;
+    compat/dsh/linux_runtime.c) continue ;;
   esac
   object="$core_build/objects-v51/$(printf '%s' "$source" | tr / _)o"
   if [ "$source" = desktop/project_files.c ]; then
