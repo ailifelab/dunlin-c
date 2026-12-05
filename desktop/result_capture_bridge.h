@@ -12,7 +12,7 @@ typedef struct dc_result_capture_bridge dc_result_capture_bridge;
 typedef struct dc_result_capture_attempt dc_result_capture_attempt;
 typedef struct {
  dl_result_capture_options capture;
- sqlite3 *db; /* Borrowed exclusive Desktop coordinator connection through close. */
+ sqlite3 *db; /* Borrowed exclusive coordinator connection until bridge close or strict retirement. */
  const char *chat,*run; /* Desktop IDs, 1..64 alnum/-/_, copied; not model-supplied. */
  char project_epoch[65]; /* Required trusted root/authority generation hash. */
  const ah_tool_service *tools; /* Actual final composed service, borrowed through join. */
@@ -70,6 +70,17 @@ typedef enum { DC_CAPTURE_ACK_ABORTED,DC_CAPTURE_ACK_OK,
  * future effect admission; unrelated empty source saves still remain possible. */
 dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge *,
  dc_result_capture_attempt *,dc_capture_source_outcome);
+/* Terminal path after the source owner has joined every bridge callback and
+ * verified this writer came from its own source BEGIN. Pass the owner's exact
+ * connection and current attempt slots, including an empty attempt slot.
+ * The first call requires an active main writer and seals the bridge. A
+ * failed strict close retains both slots and all holds; retry on the same
+ * coordinator after releasing the known SQLite borrowers.
+ * SQLITE_OK clears both slots before retiring the deferred capture as
+ * uncertain. Metadata persistence remains best effort and no source ACK
+ * is created. Only ordinary bridge_close remains after strict retirement. */
+int dc_result_capture_bridge_retire_writer(dc_result_capture_bridge *,sqlite3 **,
+                                           dc_result_capture_attempt **);
 typedef enum { DC_CAPTURE_COLD_RETAIN_UNKNOWN,DC_CAPTURE_COLD_EXACT_PAIR } dc_capture_cold_match;
 /* Strict scope/chat/run/proposal/call/key lookup. Always cold/noReplay, never
  * turns a historical ACK into a live ticket. Current source prefix row must

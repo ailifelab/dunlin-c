@@ -30,6 +30,7 @@ struct dc_result_capture_bridge {
  uint64_t last_tx;
  int closed;
  int finish_deferred;
+ int writer_retiring;
  char legacy_ticket;
  size_t legacy_tickets;
  dc_result_capture_attempt *attempt;
@@ -58,6 +59,7 @@ static int proposal_args(const J *messages,uint64_t sequence,const char *id,char
 static int hex(const char *s){return s&&strnlen(s,65)==64&&strspn(s,"0123456789abcdef")==64;}
 static int desktop_id(const char *s){return s&&*s&&strnlen(s,65)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==strlen(s);}
 static int owner(dc_result_capture_bridge *b){return b&&pthread_equal(b->coordinator,pthread_self())&&b->options.capture.host.is_coordinator(b->options.capture.host.user);}
+static int active(dc_result_capture_bridge *b){return owner(b)&&!b->writer_retiring;}
 static int same_tools(dc_result_capture_bridge *b,const ah_tool_service *s){return s==b->options.tools&&s->ctx==b->tools.ctx&&s->schema==b->tools.schema&&s->check==b->tools.check&&s->call==b->tools.call;}
 static J *parse_exact(const char *text,size_t bytes){
  if(!text||!bytes||bytes>INT_MAX||memchr(text,0,bytes))return NULL;
@@ -109,7 +111,7 @@ int dc_result_capture_bridge_schema(sqlite3 *db){
 }
 static ah_status prepare(void *u,const ah_tool_reservation_view_v1 *v,void **ticket,char *error,size_t cap){
  dc_result_capture_bridge *b=u;*ticket=NULL;
- if(!owner(b)||!v||!v->name)return AH_DENIED;
+ if(!active(b)||!v||!v->name)return AH_DENIED;
  if(strcmp(v->name,"mkdir_workspace")){
   if(b->legacy_tickets==SIZE_MAX)return AH_FAILED;
   b->legacy_tickets++;
@@ -136,7 +138,7 @@ static ah_status prepare(void *u,const ah_tool_reservation_view_v1 *v,void **tic
  return status;
 }
 static void returned(void *u,void *ticket,const ah_tool_reservation_return_v1 *v){
- dc_result_capture_bridge *b=u;if(!owner(b)||!ticket||b->ticket!=ticket||b->finish_deferred)return;
+ dc_result_capture_bridge *b=u;if(!active(b)||!ticket||b->ticket!=ticket||b->finish_deferred)return;
  const ah_tool_reservation_v1 *s=dl_result_capture_service(b->capture);s->returned(s->user,ticket,v);
 }
 static void finish_protected(dc_result_capture_bridge *b,const ah_tool_reservation_finish_v1 *view){
@@ -158,7 +160,7 @@ static void retire_deferred(dc_result_capture_bridge *b){
 }
 static void finish(void *u,void *ticket,const ah_tool_reservation_finish_v1 *v){
  dc_result_capture_bridge *b=u;
- if(!owner(b)||!ticket)return;
+ if(!active(b)||!ticket)return;
  if(ticket==&b->legacy_ticket){
   if(b->legacy_tickets)b->legacy_tickets--;
   return;
@@ -173,11 +175,11 @@ static void finish(void *u,void *ticket,const ah_tool_reservation_finish_v1 *v){
 }
 static int entropy(void *u,void *out,size_t bytes){
  dc_result_capture_bridge *b=u;
- return owner(b)&&b->options.effects.fill_random(b->options.effects.user,out,bytes);
+ return active(b)&&b->options.effects.fill_random(b->options.effects.user,out,bytes);
 }
 static ah_status execute(void *u,const ah_tool_service *tools,const char *operation,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  dc_result_capture_bridge *b=u;*out=NULL;char digest[65];
- if(!owner(b)||!name)return AH_DENIED;
+ if(!active(b)||!name)return AH_DENIED;
  if(strcmp(name,"mkdir_workspace")){
   if(b->ticket)return AH_DENIED;
   return b->options.effects.execute(b->options.effects.user,tools,operation,name,args,hooks,cap,timeout,out);
@@ -204,6 +206,7 @@ ah_status dc_result_capture_bridge_open(const dc_result_capture_bridge_options *
 }
 int dc_result_capture_bridge_close(dc_result_capture_bridge *b){
  if(!owner(b)||b->legacy_tickets||b->attempt)return 0;
+ if(b->writer_retiring&&b->options.db)return 0;
  if(b->finish_deferred){
   if(!sqlite3_get_autocommit(b->options.db))return 0;
   retire_deferred(b);
@@ -240,9 +243,29 @@ static void dispose_attempt(dc_result_capture_bridge *b,dc_result_capture_attemp
  for(size_t i=0;i<a->count;i++){json_object_put((J *)a->pairs[i].loop_pair);json_object_put((J *)a->pairs[i].canonical_pair);}
  json_object_put(a->source);if(b->attempt==a)b->attempt=NULL;free(a);
 }
+int dc_result_capture_bridge_retire_writer(dc_result_capture_bridge *b,sqlite3 **writer,
+                                           dc_result_capture_attempt **attempt){
+ if(!owner(b)||!writer||!*writer||*writer!=b->options.db||!attempt||
+    *attempt!=b->attempt||b->legacy_tickets||(b->ticket&&!b->finish_deferred))
+  return SQLITE_MISUSE;
+ if(!b->writer_retiring&&sqlite3_txn_state(*writer,"main")!=SQLITE_TXN_WRITE)
+  return SQLITE_MISUSE;
+ b->writer_retiring=1;
+ int rc=sqlite3_close(*writer);
+ if(rc!=SQLITE_OK)return rc;
+ b->options.db=NULL;
+ *writer=NULL;
+ if(*attempt){
+  (void)dl_result_capture_save_abort(b->capture,(*attempt)->tx);
+  dispose_attempt(b,*attempt);
+  *attempt=NULL;
+ }
+ retire_deferred(b);
+ return SQLITE_OK;
+}
 ah_status dc_result_capture_bridge_stage(dc_result_capture_bridge *b,uint64_t tx,const J *loop,const J *canonical,size_t before,const char *serialized,size_t bytes,dc_result_capture_attempt **out){
  if(!out)return AH_FAILED;*out=NULL;
- if(!owner(b))return AH_FAILED;
+ if(!active(b))return AH_FAILED;
  if(b->attempt||!tx||tx>INT64_MAX||tx<=b->last_tx||sqlite3_get_autocommit(b->options.db)||!serialized||!bytes||bytes>b->options.max_source_bytes||memchr(serialized,0,bytes)||!text_is(canonical,"_dunlin_run",b->run)){if(b->ticket)b->closed=1;return AH_FAILED;}
  dc_result_capture_attempt *a=calloc(1,sizeof *a);if(!a){if(b->ticket)b->closed=1;return AH_FAILED;}a->owner=b;a->tx=tx;
  a->source=parse_exact(serialized,bytes);
@@ -292,7 +315,7 @@ static int committed_source(dc_result_capture_bridge *b,dc_result_capture_attemp
  return 1;
 }
 dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge *b,dc_result_capture_attempt *a,dc_capture_source_outcome outcome){
- if(!owner(b))return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;
+ if(!active(b))return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;
  if(!a||b->attempt!=a||a->owner!=b){b->closed=1;if(sqlite3_get_autocommit(b->options.db))poison(b);return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;}
  if(!sqlite3_get_autocommit(b->options.db)){b->closed=1;return DC_CAPTURE_ACK_UNCERTAIN_RETAINED;} /* Retain attempt until caller resolves SQL; no spool I/O in writer transaction. */
  dc_capture_source_ack result=DC_CAPTURE_ACK_UNCERTAIN_RETAINED;
@@ -309,7 +332,7 @@ dc_capture_source_ack dc_result_capture_bridge_complete(dc_result_capture_bridge
  return result;
 }
 ah_status dc_result_capture_bridge_cold(dc_result_capture_bridge *b,const char *run,size_t proposal,const char *call,const char key[65],dl_result_capture_cold_record *out,dc_capture_cold_match *match){
- if(!owner(b)||!desktop_id(run)||!call||!*call||strnlen(call,257)>256||!hex(key)||!out||!match)return AH_FAILED;*match=DC_CAPTURE_COLD_RETAIN_UNKNOWN;
+ if(!active(b)||!desktop_id(run)||!call||!*call||strnlen(call,257)>256||!hex(key)||!out||!match)return AH_FAILED;*match=DC_CAPTURE_COLD_RETAIN_UNKNOWN;
  if(dl_result_capture_cold_read(b->capture,key,out)!=AH_DONE)return AH_FAILED;char call_hash[65];dc_sha256(call,strlen(call),call_hash);if(strcmp(call_hash,out->call_hash))return AH_DONE;
  sqlite3_stmt *q=query(b->options.db,"SELECT principal,project_epoch,route,args_hash,operation_hash,pending_source,pending_tx,pair_tx,source_sequence,loop_pair,canonical_pair,capture_run FROM result_capture_bindings_v1" STRICT_WHERE);
  int ok=strict_bind(b,q,run,proposal,call,key)&&sqlite3_step(q)==SQLITE_ROW&&column_is(q,0,out->principal)&&column_is(q,1,b->options.project_epoch)&&column_is(q,2,out->route)&&column_is(q,3,out->args_hash)&&column_is(q,4,out->operation_hash)&&column_is(q,5,out->pending_source_hash)&&sqlite3_column_int64(q,6)==(sqlite3_int64)out->pending_transaction&&column_is(q,11,out->run)&&out->proposal_sequence==proposal;

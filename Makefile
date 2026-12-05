@@ -130,7 +130,7 @@ $(BUILD)/result-capture-bridge-test: tests/result_capture_bridge.c desktop/resul
 test-result-capture-bridge: $(BUILD)/result-capture-bridge-test
 	@data=$$(mktemp -d "$(abspath $(BUILD))/capture-bridge.XXXXXX") || exit 1; \
 	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; set -e; \
-	for mode in sql-source-outcome legacy-forward loop-mixed exact no-pending-commit rollback uncertain source-mismatch route-at-ack route-at-dispatch arguments-changed tools-changed missing-table pending-metadata-error pair-rollback pair-update-error pair-metadata-error cold-proposal-args cold-proposal-name cold-sequence cold-source-nul incompatible-schema missing-route-proof ack-inside-transaction finish-during-source finish-without-attempt pending-canonical-name pending-loop-name pending-canonical-args; do \
+	for mode in sql-source-outcome legacy-forward loop-mixed exact no-pending-commit rollback uncertain source-mismatch route-at-ack route-at-dispatch arguments-changed tools-changed missing-table pending-metadata-error pair-rollback pair-update-error pair-metadata-error cold-proposal-args cold-proposal-name cold-sequence cold-source-nul incompatible-schema missing-route-proof ack-inside-transaction finish-during-source finish-without-attempt strict-close-pending strict-close-without-attempt strict-close-pair strict-close-pair-metadata-fault pending-canonical-name pending-loop-name pending-canonical-args; do \
 	  mkdir -m 700 "$$data/$$mode"; "$(abspath $(BUILD))/result-capture-bridge-test" "$$data/$$mode" "$$mode"; \
 	done
 test-agent-contracts: test-result-capture test-result-capture-bridge test-public-pricing

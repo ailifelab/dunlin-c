@@ -18,6 +18,7 @@ typedef struct {
  int project,valid;
  unsigned body,releases,legacy_effects,entropy_calls,reads,rounds,approvals;
  sqlite3 *loop_db;
+ sqlite3 *observe_release;
  dc_result_capture_bridge *loop_bridge;
  unsigned source_transactions;
  int pair_committed;
@@ -37,7 +38,14 @@ static int coordinator(void *u){(void)u;return 1;}
 static ah_status stop(void *u){(void)u;return AH_DONE;}
 static ah_status route(void *u,const ah_tool_reservation_view_v1 *v,dl_result_capture_route_bound *b){assert(v->effect&&v->approval);b->raw_bytes=255;b->paired_json_bytes=2048;b->complete_enforced=b->pending_operation_enforced=b->text_only_no_external_artifacts=1;b->hold=u;id("fixture-native-route-epoch",b->generation);return AH_DONE;}
 static ah_status next(void *u,const ah_tool_reservation_view_v1 *v,const dl_result_capture_route_bound *b,const char *key,void **hold,char hash[65]){(void)v;(void)b;assert(strlen(key)==64);*hold=u;id("explicit-target-fixture",hash);return AH_DONE;}
-static void release(void *u,void *hold){assert(u==hold);((host *)u)->releases++;}
+static void release(void *u,void *hold){
+ host *h=u;assert(u==hold);
+ if(h->observe_release){
+  assert(sqlite3_exec(h->observe_release,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK);
+  assert(sqlite3_exec(h->observe_release,"ROLLBACK",NULL,NULL,NULL)==SQLITE_OK);
+ }
+ h->releases++;
+}
 static ah_status valid(void *u,const ah_tool_service *t,const char *key,const char *op,const J *args){host *h=u;(void)key;(void)op;(void)args;return h->valid&&t->ctx==h?AH_DONE:AH_DENIED;}
 static J *schema(void *u){
  host *h=u;
@@ -132,6 +140,89 @@ static void source_outcome(sqlite3 *db){
  assert(hooks==1&&sqlite3_get_autocommit(db));
  sqlite3_commit_hook(db,NULL,NULL);
  assert(scalar(db,"SELECT state='committed' FROM chats WHERE id='chat-B'")==1);
+}
+static void binding_key(sqlite3 *db,const char *scope,char key[65]){
+ sqlite3_stmt *q=NULL;
+ const char *query="SELECT capture_key FROM result_capture_bindings_v1 "
+  "WHERE scope=? AND chat='chat-B' AND run='run-B' AND proposal=0 AND call='call-B'";
+ key[0]=0;
+ if(sqlite3_prepare_v2(db,query,-1,&q,NULL)==SQLITE_OK){
+  assert(sqlite3_bind_text(q,1,scope,-1,SQLITE_TRANSIENT)==SQLITE_OK);
+  if(sqlite3_step(q)==SQLITE_ROW){
+   const char *stored=(const char *)sqlite3_column_text(q,0);
+   assert(stored&&strlen(stored)==64);memcpy(key,stored,65);
+  }
+ }
+ sqlite3_finalize(q);
+}
+static void close_held_writer(host *h,sqlite3 *db,dc_result_capture_bridge *bridge,
+                              dc_result_capture_attempt *attempt,void *ticket,
+                              dc_result_capture_bridge_options options,const char *raw,
+                              int fault_metadata){
+ const ah_tool_reservation_v1 *reservation=dc_result_capture_bridge_reservation(bridge);
+ const ah_approved_effects_v1 *effects=dc_result_capture_bridge_effects(bridge);
+ sqlite3 *observer=NULL;
+ assert(sqlite3_open(sqlite3_db_filename(db,"main"),&observer)==SQLITE_OK);
+ assert(sqlite3_busy_timeout(observer,0)==SQLITE_OK);
+ char key[65];binding_key(db,options.capture.scope,key);
+ assert((*key!=0)==(attempt!=NULL));
+ unsigned before=metadata_writes;
+ assert(dc_result_capture_bridge_retire_writer(bridge,&db,&attempt)==SQLITE_MISUSE);
+ int deny=1;
+ assert(sqlite3_set_authorizer(db,deny_source_end,&deny)==SQLITE_OK);
+ assert(dc_result_capture_source_end(db,0)==DC_CAPTURE_SOURCE_UNCERTAIN);
+ if(attempt)assert(dc_result_capture_bridge_complete(bridge,attempt,
+    DC_CAPTURE_SOURCE_UNCERTAIN)==DC_CAPTURE_ACK_UNCERTAIN_RETAINED);
+ const ah_tool_reservation_finish_v1 finish={
+  .disposition=raw?AH_RESERVATION_DISPATCHED_UNPAIRED:AH_RESERVATION_NOT_DISPATCHED,
+  .loop_status=AH_UNKNOWN
+ };
+ reservation->finish(reservation->user,ticket,&finish);
+ assert(dc_result_capture_bridge_retire_writer(bridge,&observer,&attempt)==SQLITE_MISUSE);
+ if(attempt){
+  dc_result_capture_attempt *wrong=NULL;
+  assert(dc_result_capture_bridge_retire_writer(bridge,&db,&wrong)==SQLITE_MISUSE);
+ }
+ sqlite3_stmt *held=NULL;
+ assert(sqlite3_prepare_v2(db,"SELECT 1",-1,&held,NULL)==SQLITE_OK);
+ dc_result_capture_attempt *saved=attempt;
+ assert(dc_result_capture_bridge_retire_writer(bridge,&db,&attempt)==SQLITE_BUSY);
+ assert(db&&attempt==saved&&sqlite3_stmt_busy(held)==0);
+ assert(sqlite3_exec(observer,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_BUSY);
+ assert(metadata_writes==before&&h->releases==0&&!dc_result_capture_bridge_close(bridge));
+ const ah_tool_reservation_view_v1 read_view={.name="legacy_read"};
+ void *legacy=NULL;unsigned char nonce[32];
+ assert(reservation->prepare(reservation->user,&read_view,&legacy,NULL,0)==AH_DENIED&&!legacy);
+ assert(!effects->fill_random(effects->user,nonce,sizeof nonce));
+
+ assert(sqlite3_finalize(held)==SQLITE_OK);
+ h->observe_release=observer;
+ metadata_fault=fault_metadata;
+ assert(dc_result_capture_bridge_retire_writer(bridge,&db,&attempt)==SQLITE_OK);
+ metadata_fault=0;
+ h->observe_release=NULL;
+ assert(!db&&!attempt&&metadata_writes>before&&h->releases==2);
+ assert(reservation->prepare(reservation->user,&read_view,&legacy,NULL,0)==AH_DENIED&&!legacy);
+ if(*key){
+  dl_result_capture_cold_record cold;dc_capture_cold_match match;
+  assert(dc_result_capture_bridge_cold(bridge,"run-B",0,"call-B",key,&cold,&match)==AH_FAILED);
+ }
+ assert(dc_result_capture_bridge_close(bridge));
+ assert(scalar(observer,"SELECT state IS NULL FROM chats WHERE id='chat-B'")==!raw);
+ if(*key){
+  assert(scalar(observer,"SELECT count(*) FROM result_capture_bindings_v1 WHERE pair_source IS NOT NULL")==0);
+  options.db=observer;
+  assert(dc_result_capture_bridge_open(&options,&bridge)==AH_DONE);
+  dl_result_capture_cold_record cold;dc_capture_cold_match match;
+  assert(dc_result_capture_bridge_cold(bridge,"run-B",0,"call-B",key,&cold,&match)==AH_DONE);
+  assert(match==DC_CAPTURE_COLD_RETAIN_UNKNOWN&&cold.replay_forbidden);
+  assert(!(cold.flags&DL_RESULT_CAPTURE_SOURCE_ACK));
+  if(!fault_metadata)assert(cold.phase==DL_RESULT_CAPTURE_QUARANTINE);
+  if(raw){char hash[65];id(raw,hash);assert(cold.raw_bytes==strlen(raw)&&!strcmp(cold.raw_hash,hash));}
+  assert(dc_result_capture_bridge_close(bridge));
+ }
+ assert(sqlite3_close(observer)==SQLITE_OK);
+ assert(h->body==(unsigned)(raw!=NULL));
 }
 static void finish_under_writer(host *h,sqlite3 *db,dc_result_capture_bridge *bridge,
                                 const ah_tool_service *tools,void *ticket,
@@ -292,7 +383,7 @@ int main(int argc,char **argv){
   return 0;
  }
  if(!strcmp(mode,"incompatible-schema")){sql(db,"CREATE TABLE result_capture_bindings_v1(unrelated TEXT); BEGIN IMMEDIATE");assert(!dc_result_capture_bridge_schema(db));sql(db,"ROLLBACK");assert(sqlite3_close(db)==SQLITE_OK);close(root);close(h.project);puts("incompatible private schema refused/no effect PASS");return 0;}
- if(strcmp(mode,"missing-table")&&strcmp(mode,"finish-without-attempt")){
+ if(strcmp(mode,"missing-table")&&strcmp(mode,"finish-without-attempt")&&strcmp(mode,"strict-close-without-attempt")){
   sql(db,"BEGIN IMMEDIATE");assert(dc_result_capture_bridge_schema(db));assert(dc_result_capture_bridge_schema(db));sql(db,"COMMIT");
  }
  ah_tool_service tools={&h,schema,check,call};dc_result_capture_bridge_options o={.db=db,.chat="chat-B",.run="run-B",.tools=&tools,.effects={&h,entropy,execute},.max_source_bytes=65536,.route_user=&h,.route_valid=valid};
@@ -331,11 +422,27 @@ int main(int argc,char **argv){
   puts("unrelated serial/parallel/approved effects preserve callbacks with no capture source PASS");
   return 0;
  }
+ dc_result_capture_attempt *none=NULL;
+ assert(dc_result_capture_bridge_retire_writer(b,&db,&none)==SQLITE_MISUSE&&db);
  J *source=json_tokener_parse("{\"_dunlin_run\":\"run-B\",\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call-B\",\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"arguments\":\"{\\\"path\\\":\\\"owned\\\"}\"}}]}]}");assert(source);
  J *args=json_tokener_parse("{\"path\":\"owned\"}"),*row=json_tokener_parse("{\"role\":\"tool\",\"tool_call_id\":\"call-B\",\"content\":\"\"}");assert(args&&row);
  ah_tool_reservation_view_v1 v={.abi_version=1,.struct_size=sizeof v,.session_id="chat-B",.call_id="call-B",.name="mkdir_workspace",.exact_arguments="{\"path\":\"owned\"}",.arguments=args,.journal=field(source,"messages"),.tools=&tools,.approval=1,.effect=1,.proposal_sequence_known=1,.paired_envelope=row,.evaluate=evaluate,.limits=ah_default_limits()};
  void *ticket=NULL;char error[128];assert(reservation->prepare(reservation->user,&v,&ticket,error,sizeof error)==AH_DONE&&ticket);unsigned char nonce[32];assert(effects->fill_random(effects->user,nonce,sizeof nonce));char op[65];const char *hex="0123456789abcdef";for(unsigned i=0;i<32;i++){op[2*i]=hex[nonce[i]>>4];op[2*i+1]=hex[nonce[i]&15];}op[64]=0;
  json_object_object_add(source,"pending",json_object_new_string("call-B"));json_object_object_add(source,"pending_arguments",json_object_new_string(v.exact_arguments));json_object_object_add(source,AH_PENDING_OPERATION_KEY,json_object_new_string(op));
+ if(!strcmp(mode,"strict-close-pending")||!strcmp(mode,"strict-close-without-attempt")){
+  int stage=!strcmp(mode,"strict-close-pending");
+  dc_result_capture_attempt *attempt=NULL;
+  sql(db,"BEGIN IMMEDIATE");
+  const char *text=json_object_to_json_string_ext(source,JSON_C_TO_STRING_PLAIN);
+  ah_status staged=dc_result_capture_bridge_stage(b,1,source,source,1,text,strlen(text),&attempt);
+  if(stage)assert(staged==AH_DONE&&attempt&&write_source(db,text));
+  else assert(staged==AH_FAILED&&!attempt);
+  close_held_writer(&h,db,b,attempt,ticket,o,NULL,0);
+  json_object_put(source);json_object_put(row);json_object_put(args);
+  close(root);close(h.project);
+  printf("case=%s strict SQLite close then quarantined bridge PASS\n",mode);
+  return 0;
+ }
  int staged_finish=!strcmp(mode,"finish-during-source");
  if(staged_finish||!strcmp(mode,"finish-without-attempt")){
   finish_under_writer(&h,db,b,&tools,ticket,source,args,op,staged_finish);
@@ -401,6 +508,13 @@ int main(int argc,char **argv){
   if(!strcmp(mode,"pair-update-error"))sql(db,"CREATE TRIGGER fail_source BEFORE UPDATE ON chats BEGIN SELECT RAISE(ABORT,'owned fault'); END");
   sql(db,"BEGIN IMMEDIATE");const char *text=json_object_to_json_string_ext(canonical,JSON_C_TO_STRING_PLAIN);dc_result_capture_attempt *attempt=NULL;assert(dc_result_capture_bridge_stage(b,2,source,canonical,1,text,strlen(text),&attempt)==AH_DONE);
   int written=write_source(db,text);if(!strcmp(mode,"pair-update-error"))assert(!written);else assert(written);
+  if(!strcmp(mode,"strict-close-pair")||!strcmp(mode,"strict-close-pair-metadata-fault")){
+   close_held_writer(&h,db,b,attempt,ticket,o,output,!strcmp(mode,"strict-close-pair-metadata-fault"));
+   json_object_put(canonical);json_object_put(source);json_object_put(row);json_object_put(args);
+   free(output);close(root);close(h.project);
+   printf("case=%s raw result retained after strict SQLite close, cold noReplay PASS\n",mode);
+   return 0;
+  }
   int rollback=!strcmp(mode,"pair-rollback")||!written;sql(db,rollback?"ROLLBACK":"COMMIT");
   metadata_fault=!strcmp(mode,"pair-metadata-error");ack=dc_result_capture_bridge_complete(b,attempt,rollback?DC_CAPTURE_SOURCE_NOT_COMMITTED:DC_CAPTURE_SOURCE_COMMITTED);metadata_fault=0;
   if(rollback)assert(ack==DC_CAPTURE_ACK_ABORTED);else if(!strcmp(mode,"pair-metadata-error"))assert(ack==DC_CAPTURE_ACK_COMMITTED_RETAINED_UNKNOWN);else{assert(ack==DC_CAPTURE_ACK_OK);paired=1;}
@@ -409,7 +523,7 @@ int main(int argc,char **argv){
  }
  ah_tool_reservation_finish_v1 finish={.disposition=rejected?AH_RESERVATION_NOT_DISPATCHED:paired?AH_RESERVATION_PAIRED_COMMITTED:AH_RESERVATION_DISPATCHED_UNPAIRED,.loop_status=status,.message=paired?row:NULL,.sequence=1};
  /* Capture key is recomputed only via retained strict DB identity for this test. */
- char key[65]={0};sqlite3_stmt *q=NULL;if(sqlite3_prepare_v2(db,"SELECT capture_key FROM result_capture_bindings_v1 WHERE scope=? AND chat='chat-B' AND run='run-B' AND proposal=0 AND call='call-B'",-1,&q,NULL)==SQLITE_OK){sqlite3_bind_text(q,1,o.capture.scope,-1,SQLITE_TRANSIENT);if(sqlite3_step(q)==SQLITE_ROW){const char *k=(const char *)sqlite3_column_text(q,0);assert(k&&strlen(k)==64);memcpy(key,k,65);}}sqlite3_finalize(q);
+ char key[65];binding_key(db,o.capture.scope,key);
  reservation->finish(reservation->user,ticket,&finish);
  if(!strcmp(mode,"route-at-dispatch"))legacy_paths(&h,b,&tools,reservation,effects);
  if(!strncmp(mode,"cold-",5)){
