@@ -59,6 +59,7 @@ struct dunlin_runtime {
     const char *session_issue;
     const dunlin_context_projector_v1 *projector;
     const dunlin_context_projector_v1 *context_recovery;
+    const dunlin_output_continuation_v1 *output_continuation;
     const ah_tool_pipeline_v1 *tool_pipeline;
     const ah_tool_result_pipeline_v2 *result_pipeline;
     const ah_parallel_tools_v1 *parallel_tools;
@@ -300,11 +301,25 @@ fail:
     json_object_put(view);
     return NULL;
 }
+static void output_continuation_refused(dunlin_runtime *r,dunlin_model_status status,const char *detail){
+    struct json_object *record=json_object_new_object();
+    if(!record)return;
+    json_object_object_add(record,"status",json_object_new_int(status));
+    json_object_object_add(record,"reason",json_object_new_string(detail));
+    trace_model(r,"model.output_continuation.refused",record);
+}
 static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_config *request,
         const dunlin_protocol_options *options,struct json_object *history,struct json_object *source,
         const dunlin_model_events *observer,struct json_object *partial,uint64_t started,
         struct json_object **answer,char *error,size_t size) {
     enum { MAX_CONTINUATIONS=2 };
+    const dunlin_output_continuation_v1 *continuation=r->output_continuation;
+    int eligible=continuation?continuation->eligible(continuation->user):0;
+    if(eligible<0){
+        output_continuation_refused(r,DUNLIN_MODEL_LIMIT,"text continuation ownership or storage proof failed");
+        return DUNLIN_MODEL_LIMIT;
+    }
+    if(!eligible)continuation=NULL;
     dunlin_model_status status=DUNLIN_MODEL_LIMIT;
     dunlin_model_config bounded=*request;
     if(bounded.max_response_bytes>r->config.limits.max_message_bytes)
@@ -323,6 +338,34 @@ static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_
         next.timeout_ms-=(long)used;
         struct json_object *view=output_request(source,text.s,&r->config.limits);
         if(!view)break;
+        if(continuation){
+            struct json_object *guide=json_object_array_get_idx(view,json_object_array_length(view)-1);
+            struct json_object *hint=json_object_new_string(
+                "The preceding assistant message is an unfinished fragment cut by the output token limit. "
+                "Your response will be appended verbatim, byte-for-byte, to that fragment. "
+                "First finish its unfinished word, sentence, or line. Never jump to the next numbered item "
+                "until you have finished the last unfinished line. Return only the missing suffix. "
+                "Do not repeat any prefix, restart the answer, or call tools. "
+                "Use any tool results already in the conversation.");
+            if(!hint||json_object_object_add(guide,"content",hint)){
+                json_object_put(hint);json_object_put(view);
+                output_continuation_refused(r,DUNLIN_MODEL_LIMIT,"unfinished suffix guidance allocation failed");
+                break;
+            }
+            char proof_error[256]={0};
+            status=continuation->prepare(continuation->user,&next,options,view,&silent,proof_error,sizeof proof_error);
+            if(status!=DUNLIN_MODEL_OK){
+                output_continuation_refused(r,status,proof_error);
+                if(status!=DUNLIN_MODEL_CANCELLED)status=DUNLIN_MODEL_LIMIT;
+                json_object_put(view);break;
+            }
+            status=DUNLIN_MODEL_LIMIT;
+            char progress[96];
+            int n=snprintf(progress,sizeof progress,
+                "{\"reason\":\"model_output\",\"segment\":%u,\"bounded\":true}",retry+2);
+            if(r->delivery&&n>0&&(size_t)n<sizeof progress)
+                event(r->delivery,"turn.auto_continue",progress,(size_t)n);
+        }
         struct json_object *tail=NULL,*draft=NULL;
         char detail[256]={0};
         dunlin_model_status rc=send_proposal(r,&next,options,history,view,NULL,&silent,&tail,&draft,detail,sizeof detail);
@@ -332,12 +375,19 @@ static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_
         int progressing=0;
         if(addition&&!member(segment,"tool_calls")){
             /* A provider may echo the supplied prefix before adding its suffix. */
-            if(!strncmp(addition,text.s,text.n))addition+=text.n;
+            size_t addition_size=strlen(addition);
+            if(continuation&&addition_size<=text.n&&!memcmp(addition,text.s,addition_size))addition="";
+            else if(!strncmp(addition,text.s,text.n))addition+=text.n;
             if(addition[strspn(addition," \t\r\n")])
                 progressing=ahp_append(&buffer_context,&text,addition,strlen(addition));
         }
         json_object_put(tail);
         json_object_put(draft);
+        if(continuation&&rc!=DUNLIN_MODEL_OK&&rc!=DUNLIN_MODEL_LIMIT&&rc!=DUNLIN_MODEL_CANCELLED){
+            status=rc;
+            if(error&&size)snprintf(error,size,"%s",detail);
+            break;
+        }
         if(rc==DUNLIN_MODEL_CANCELLED){status=rc;break;}
         if(!progressing)break;
         if(rc==DUNLIN_MODEL_OK){
@@ -770,6 +820,11 @@ int dunlin_set_context_projector(dunlin_runtime *r,const dunlin_context_projecto
 int dunlin_set_context_recovery(dunlin_runtime *r,const dunlin_context_projector_v1 *recovery){
     if(!r||r->busy||r->model_busy||(recovery&&!recovery->project))return 0;
     r->context_recovery=recovery;return 1;
+}
+int dunlin_set_output_continuation(dunlin_runtime *r,const dunlin_output_continuation_v1 *continuation){
+    if(!r||r->busy||r->model_busy||
+       (continuation&&(!continuation->eligible||!continuation->prepare)))return 0;
+    r->output_continuation=continuation;return 1;
 }
 int dunlin_set_model_trace(dunlin_runtime *r,int enabled) {
     if(!r || r->busy)return 0;

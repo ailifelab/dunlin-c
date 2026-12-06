@@ -38,7 +38,7 @@ struct AgentTurnOutcomeView: View {
     VStack(alignment: .leading, spacing: 10) {
       Label(outcome.requiresRecovery == true ? "工具结果尚未确认" :
               outcome.needsReceiptCheck ? (outcome.isOutputLimit ? "输出续跑待核对" : "工具纠错续跑待核对") :
-              outcome.isOutputLimit ? "模型达到本次输出上限" :
+              outcome.isOutputLimit ? "回复达到输出上限，已截断" :
               outcome.isFileConflict ? "文件版本冲突" :
               outcome.interruptionKind == "tool_batch" ? "工具批次中断" :
               outcome.resumeRun != nil ? "模型请求中断" :
@@ -49,6 +49,11 @@ struct AgentTurnOutcomeView: View {
         .font(.caption).foregroundStyle(.secondary)
       Text(verbatim: outcome.text).textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+      if outcome.isOutputLimit && outcome.retryRun != nil
+          && outcome.requiresRecovery != true && !outcome.needsReceiptCheck {
+        Text("点击“继续本轮”会重新请求模型，未保存的截断文本不会带入；已保存的聊天和工具结果保留。")
+          .font(.callout).foregroundStyle(.secondary)
+      }
       if outcome.commandIssue == "permission" && outcome.requiresRecovery != true {
         Text("可核对原命令及已有结果，调整目标位置后再继续。")
           .font(.callout).foregroundStyle(.secondary)
