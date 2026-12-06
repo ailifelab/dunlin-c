@@ -143,7 +143,8 @@ def inspect_ledger(root, ledger, only):
     selected_ids = set(only) if only is not None else None
     for index, row in enumerate(rows):
         label = f"requirements[{index}]"
-        object_fields(row, ("id", "source", "acceptance", "implementation", "checks"), label)
+        object_fields(row, ("id", "source", "acceptance", "implementation", "checks",
+                            "disposition", "limitation_document"), label)
         for field in ("id", "source", "acceptance"):
             nonempty_text(row.get(field), f"{label}.{field}")
         require(row["id"] not in ids, f"{label}: duplicate requirement id {row['id']!r}")
@@ -161,6 +162,17 @@ def inspect_ledger(root, ledger, only):
             check_record(root, check, f"{label}.checks", verify_files=verify_files)
             require(check["id"] not in check_ids, f"{label}: duplicate check id {check['id']!r}")
             check_ids.add(check["id"])
+        # A release disposition describes a failed contract; it never changes
+        # the check statuses or the readiness calculation below.
+        if "disposition" in row or "limitation_document" in row:
+            require(row.get("disposition") == "known_limitation",
+                    f"{label}.disposition: expected known_limitation")
+            limitation_path = row.get("limitation_document")
+            relative_path(limitation_path, f"{label}.limitation_document")
+            if verify_files:
+                project_file(root, limitation_path, f"{label}.limitation_document")
+            require(any(check.get("status") == "fail" for check in row["checks"]),
+                    f"{label}: known_limitation must retain a failing check")
     selected_ids = ids if selected_ids is None else selected_ids
     require(bool(selected_ids), "selection: no requirements selected")
     require(not selected_ids - ids, f"selection: unknown requirement ids {sorted(selected_ids - ids)}")
