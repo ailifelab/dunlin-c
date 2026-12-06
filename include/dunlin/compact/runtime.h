@@ -107,6 +107,26 @@ int dunlin_set_context_projector(dunlin_runtime *,const dunlin_context_projector
  * model step. The callback must preserve tool pairing and must not modify the
  * canonical history or execute tools. NULL disables the callback. */
 int dunlin_set_context_recovery(dunlin_runtime *,const dunlin_context_projector_v1 *);
+/* Optional idle-only, default off; table/user borrowed until reset or close.
+ * Called synchronously on the turn's thread, never concurrently on this runtime.
+ * eligible returns 1 for the host's text-only continuation domain, 0 to retain
+ * legacy behavior, or -1 on a failed ownership/storage proof (stop, no fallback).
+ * prepare borrows the exact transient text request (no tools), may not mutate
+ * it or canonical history, and must establish the host's final transport proof.
+ * Return OK to proceed. Other preparation failures stop without legacy fallback
+ * and retain the original token-cap status/detail; model trace reports the
+ * refusal separately. Cancellation supersedes the cap. After preparation,
+ * actual model/transport failures retain their own original status/detail.
+ * No tool authority is granted. No partial assistant is durably accepted.
+ * Existing v1 tables/structures and hosts without this opt-in are unchanged. */
+typedef struct {
+    void *user;
+    int (*eligible)(void *);
+    dunlin_model_status (*prepare)(void *,const dunlin_model_config *,
+        const dunlin_protocol_options *,struct json_object *,
+        const dunlin_model_events *,char *,size_t);
+} dunlin_output_continuation_v1;
+int dunlin_set_output_continuation(dunlin_runtime *,const dunlin_output_continuation_v1 *);
 /* Idle-only, default off. Additional portable model.request/response/end events
  * for an explicitly installed local observer. Never emits transport headers or
  * provider-private continuation fields. Observer owns retention/redaction. */

@@ -3340,6 +3340,84 @@ static dunlin_model_status context_assembly_project(void *ctx,const dunlin_model
     }
     return result;
 }
+/* This opt-in is disjoint from receipt recovery. Keep all effect-bearing and
+ * legacy continuation paths under their existing guards. */
+static int text_continuation_eligible(void *ctx){
+    dc_context_projection *p=ctx;lease *l=p->session;
+    if(l->cap_resume||l->synthesize_output)return 0;
+    if(l->media){
+        const char *revision=json_object_get_string(get(p->configuration,"desktop_attachment_queue"));
+        char empty_revision[65];dc_sha256("[]",2,empty_revision);
+        if(!revision||strcmp(revision,empty_revision)||l->queued||l->attachment.id[0]||
+           l->tool_image_bytes||l->tool_search_bytes||l->extension_batch.parts||l->nested_batch.parts)return 0;
+        const char *attachments[]={"_dunlin_attachments","_dunlin_tool_image","_dunlin_media",
+            DC_TOOL_ATTACHMENTS,DC_TOOL_ATTACHMENT_CHILDREN,DC_TOOL_ATTACHMENT_LAYOUT,DC_QUEUED_ATTACHMENT_PARENT};
+        for(size_t i=0;i<message_count(l->original);i++){
+            J *message=json_object_array_get_idx(get(l->original,"messages"),i);
+            for(size_t j=0;j<sizeof attachments/sizeof *attachments;j++)
+                if(get(message,attachments[j]))return 0;
+        }
+    }
+    if(!l->input_committed||!l->slice_workspace||l->store->source_writer_failed||
+       dc_compactor_source_changed(l->compactor)||
+       !json_object_get_boolean(get(l->original,"active"))||
+       !dc_chat_foreground_turn(l->store,l->id,l->original))return -1;
+    const char *run=json_object_get_string(get(l->original,"_dunlin_run"));
+    if(!run||strcmp(run,l->run))return -1;
+    J *current=state(l->store,l->id);
+    int same=current&&json_object_equal(current,l->original);
+    json_object_put(current);
+    if(!same)return -1;
+    const char *blocked[]={"pending",AH_PENDING_OPERATION_KEY,"sealed","parallel_reads",
+        "required_retry","proposal_retry","model_retry","repair","step_tail"};
+    for(size_t i=0;i<sizeof blocked/sizeof *blocked;i++)if(get(l->original,blocked[i]))return 0;
+    J *messages=get(l->original,"messages");
+    for(size_t i=message_count(l->original);i>0;i--){
+        J *message=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(!role)return -1;
+        if(get(message,"tool_calls")||!strcmp(role,"tool"))return 0;
+        if(!strcmp(role,"user")&&!get(message,AH_STEP_INPUT_MESSAGE_KEY))break;
+    }
+    sqlite3_stmt *q=prepare(l->store,"SELECT count(*) FROM tool_records WHERE chat=? AND run=?");
+    if(!q)return -1;
+    bind(q,1,l->id);bind(q,2,l->run);
+    int eligible=sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0)==0:-1;
+    sqlite3_finalize(q);
+    return eligible;
+}
+static dunlin_model_status text_continuation_prepare(void *ctx,const dunlin_model_config *cfg,
+    const dunlin_protocol_options *options,J *history,const dunlin_model_events *events,
+    char *error,size_t size){
+    (void)cfg;
+    dc_context_projection *p=ctx;lease *l=p->session;
+    if(events&&events->cancelled&&events->cancelled(events->user))return DUNLIN_MODEL_CANCELLED;
+    int valid=text_continuation_eligible(ctx)==1&&!options->required_tool;
+    J *workspace=dc_chat_workspace_view(l->store,l->id);
+    const char *fields[]={"path","device","inode","revision"};
+    valid=valid&&json_object_get_boolean(get(workspace,"available"));
+    for(size_t i=0;valid&&i<sizeof fields/sizeof *fields;i++)
+        valid=get(l->slice_workspace,fields[i])&&
+            json_object_equal(get(workspace,fields[i]),get(l->slice_workspace,fields[i]));
+    json_object_put(workspace);
+    if(!valid){if(size)snprintf(error,size,"text continuation source or ownership changed");return DUNLIN_MODEL_LIMIT;}
+    J *plain=clone_json(history);
+    if(!plain){if(size)snprintf(error,size,"text continuation proof allocation failed");return DUNLIN_MODEL_LIMIT;}
+    /* Empty queue projection adds only this source index. Keep the admitted
+     * queue/media snapshot; production serialization ignores this private key.
+     * Final transport admission still compares the entire actual wire body. */
+    for(size_t i=0;i<json_object_array_length(plain);i++)
+        json_object_object_del(json_object_array_get_idx(plain,i),"_dunlin_source_seq");
+    dc_context_assembly_release(&l->target_view);
+    ++l->target_generation;
+    dc_assembly_status measured=dc_context_assembly_observe(p->configuration,
+        get(p->configuration,"_context_policy"),plain,plain,0,NULL,l->store->directory,
+        l->target_generation,NULL,events?events->cancelled:NULL,events?events->user:NULL,&l->target_view);
+    json_object_put(plain);
+    if(measured==DC_ASSEMBLY_MEASURED)return DUNLIN_MODEL_OK;
+    if(size)snprintf(error,size,"text continuation request could not be fully admitted");
+    return measured==DC_ASSEMBLY_CANCELLED?DUNLIN_MODEL_CANCELLED:DUNLIN_MODEL_LIMIT;
+}
 static int context_final_admission(dc_cap_transport *gate,const dunlin_http_request *request,
     const dunlin_http_request_v2 *v2,long *status){
     dc_context_assembly *view=&gate->session->target_view;
@@ -4291,6 +4369,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             size_t previous=0;
             unsigned segment=1,stalls=0;
             l.slice_workspace=get(audit,"_workspace_binding");
+            const dunlin_output_continuation_v1 text_continuation={&context_projection,
+                text_continuation_eligible,text_continuation_prepare};
+            if(get(trace_config,"_context_policy")&&!dunlin_set_output_continuation(r,&text_continuation)){
+                snprintf(error,sizeof error,"Could not install text continuation admission");
+                dunlin_close(r);r=NULL;
+            }
+            if(r)
             for(;;){
                 slice_clock.first_sample=1;
                 result=dunlin_turn_with_coordinator(dunlin_scope(r),&slice_limits,&observer,id,
@@ -4327,6 +4412,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             l.slice_resume=0;
             l.slice_notice=0;
             l.cap_resume=0;
+            dunlin_set_output_continuation(r,NULL);
             l.slice_workspace=NULL;
             if(l.cap_provisional&&!s->source_writer_failed)dc_turn_feedback_clear_output_cap(s,id,l.run);
             context_projection.next=&plan_projector;
