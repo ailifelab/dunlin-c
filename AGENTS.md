@@ -1,5 +1,30 @@
 # Dunlin C development and validation
 
+## Confirmed product decisions (do not reverse without an explicit user change)
+
+| ID | Decision | Consequence |
+| --- | --- | --- |
+| D1 | The macOS command child keeps its App Sandbox. The main app is not sandboxed. | This is deliberate, not a gap. Never propose removing the sandbox to make a command run; check helper signing and bundling first. |
+| D2 | ROS2 and Bluetooth reach hardware through a broker plugin, never directly. | Bridge processes run outside the agent sandbox; the agent sees only a narrow tool interface. Do not put ROS2 inside the sandbox and do not let tool code touch device IO. |
+| D3 | Family routing is a reserved shell only. `modules/identity.members` stays and is marked reserved. | No routing implementation on any platform except the future robot platform. This stage covers multi-user identity switching only. |
+
+Scope for the current stage: macOS only. Linux, Windows and ESP32 are frozen —
+no code changes and no new validation for them.
+
+Do not research dedicated UID/GID pools, `SMAppService` daemons, root brokers,
+sandbox extensions, kernel reclamation or `kill(-1)` semantics. That line of
+work produced a report with no deliverable and stalled the goal once already.
+When something cannot be verified, mark it unverified and state the missing
+condition instead.
+
+Never restore files with `git checkout`/`revert`/`reset`, never rewrite existing
+guards wholesale, and never loosen assertions to make a test pass. Frozen
+symbols are listed in `.agents/AI-MEMORY.md`; a necessary change there requires
+a written exception and a stop for confirmation.
+
+See `docs/architecture-vision.md` for the current layer boundaries and
+`.agents/AI-MEMORY.md` for open items.
+
 Dunlin C contains the C11 Dunlin Compact runtime, Dunlin Command shell and
 platform-specific Dunlin Copilot clients. Public compact interfaces live in
 `include/dunlin/compact`. The user explicitly removed previous-name compatibility:
