@@ -1144,6 +1144,50 @@ static int provisional_output_cap(lease *l,J *saved,size_t before,size_t after)
     return rounds>=0&&(!l->model_round_limit||rounds<l->model_round_limit)&&
         (!used||json_object_get_int64(used)!=(int64_t)after)&&settled_output_cap(l,saved);
 }
+#ifdef __APPLE__
+/* Observe the existing decision without relaxing its receipt/frontier guards.
+ * No prompt, workspace path, model payload or credential enters this event. */
+static void output_cap_diagnostic(lease *l,J *saved,size_t before,size_t after,
+                                  int provisional,const char *stage)
+{
+    if(!l->trace||!dc_agent_output_token_limit(json_object_get_int(get(saved,"status")),
+                                              json_object_get_string(get(saved,"detail"))))return;
+    J *used=get(saved,"_dunlin_output_cap_frontier"),*messages=get(saved,"messages");
+    int64_t rounds=json_object_get_int64(get(saved,"rounds"));
+    const char *run=json_object_get_string(get(saved,"_dunlin_run"));
+    const char *last=after?json_object_get_string(get(json_object_array_get_idx(messages,after-1),"role")):NULL;
+    size_t receipts=0;
+    for(size_t i=after;i>0;i--){
+        J *message=json_object_array_get_idx(messages,i-1);
+        const char *role=json_object_get_string(get(message,"role"));
+        if(role&&!strcmp(role,"user")&&!get(message,AH_STEP_INPUT_MESSAGE_KEY))break;
+        if(role&&!strcmp(role,"tool"))receipts++;
+    }
+    int foreground=dc_chat_foreground_turn(l->store,l->id,saved);
+    int retryable=dc_chat_retryable_input(l->store,l->id,saved);
+    int settled=settled_output_cap(l,saved);
+    char detail[1536];
+    int n=snprintf(detail,sizeof detail,
+        "{\"stage\":\"%s\",\"budgetKind\":\"model_output\","
+        "\"workspace\":%d,\"no_visible\":%d,\"same_frontier\":%d,"
+        "\"original_active\":%d,\"saved_inactive\":%d,\"output_limit\":true,"
+        "\"round_allowed\":%d,\"unused_frontier\":%d,\"settled\":%d,"
+        "\"foreground\":%d,\"retryable\":%d,\"input_committed\":%d,\"run_matches\":%d,"
+        "\"last_is_tool\":%d,\"last_is_user\":%d,\"receipts\":%zu,"
+        "\"before\":%zu,\"after\":%zu,\"rounds\":%lld,\"model_round_limit\":%u,"
+        "\"used_frontier\":%lld,\"cap_visible\":%d,\"candidate_provisional\":%d,\"cap_provisional\":%d}",
+        stage,l->slice_workspace!=NULL,!l->cap_visible,before==after,
+        json_object_get_boolean(get(l->original,"active")),!json_object_get_boolean(get(saved,"active")),
+        rounds>=0&&(!l->model_round_limit||rounds<l->model_round_limit),
+        !used||json_object_get_int64(used)!=(int64_t)after,settled,
+        foreground,retryable,l->input_committed,run&&!strcmp(run,l->run),
+        last&&!strcmp(last,"tool"),last&&!strcmp(last,"user"),receipts,before,after,
+        (long long)rounds,l->model_round_limit,used?(long long)json_object_get_int64(used):-1LL,
+        l->cap_visible,provisional,l->cap_provisional);
+    if(n>0&&(size_t)n<sizeof detail)
+        dl_trajectory_event(l->trace,"turn.output_cap_diagnostic",detail,(size_t)n);
+}
+#endif
 static int set_host_deferred_tool_context(J *runtime,J *messages){
     json_object_object_del(runtime,AH_SESSION_DEFERRED_TOOL_CONTEXT_KEY);
     for(size_t i=json_object_array_length(messages);i>0;i--){
@@ -2186,6 +2230,7 @@ static int session_save(void *ctx,J *value){
     }
     int borrowers=0;
 #ifdef __APPLE__
+    output_cap_diagnostic(l,saved,before,n,provisional,"candidate");
     /* This source connection is exclusively coordinator-owned. Refuse a new
      * protected writer while a statement has escaped its synchronous owner;
      * never finalize a caller's statement or adopt its transaction. */
@@ -2326,6 +2371,9 @@ static int session_save(void *ctx,J *value){
         if(capture_acknowledged)native_capture_committed(l,value);
 #endif
         l->cap_provisional=provisional;
+#ifdef __APPLE__
+        output_cap_diagnostic(l,saved,before,n,provisional,"committed");
+#endif
         if(tool_image_sequence>=0){free(l->tool_image_bytes);l->tool_image_bytes=NULL;}
         if(tool_search_sequence>=0){free(l->tool_search_bytes);l->tool_search_bytes=NULL;}
         if(extension_attachment_settled)clear_extension_attachments(&l->extension_batch);
