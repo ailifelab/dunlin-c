@@ -73,6 +73,41 @@ class ValidationGateTests(unittest.TestCase):
                 self.assertEqual(self.run_gate()[0], 0)
                 self.assertEqual(self.run_gate("--ready")[0], 1)
 
+    def test_known_limitation_keeps_failure_and_requires_existing_document(self):
+        self.mark("fail")
+        row = self.document["requirements"][0]
+        row.update(disposition="known_limitation", limitation_document="evidence.txt")
+        self.assertEqual(self.run_gate()[0], 0)
+        code, output, _ = self.run_gate("--ready")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)["blocked_requirements"], ["core"])
+        for document in ("missing.md", "../escape.md"):
+            with self.subTest(document=document):
+                row["limitation_document"] = document
+                self.assertEqual(self.run_gate()[0], 2)
+
+    def test_known_limitation_cannot_relabel_pass_or_accept_unknown_disposition(self):
+        row = self.document["requirements"][0]
+        row.update(disposition="known_limitation", limitation_document="evidence.txt")
+        self.assertEqual(self.run_gate()[0], 2)
+        self.mark("fail")
+        row["disposition"] = "accepted_pass"
+        self.assertEqual(self.run_gate()[0], 2)
+        row["disposition"] = "known_limitation"
+        row.pop("limitation_document")
+        self.assertEqual(self.run_gate()[0], 2)
+        row.pop("disposition")
+        row["limitation_document"] = "evidence.txt"
+        self.assertEqual(self.run_gate()[0], 2)
+
+    def test_known_limitation_still_rejects_malformed_check_records(self):
+        row = self.document["requirements"][0]
+        row.update(disposition="known_limitation", limitation_document="evidence.txt")
+        for checks in (["invalid"], [None], [{}]):
+            with self.subTest(checks=checks):
+                row["checks"] = checks
+                self.assertEqual(self.run_gate()[0], 2)
+
     def test_not_applicable_only_cannot_claim_validation(self):
         self.mark("not_applicable")
         self.assertEqual(self.run_gate()[0], 0)
