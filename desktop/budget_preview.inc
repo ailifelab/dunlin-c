@@ -227,7 +227,8 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(search_ready&&!strcmp(policy_name,"ask"))dc_project_tools_web_search(&file_tools,&search_context);
  if(!strcmp(policy_name,"ask"))dc_project_tools_enable_web_fetch(&file_tools,dsh,dsh);
 #ifdef __APPLE__
- if(!no_work_root&&(s->workspace_guest||dc_workspace_local_command_available()))
+ int local_command=!no_work_root&&!s->workspace_guest&&dc_workspace_local_command_available();
+ if(!no_work_root&&(s->workspace_guest||local_command))
   dc_project_tools_require_isolated_commands(&file_tools,s->workspace_guest!=NULL);
 #endif
  char disclosed[PATH_MAX]="",device[32],inode[32];
@@ -278,8 +279,15 @@ J *dc_budget_preview_request(dc_store *s,J *request){
   if(!dc_background_tools(&background,&background_tools))goto done;
   base=&background_tools;
  }
- dc_shell_tools_run shell={base,&history_run,workspace,background.device,background.inode};
- if(delegation&&!strcmp(policy_name,"ask")&&s->shell_pool&&dc_permissions_shell_enabled(s,chat)){
+ dc_shell_tools_run shell={.base=base,.turn=&history_run,.root=workspace,
+  .device=background.device,.inode=background.inode};
+ int persistent_shell=delegation&&!strcmp(policy_name,"ask")&&s->shell_pool&&dc_permissions_shell_enabled(s,chat);
+#ifdef __APPLE__
+ workspace_local_bundle shell_helper;
+ if(persistent_shell&&local_command&&workspace_local_bundle_resolve(&shell_helper))
+  shell.local_helper=&shell_helper;
+#endif
+ if(persistent_shell){
   if(!dc_shell_tools(&shell,&persistent_tools))goto done;
   base=&persistent_tools;
  }
