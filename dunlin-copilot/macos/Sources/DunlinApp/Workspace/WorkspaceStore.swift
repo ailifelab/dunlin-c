@@ -431,6 +431,24 @@ private struct ChatRunIssue {
   var identityEpoch: Int64 = 0 {
     didSet {
       if oldValue != identityEpoch {
+        cancelGoalWake()
+        preparedSelection = nil
+        scanningSchedule = false
+        scheduleEpoch = nil
+        scheduleCursor = nil
+        scheduleAttempts.removeAll()
+        credentialFailure = nil
+        credentialRecovery = nil
+        goalComposerRequest = nil
+        followupEdits.removeAll()
+        deferredFollowupResumes.removeAll()
+        deferredChatChanges.removeAll()
+        persistentBashScope = nil
+        persistentBashRequest = UUID()
+        persistentBashSaving = false
+        persistentBashPreference = nil
+        persistentBashLoading = false
+        persistentBashError = nil
         if deploymentConfirmationRequest != nil {
           deploymentConfirmationRequest = nil
           configSaving = false
@@ -1053,6 +1071,7 @@ private struct ChatRunIssue {
         }
         if let selected = self.selected, removed.contains(selected) {
           self.draftSave?.cancel()
+          self.resetAttachments()
           self.draft = ""
           self.selected = nil
           self.messages = []

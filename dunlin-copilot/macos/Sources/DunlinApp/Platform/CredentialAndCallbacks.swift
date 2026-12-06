@@ -45,13 +45,14 @@ final class Callbacks: @unchecked Sendable {
   }
 }
 enum ModelCredentialError: Error, LocalizedError {
-  case cancelled, denied, unavailable(OSStatus), invalid, missing, accountSignInRequired
+  case cancelled, denied, unavailable(OSStatus), invalid, missing, accountSignInRequired, identityDenied
   var requiresAuthorization: Bool {
     if case .unavailable(errSecInteractionNotAllowed) = self { return true }
     return false
   }
   var title: String {
     switch self {
+    case .identityDenied: return "身份不匹配（identity_credential_denied）"
     case .accountSignInRequired: return "请重新登录对应的账号"
     case .cancelled: return "已取消钥匙串授权"
     case .denied: return "钥匙串授权未通过"
@@ -67,6 +68,7 @@ enum ModelCredentialError: Error, LocalizedError {
   }
   var errorDescription: String? {
     switch self {
+    case .identityDenied: return "当前身份无权读取此凭据（identity_credential_denied），未向模型发送请求。"
     case .accountSignInRequired: return "账号已退出、授权失效或登录已更换。请在服务商设置重新登录并更新账号模型。"
     case .cancelled: return "已取消钥匙串授权，未向模型发送请求。"
     case .denied: return "钥匙串授权未通过，未向模型发送请求。"
@@ -182,6 +184,13 @@ func modelCredential(
   _ profile: ModelProfile, directory: URL? = nil, allowInteraction _: Bool = false,
   allowAccountRefresh: Bool = true
 ) -> Result<String, ModelCredentialError> {
+  if let directory, profile.authentication != "none" {
+    guard let raw = dc_identity_credential_check(directory.path, profile.keychainID) else { return .failure(.identityDenied) }
+    defer { dc_free(raw) }
+    guard let data = String(validatingCString: raw)?.data(using: .utf8),
+      let check = try? JSONDecoder().decode(WorkspaceReply<NoData>.self, from: data), check.ok
+    else { return .failure(.identityDenied) }
+  }
   let auth = profile.authentication ?? "auto"
   if auth == "auto", (profile.credentialRevision ?? 0) > 0 {
     // A saved credential may still need migration. Require it before the

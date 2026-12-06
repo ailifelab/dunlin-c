@@ -32,6 +32,7 @@ static J *request(dc_identity_catalog *c,J *r){
  if(!strcmp(op,"list")){J *a=list(c);return reply(a!=NULL,a?NULL:"storage_error",a);}
  const char *id=str(r,"id");if(!ident(id))return reply(0,"invalid_identity",NULL);
  if(!strcmp(op,"create")){
+  /* members: reserved: robot platform routing; no delivery or routing here. */
   const char *name=str(r,"name"),*kind=str(r,"kind");J *members=get(r,"members");
   if(!name||!*name||strlen(name)>128||!ah_utf8_text(name,strlen(name))||!kind||(strcmp(kind,"person")&&strcmp(kind,"shared"))||!json_object_is_type(members,json_type_array)||json_object_array_length(members)>32)return reply(0,"invalid_identity",NULL);
   for(size_t i=0;i<json_object_array_length(members);i++){J *v=json_object_array_get_idx(members,i);const char *s=json_object_get_string(v);if(!json_object_is_type(v,json_type_string)||!ident(s))return reply(0,"invalid_member",NULL);sqlite3_stmt *q=prep(c,"SELECT 1 FROM identities WHERE id=? AND kind='person' AND hidden=0");if(q)bind(q,1,s);int found=q&&sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);if(!found)return reply(0,"invalid_member",NULL);}

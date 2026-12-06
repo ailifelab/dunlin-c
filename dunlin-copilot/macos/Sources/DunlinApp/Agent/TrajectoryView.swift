@@ -211,10 +211,11 @@ extension WorkspaceStore {
       let raw = String(data: data, encoding: .utf8)
     else { return }
     let path = directory.path
+    let principal = currentIdentity?.id ?? ""
     let epoch = identityEpoch
     DispatchQueue.global(qos: .utility).async {
       let result =
-        self.decode(dc_read_view(path, raw), as: WorkspaceReply<T>.self)
+        self.decode(dc_read_identity_view(path, principal, raw), as: WorkspaceReply<T>.self)
         ?? WorkspaceReply(ok: false, error: "本地记录暂不可读，原始数据仍保留。", data: nil)
       DispatchQueue.main.async { if self.identityEpoch == epoch { completion(result) } }
     }

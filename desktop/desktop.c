@@ -211,6 +211,17 @@ static J *clone_json(J *j){
 void dc_free(void *p){
     free(p);
 }
+/* Knowledge dispatch belongs to the full Desktop host, so the independent
+ * read-only reader does not acquire a knowledge service link dependency. */
+char *dc_identity_knowledge_call(dc_store *s,const char *principal,const char *request){
+    const char *error=dc_identity_access_error(s,principal);
+    if(!error)return dc_knowledge_call(s,request);
+    J *reply=json_object_new_object();
+    if(!reply)return NULL;
+    json_object_object_add(reply,"ok",json_object_new_boolean(0));
+    json_object_object_add(reply,"error",json_object_new_string(error));
+    char *out=copyjson(reply);json_object_put(reply);return out;
+}
 static int valid(const char *s){
     return s&&*s&&strlen(s)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==strlen(s);
 }
@@ -4031,6 +4042,20 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
 #endif
     dunlin_runtime *r=dunlin_open_with_transports(tmp,&observer,http,http2,error,sizeof error);
     unlink(tmp);
+#ifdef __APPLE__
+    /* Native stores bind their authenticated person independently of the
+     * foreground worker. The runtime copies the token before finalize. */
+    if(r){
+        sqlite3_stmt *identity=prepare(s,"SELECT value FROM knowledge_meta WHERE key='owner'");
+        int rc=identity?sqlite3_step(identity):SQLITE_ERROR;
+        const char *principal=rc==SQLITE_ROW?(const char*)sqlite3_column_text(identity,0):NULL;
+        int bound=rc==SQLITE_DONE||(rc==SQLITE_ROW&&principal&&
+            sqlite3_column_bytes(identity,0)==(int)strlen(principal)&&
+            dunlin_set_session_owner(r,principal));
+        sqlite3_finalize(identity);
+        if(!bound){dunlin_close(r);r=NULL;snprintf(error,sizeof error,"identity_session_owner_invalid");}
+    }
+#endif
     ah_result result={
         AH_FAILED,NULL}
     ;
