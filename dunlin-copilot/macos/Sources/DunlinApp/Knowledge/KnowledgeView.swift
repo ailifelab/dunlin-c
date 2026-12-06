@@ -43,7 +43,8 @@ extension WorkspaceStore {
   func knowledgeRequest<T:Decodable>(_ body:[String:Any],as:T.Type,completion:@escaping(WorkspaceReply<T>)->Void){
     guard let handle,let data=try? JSONSerialization.data(withJSONObject:body),let raw=String(data:data,encoding:.utf8) else{return}
     let epoch=identityEpoch
-    queue.async{let result=self.decode(dc_knowledge_call(handle.raw,raw),as:WorkspaceReply<T>.self) ?? WorkspaceReply(ok:false,error:"知识服务未返回有效结果",data:nil);DispatchQueue.main.async{if self.identityEpoch==epoch{completion(result)}}}
+    let principal = currentIdentity?.id ?? ""
+    queue.async{let result=self.decode(dc_identity_knowledge_call(handle.raw,principal,raw),as:WorkspaceReply<T>.self) ?? WorkspaceReply(ok:false,error:"知识服务未返回有效结果",data:nil);DispatchQueue.main.async{if self.identityEpoch==epoch{completion(result)}}}
   }
   func registerMemorySubjects(){
     for identity in identities where !identity.hidden {knowledgeRequest(["op":"memory.subject.add","id":identity.id,"name":identity.name,"kind":identity.kind],as:NoData.self){_ in}}

@@ -223,7 +223,7 @@ test-agent-contracts: test-model-capabilities
 
 # Bounded broker pages and read-only platform RPC; no app SDK or native UI.
 .PHONY: test-grant-pages
-$(BUILD)/grant-pages-test: tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
+$(BUILD)/grant-pages-test: tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c desktop/identity_access.inc modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DESKTOP_CFLAGS) -DDL_GRANT_PAGE_READER_TEST $(filter %.c,$^) -lsqlite3 $(DESKTOP_LIBS) -o $@
 test-grant-pages: $(BUILD)/grant-pages-test

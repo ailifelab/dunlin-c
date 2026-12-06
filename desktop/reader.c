@@ -23,12 +23,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-char *dc_read_view(const char *directory,const char *raw){
+#include "identity_access.inc"
+static char *read_view(const char *directory,const char *principal,const char *raw){
  if(!directory||strlen(directory)>3968||!raw||strlen(raw)>4096)return NULL;
  char parent[4096],path[4096];struct stat st;
  if(!realpath(directory,parent)||stat(parent,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077))return NULL;
  snprintf(path,sizeof path,"%s/conversations.sqlite",parent);if(lstat(path,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||st.st_uid!=geteuid())return NULL;
  dc_store s={.directory=parent,.lock=-1};if(sqlite3_open_v2(path,&s.db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK){sqlite3_close(s.db);return NULL;}sqlite3_busy_timeout(s.db,1000);
+ if(principal){const char *error=dc_identity_access_error(&s,principal);if(error){sqlite3_close(s.db);return identity_error_reply(error);}}
  if(!dc_attachments_initialize(&s,0)){sqlite3_close(s.db);return NULL;}
  struct json_object *request=dunlin_json_parse(raw,strlen(raw)),*v=NULL;if(request)json_object_object_get_ex(request,"op",&v);const char *op=json_object_get_string(v);struct json_object *result=NULL;
  if(op&&(!strcmp(op,"trace.status")||!strcmp(op,"trace.segments")||!strcmp(op,"trace.events")||!strcmp(op,"trace.export"))){s.trajectory=dl_trajectory_open_reader(parent);result=dc_trajectory_request(&s,request);}
@@ -49,6 +51,7 @@ char *dc_read_view(const char *directory,const char *raw){
  else if(op&&(!strcmp(op,"agents.list")||!strcmp(op,"agents.tree")||!strcmp(op,"agents.next")||!strcmp(op,"agents.pending")||!strcmp(op,"agents.nativePending")||!strcmp(op,"agents.messages")||!strcmp(op,"agents.members")))result=dc_agents_request(&s,request);
  else if(op&&!strcmp(op,"helpers.pending"))result=dc_helpers_pending(&s);
  else if(op&&(!strcmp(op,"config.list")||!strcmp(op,"config.model")||!strcmp(op,"config.resolve")))result=dc_config_request(&s,request);
+ else if(op&&!strcmp(op,"identity.credential.check"))result=identity_credential_check(&s,request);
  else if(op&&(!strcmp(op,"tools.list")||!strcmp(op,"tools.detail")||!strcmp(op,"tools.locate")))result=dc_tool_records_request(&s,request);
  else if(op&&!strcmp(op,"chats.model.preview"))result=dc_model_switch_request(&s,request);
  else if(op&&(!strcmp(op,"chats.workspace.get")||!strcmp(op,"chats.workspace.preview")||!strcmp(op,"chats.workspace.migration")))result=dc_chat_workspace_request(&s,request);
@@ -66,4 +69,17 @@ char *dc_read_view(const char *directory,const char *raw){
  }
  if(!result){result=json_object_new_object();json_object_object_add(result,"ok",json_object_new_boolean(0));json_object_object_add(result,"error",json_object_new_string("unsupported_read_view"));}
  char *out=strdup(json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN));json_object_put(result);json_object_put(request);dl_trajectory_close(s.trajectory);dl_attachments_close(s.attachments);sqlite3_close(s.db);return out;
+}
+char *dc_read_view(const char *directory,const char *raw){return read_view(directory,NULL,raw);}
+char *dc_read_identity_view(const char *directory,const char *principal,const char *raw){
+ if(!principal)return identity_error_reply("identity_not_bound");
+ return read_view(directory,principal,raw);
+}
+char *dc_identity_credential_check(const char *directory,const char *reference){
+ if(!reference||!*reference||strlen(reference)>256)return identity_error_reply("identity_credential_denied");
+ struct json_object *request=json_object_new_object();if(!request)return NULL;
+ json_object_object_add(request,"op",json_object_new_string("identity.credential.check"));
+ json_object_object_add(request,"reference",json_object_new_string(reference));
+ char *out=read_view(directory,NULL,json_object_to_json_string_ext(request,JSON_C_TO_STRING_PLAIN));
+ json_object_put(request);return out;
 }

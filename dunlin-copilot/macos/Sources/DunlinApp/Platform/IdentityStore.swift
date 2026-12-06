@@ -247,6 +247,9 @@ extension WorkspaceStore {
         self.pluginFaultNotice = nil
         self.pluginSettingsPage = .inventory
         self.grants = []
+        self.grantsLoading = false
+        self.grantOlderCursor = nil
+        self.grantRequestID = UUID()
         self.hits = []
         self.jumpToMessage = nil
         self.remembering = nil
@@ -260,6 +263,7 @@ extension WorkspaceStore {
         self.installedThemes = []
         self.pluginPresentations = []
         self.receiptRows = []
+        self.receiptCursor = 0
         self.receiptMore = false
         self.receiptError = ""
         self.cleanupChat = nil
@@ -312,6 +316,7 @@ extension WorkspaceStore {
 struct IdentitiesSettings: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var adding = false
+  @State private var cleaningSessions = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
@@ -329,7 +334,7 @@ struct IdentitiesSettings: View {
               .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
               Text(identity.name).fontWeight(.semibold)
-              Text((identity.kind == "shared" ? "家庭共享空间 · " + String(identity.members.count) + " 位成员" : "个人空间")
+              Text((identity.kind == "shared" ? "家庭共享空间（路由功能未启用）" : "个人空间")
                    + (identity.selected ? " · 正在使用" : ""))
                 .font(.callout).foregroundStyle(.secondary)
             }
@@ -352,8 +357,11 @@ struct IdentitiesSettings: View {
         Button("添加身份…") { adding = true }.accessibilityIdentifier("identity.add")
           .disabled(store.busy).padding(.vertical, 14)
       }.padding(.horizontal, 20).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
-      Text("家庭空间只使用明确共享的聊天和资料。个人记忆保留在各自的空间。")
+      Text("各身份的聊天、知识和凭据分别保存。家庭成员字段仅为机器人平台预留，路由功能未启用。")
         .font(.callout).foregroundStyle(.secondary)
+      Button("清理当前身份的会话…") { cleaningSessions = true }
+        .accessibilityIdentifier("identity.sessions.cleanup")
+        .disabled(store.busy || store.workspaceTransitioning || store.attachmentInteraction || store.chats.isEmpty)
       if store.identities.contains(where: { $0.hidden }) {
         DisclosureGroup("已移除的身份") {
           ForEach(store.identities.filter { $0.hidden }) { identity in
@@ -367,7 +375,72 @@ struct IdentitiesSettings: View {
       }
       if !store.error.isEmpty { Text(store.error).foregroundStyle(.red) }
     }.sheet(isPresented: $adding) { IdentityEditor() }
-      .onChange(of: store.identityEpoch) { _, _ in adding = false }
+      .sheet(isPresented: $cleaningSessions) { IdentitySessionCleanup() }
+      .onChange(of: store.identityEpoch) { _, _ in adding = false; cleaningSessions = false }
+  }
+}
+
+private struct IdentityCleanupPreview: Decodable { let exclusiveBytes: Int64 }
+
+private struct IdentitySessionCleanup: View {
+  @EnvironmentObject var store: WorkspaceStore
+  @Environment(\.dismiss) private var dismiss
+  @State private var reviewed: [Chat] = []
+  @State private var exclusiveBytes: Int64 = 0
+  @State private var loaded = false
+  @State private var working = false
+  @State private var issue = ""
+  @State private var epoch: Int64 = 0
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text("清理当前身份的会话").font(.title2.weight(.semibold))
+      Text(store.currentIdentity?.name ?? "当前身份").font(.headline)
+      if loaded {
+        Text("已预览 \(reviewed.count) 个会话，预计清理 " + ByteCountFormatter.string(fromByteCount: exclusiveBytes, countStyle: .file) + " 专属数据。")
+      } else if issue.isEmpty { ProgressView("正在预览会话…") }
+      Text("删除预览中这些会话的聊天、草稿和专属附件。独立保存的记忆、项目文件、已执行操作的效果及其他身份的数据会保留。")
+        .foregroundStyle(.secondary)
+      if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
+      HStack {
+        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        Spacer()
+        Button("删除预览中的会话", role: .destructive) { apply() }
+          .accessibilityIdentifier("identity.sessions.cleanup.confirm")
+          .disabled(!loaded || reviewed.isEmpty || store.busy || store.workspaceTransitioning || epoch != store.identityEpoch)
+      }.disabled(working)
+    }.padding(28).frame(width: 590).interactiveDismissDisabled(working)
+      .onAppear(perform: preview)
+      .onChange(of: store.identityEpoch) { _, _ in dismiss() }
+  }
+
+  private func preview() {
+    epoch = store.identityEpoch
+    reviewed = store.chats
+    guard !reviewed.contains(where: { $0.active || store.isChatRunning($0.id) }) else {
+      issue = "当前身份仍有运行或未决会话，请先处理后再清理。"; return
+    }
+    func next(_ index: Int) {
+      guard epoch == store.identityEpoch else { return }
+      guard index < reviewed.count else { loaded = true; return }
+      store.workspaceRequest(["op": "chats.cleanup.preview", "id": reviewed[index].id], as: IdentityCleanupPreview.self) { reply in
+        guard epoch == store.identityEpoch else { return }
+        guard reply.ok, let result = reply.data else { issue = reply.error ?? "会话预览失败，请重新打开。"; return }
+        exclusiveBytes += result.exclusiveBytes
+        next(index + 1)
+      }
+    }
+    next(0)
+  }
+
+  private func apply() {
+    guard loaded, epoch == store.identityEpoch, !working else { return }
+    working = true
+    store.deleteReviewedChats(reviewed) { count in
+      working = false
+      if count == reviewed.count { dismiss() }
+      else { loaded = false; issue = "已清理 \(count) 个会话，其余会话状态已变化或仍有未决操作。请重新预览。" }
+    }
   }
 }
 

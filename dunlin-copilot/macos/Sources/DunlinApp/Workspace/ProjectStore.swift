@@ -25,8 +25,16 @@ extension WorkspaceStore {
       return
     }
     let epoch = identityEpoch
+    let principal = currentIdentity?.id ?? ""
     let requestQueue = mailbox ? agentMailQueue : queue
     requestQueue.async {
+      if let code = dc_identity_access_error(handle.raw, principal) {
+        let error = String(cString: code)
+        DispatchQueue.main.async {
+          if self.identityEpoch == epoch { completion(WorkspaceReply(ok: false, error: error, data: nil)) }
+        }
+        return
+      }
       let reply = mailbox ? dc_agent_mail_request(handle.raw, raw) : dc_workspace_request(handle.raw, raw)
       let result =
         self.decode(reply, as: WorkspaceReply<T>.self)
@@ -36,6 +44,7 @@ extension WorkspaceStore {
   }
   func workspaceError(_ code: String?) -> String {
     switch code {
+    case "identity_access_denied", "identity_not_bound": return "当前身份无权访问这些数据（\(code ?? "identity_access_denied")）。请重新选择身份。"
     case "duplicate_name_or_directory_or_revision_conflict": return "项目名称或目录已被使用，或属性已更新。请刷新后重试。"
     case "unavailable_or_overlapping_directory": return "目录不存在、不可访问，或与应用数据目录重叠。请选择独立的项目文件夹。"
     case "active_checkpoint": return "项目内仍有未完成的回合，请先在原模型下处理恢复状态，再修改项目。"

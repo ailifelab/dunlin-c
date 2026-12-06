@@ -363,6 +363,29 @@ char *dc_read_trajectory(const char *private_directory,const char *request_json)
  * chat.messages accepts an optional nonnegative integer through cursor.
  * All effects/configuration mutations rejected. */
 char *dc_read_view(const char *private_directory,const char *request_json);
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Trusted host identity boundary, separate from model/request JSON. The caller
+ * supplies its authenticated current principal, never a model-selected value.
+ * On the store's serial queue, access_error returns NULL on match or a borrowed
+ * static identity_* error code. knowledge_call refuses a mismatch before reads.
+ * read_identity_view validates the immutable persisted owner on the same reader
+ * connection before dispatch. It writes nothing and needs no writer lease.
+ * credential_check verifies the reference belongs to this directory's bound,
+ * committed model/provider registry; it never reads a vault or returns secrets.
+ * These checks provide local host profile separation, not OS authentication.
+ * All input strings are borrowed for the call. Returned JSON is caller-owned
+ * (dc_free), with ok=false and explicit errors on rejection; NULL is unavailable.
+ * A raw resource ID absent from this store remains missing: these APIs do not
+ * inspect another identity's directory to classify arbitrary unknown IDs. */
+const char *dc_identity_access_error(dc_store *,const char *principal);
+char *dc_identity_knowledge_call(dc_store *,const char *principal,const char *request_json);
+char *dc_read_identity_view(const char *private_directory,const char *principal,const char *request_json);
+char *dc_identity_credential_check(const char *private_directory,const char *reference);
+#ifdef __cplusplus
+}
+#endif
 /* Bounded project-relative UTF-8 preview; traverses no symlinks. No database
  * or runtime dependency. Owned JSON {path,sha256,text}, NULL on unsafe input. */
 char *dc_preview_file(const char *root,const char *relative_path);
