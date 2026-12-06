@@ -23,7 +23,7 @@ static int run(const char *source){
 int main(void){
  assert(run("print(f'value={1+2}')"));assert(strstr(result,"value=3"));
  assert(run("import json, dunlin\nprint(json.loads(dunlin.info())['active_model'])\nprint(dunlin.quote('上海'))"));assert(strstr(result,"fixture") && strstr(result,"%E4%B8%8A%E6%B5%B7"));
- FILE *f=fopen("embedded/python/weather.py","rb");assert(f);char code[5000];size_t n=fread(code,1,4000,f);fclose(f);strcpy(code+n,"\nprint(weather('上海'))\n");int weather_ok=run(code);if(!weather_ok)fprintf(stderr,"weather fixture error: %s\n",result);assert(weather_ok);assert(strstr(result,"18.5") && strstr(result,"MicroPython"));
+ FILE *f=fopen("dunlin-copilot/esp32/python/weather.py","rb");assert(f);char code[5000];size_t n=fread(code,1,4000,f);fclose(f);strcpy(code+n,"\nprint(weather('上海'))\n");int weather_ok=run(code);if(!weather_ok)fprintf(stderr,"weather fixture error: %s\n",result);assert(weather_ok);assert(strstr(result,"18.5") && strstr(result,"MicroPython"));
  assert(!run("while True: pass"));assert(strstr(result,"timeout"));
  assert(!run("raise ValueError('expected')"));assert(strstr(result,"expected"));
  assert(!run("x='x'*2000000"));assert(strstr(result,"MemoryError"));

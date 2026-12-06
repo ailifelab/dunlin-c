@@ -12,7 +12,7 @@ import tempfile
 import threading
 import zlib
 
-from protocol_e2e import TEXT as STREAM_TEXT, response_payload
+from protocol_e2e import TEXT as STREAM_TEXT, encoded, response_payload
 
 
 sdk = C.CDLL(str(Path(sys.argv[1]).resolve()))
@@ -68,6 +68,17 @@ def response(codec, index):
 requests = []
 
 
+def stream_response(codec):
+    if codec != "chat":
+        return response_payload(codec, 2, True)
+    chunks = [
+        dict(index=0, delta=dict(content=text), finish_reason=None)
+        for text in (STREAM_TEXT[:8], STREAM_TEXT[8:])
+    ]
+    chunks.append(dict(index=0, delta={}, finish_reason="stop"))
+    return b"".join(b"data: " + encoded(dict(choices=[chunk])) + b"\n\n" for chunk in chunks) + b"data: [DONE]\n\n"
+
+
 class Peer(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -78,16 +89,16 @@ class Peer(http.server.BaseHTTPRequestHandler):
         requests.append((codec, payload))
         stream = payload.get("stream", False) or "alt=sse" in self.path
         if stream:
-            encoded = response_payload(codec, 2, True)
+            body = stream_response(codec)
             media = "application/x-ndjson" if codec == "ollama" else "text/event-stream"
         else:
-            encoded = json.dumps(response(codec, len(requests))).encode()
+            body = json.dumps(response(codec, len(requests))).encode()
             media = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", media)
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(encoded)
+        self.wfile.write(body)
 
 
 def data_url(value):

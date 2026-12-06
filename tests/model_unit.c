@@ -60,15 +60,19 @@ static dunlin_http_result schedule_wire(void *ctx,const dunlin_http_request *r,l
 {
     struct json_object *wire=json_tokener_parse(r->json);
     struct json_object *tools=json_object_object_get(wire,"tools");
-    struct json_object *fn=json_object_object_get(json_object_array_get_idx(tools,0),"function");
-    struct json_object *props=json_object_object_get(json_object_object_get(fn,"parameters"),"properties");
-    struct json_object *at=json_object_object_get(props,"at");
-    if(*(int *)ctx) {
-        assert(!strcmp(json_object_get_string(json_object_object_get(at,"type")),"string"));
-        assert(!json_object_object_get(at,"oneOf"));
-    } else {
-        assert(json_object_array_length(json_object_object_get(at,"oneOf"))==2);
-        assert(!json_object_object_get(at,"type"));
+    assert(json_object_array_length(tools)==3);
+    for(size_t i=0;i<3;i++) {
+        struct json_object *fn=json_object_object_get(json_object_array_get_idx(tools,i),"function");
+        struct json_object *props=json_object_object_get(json_object_object_get(fn,"parameters"),"properties");
+        struct json_object *at=json_object_object_get(props,"at");
+        if(i<2 && *(int *)ctx) {
+            const char *type=json_object_get_string(json_object_object_get(at,"type"));
+            assert(type && !strcmp(type,"string"));
+            assert(!json_object_object_get(at,"oneOf"));
+        } else {
+            assert(json_object_array_length(json_object_object_get(at,"oneOf"))==2);
+            assert(!json_object_object_get(at,"type"));
+        }
     }
     json_object_put(wire);
     *code=200;
@@ -78,16 +82,30 @@ static dunlin_http_result schedule_wire(void *ctx,const dunlin_http_request *r,l
 }
 static void local_schedule_projection(void)
 {
-    const char schema[]="[{\"type\":\"function\",\"function\":{\"name\":\"schedule_create\","
-        "\"parameters\":{\"properties\":{\"at\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"object\"}]}}}}}]";
+    #define SCHEDULE_WIRE_TOOL(name) "{\"type\":\"function\",\"function\":{\"name\":\"" name "\"," \
+        "\"parameters\":{\"properties\":{\"at\":{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"object\"}]}}}}}"
+    const char schema[]="[" SCHEDULE_WIRE_TOOL("schedule_create") ","
+        SCHEDULE_WIRE_TOOL("schedule_update") "," SCHEDULE_WIRE_TOOL("other_tool") "]";
+    #undef SCHEDULE_WIRE_TOOL
     struct json_object *tools=json_tokener_parse(schema),*before=json_tokener_parse(schema);
     struct json_object *messages=json_object_new_array();
-    const char *qwen="Qwen3.5-4B-Uncensored-MLX-4bit";
-    for(int i=0;i<3;i++) {
-        int projected=i==0;
+    const char qwen[]="Qwen3.5-4B-Uncensored-MLX-4bit";
+    const struct { const char *url, *model; int projected; } routes[]={
+        {"http://127.0.0.1:1234/v1",qwen,1},
+        {"http://127.0.0.1:54321/v1",qwen,1},
+        {"http://127.0.0.1:54321",qwen,1},
+        {"http://localhost:54321/v1",qwen,1},
+        {"http://[::1]:54321/v1",qwen,1},
+        {"http://localhost.example:54321/v1",qwen,0},
+        {"http://127.0.0.1.example:54321/v1",qwen,0},
+        {"http://[::2]:54321/v1",qwen,0},
+        {"https://127.0.0.1:54321/v1",qwen,0},
+        {"http://127.0.0.1:1234/v1","other",0}
+    };
+    for(size_t i=0;i<sizeof routes/sizeof routes[0];i++) {
+        int projected=routes[i].projected;
         dunlin_http_v1 http={schedule_wire,&projected};
-        dunlin_model_config cfg={i==2?"http://test/v1":"http://127.0.0.1:1234/v1",
-            i==1?"other":qwen,NULL,2000,0,8192,&http};
+        dunlin_model_config cfg={routes[i].url,routes[i].model,NULL,2000,0,8192,&http};
         struct json_object *assistant=NULL;
         char error[128];
         assert(dunlin_chat_completion(&cfg,messages,tools,NULL,&assistant,error,sizeof error)==DUNLIN_MODEL_OK);

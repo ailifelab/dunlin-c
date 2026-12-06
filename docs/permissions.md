@@ -165,7 +165,7 @@ Data Protection Keychain。Copilot 可使用签名中的精确应用标识作为
 ## 受控系统安装边界
 
 系统级安装不是聊天工具权限的一部分。Ubuntu 18.04/24.04 的独立宿主适配器
-`/usr/sbin/dunlin-admin-install`（源码为 `scripts/dunlin-admin-install.py`）只接受本地 `dunlin-copilot` DEB，不安装任意软件
+`/usr/sbin/dunlin-admin-install`（C11 源码位于 `dunlin-copilot/linux/admin/install.c`）只接受本地 `dunlin-copilot` DEB，不安装任意软件
 或自动获取依赖。操作人应从可信、独立验证的交付清单取得该目标版本及架构的完整 SHA-256；
 包自身或聊天内容给出的摘要不能充当信任来源。
 
