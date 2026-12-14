@@ -72,7 +72,7 @@ extension WorkspaceStore {
     attachmentBusy || attachmentSelection != nil || screenshotCapture != nil
   }
   var canEditAttachment: Bool {
-    !busy && !creatingChat && !switchingModel && !attachmentInteraction
+    !selectedChatBusy && !creatingChat && !switchingModel && !attachmentInteraction
       && !workspaceTransitioning && attachmentsLoaded && selected != nil && selectedChat?.active != true
   }
   var canOrganizeDraftAttachments: Bool {
@@ -252,7 +252,7 @@ extension WorkspaceStore {
     }
   }
   func addSelectedAttachment(_ selection: AttachmentSelection) {
-    guard !busy, !attachmentBusy, attachmentSelection?.id == selection.id,
+    guard !selectedChatBusy, !attachmentBusy, attachmentSelection?.id == selection.id,
       selected == selection.chat, identityEpoch == selection.epoch, selection.adding,
       let h = handle else { return }
     attachmentBusy = true

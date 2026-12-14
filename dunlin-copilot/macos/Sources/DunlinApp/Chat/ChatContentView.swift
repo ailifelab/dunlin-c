@@ -197,7 +197,7 @@ private struct ChatLongSourceReader: View {
           .accessibilityIdentifier("chat.long-source.last")
         Spacer()
         ChatCopyButton(text: source, label: "复制原文")
-        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("完成", dismiss: dismiss).keyboardShortcut(.cancelAction)
           .accessibilityIdentifier("chat.long-source.close")
       }
     }.padding(20).frame(width: 650, height: 450)

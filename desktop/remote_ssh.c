@@ -24,7 +24,36 @@ typedef struct {
     char *storage;
     const char *port, *login, *identity, *known;
     size_t host;
+#ifdef __APPLE__
+    int separator_after_host;
+#endif
+    const char *options[10];
+    size_t option_count;
+    char error[192];
 } request;
+
+static int destination(const char *s);
+/* Only a completed, syntactically positioned host ends the local prelude.
+ * Option arguments (including separated -o values) cannot become hosts. */
+static int prelude_complete(const request *r) {
+    if(!r->n || (strcmp(r->v[0],"ssh") && strcmp(r->v[0],"/usr/bin/ssh")))return 0;
+    for(size_t i=1;i<r->n;i++) {
+        const char *s=r->v[i];
+        if(!strcmp(s,"--"))return i+1<r->n && destination(r->v[i+1]);
+        if(*s!='-')return destination(s);
+        if(!s[1] || !strchr("plio",s[1]))return 0;
+        if(!s[2] && ++i>=r->n)return 0;
+    }
+    return 0;
+}
+static int bad_option(request *r,const char *s) {
+    size_t n=strcspn(s,"= \t");
+    char key[81];if(n>80)n=80;
+    for(size_t i=0;i<n;i++)key[i]=(unsigned char)s[i]>=33&&(unsigned char)s[i]<127?s[i]:'?';
+    key[n]=0;
+    snprintf(r->error,sizeof r->error,"Unsupported or invalid SSH option %s",key);
+    return -1;
+}
 
 static int ssh_name(const char *s) {
     return s && (!strcmp(s,"ssh") || !strcmp(s,"/usr/bin/ssh"));
@@ -47,13 +76,14 @@ static int tokenize(const char *s,request *r) {
     r->storage=malloc(length+1);
     if(!r->storage)return -2;
     char *w=r->storage, quote=0;
-    int word=0;
-    for(size_t i=0;;i++) {
+    int word=0,remote=0;
+    size_t i=0;
+    for(;;i++) {
         if(i>length)goto invalid;
         unsigned char c=(unsigned char)s[i];
         if(i==length && c)goto invalid;
         if(!c || (!quote && (c==' ' || c=='\t'))) {
-            if(word){*w++=0;word=0;}
+            if(word){*w++=0;word=0;if(!remote)remote=prelude_complete(r);}
             if(!c){if(quote)goto invalid;break;}
             continue;
         }
@@ -74,11 +104,12 @@ static int tokenize(const char *s,request *r) {
             if(!quote){quote=(char)c;continue;}
             if(quote==(char)c){quote=0;continue;}
         } else if(quote!='\'' && (c=='$' || c=='`'))goto invalid;
-        else if(!quote && strchr(";&|<>()#*?[]{}~",c))goto invalid;
+        else if(!quote && !remote && strchr(";&|<>()#*?[]{}~",c))goto invalid;
         *w++=(char)c;
     }
     return 0;
 invalid:
+    snprintf(r->error,sizeof r->error,"Unsupported SSH character or quoting at byte %zu (0x%02x)",i,(unsigned char)s[i<=length?i:length]);
     *w=0;
     return -1;
 }
@@ -103,6 +134,42 @@ static int destination(const char *s) {
     }
     return strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:[]")==strlen(s);
 }
+static int digits(const char *s,unsigned maximum) {
+    unsigned n=0;
+    if(!*s)return 0;
+    for(;*s;s++) {
+        if(*s<'0'||*s>'9'||n>maximum/10)return 0;
+        n=n*10+(unsigned)(*s-'0');
+        if(n>maximum)return 0;
+    }
+    return n>0;
+}
+static int option(request *r,const char *value,unsigned *bit) {
+    static const char *const names[]={"UserKnownHostsFile","IdentitiesOnly","BatchMode","ConnectTimeout",
+        "ServerAliveInterval","ServerAliveCountMax","StrictHostKeyChecking","PreferredAuthentications",
+        "PasswordAuthentication","PubkeyAuthentication"};
+    const char *equal=strchr(value,'=');
+    if(!equal)return bad_option(r,value);
+    size_t key=(size_t)(equal-value),index=0;
+    for(;index<sizeof names/sizeof *names;index++)
+        if(strlen(names[index])==key && !memcmp(value,names[index],key))break;
+    /* Never accept local execution hooks (ProxyCommand, LocalCommand,
+     * PermitLocalCommand, KnownHostsCommand, Match/exec), agent redirection
+     * (IdentityAgent), or implicit remote commands (RemoteCommand). None may
+     * enter the spawn argv through prefix matching or configuration files. */
+    if(index==sizeof names/sizeof *names)return bad_option(r,value);
+    const char *v=equal+1;
+    int valid=index==0?literal_path(v):
+        (index==1||index==2||index==9)?(!strcmp(v,"yes")||!strcmp(v,"no")):
+        index==3?digits(v,300):index==4?digits(v,3600):index==5?digits(v,10):
+        index==6?(!strcmp(v,"yes")||!strcmp(v,"accept-new")):
+        index==7?!strcmp(v,"publickey"):!strcmp(v,"no");
+    if(!valid)return bad_option(r,value);
+    *bit=8u<<index;
+    if(index==0)r->known=v;
+    else r->options[r->option_count++]=value;
+    return 1;
+}
 static int validate(request *r) {
     if(!r->n || !ssh_name(r->v[0]))return 0;
     unsigned seen=0;
@@ -111,29 +178,40 @@ static int validate(request *r) {
         const char *s=r->v[i],*value=NULL;
         unsigned bit=0;
         if(!strcmp(s,"--")){i++;break;}
-        if(!s[1] || !strchr("plio",s[1]))return -1;
+        if(!s[1] || !strchr("plio",s[1]))return bad_option(r,s);
         value=s+2;
-        if(!*value){if(++i==r->n)return -1;value=r->v[i];}
+        if(!*value){if(++i==r->n)return bad_option(r,s);value=r->v[i];}
         if(s[1]=='p') {
             bit=1;
-            if(!*value || strlen(value)>5 || strspn(value,"0123456789")!=strlen(value))return -1;
+            if(!*value || strlen(value)>5 || strspn(value,"0123456789")!=strlen(value))return bad_option(r,"-p");
             unsigned long port=strtoul(value,NULL,10);
-            if(!port || port>65535)return -1;
+            if(!port || port>65535)return bad_option(r,"-p");
             r->port=value;
         } else if(s[1]=='l') {
-            bit=2;if(!login_name(value))return -1;r->login=value;
+            bit=2;if(!login_name(value))return bad_option(r,"-l");r->login=value;
         } else if(s[1]=='i') {
-            bit=4;if(!literal_path(value))return -1;r->identity=value;
-        } else if(!strncmp(value,"UserKnownHostsFile=",19)) {
-            bit=8;if(!literal_path(value+19))return -1;r->known=value+19;
-        } else if(!strcmp(value,"IdentitiesOnly=yes"))bit=16;
-        else return -1;
-        if(seen&bit)return -1;
+            bit=4;if(!literal_path(value))return bad_option(r,"-i");r->identity=value;
+        } else if(option(r,value,&bit)<0)return -1;
+        if(seen&bit)return bad_option(r,s[1]=='o'?value:s);
         seen|=bit;
     }
-    if(i>=r->n || !destination(r->v[i]) || i+1>=r->n || !*r->v[i+1] ||
-        r->v[i+1][0]=='-')return -1;
-    if(r->login && strchr(r->v[i],'@'))return -1;
+    if(i>=r->n || !destination(r->v[i])) {
+        snprintf(r->error,sizeof r->error,"Missing or invalid SSH destination at argument %zu",i);return -1;
+    }
+#ifdef __APPLE__
+    /* OpenSSH accepts its option terminator after the destination as well.
+     * Normalize only this exact marker for existing command validation; never
+     * reinterpret subsequent command text as local options. */
+    if(i+1<r->n&&!strcmp(r->v[i+1],"--")){
+        r->separator_after_host=1;
+        for(size_t at=i+1;at+1<r->n;at++)r->v[at]=r->v[at+1];
+        r->v[--r->n]=NULL;
+    }
+#endif
+    if(i+1>=r->n || !*r->v[i+1] || r->v[i+1][0]=='-') {
+        snprintf(r->error,sizeof r->error,"Missing or invalid SSH remote command at argument %zu",i+1);return -1;
+    }
+    if(r->login && strchr(r->v[i],'@'))return bad_option(r,"-l");
     r->host=i;
     return 1;
 }
@@ -157,7 +235,7 @@ static int from_argv(const char *const *v,request *r) {
     for(size_t i=0;i<n;i++)r->v[r->n++]=v[i];
     return validate(r);
 }
-int dc_remote_ssh_request(const char *tool,J *args) {
+static int request_parse(const char *tool,J *args,request *r) {
     if(!tool)return 0;
     const char *v[ARG_MAX_COUNT+1]={0};
     if(!strcmp(tool,"shell")) {
@@ -172,7 +250,53 @@ int dc_remote_ssh_request(const char *tool,J *args) {
         if(count>=ARG_MAX_COUNT)return -1;
         for(size_t i=0;i<count;i++)if(!(v[i+1]=jstring(json_object_array_get_idx(a,i))))return -1;
     } else return 0;
-    request r={0};int match=from_argv(v,&r);free(r.storage);return match;
+    return from_argv(v,r);
+}
+#ifdef __APPLE__
+int dc_remote_ssh_reviewable(const char *tool,J *args){
+ request r={0};int valid=request_parse(tool,args,&r)==1&&r.identity&&r.known&&r.n==r.host+2;
+ if(valid){
+  const char *command=r.v[r.host+1];const char *probes[]={"true","pwd","hostname","id","whoami","uname","uptime"};valid=0;
+  for(size_t i=0;i<sizeof probes/sizeof *probes;i++)if(!strcmp(command,probes[i]))valid=1;
+  for(size_t i=0;i<r.option_count;i++)if(!strcmp(r.options[i],"StrictHostKeyChecking=accept-new"))valid=0;
+ }
+ free(r.storage);return valid;
+}
+#endif
+int dc_remote_ssh_request_detail(const char *tool,J *args,char *error,size_t size) {
+    request r={0};int match=request_parse(tool,args,&r);
+    if(error && size)snprintf(error,size,"%s",r.error[0]?r.error:"Invalid SSH destination, arguments or remote command");
+    free(r.storage);return match;
+}
+int dc_remote_ssh_request(const char *tool,J *args) {
+    return dc_remote_ssh_request_detail(tool,args,NULL,0);
+}
+char *dc_ssh_class_target(const char *tool,const char *json) {
+    if(!json || strlen(json)>65536)return NULL;
+    struct json_tokener *parser=json_tokener_new();
+    if(!parser)return NULL;
+    json_tokener_set_flags(parser,JSON_TOKENER_STRICT|JSON_TOKENER_VALIDATE_UTF8);
+    J *args=json_tokener_parse_ex(parser,json,(int)strlen(json));
+    int valid=json_tokener_get_error(parser)==json_tokener_success;
+    json_tokener_free(parser);
+    request r={0};
+    if(!valid || request_parse(tool,args,&r)!=1 || !r.identity || !r.known){free(r.storage);json_object_put(args);return NULL;}
+    J *target=json_object_new_object();
+    const char *host=r.v[r.host],*at=strchr(host,'@');
+    char user[1025]={0},normalized[1025];
+    if(at){memcpy(user,host,(size_t)(at-host));host=at+1;}
+    else if(r.login)snprintf(user,sizeof user,"%s",r.login);
+    size_t i=0;for(;host[i];i++)normalized[i]=host[i]>='A'&&host[i]<='Z'?(char)(host[i]+'a'-'A'):host[i];normalized[i]=0;
+    if(target){
+        json_object_object_add(target,"host",json_object_new_string(normalized));
+        json_object_object_add(target,"user",json_object_new_string(user));
+        json_object_object_add(target,"port",json_object_new_int(r.port?(int)strtoul(r.port,NULL,10):22));
+        json_object_object_add(target,"identity",json_object_new_string(r.identity));
+        json_object_object_add(target,"knownHosts",json_object_new_string(r.known));
+    }
+    const char *encoded=target?json_object_to_json_string_ext(target,JSON_C_TO_STRING_PLAIN):NULL;
+    char *out=encoded?strdup(encoded):NULL;
+    json_object_put(target);json_object_put(args);free(r.storage);return out;
 }
 static ah_status message(char **out,ah_status status,const char *why) {
     if(out)*out=NULL;
@@ -254,17 +378,28 @@ static int above_stdio(int fd) {
     close(fd);return moved;
 }
 #endif
+#ifdef __APPLE__
+ah_status dc_remote_ssh_execute_observed(void *user,int workspace_fd,const char *operation,
+    const char *const argv[],int include_exit_status,const ah_hooks *hooks,
+    size_t cap,unsigned timeout,char **out,int *spawned,
+    int (*emit)(void *,const char *,size_t),void *emit_context)
+#else
 ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operation,
     const char *const argv[],int include_exit_status,const ah_hooks *hooks,
-    size_t cap,unsigned timeout,char **out) {
+    size_t cap,unsigned timeout,char **out)
+#endif
+{
     (void)user;(void)include_exit_status;
+#ifdef __APPLE__
+    if(!spawned)return AH_INVALID_ARGUMENTS;*spawned=0;
+#endif
     if(!out)return AH_INVALID_ARGUMENTS;
     *out=NULL;
     if(!operation || strlen(operation)!=64 || strspn(operation,"0123456789abcdef")!=64 ||
         !hooks || !timeout || !cap || cap>16*1024*1024)
         return message(out,AH_INVALID_ARGUMENTS,"invalid SSH executor bounds or admission identity");
     request r={0};int match=from_argv(argv,&r);
-    if(match!=1){free(r.storage);return message(out,AH_DENIED,"unsupported literal SSH request; no host fallback");}
+    if(match!=1){ah_status status=message(out,AH_DENIED,r.error[0]?r.error:"Invalid SSH destination or remote command; no host fallback");free(r.storage);return status;}
 #ifndef __APPLE__
     (void)workspace_fd;
     free(r.storage);return message(out,AH_FAILED,"SSH host adapter requires macOS");
@@ -328,18 +463,25 @@ ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operatio
         "KbdInteractiveAuthentication=no","GSSAPIAuthentication=no",
         "HostbasedAuthentication=no","PreferredAuthentications=publickey"
     };
-    char *spawn_argv[160];size_t n=0;
+    char *spawn_argv[2*ARG_MAX_COUNT+80];size_t n=0;
     spawn_argv[n++]="/usr/bin/ssh";spawn_argv[n++]="-F";spawn_argv[n++]="/dev/null";
     spawn_argv[n++]="-T";
     for(size_t i=0;i<sizeof fixed/sizeof *fixed;i++) {
+        int overridden=0;size_t key=strcspn(fixed[i],"=");
+        for(size_t j=0;j<r.option_count;j++)if(strcspn(r.options[j],"=")==key && !memcmp(r.options[j],fixed[i],key))overridden=1;
+        if(overridden)continue;
         spawn_argv[n++]="-o";spawn_argv[n++]=(char *)fixed[i];
     }
+    for(size_t i=0;i<r.option_count;i++){spawn_argv[n++]="-o";spawn_argv[n++]=(char *)r.options[i];}
     spawn_argv[n++]="-o";spawn_argv[n++]=known;
     if(r.port){spawn_argv[n++]="-p";spawn_argv[n++]=(char *)r.port;}
     if(r.login){spawn_argv[n++]="-l";spawn_argv[n++]=(char *)r.login;}
     if(r.identity){spawn_argv[n++]="-i";spawn_argv[n++]=(char *)r.identity;}
-    spawn_argv[n++]="--";
-    for(size_t i=r.host;i<r.n;i++)spawn_argv[n++]=(char *)r.v[i];
+    if(!r.separator_after_host)spawn_argv[n++]="--";
+    for(size_t i=r.host;i<r.n;i++){
+        spawn_argv[n++]=(char *)r.v[i];
+        if(i==r.host&&r.separator_after_host)spawn_argv[n++]="--";
+    }
     spawn_argv[n]=NULL;
     char *environment[]={"PATH=/usr/bin:/bin","LANG=C","LC_ALL=C","SSH_ASKPASS_REQUIRE=never",NULL};
     uint64_t start=monotonic_ms();
@@ -349,6 +491,7 @@ ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operatio
     }
     pid_t pid;
     if(posix_spawn(&pid,"/usr/bin/ssh",&actions,&attr,spawn_argv,environment))goto before_failure;
+    *spawned=1;
     close(pipes[1]);pipes[1]=-1;
     int wait_status=0,reaped=0,eof=0,code=-1;
     size_t used=0;
@@ -360,6 +503,7 @@ ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operatio
             size_t amount=(size_t)got;
             if(amount>cap-used){why="SSH output limit exceeded";break;}
             memcpy(output+used,buffer,amount);used+=amount;
+            if(emit&&!emit(emit_context,buffer,amount)){why="SSH output receiver stopped";break;}
         } else if(!got)eof=1;
         else if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR){why="SSH output transport lost";break;}
         if(!reaped) {
@@ -406,3 +550,22 @@ cleanup:
     return answer;
 #endif
 }
+
+#ifdef __APPLE__
+ah_status dc_remote_ssh_execute(void *user,int fd,const char *operation,
+ const char *const argv[],int include_exit_status,const ah_hooks *hooks,
+ size_t cap,unsigned timeout,char **out){
+ int spawned=0;return dc_remote_ssh_execute_observed(user,fd,operation,argv,include_exit_status,hooks,cap,timeout,out,&spawned,NULL,NULL);
+}
+/* Registered fields use exactly the existing SSH parser/target validator. */
+int dc_remote_ssh_target_valid(J *target){
+ const char *host=jstring(field(target,"host")),*user=jstring(field(target,"user")),*identity=jstring(field(target,"identity")),*known=jstring(field(target,"known_hosts"));
+ J *port=field(target,"port");if(!host||!user||!identity||!known||!json_object_is_type(port,json_type_int))return 0;
+ int64_t number=json_object_get_int64(port);if(number<1||number>65535||strchr(host,'@')||!login_name(user))return 0;
+ char destination_text[1200],port_text[8],known_text[PATH_MAX+32];
+ if(snprintf(destination_text,sizeof destination_text,"%s@%s",user,host)>=(int)sizeof destination_text||snprintf(known_text,sizeof known_text,"UserKnownHostsFile=%s",known)>=(int)sizeof known_text)return 0;
+ snprintf(port_text,sizeof port_text,"%d",(int)number);
+ const char *argv[]={"/usr/bin/ssh","-i",identity,"-o",known_text,"-p",port_text,destination_text,"hostname",NULL};
+ request parsed={0};int ok=from_argv(argv,&parsed)==1&&parsed.identity&&parsed.known;free(parsed.storage);return ok;
+}
+#endif

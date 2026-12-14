@@ -22,7 +22,11 @@
 
 static const char sample[] =
     "{\n  \"base_url\": \"http://127.0.0.1:8080/v1\",\n  \"model\": \"local-model\",\n"
-    "  \"stream\": true,\n  \"timeout_ms\": 30000,\n  \"workspace\": \"work\",\n"
+    "  \"stream\": true,\n"
+#ifndef __APPLE__
+    "  \"timeout_ms\": 30000,\n"
+#endif
+    "  \"workspace\": \"work\",\n"
     "  \"session_dir\": \"sessions\",\n"
     "  \"plugins\": [\"loop\", \"model\", \"tools\", \"sessions\", \"permission\", \"clock\"]\n}\n";
 
@@ -189,7 +193,12 @@ int dunlin_config_read(dunlin_config *c,const char *path,char *error,size_t size
 #endif
     if(inside(c->workspace,file) || inside(c->sessions,file) || inside(c->workspace,c->sessions) || inside(c->sessions,c->workspace))
         return fail(error,size,"workspace must be separate from config and sessions");
-    c->base.model.timeout_ms=30000; c->base.model.max_response_bytes=1024*1024;
+#ifdef __APPLE__
+    c->base.model.timeout_ms=0; /* Transport-owned first-byte/idle limits. */
+#else
+    c->base.model.timeout_ms=30000;
+#endif
+    c->base.model.max_response_bytes=1024*1024;
     struct json_object *v;
     c->base.model.stream=1;
     if(json_object_object_get_ex(o,"stream",&v)) {
@@ -199,7 +208,17 @@ int dunlin_config_read(dunlin_config *c,const char *path,char *error,size_t size
 #define NUMBER(field,name,cap) do { if(json_object_object_get_ex(o,#name,&v)) { \
     int64_t k=json_object_get_int64(v); if(!json_object_is_type(v,json_type_int) || k<1 || k>(cap)) { \
     return fail(error,size,"invalid " #name); } field.name=k; } } while(0)
-    NUMBER(c->base.model,timeout_ms,3600000); NUMBER(c->base.model,max_response_bytes,16*1024*1024);
+    NUMBER(c->base.model,timeout_ms,3600000);
+#ifdef __APPLE__
+    if (json_object_object_get_ex(o,"max_response_bytes",&v)) {
+        int64_t limit=json_object_get_int64(v);
+        if (!json_object_is_type(v,json_type_int) || limit<0 || limit>16*1024*1024)
+            return fail(error,size,"invalid max_response_bytes");
+        c->base.model.max_response_bytes=(size_t)limit;
+    }
+#else
+    NUMBER(c->base.model,max_response_bytes,16*1024*1024);
+#endif
     NUMBER(c->limits,max_rounds,UINT_MAX); NUMBER(c->limits,max_messages,4096);
     NUMBER(c->limits,max_calls,256); NUMBER(c->limits,max_context_bytes,4*1024*1024);
     NUMBER(c->limits,max_message_bytes,1024*1024); NUMBER(c->limits,max_output_bytes,1024*1024);

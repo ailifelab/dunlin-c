@@ -24,6 +24,12 @@ struct GeneralSettingsView: View {
         Divider()
         settingsRow("语言") { Text("简体中文").foregroundStyle(.secondary) }
       }
+      settingsGroup("新聊天权限") {
+        settingsRow("当前默认权限", detail: "使用当前身份最后一次在聊天中选择的权限；已有单聊覆盖保持不变。") {
+          Text(permissionModeChoices.first { $0.0 == store.generalPreferences.defaultPermissionMode }?.1 ?? "请求批准")
+          Button("恢复为请求批准") { store.rememberDefaultPermission("request") }
+        }
+      }
       settingsGroup("输入与通知") {
         settingsRow("发送消息", detail: "Shift + Return 换行；输入法候选确认不会发送。") {
           Picker("发送消息", selection: $store.generalPreferences.sendKey) {
@@ -31,7 +37,7 @@ struct GeneralSettingsView: View {
           }.labelsHidden().fixedSize().accessibilityIdentifier("settings.send-key")
         }
         Divider()
-        settingsRow("聊天回合时限", detail: "应用于之后在本机手动发送的聊天回合。模型请求和工具各自仍有时限。") {
+        settingsRow("聊天回合时限", detail: "默认不设整轮截止；工具仍受自身时限约束，模型仍受连接、首字节及空闲时限约束。停止与取消始终有效。应用于之后在本机手动发送的聊天回合。") {
           Picker("聊天回合时限", selection: $store.generalPreferences.turnTimeout) {
             ForEach(ChatTurnTimeout.allCases, id: \.self) { Text($0.title).tag($0) }
           }.labelsHidden().fixedSize().accessibilityIdentifier("settings.turn-timeout")
@@ -83,7 +89,7 @@ struct GeneralSettingsView: View {
   {
     VStack(alignment: .leading, spacing: 12) {
       Text(title).font(.headline.weight(.semibold)).padding(.horizontal,20)
-      VStack(spacing:0) {content()}.padding(.horizontal,20).background(store.themeSurface)
+      VStack(spacing:0) {content()}.padding(.horizontal,20).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 12))
     }
   }
   private func settingsRow<Control: View>(

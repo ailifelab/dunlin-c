@@ -341,6 +341,12 @@ def native(root, server, app, ax_tool):
             send(reuse_prompt)
             expect("NATIVE_REUSE_RESULT", "chat.send", absent=("approval.allowOnce", "chat.stop"))
             assert "NATIVE_ALLOWED_FILE" in str(reuse_turn["receipts"])
+            expect("permissions.mode", absent=("permissions.paths.revoke",))
+            assert ax("press", "permissions.mode").strip() == "0"
+            deadline = time.monotonic() + 5
+            while "permissions.paths.revoke" not in ax("dump"):
+                assert time.monotonic() < deadline, "temporary path action missing from permissions"
+                time.sleep(0.1)
             assert ax("press", "permissions.paths.revoke").strip() == "0"
             send(revoked_prompt)
             expect("approval.deny")

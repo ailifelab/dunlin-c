@@ -222,6 +222,11 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  int mutation=!strcmp(tool,"write_file")||!strcmp(tool,"patch_file")||!strcmp(tool,"write")||!strcmp(tool,"edit");
  const char *action=!strcmp(tool,"inspect_environment")?"查看系统与可用程序":!strcmp(tool,"read_file")?"读取文件":!strcmp(tool,"list_files")?"查看目录":mutation?"更新文件":!strcmp(tool,"shell")||!strcmp(tool,"exec")?"执行命令":!strcmp(tool,"delegate_agent")?"委派任务":!strcmp(tool,"todo_write")?"更新任务进度":"调用工具";
  const char *state=!strcmp(outcome,"not_executed")?"未执行（前序操作未完成）":!strcmp(outcome,"awaiting")?"等待批准":!strcmp(outcome,"running")?"执行中":!strcmp(outcome,"interrupted")?"已中断，结果待核对":!strcmp(outcome,"completed")?"执行成功":!strcmp(outcome,"denied")?"未获授权，未执行":!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed")?"执行失败":!strcmp(outcome,"cancelled")?"已停止":"结果尚未确认";
+#ifdef __APPLE__
+ /* A host-policy rejection also has not_executed provenance. The stage alone
+  * cannot establish that a predecessor failed; keep the exact reason below. */
+ if(!strcmp(outcome,"not_executed"))state="未执行";
+#endif
  if((!strcmp(outcome,"failed")||!strcmp(outcome,"execution_failed"))&&executor_unavailable_no_effect(value))state="探测未完成";
  if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
  if(!strcmp(outcome,"blocked")){
@@ -293,6 +298,9 @@ char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_obse
  else if(dc_agent_output_token_limit(status,detail))reason="模型达到本次输出上限，本轮回复未完成。";
  else if(!strcmp(detail,"tool correction interrupted; retry already consumed"))reason="模型修正请求中断，本轮尚有剩余事项。";
  else if(strstr(detail,"model connection or TLS"))reason="与模型的连接中断，未能完成本轮任务和最终回复。";
+#ifdef __APPLE__
+ else if(strstr(detail,"HTTP 429 (quota exhausted)"))reason="服务商报告额度已用尽或余额不足，请核对账户后继续。";
+#endif
  else if(strstr(detail,"HTTP 429"))reason="服务商暂时限制了请求，本轮未完成。";
  else if(strstr(detail,"HTTP 401")||strstr(detail,"HTTP 403"))reason="服务商未接受此请求，需要核对账号权限或模型可用性。";
  else if(status==AH_FAILED&&strstr(detail,"exec.executable must be an absolute path"))reason="命令的程序路径必须是绝对路径，相关命令未执行。";

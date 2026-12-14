@@ -114,8 +114,7 @@ struct ModelSwitchView: View {
         if !review.canSwitch {
           Button("模型设置…") {
             store.cancelModelSwitch()
-            store.settingsSection = "模型"
-            openSettings()
+            store.showSettings("模型", using: openSettings)
           }
         } else if !store.modelSwitchError.isEmpty {
           Button("重新检查") {
@@ -185,7 +184,7 @@ extension WorkspaceStore {
     to target: String, imagePolicy: String = "images", allowSame: Bool = false,
     thinkingControl: String? = nil, deferred: Bool = false
   ) {
-    guard !busy, !creatingChat, !switchingModel, !configSaving, !checkingConnection,
+    guard !selectedChatBusy, pendingIdentitySwitch == nil, !terminating, !workspaceTransitioning, !creatingChat, !switchingModel, !configSaving, !checkingConnection,
       configurationReady,
       profiles.contains(where: { $0.id == target }),
       !attachmentInteraction,
@@ -234,7 +233,7 @@ extension WorkspaceStore {
     }
   }
   func applyModelSwitch(_ review: ModelSwitchReview) {
-    guard !busy, !switchingModel, !configSaving, !checkingConnection,
+    guard !selectedChatBusy, pendingIdentitySwitch == nil, !terminating, !workspaceTransitioning, !switchingModel, !configSaving, !checkingConnection,
       selected == review.chat, review.canSwitch, let h = handle
     else { return }
     let epoch = identityEpoch

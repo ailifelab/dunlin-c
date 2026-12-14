@@ -248,7 +248,7 @@ struct ChatToolHistorySection: View {
   var body: some View {
     Group {
       if messages.isEmpty {
-        summary
+        summary.accessibilityElement(children: .contain)
       } else {
         DisclosureGroup(isExpanded: $expanded) {
           VStack(alignment: .leading, spacing: 12) {
@@ -269,10 +269,13 @@ struct ChatToolHistorySection: View {
 }
 
 extension WorkspaceStore {
-  func openToolRecords() {
+  func openToolRecords() { openToolRecords(global: false) }
+
+  func openToolRecords(global: Bool) {
     guard !creatingChat, !switchingModel, !workspaceTransitioning, !attachmentInteraction else { return }
     if !busy, let selected { persistDraft(selected) }
-    route = "tools"
+    if !global, route == "chat", selected != nil { conversationPage = "tools" }
+    else { route = "tools" }
   }
   func inspectTool(sequence: Int) {
     toolFocusSequence = sequence
@@ -341,9 +344,9 @@ struct ToolRecordsView: View {
         Spacer()
         if let onChat {
           Button("返回聊天") { onChat(nil) }.accessibilityIdentifier("tools.backToChat")
-        } else if let selected = store.selected {
+        } else if store.route != "chat", let selected = store.selected {
           Button("返回聊天") {
-            if store.busy { store.route = "chat"; store.conversationPage = "chat" }
+            if store.route == "chat" || store.busy { store.route = "chat"; store.conversationPage = "chat" }
             else { store.openChat(selected) }
           }.accessibilityIdentifier("tools.backToChat")
         }

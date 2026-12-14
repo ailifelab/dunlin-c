@@ -8,6 +8,25 @@ import SwiftUI
 final class Callbacks: @unchecked Sendable {
   private let lock = NSCondition()
   private var stopped = false
+  let turnClasses = TurnClassAuthorizations()
+  private var approvalAudit: (tool: String, arguments: String, json: String)?
+  func recordApprovalAudit(_ audit: ToolApprovalAudit?, tool: String, arguments: String) -> Bool {
+    let json = audit.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
+    lock.lock(); defer { lock.unlock() }
+    guard !stopped, audit == nil || json != nil else { return false }
+    approvalAudit = json.map { (tool, arguments, $0) }
+    return true
+  }
+  func takeApprovalAudit(tool: String, arguments: String, output: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    lock.lock(); defer { lock.unlock() }
+    output.pointee = nil
+    defer { approvalAudit = nil }
+    guard let audit = approvalAudit else { return 1 }
+    guard !stopped else { return 0 }
+    guard audit.tool == tool, audit.arguments == arguments else { return 0 }
+    output.pointee = strdup(audit.json)
+    return output.pointee == nil ? 0 : 1
+  }
   let grantCancellation = NativeGrantCancellation()
   private var nativeCancellation: (() -> Void)?
   // The installed native action may only set an atomic cancellation flag.
@@ -31,6 +50,7 @@ final class Callbacks: @unchecked Sendable {
   var approve: (String, String) -> Int32 = { _, _ in 0 }
   var event: (String, String) -> Void = { _, _ in }
   func cancel() {
+    turnClasses.invalidate()
     lock.lock()
     stopped = true
     nativeCancellation?()
@@ -45,7 +65,7 @@ final class Callbacks: @unchecked Sendable {
   }
 }
 enum ModelCredentialError: Error, LocalizedError {
-  case cancelled, denied, unavailable(OSStatus), invalid, missing, accountSignInRequired, identityDenied
+  case cancelled, denied, unavailable(OSStatus), invalid, missing, accountSignInRequired, identityDenied, previousKimiLogin, kimiUnavailable
   var requiresAuthorization: Bool {
     if case .unavailable(errSecInteractionNotAllowed) = self { return true }
     return false
@@ -53,6 +73,8 @@ enum ModelCredentialError: Error, LocalizedError {
   var title: String {
     switch self {
     case .identityDenied: return "身份不匹配（identity_credential_denied）"
+    case .previousKimiLogin: return "原回合使用了之前的 Kimi 登录"
+    case .kimiUnavailable: return "暂时无法取得 Kimi 凭据"
     case .accountSignInRequired: return "请重新登录对应的账号"
     case .cancelled: return "已取消钥匙串授权"
     case .denied: return "钥匙串授权未通过"
@@ -69,6 +91,8 @@ enum ModelCredentialError: Error, LocalizedError {
   var errorDescription: String? {
     switch self {
     case .identityDenied: return "当前身份无权读取此凭据（identity_credential_denied），未向模型发送请求。"
+    case .previousKimiLogin: return "原回合绑定的是之前的 Kimi 登录，不能用新凭据重试。请使用当前 Kimi 开始下一轮，已有记录会保留。"
+    case .kimiUnavailable: return "暂时无法取得 Kimi 凭据，未发送请求。请稍后重试，或在服务商设置中刷新 Kimi 会员额度以检查授权。"
     case .accountSignInRequired: return "账号已退出、授权失效或登录已更换。请在服务商设置重新登录并更新账号模型。"
     case .cancelled: return "已取消钥匙串授权，未向模型发送请求。"
     case .denied: return "钥匙串授权未通过，未向模型发送请求。"
@@ -182,20 +206,22 @@ private final class CredentialReadContext {
 }
 func modelCredential(
   _ profile: ModelProfile, directory: URL? = nil, allowInteraction _: Bool = false,
-  allowAccountRefresh: Bool = true
+  allowAccountRefresh: Bool = true, admittedTurn: TurnCredentialRoute? = nil
 ) -> Result<String, ModelCredentialError> {
-  if let directory, profile.authentication != "none" {
-    guard let raw = dc_identity_credential_check(directory.path, profile.keychainID) else { return .failure(.identityDenied) }
+  let auth = admittedTurn?.authentication ?? profile.authentication ?? "auto"
+  let reference = admittedTurn.map { $0.credentialID ?? $0.providerID ?? profile.id } ?? profile.keychainID
+  let revision = admittedTurn?.credentialRevision ?? profile.credentialRevision ?? 0
+  if let directory, admittedTurn == nil, auth != "none" {
+    guard let raw = dc_identity_credential_check(directory.path, reference) else { return .failure(.identityDenied) }
     defer { dc_free(raw) }
     guard let data = String(validatingCString: raw)?.data(using: .utf8),
       let check = try? JSONDecoder().decode(WorkspaceReply<NoData>.self, from: data), check.ok
     else { return .failure(.identityDenied) }
   }
-  let auth = profile.authentication ?? "auto"
-  if auth == "auto", (profile.credentialRevision ?? 0) > 0 {
+  if auth == "auto", revision > 0 {
     // A saved credential may still need migration. Require it before the
     // resolver can interpret an empty vault result as anonymous access.
-    return readCredential(profile.keychainID).flatMap { value in
+    return readCredential(reference).flatMap { value in
       guard let value, !value.isEmpty else { return .failure(.missing) }
       return .success(value)
     }
@@ -225,14 +251,21 @@ func modelCredential(
   var code: Int32 = 0
   let token: UnsafeMutablePointer<CChar>?
   if let directory {
-    token = directory.path.withCString { resolve($0, profile.authentication ?? "auto", profile.keychainID, &vault, &code) }
+    token = directory.path.withCString { resolve($0, auth, reference, &vault, &code) }
   } else {
-    token = resolve(nil, profile.authentication ?? "auto", profile.keychainID, &vault, &code)
+    token = resolve(nil, auth, reference, &vault, &code)
   }
   guard let token else {
     if let failure = context.failure { return .failure(failure) }
     switch Int(code) {
-    case DC_CREDENTIAL_SIGN_IN: return .failure(.accountSignInRequired)
+    case DC_CREDENTIAL_SIGN_IN:
+      if auth == "kimi-account" {
+        if admittedTurn != nil, profile.authentication == auth, reference != profile.keychainID {
+          return .failure(.previousKimiLogin)
+        }
+        return .failure(.kimiUnavailable)
+      }
+      return .failure(.accountSignInRequired)
     case DC_CREDENTIAL_INVALID: return .failure(.invalid)
     case DC_CREDENTIAL_MISSING: return .failure(.missing)
     default: return .failure(.unavailable(errSecNotAvailable))

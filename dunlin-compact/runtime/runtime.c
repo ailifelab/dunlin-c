@@ -322,7 +322,7 @@ static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_
     if(!eligible)continuation=NULL;
     dunlin_model_status status=DUNLIN_MODEL_LIMIT;
     dunlin_model_config bounded=*request;
-    if(bounded.max_response_bytes>r->config.limits.max_message_bytes)
+    if(!bounded.max_response_bytes||bounded.max_response_bytes>r->config.limits.max_message_bytes)
         bounded.max_response_bytes=r->config.limits.max_message_bytes;
     ahp_context buffer_context={.cfg=&bounded};
     ahp_buffer text={0};
@@ -333,9 +333,17 @@ static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_
     for(unsigned retry=0;retry<MAX_CONTINUATIONS;retry++){
         if(observer->cancelled&&observer->cancelled(observer->user)){status=DUNLIN_MODEL_CANCELLED;break;}
         uint64_t used=ah_os_now_ms(NULL)-started;
+#ifdef __APPLE__
+        if(request->timeout_ms>0&&used>=(uint64_t)request->timeout_ms)break;
+#else
         if(used>=(uint64_t)request->timeout_ms)break;
+#endif
         dunlin_model_config next=*request;
+#ifdef __APPLE__
+        if(next.timeout_ms>0)next.timeout_ms-=(long)used;
+#else
         next.timeout_ms-=(long)used;
+#endif
         struct json_object *view=output_request(source,text.s,&r->config.limits);
         if(!view)break;
         if(continuation){
@@ -437,6 +445,7 @@ static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struc
     struct json_object *projected=NULL,*reduced=NULL,*partial=NULL;
     uint64_t started=ah_os_now_ms(NULL);
     dunlin_model_config auxiliary=request;
+    if(!auxiliary.max_response_bytes)auxiliary.max_response_bytes=1024*1024;
     /* The projectors borrow a separate transport policy for their synchronous
      * auxiliary calls. Normal and reduced proposals still use request.http. */
     struct post_policy auxiliary_policy={.runtime=r,.auxiliary=1};
@@ -470,10 +479,18 @@ static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struc
                 rc=DUNLIN_MODEL_PROTOCOL;
                 if(error&&size)snprintf(error,size,"model omitted the required tool after context recovery");
             } else if(rc==DUNLIN_MODEL_TOOL_FORMAT) rc=DUNLIN_MODEL_PROTOCOL;
-        } else if(recovered==DUNLIN_MODEL_CANCELLED || recovered==DUNLIN_MODEL_TIMEOUT) {
+        } else if(recovered==DUNLIN_MODEL_CANCELLED || recovered==DUNLIN_MODEL_TIMEOUT
+#ifdef __APPLE__
+                  ||recovered==DUNLIN_MODEL_FIRST_BYTE_TIMEOUT||recovered==DUNLIN_MODEL_IDLE_TIMEOUT
+#endif
+                  ) {
             rc=recovered;
-            if(error&&size)snprintf(error,size,"%s",rc==DUNLIN_MODEL_CANCELLED?
-                "context recovery cancelled":"context recovery timed out");
+            const char *reason=rc==DUNLIN_MODEL_CANCELLED?"context recovery cancelled":"context recovery timed out";
+#ifdef __APPLE__
+            if(rc==DUNLIN_MODEL_FIRST_BYTE_TIMEOUT)reason="model_first_byte_timeout: context recovery received no response bytes";
+            if(rc==DUNLIN_MODEL_IDLE_TIMEOUT)reason="model_idle_timeout: context recovery response stopped arriving";
+#endif
+            if(error&&size)snprintf(error,size,"%s",reason);
         }
     }
     if(rc==DUNLIN_MODEL_LIMIT&&partial)

@@ -116,13 +116,26 @@ int main(int argc,char **argv) {
         } else { args=json_tokener_parse(c->input);assert(args); }
         int approval=-1,effect=-1;char error[512]="";
         ah_status status=service.check(service.ctx,c->tool,args,&approval,&effect,error,sizeof error);
+#ifdef __APPLE__
+        /* v2 macOS installs reach host-effect approval; sudo stays a hard
+         * refusal. This receiver is an explicitly authorized fixture only. */
+        int hard=!strcmp(c->input,"sudo apt-get install jq");
+        int ok=hard?status==AH_DENIED&&strstr(error,"Forbidden")!=NULL:
+            status==AH_DONE&&(!c->denied||(approval==1&&effect==1));
+#else
         int ok=c->denied ? status==AH_DENIED && hint(error) : status==AH_DONE;
+#endif
         printf("%s admission %s %s status=%s hint=%s\n",ok?"PASS":"FAIL",c->tool,c->input,ah_status_name(status),error);
         failures+=!ok;
         if(!admission_only) {
             unsigned before=received;char *out=NULL;
             status=ah_posix_approved_process(&service,operation,c->tool,args,&hooks,8192,1000,receive,NULL,&out);
+#ifdef __APPLE__
+            ok=hard?status==AH_DENIED&&received==before&&out&&strstr(out,"Forbidden")!=NULL:
+                status==AH_DONE&&received==before+1;
+#else
             ok=c->denied ? status==AH_DENIED && received==before && hint(out) : status==AH_DONE && received==before+1;
+#endif
             printf("%s approved route %s status=%s executor_delta=%u\n",ok?"PASS":"FAIL",c->input,ah_status_name(status),received-before);
             failures+=!ok;free(out);
         }

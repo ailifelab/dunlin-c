@@ -26,7 +26,7 @@ typedef struct {
     const dunlin_protocol_options *options;
     dunlin_model_status status;
     const char *reason;
-    size_t received, calls;
+    size_t received, payload, calls;
     int cr, done, finished, expects_tools, output_limited;
     buffer body, line, data, content, reasoning;
     tool_fragments call[MAX_TOOL_INDICES];
@@ -41,13 +41,15 @@ static int fail(response *r, dunlin_model_status code, const char *reason)
 
 static int append(response *r, buffer *b, const char *s, size_t n)
 {
-    if (n > r->cfg->max_response_bytes - b->n)
-        return fail(r, DUNLIN_MODEL_LIMIT, "model response exceeds byte limit");
+    size_t limit = ahp_response_buffer_limit(r->cfg);
+    if (n > limit - b->n)
+        return fail(r, DUNLIN_MODEL_LIMIT, r->cfg->max_response_bytes ?
+            "model response exceeds byte limit" : "model response exceeds local payload limit");
     size_t need = b->n + n + 1;
     if (b->cap < need) {
         size_t cap = b->cap ? b->cap * 2 : 64;
         if (cap < need) cap = need;
-        if (cap > r->cfg->max_response_bytes + 1) cap = r->cfg->max_response_bytes + 1;
+        if (cap > limit + 1) cap = limit + 1;
         char *p = realloc(b->s, cap);
         if (!p) return fail(r, DUNLIN_MODEL_LIMIT, "model response allocation failed");
         b->s = p;
@@ -212,6 +214,8 @@ static int line_end(response *r)
     if (!r->line.n && r->data.n) {
         /* SSE appends LF after every data line and drops the final LF. */
         r->data.s[--r->data.n] = 0;
+        if (!ahp_admit_stream_payload(r->cfg, &r->payload, r->data.n))
+            return fail(r, DUNLIN_MODEL_LIMIT, "model response exceeds local payload limit");
         if (r->done) ok = fail(r, DUNLIN_MODEL_PROTOCOL, "data after [DONE]");
         else if (r->data.n == 6 && !memcmp(r->data.s, "[DONE]", 6)) r->done = 1;
         else {
@@ -243,9 +247,11 @@ static int body(void *user, const char *s, size_t n)
 {
     response *r = user;
     if (cancelled(r)) return fail(r, DUNLIN_MODEL_CANCELLED, "model request cancelled");
-    if(r->options && r->options->metrics && n<=SIZE_MAX-r->received)
+    if (n > SIZE_MAX - r->received)
+        return fail(r, DUNLIN_MODEL_LIMIT, "model response byte count overflow");
+    if(r->options && r->options->metrics)
         r->options->metrics->response_bytes=r->received+n;
-    if (n > r->cfg->max_response_bytes - r->received)
+    if (r->cfg->max_response_bytes && n > r->cfg->max_response_bytes - r->received)
         return fail(r, DUNLIN_MODEL_LIMIT, "model response exceeds byte limit");
     r->received += n;
     if (!r->cfg->stream) return append(r, &r->body, s, n);
@@ -508,11 +514,18 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
     const dunlin_protocol_options *options)
 {
     response r = { .cfg = cfg, .events = events, .options=options, .status = DUNLIN_MODEL_OK };
+    ahp_context validation = {0};
     json *request = NULL, *msg = NULL;
     if (assistant) *assistant = NULL;
     if (partial) *partial = NULL;
     if (!assistant || !cfg || !dunlin_model_url_valid(cfg->base_url) || !cfg->model || !*cfg->model ||
-        cfg->timeout_ms < 1 || !cfg->max_response_bytes || cfg->max_response_bytes >= INT_MAX ||
+#ifdef __APPLE__
+        cfg->timeout_ms < 0 ||
+#else
+        cfg->timeout_ms < 1 ||
+        !cfg->max_response_bytes ||
+#endif
+        cfg->max_response_bytes >= INT_MAX ||
         !json_object_is_type(messages, json_type_array) || (tools && !json_object_is_type(tools, json_type_array))) {
         fail(&r, DUNLIN_MODEL_INVALID, "invalid model configuration or request");
         goto done;
@@ -537,10 +550,10 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
     if(!wire_messages) { fail(&r,DUNLIN_MODEL_INVALID,"cannot allocate request messages");goto done; }
     json_object_object_add(request,"messages",wire_messages);
     for(size_t i=0;i<json_object_array_length(messages);i++) {
+        validation = (ahp_context){0};
         json *original=json_object_array_get_idx(messages,i),*message=NULL;
         json *content=field(original,"content");
         if(field(original,AH_TOOL_CONTEXT_MESSAGE_KEY)&&json_object_is_type(content,json_type_array)){
-            ahp_context validation={0};
             if(!ahp_user_parts(&validation,content,NULL,NULL)){
                 fail(&r,validation.status,validation.reason);
                 goto done;
@@ -600,14 +613,29 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
     char http_error[96];
     if(r.status==DUNLIN_MODEL_TOOL_FORMAT && !(code>=200 && code<300)) {r.status=DUNLIN_MODEL_OK;r.reason=NULL;}
     if (r.status != DUNLIN_MODEL_OK) goto done;
+#ifdef __APPLE__
+    /* A complete SSE message can outlive the peer's HTTP framing. Keep all
+     * normal cancellation, status, payload and tool validation below. */
+    if (rc == DUNLIN_HTTP_IDLE_TIMEOUT && code >= 200 && code < 300 && cfg->stream &&
+        r.done && r.finished && !r.line.n && !r.data.n)
+        rc = DUNLIN_HTTP_OK;
+#endif
     if (code == 400 && rc == DUNLIN_HTTP_CONTEXT_LIMIT)
         fail(&r, DUNLIN_MODEL_CONTEXT_LIMIT, "model context window exceeded");
+#ifdef __APPLE__
+    else if (code == 429 && rc == DUNLIN_HTTP_QUOTA_EXHAUSTED)
+        fail(&r, DUNLIN_MODEL_RATE_LIMIT, "model HTTP 429 (quota exhausted)");
+#endif
     else if (code == 429) fail(&r, DUNLIN_MODEL_RATE_LIMIT, "model HTTP 429 (rate limited)");
     else if (code && (code < 200 || code >= 300)) {
         snprintf(http_error, sizeof(http_error), "model HTTP %ld (check endpoint, credentials and tool support)", code);
         const char *hint=ahp_http_access_hint(cfg,code);
         fail(&r, DUNLIN_MODEL_HTTP, hint?hint:http_error);
     } else if (rc == DUNLIN_HTTP_ABORTED || cancelled(&r)) fail(&r, DUNLIN_MODEL_CANCELLED, "model request cancelled");
+#ifdef __APPLE__
+    else if (rc == DUNLIN_HTTP_FIRST_BYTE_TIMEOUT) fail(&r, DUNLIN_MODEL_FIRST_BYTE_TIMEOUT, "model_first_byte_timeout: no response bytes received");
+    else if (rc == DUNLIN_HTTP_IDLE_TIMEOUT) fail(&r, DUNLIN_MODEL_IDLE_TIMEOUT, "model_idle_timeout: response bytes stopped arriving");
+#endif
     else if (rc == DUNLIN_HTTP_EXPIRED) fail(&r, DUNLIN_MODEL_TIMEOUT, "model request timed out");
     else if (rc != DUNLIN_HTTP_OK || !code) fail(&r, DUNLIN_MODEL_TRANSPORT, "model connection or TLS transfer failed");
     else {

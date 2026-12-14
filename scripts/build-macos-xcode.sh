@@ -36,6 +36,8 @@ case "${1:-}" in
     test -n "${WRAPPER_NAME:-}"
     sh scripts/build-macos-workspace-runner.sh "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/dunlin-workspace-runner"
     sh scripts/build-macos-workspace-guest-host.sh "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/dunlin-workspace-guest-job"
+    DUNLIN_CORE_BUILD_DIR="$core_build" sh scripts/build-macos-docker-broker.sh "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/dunlin-docker-broker"
+    DUNLIN_CORE_BUILD_DIR="$core_build" sh scripts/build-macos-ssh-broker.sh "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/dunlin-ssh-broker"
     sh scripts/macos-workspace-helper-seal.sh "$TARGET_BUILD_DIR/$WRAPPER_NAME"
     sh scripts/stage-macos-worker-guest.sh "$TARGET_BUILD_DIR/$WRAPPER_NAME"
     install -m 755 "$core_build/dunlin" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/dunlin"

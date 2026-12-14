@@ -3,6 +3,7 @@ import desktop_fixture_sqlite as fixture_sqlite
 import ctypes as C
 import json
 import pathlib
+import platform
 import sqlite3
 from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 import sys
@@ -15,6 +16,7 @@ lib.dc_free.argtypes=[C.c_void_p]
 lib.dc_workspace_request.argtypes=[C.c_void_p,C.c_char_p];lib.dc_workspace_request.restype=C.c_void_p
 lib.dc_add_chat.argtypes=[C.c_void_p,C.c_char_p,C.c_char_p,C.c_char_p];lib.dc_add_chat.restype=C.c_int
 lib.dc_read_view.argtypes=[C.c_char_p,C.c_char_p];lib.dc_read_view.restype=C.c_void_p
+lib.dc_chats.argtypes=[C.c_void_p];lib.dc_chats.restype=C.c_void_p
 def decode(p):
  assert p
  try:return json.loads(C.string_at(p))
@@ -72,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-config-') as tmp:
  plan=ok('config.preview',source=json.dumps(source))
  with fixture_sqlite.connect(state/'conversations.sqlite') as sql:sql.execute('UPDATE configuration_imports SET expires=0 WHERE id=?',(plan['plan'],))
  bad('config.apply',plan=plan['plan'],confirmed=True)
- for source in ['!!js > process.exit()',json.dumps(dict(include='other.json')),json.dumps(dict(plugins=['arbitrary-code'])),json.dumps(dict(models={'X':dict(base_url='http://localhost',model='X',unknown_field=1)})),json.dumps(dict(base_url='http://localhost',model='X',max_tokens=0)), '{"model":"A","model":"B"}']:
+ for source in ['!!js > process.exit()',json.dumps(dict(include='other.json')),json.dumps(dict(plugins=['arbitrary-code'])),json.dumps(dict(models={'X':dict(base_url='http://localhost',model='X',unknown_field=1)})),json.dumps(dict(base_url='http://localhost',model='X',max_tokens=-1)), '{"model":"A","model":"B"}']:
   bad('config.preview',source=source)
  bad('config.preview',source='x'*1048577)
  assert not lib.dc_workspace_request(db,json.dumps(dict(op='projects.list',extra='x'*131072)).encode())
@@ -85,6 +87,63 @@ with tempfile.TemporaryDirectory(prefix='dunlin-config-') as tmp:
  assert not decode(lib.dc_read_view(str(state).encode(),json.dumps(dict(op='config.apply',plan='invalid',confirmed=True)).encode()))['ok']
  with fixture_sqlite.connect(state/'conversations.sqlite') as sql:assert 'FIXTURE_SECRET_MUST_NOT_PERSIST' not in '\n'.join(sql.iterdump())
  lib.dc_close(db);db=lib.dc_open(str(state).encode());assert db;assert ok('config.list')==updated
+ if platform.system()=='Darwin':
+  before=ok('config.list')
+  state_file=state/'conversations.sqlite'
+  pending=dict(active=True,status=5,messages=[],pending='owned-call',pending_arguments='{}',_dunlin_run='config-recovery',
+               detail='Legacy pending command has no admission-event capability; do not infer no dispatch or replay.')
+  def persist_run(status, finished, **changes):
+   with fixture_sqlite.connect(state_file) as sql:
+    sql.execute('UPDATE chats SET state=? WHERE id=?',(json.dumps(dict(pending,**changes)),'active-chat'))
+    snapshot=json.dumps({'_public_settings':{'desktop_profile_id':'model-A'}})
+    sql.execute('INSERT OR REPLACE INTO run_records(id,chat,profile,snapshot,status,finished) VALUES(?,?,?,?,?,?)',
+                ('config-recovery','active-chat','fixture',snapshot,status,finished))
+  def change_output():
+   return request('config.save',revision=before['revision'],providers=before['providers'],
+                  models=[dict(m,maxOutput=8192) if m['id']=='model-A' else m for m in before['models']])
+  for status, finished, changes in [('running',None,{}),('unknown',None,{}),('failed',1,{}),
+                                   ('unknown',1,dict(_dunlin_run='other-run')),
+                                   ('unknown',1,dict(pending=None))]:
+   persist_run(status,finished,**changes)
+   assert change_output()['error']=='configuration_active_route'
+   assert ok('config.list')==before
+  persist_run('running',None)
+  with fixture_sqlite.connect(state_file) as sql:
+   raw_snapshot=json.dumps({'desktop_profile_id':'model-A','desktop_auth':'auto','desktop_credential_revision':1,
+                            'desktop_provider_id':'provider-A','desktop_credential_id':'credential-version-1',
+                            'base_url':linked['endpoint'],'model':linked['model'],'protocol':'chat','max_tokens':4096})
+   snapshot=json.dumps({'_public_settings':json.loads(raw_snapshot),'_public_settings_raw':raw_snapshot})
+   sql.execute("UPDATE run_records SET snapshot=? WHERE id='config-recovery'",(snapshot,))
+  active_provider=next(p for p in before['providers'] if p['id']=='provider-A')
+  inactive_models=[m for m in before['models'] if m['id']!='model-A']
+  inactive_providers=[p for p in before['providers'] if p['id']!='provider-A']
+  assert bad('config.save',revision=before['revision'],models=inactive_models,providers=before['providers'])=='configuration_active_route'
+  assert bad('config.save',revision=before['revision'],models=inactive_models,providers=inactive_providers)=='configuration_active_route'
+  credential_change=dict(credentialID='updated-credential',credentialRevision=2)
+  rotated_models=[dict(m,**credential_change) if m['id']=='model-A' else m for m in before['models']]
+  rotated_providers=[dict(p,**credential_change) if p['id']==active_provider['id'] else p for p in before['providers']]
+  assert ok('config.list')==before
+  edited_models=[dict(m,maxOutput=5120) if m['id']=='model-A' else m for m in rotated_models]
+  before=ok('config.save',revision=before['revision'],models=edited_models,providers=rotated_providers)
+  assert before['models']==edited_models
+  with fixture_sqlite.connect(state_file) as sql:
+   assert sql.execute("SELECT snapshot FROM run_records WHERE id='config-recovery'").fetchone()==(snapshot,)
+  print('PASS live snapshot allows options and credential rotation while preserving the admitted route and deletion protection')
+  persist_run('unknown',1)
+  prior=ok('recovery.inspect',chat='active-chat')
+  saved=change_output()
+  assert saved['ok'],saved
+  assert next(m for m in saved['data']['models'] if m['id']=='model-A')['maxOutput']==8192
+  assert ok('recovery.inspect',chat='active-chat')==prior
+  [chat]=decode(lib.dc_chats(db))
+  assert chat['active'] and chat['lastStatus']=='unknown' and not chat['modelConfigurationLocked'],chat
+  lib.dc_close(db);db=lib.dc_open(str(state).encode());assert db
+  assert ok('config.list')==saved['data']
+  recovered=ok('recovery.inspect',chat='active-chat')
+  assert recovered==prior,(recovered,prior)
+  with fixture_sqlite.connect(state_file) as sql:
+   sql.execute('UPDATE chats SET state=? WHERE id=?',(json.dumps(dict(active=True,messages=[])),'active-chat'))
+  print('PASS finished unknown effect permits model parameter save across reopen; recovery unchanged and uncertain checkpoints stay guarded')
  # Provider deletion submits the remaining provider and model sets together.
  # An active checkpoint must reject the whole change.
  before=ok('config.list')

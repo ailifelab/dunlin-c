@@ -25,7 +25,11 @@ static size_t receive(char *data,size_t size,size_t count,void *ptr) {
     if(size && count>SIZE_MAX/size) return 0;
     if(curl_easy_getinfo(t->easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK) return 0;
     size_t n=size*count;
+#ifdef __APPLE__
+    if(code==429 || code==400) {
+#else
     if(code==400) {
+#endif
         if(n>sizeof t->bad_request-t->bad_request_size) return 0;
         memcpy(t->bad_request+t->bad_request_size,data,n);
         t->bad_request_size+=n;
@@ -45,6 +49,47 @@ static int context_limit(const http2_transfer *t) {
     json_object_put(root);
     return matches;
 }
+#ifdef __APPLE__
+/* Only classify bounded error data. Never forward provider error text to
+ * the model stream, trace or UI. */
+static int permanent_quota(const http2_transfer *t,dunlin_http_observation_v2 *facts) {
+    if(!t->bad_request_size)return 0;
+    struct json_object *root=dunlin_json_parse(t->bad_request,t->bad_request_size),*error=NULL;
+    if(!json_object_object_get_ex(root,"error",&error))error=root;
+    const char *fields[]={"code","type","message"};
+    const char *signals[]={"insufficient_quota","insufficient_balance","billing_hard_limit_reached",
+        "quota_exhausted","usage_limit_reached","credit_balance_too_low","insufficient balance","insufficient credits",
+        "credit balance is too low","exceeded your current quota","余额不足","额度已用尽"};
+    int found=0;
+    for(size_t i=0;i<sizeof fields/sizeof *fields&&!found;i++){
+        struct json_object *field=NULL;
+        if(!json_object_object_get_ex(error,fields[i],&field)||!json_object_is_type(field,json_type_string))continue;
+        const char *value=json_object_get_string(field);
+        for(size_t j=0;j<sizeof signals/sizeof *signals;j++)
+            if(strcasestr(value,signals[j])){found=1;break;}
+    }
+    /* A structured quota reset is a lower bound, even when Retry-After
+     * describes a shorter burst throttle. Only accept bounded integers. */
+    if(found&&facts){
+        struct json_object *v=NULL;
+        time_t now=time(NULL);
+        for(int relative=0;relative<2;relative++){
+            if(!json_object_object_get_ex(error,relative?"resets_in_seconds":"resets_at",&v)||
+               !json_object_is_type(v,json_type_int))continue;
+            int64_t seconds=json_object_get_int64(v);
+            if(!relative){
+                if(now<=0||seconds<=now)continue;
+                seconds-=now;
+            }
+            if(seconds<=0||seconds>366*86400)continue;
+            uint64_t ms=(uint64_t)seconds*1000;
+            if(ms>facts->retry_after_ms)facts->retry_after_ms=ms;
+        }
+    }
+    json_object_put(root);
+    return found;
+}
+#endif
 static int progress(void *ptr,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d) {
     (void)a;(void)b;(void)c;(void)d;
     const dunlin_http_request *r=ptr;
@@ -172,7 +217,11 @@ static int loopback_request_url(const char *url) {
     return 0;
 }
 static dunlin_http_result post_observed(const dunlin_http_request_v2 *request,long *status,
-                                      dunlin_http_observation *observation,dunlin_http_observation_v2 *facts,int loopback_only) {
+                                      dunlin_http_observation *observation,dunlin_http_observation_v2 *facts,int loopback_only
+#ifdef __APPLE__
+                                      ,dunlin_http_decimal *fields,size_t count
+#endif
+                                      ) {
     if(observation)*observation=(dunlin_http_observation){.request_bytes=-1,.uploaded_bytes=-1,.response_bytes=-1};
     if(!status) return DUNLIN_HTTP_FAILED;
     *status=0;
@@ -211,31 +260,68 @@ static dunlin_http_result post_observed(const dunlin_http_request_v2 *request,lo
 #endif
     SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_SSL_VERIFYPEER,1L);SET(CURLOPT_SSL_VERIFYHOST,2L);
     SET(CURLOPT_NOSIGNAL,1L);SET(CURLOPT_TIMEOUT_MS,r->timeout_ms);
+#ifdef __APPLE__
+    SET(CURLOPT_CONNECTTIMEOUT_MS,(long)DL_HTTP_CONNECT_TIMEOUT_MS);
+#endif
     SET(CURLOPT_HTTPHEADER,headers);SET(CURLOPT_POSTFIELDS,r->json);
     SET(CURLOPT_WRITEFUNCTION,receive);SET(CURLOPT_WRITEDATA,&t);
     SET(CURLOPT_XFERINFOFUNCTION,progress);SET(CURLOPT_XFERINFODATA,(void *)r);SET(CURLOPT_NOPROGRESS,0L);
 #undef SET
-    CURLcode rc=dl_http_perform(t.easy,r,status,observation);
+    dunlin_http_result deadline=DUNLIN_HTTP_OK;
+    CURLcode rc=dl_http_perform_deadlines(t.easy,r,status,observation,&deadline);
     response_facts(t.easy,rc,*status,facts);
+#if defined(__APPLE__) && LIBCURL_VERSION_NUM >= 0x075300
+    if((*status>=200 && *status<300) || *status==429){
+        for(size_t i=0;i<count;i++){
+            struct curl_header *h=NULL;
+            if(!fields[i].name || curl_easy_header(t.easy,fields[i].name,0,CURLH_HEADER,-1,&h)!=CURLHE_OK ||
+               !h || h->amount!=1 || !h->value)continue;
+            size_t n=strlen(h->value), k=strspn(h->value,"0123456789");
+            if(!k || n>=sizeof fields[i].value)continue;
+            if(k<n && (h->value[k]!='.' || k+1==n || k+1+strspn(h->value+k+1,"0123456789")!=n))continue;
+            memcpy(fields[i].value,h->value,n+1);
+        }
+    }
+#endif
+#ifdef __APPLE__
+    if(*status==429&&rc==CURLE_OK&&permanent_quota(&t,facts)){
+        if(facts)facts->failure=DUNLIN_HTTP_FAILURE_PERMANENT;
+        result=DUNLIN_HTTP_QUOTA_EXHAUSTED;
+        goto done;
+    }
+#endif
     if(rc==CURLE_OK && *status==400 && t.bad_request_size)
         result=context_limit(&t)?DUNLIN_HTTP_CONTEXT_LIMIT:DUNLIN_HTTP_FAILED;
     else if(rc==CURLE_OK) result=DUNLIN_HTTP_OK;
+    else if(deadline!=DUNLIN_HTTP_OK) result=deadline;
     else if(rc==CURLE_OPERATION_TIMEDOUT) result=DUNLIN_HTTP_EXPIRED;
     else if(rc==CURLE_ABORTED_BY_CALLBACK) result=DUNLIN_HTTP_ABORTED;
 done:
     free(auth);curl_slist_free_all(headers);curl_easy_cleanup(t.easy);return result;
 }
+#ifdef __APPLE__
+dunlin_http_result dunlin_curl_post_decimals(const dunlin_http_request_v2 *request,long *status,
+    dunlin_http_observation_v2 *facts,dunlin_http_decimal *fields,size_t count){
+    if(facts)*facts=(dunlin_http_observation_v2){.failure=DUNLIN_HTTP_FAILURE_PERMANENT};
+    if(count>16 || (count&&!fields)){if(status)*status=0;return DUNLIN_HTTP_FAILED;}
+    for(size_t i=0;i<count;i++)fields[i].value[0]=0;
+    return post_observed(request,status,facts?&facts->base:NULL,facts,0,fields,count);
+}
+#define NO_DECIMALS ,NULL,0
+#else
+#define NO_DECIMALS
+#endif
 dunlin_http_result dunlin_curl_post_observed(const dunlin_http_request_v2 *request,long *status,dunlin_http_observation *observation) {
-    return post_observed(request,status,observation,NULL,0);
+    return post_observed(request,status,observation,NULL,0 NO_DECIMALS);
 }
 dunlin_http_result dunlin_curl_post_observed_v2(const dunlin_http_request_v2 *request,long *status,dunlin_http_observation_v2 *facts) {
     if(facts)*facts=(dunlin_http_observation_v2){.failure=DUNLIN_HTTP_FAILURE_PERMANENT};
-    return post_observed(request,status,facts?&facts->base:NULL,facts,0);
+    return post_observed(request,status,facts?&facts->base:NULL,facts,0 NO_DECIMALS);
 }
 dunlin_http_result dunlin_curl_post_loopback_observed_v2(const dunlin_http_request_v2 *request,long *status,
                                                        dunlin_http_observation_v2 *facts) {
     if(facts)*facts=(dunlin_http_observation_v2){.failure=DUNLIN_HTTP_FAILURE_PERMANENT};
-    return post_observed(request,status,facts?&facts->base:NULL,facts,1);
+    return post_observed(request,status,facts?&facts->base:NULL,facts,1 NO_DECIMALS);
 }
 static dunlin_http_result post(void *unused,const dunlin_http_request_v2 *request,long *status){(void)unused;return dunlin_curl_post_observed(request,status,NULL);}
 const dunlin_http_v2 dunlin_curl_http_v2={post,NULL};

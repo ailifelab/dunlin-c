@@ -42,7 +42,7 @@ extension WorkspaceStore {
         guard current(), let self, let generation = row.generation else { completion(false); return }
         self.revokePlatformGrant(row, expectedGeneration: generation) { reply in if current() { completion(reply.ok) } }
       },
-      schedule: { callback in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: callback) }
+      schedule: ApplicationGrantBatchHost.scheduleOnMain
     ))
   }
 }

@@ -33,6 +33,31 @@ struct PlanAccountState: Decodable {
 }
 final class PlanAccountStore: ObservableObject {
   @Published var state = PlanAccountState()
+  @Published private(set) var usageRevision = 0
+  private func refreshUsage() { usageRevision &+= 1 }
+
+  // A view appearing or changing identity must never renew credentials.
+  func refreshUsage(for profile: ModelProfile) {
+    let auth = kind == "kimi" ? "kimi-account" : "chatgpt-account"
+    guard !working, state.phase != "waiting-browser", profile.authentication == auth,
+      dc_provider_usage_supported(auth, profile.endpoint) != 0,
+      state.credentialID == nil || state.credentialID == profile.keychainID else { return }
+    activeOperation = "refresh-usage"
+    let stamp = generation
+    let root = directory
+    Task { @MainActor in
+      let resolved = await Task.detached(priority: .utility) {
+        if case .success(let token) = modelCredential(profile, directory: root,
+          allowInteraction: false, allowAccountRefresh: true) { return !token.isEmpty }
+        return false
+      }.value
+      guard generation == stamp else { return }
+      activeOperation = nil
+      refreshUsage()
+      refreshLocalStatus()
+      if !resolved { issue = "无法续期，请检查网络或重新登录。" }
+    }
+  }
   @Published var models: [ProviderModelChoice] = []
   @Published private var activeOperation: String?
   @Published var issue = ""
@@ -111,6 +136,9 @@ final class PlanAccountStore: ObservableObject {
           return
         }
         self.state = state
+        if op == "logout" || (op == "poll" && state.credentialCurrent && state.phase != "waiting-browser") {
+          self.refreshUsage()
+        }
         if let code = state.error { self.issue = Self.message(code) }
         if !state.signedIn { self.models = []; self.listed = false }
         if state.phase == "waiting-browser" {

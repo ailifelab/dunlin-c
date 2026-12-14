@@ -25,6 +25,12 @@ typedef struct {
     dc_ptc_attachment_batch *attachments;
     int64_t generation;
     int only;
+#ifdef __APPLE__
+    /* Borrowed for serial nested calls. Sample the live mode per effect. */
+    void *approval_context;
+    int (*assisted)(void *);
+    dc_mcp_session *mcp;
+#endif
 } dc_ptc_run;
 
 int dc_ptc_schema(dc_store *);

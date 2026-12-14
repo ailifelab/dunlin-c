@@ -21,7 +21,7 @@
 | `modules/tool_batch` / `tool_batch.h` | C11 标准库；滚动补位、独占屏障、按调用顺序提交及取消后收尾 | 工具分类、批准和持久 guard、线程票据、结果存储与提交。独立 POSIX 宿主、Compact 和桌面调用级审计已验 |
 | `modules/result_capture` / `result_capture.h` | C11、json-c、SHA256 和 Compact 结果预留接口。macOS 后端为完整原始工具回执预分配物理存储，并保留绑定、确认及恢复状态。 | 宿主注入私有目录、配额、可信来源与作用域、结果容量及事务回调。独立宿主和 Loop 已验证此组件。桌面工具路由和下一模型请求的接入仍待验证。 |
 | `modules/agent_schema` / `agent_schema.h` | C11、json-c；匹配 Agent 结构化输出的对象 schema 子集 | 宿主提供不可变 JSON 树，负责结果的审批边界、终止和持久提交 |
-| `modules/process_jobs` / `process_jobs.h` | POSIX 线程与 SQLite；后台作业范围、可读输出游标、终态持久化和 owner 丢失恢复 | 独立数据库连接、排他 owner、作用域和已经授权的 worker。工作区适配器复用 Compact 进程监管，桌面 owner 在共享宿主工具层接入 |
+| `modules/process_jobs` / `process_jobs.h` | POSIX 线程与 SQLite；macOS 可选 content_hash 与注入目录 fd 的8MiB日志；后台作业范围、可读输出游标、终态持久化和 owner 丢失恢复 | 独立数据库连接、排他 owner、作用域和已经授权的 worker。工作区适配器复用 Compact 进程监管，桌面 owner 在共享宿主工具层接入 |
 | `modules/identity` / `identity.h` | POSIX、SQLite JSON1、json-c；身份目录、单写租约、只读快照及 epoch 切换 | 当前系统用户私有目录；宿主负责认证、打开目标数据域和撤销旧投影 |
 | `modules/knowledge/graph_store.c` / `knowledge_graph.h` | C11、SQLite JSON1、FTS5 和 `unixepoch()`；共享桌面图表、关系修订、证据引用和有界一跳读取 | 宿主确认物理数据域、租约和 principal，序列化 SQLite 连接并校验证据 |
 | `modules/persistent_shell` / `persistent_shell.h` | C11；单会话串行提交、Bash 输出帧、字节预算、终态与重置 | 宿主注入随机源及 Bash 传输层，负责身份和逐次审批。Linux 通过 `persistent_shell_workspace.h` 接入 Compact 工作区适配。macOS Desktop 的私有传输层依赖 CoreFoundation、libproc 和现有签名 helper，由宿主显式传入已认证 helper 与目录 FD；通用组件不发现应用路径。 |

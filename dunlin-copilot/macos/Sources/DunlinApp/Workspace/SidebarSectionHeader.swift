@@ -13,7 +13,7 @@ struct SidebarSectionHeader: NSViewRepresentable {
     let view=HoverHeader();view.orientation = .horizontal;view.distribution = .fill;view.alignment = .centerY;view.spacing=4
     view.setAccessibilityElement(true);view.setAccessibilityRole(.group);view.setAccessibilityLabel(title)
     view.edgeInsets=NSEdgeInsets(top:0,left:0,bottom:0,right:12)
-    let label=NSTextField(labelWithString:title);label.font = .systemFont(ofSize:12,weight:.semibold);label.setContentHuggingPriority(.defaultLow,for:.horizontal);label.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+    let label=NSTextField(labelWithString:title);label.font = .preferredFont(forTextStyle: .headline);label.textColor = .secondaryLabelColor;label.setContentHuggingPriority(.defaultLow,for:.horizontal);label.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
     view.addArrangedSubview(label)
     for (caption,symbol,id,action) in [("管理项目","ellipsis","project.manage",#selector(Coordinator.manageProjects)),("新建项目","plus","project.add",#selector(Coordinator.addProject))] {
       let button=HeaderButton();button.header=view;button.image=NSImage(systemSymbolName:symbol,accessibilityDescription:caption);button.symbolConfiguration = .init(pointSize:12,weight:.regular);button.toolTip=caption;button.isBordered=false;button.setButtonType(.momentaryPushIn);button.target=context.coordinator;button.action=action;button.setAccessibilityElement(true);button.setAccessibilityRole(.button);button.setAccessibilityLabel(caption);button.setAccessibilityIdentifier(id);button.widthAnchor.constraint(equalToConstant:24).isActive=true;button.heightAnchor.constraint(equalToConstant:26).isActive=true;view.addArrangedSubview(button)

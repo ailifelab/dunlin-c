@@ -20,11 +20,15 @@ struct OurFreeModelConnection {
 struct ProviderSettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @Binding var editing: ProviderProfile?
+  var onDirtyChange: (Bool) -> Void = { _ in }
+  var onRequestClose: (() -> Void)?
   @State private var deletionIssue = ""
   @State private var accountManagement = false
   var body: some View {
     if let provider = editing {
-      ProviderEditor(provider:provider,onSaved:{}) { editing = nil }.id(provider.id)
+      ProviderEditor(provider:provider,onDirtyChange:onDirtyChange,onSaved:{ onDirtyChange(false) }) {
+        if let onRequestClose { onRequestClose() } else { editing = nil; onDirtyChange(false) }
+      }.id(provider.id)
     } else {
       VStack(alignment: .leading, spacing: 20) {
         HStack {
@@ -57,6 +61,8 @@ struct ProviderSettingsView: View {
                     ).foregroundStyle(.tertiary)
                     if ProviderUsageView.supports(provider) {
                       ProviderUsageView(provider: provider, sessions: store.authorizationSessions())
+                    } else if OpenAIBillingLink.supports(provider.authentication, provider.endpoint) {
+                      OpenAIBillingLink()
                     }
                     if let test = store.connectionTests.first(where: {
                       $0.providerID == provider.id
@@ -83,7 +89,7 @@ struct ProviderSettingsView: View {
                   }.accessibilityIdentifier("provider.edit." + provider.id)
                   Button("删除…", role: .destructive) {
                     store.deleteConfiguration(provider: provider) { _, message in deletionIssue = message }
-                  }.accessibilityIdentifier("provider.delete." + provider.id)
+                  }.disabled(store.providerInUse(provider.id)).accessibilityIdentifier("provider.delete." + provider.id)
                 }.padding(16).contentShape(Rectangle())
               .background(store.themeSurface,in:RoundedRectangle(cornerRadius:12))
 
@@ -96,7 +102,7 @@ struct ProviderSettingsView: View {
           PlanAccountPanel(account: store.authorizationSessions().kimi).id(store.directory.path + ":kimi")
           PlanAccountPanel(account: store.authorizationSessions().chatGPT).id(store.directory.path + ":chatgpt")
         }
-        Text("连接与密钥变更在下一回合生效。关联模型仍有未完成回合时，需先处理恢复状态。").font(.caption).foregroundStyle(.secondary)
+        Text("保存的连接设置从下一回合生效。运行中或待恢复的回合保留原凭据。").font(.caption).foregroundStyle(.secondary)
         HStack {Button("导入配置…",action:store.importModel);Button("管理模型") { store.settingsSection = "模型" }}
       }.disabled(!store.configurationReady || store.configSaving)
 
@@ -108,6 +114,7 @@ struct ProviderEditor: View {
   @EnvironmentObject var store: WorkspaceStore
   let onClose: () -> Void
   let onSaved: () -> Void
+  let onDirtyChange: (Bool) -> Void
   @State private var draft: ProviderProfile
   private let original: ProviderProfile
   @State private var secret = ""
@@ -133,10 +140,11 @@ struct ProviderEditor: View {
   @State private var ofmEndpoint: String?
   @State private var ofmAddress = ""
   @State private var showingOFMAddress = false
-  init(provider: ProviderProfile, onSaved:@escaping () -> Void,onClose: @escaping () -> Void) {
+  init(provider: ProviderProfile, onDirtyChange: @escaping (Bool) -> Void = { _ in }, onSaved:@escaping () -> Void,onClose: @escaping () -> Void) {
     original = provider
     self.onClose = onClose
     self.onSaved = onSaved
+    self.onDirtyChange = onDirtyChange
     _draft = State(initialValue: provider)
   }
   private var dependents: [ModelProfile] { store.profiles.filter { $0.providerID == draft.id } }
@@ -169,16 +177,18 @@ struct ProviderEditor: View {
           }
         }
         Picker("模型请求重试", selection: Binding(
-          get: { draft.retryPolicy?.mode ?? "off" },
+          get: { draft.retryPolicy?.mode ?? "automatic" },
           set: { mode in
             guard mode != draft.retryPolicy?.mode else { return }
             switch mode {
             case "always": draft.retryPolicy = .configured(.init(mode: "always"))
             case "normal": draft.retryPolicy = .preset("normal")
+            case "off": draft.retryPolicy = .preset("off")
             default: draft.retryPolicy = nil
             }
           }
         )) {
+          Text("默认（仅限流重试）").tag("automatic")
           Text("关闭").tag("off")
           Text("有限重试").tag("normal")
           Text("重试至回合期限").tag("always")
@@ -201,7 +211,7 @@ struct ProviderEditor: View {
             Button("使用实际监听地址…") { ofmAddress = ofmEndpoint ?? ""; showingOFMAddress = true }
           }
           if let ofmEndpoint { Text("本地转发 · " + ofmEndpoint).font(.caption).foregroundStyle(.secondary) }
-        }.disabled(testing || store.busy || store.checkingConnection || credentialDeletion != nil)
+        }.disabled(testing || !store.managingConfigurationAvailable || credentialDeletion != nil)
         if draft.authentication != "none" {
           field("API 密钥") {
             SecureField("API 密钥", text: $secret).disabled(!loaded || credentialRead != nil || credentialDeletion != nil).accessibilityIdentifier(
@@ -236,7 +246,7 @@ struct ProviderEditor: View {
                   .accessibilityIdentifier("provider.key.commandAuthorized")
               }
               Button("删除已保存凭据…", role: .destructive, action: deleteCredential)
-                .disabled(!canManageSavedCredential)
+                .disabled(!canManageSavedCredential || store.busy)
                 .accessibilityIdentifier("provider.key.delete")
             }
             if credentialDeleted {
@@ -299,7 +309,7 @@ struct ProviderEditor: View {
             } else {
               Button("发送测试请求", action: test)
                 .disabled(
-                  !loaded || store.busy || store.checkingConnection
+                  !loaded || !store.managingConfigurationAvailable
                     || (draft.testModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                       .isEmpty
                 )
@@ -340,7 +350,7 @@ struct ProviderEditor: View {
       HStack {
         if store.providers.contains(where: { $0.id == draft.id }) {
           Button("删除服务商…", role: .destructive, action: remove)
-            .disabled(credentialMaintenancePending)
+            .disabled(credentialMaintenancePending || store.providerInUse(original.id))
         }
         Spacer()
         Button("取消") {
@@ -353,7 +363,8 @@ struct ProviderEditor: View {
             .disabled(credentialSave != nil || credentialRead != nil || credentialMaintenancePending)
         }
         Button("保存") { save(allowInteraction: false) }.buttonStyle(.borderedProminent).accessibilityIdentifier(
-          "provider.save").disabled(credentialSave != nil || credentialRead != nil || credentialMaintenancePending)
+          "provider.save").disabled(credentialSave != nil || credentialRead != nil || credentialMaintenancePending
+            || store.configurationWaitingForAdmission)
         if credentialSave != nil {
           ProgressView("正在保存密钥…").controlSize(.small)
             .accessibilityIdentifier("provider.credentialSaving")
@@ -383,8 +394,12 @@ struct ProviderEditor: View {
       .onChange(of: draft.authentication) { _, value in
         if value != "bearer" || ofmEndpoint == nil { loadSecret() }
       }
-      .onChange(of: draft) { _, _ in saveRequiresAuthorization = false }
+      .onChange(of: draft) { _, _ in
+        saveRequiresAuthorization = false
+        onDirtyChange(draft != original || secret != (originalSecret ?? ""))
+      }
       .onChange(of: secret) { _, _ in
+        onDirtyChange(draft != original || secret != (originalSecret ?? ""))
         saveRequiresAuthorization = false
         testResult = nil
         testedIdentity = nil
@@ -430,7 +445,7 @@ struct ProviderEditor: View {
       {
         draft.retryPolicy = .configured(.init(
           mode: "normal", maxRetries: 1, retryableCodes: ["RATE_LIMIT"],
-          backoff: .init(initialDelayMs: 1000, maxDelayMs: 10000, jitterRatio: 0)))
+          backoff: .init(initialDelayMs: 1000, maxDelayMs: 60000, jitterRatio: 0)))
       }
       ofmEndpoint = connection.endpoint
       if !store.providers.contains(where: { $0.id == original.id }) { draft.name = "Our Free Model" }
@@ -494,8 +509,7 @@ struct ProviderEditor: View {
   }
   private func test() {
     guard credentialSave == nil, !credentialMaintenancePending, ownerEpoch == store.identityEpoch,
-      !store.busy, !testing, !store.checkingConnection,
-      !store.configSaving, loaded, (original.credentialRevision ?? 0) < Int.max
+      store.managingConfigurationAvailable, !testing, loaded, (original.credentialRevision ?? 0) < Int.max
     else { return }
     guard canSendCurrentCredential() else { return }
     if secretChanged && plannedCredentialID == nil { plannedCredentialID = UUID().uuidString }
@@ -550,8 +564,7 @@ struct ProviderEditor: View {
   }
   private func save(allowInteraction: Bool) {
     guard credentialSave == nil, credentialRead == nil, !credentialMaintenancePending,
-      ownerEpoch == store.identityEpoch, !store.busy, !store.configSaving,
-      !store.checkingConnection
+      ownerEpoch == store.identityEpoch, store.managingConfigurationAvailable
     else {
       error = "身份已变化或配置正在使用，请重新打开后操作。"
       return
@@ -562,16 +575,6 @@ struct ProviderEditor: View {
     }
     guard canSendCurrentCredential() else { return }
     let changed = secretChanged
-    var comparable = draft
-    comparable.name = original.name
-    comparable.routeID = original.routeID
-    comparable.testModel = original.testModel
-    let active = Set(store.chats.filter { $0.active }.map(\.model))
-    if dependents.contains(where: { active.contains($0.id) }) && (comparable != original || changed)
-    {
-      error = "关联模型还有未完成回合，请先恢复并结束。"
-      return
-    }
     guard changed else {
       commit(draft, credentialID: nil)
       return
@@ -673,8 +676,8 @@ struct ProviderEditor: View {
   }
   private var canManageSavedCredential: Bool {
     credentialSave == nil && credentialRead == nil && !credentialMaintenancePending
-      && ownerEpoch == store.identityEpoch && !store.busy && !store.configSaving
-      && !store.checkingConnection && !testing && !credentialDeleted
+      && ownerEpoch == store.identityEpoch && store.managingConfigurationAvailable
+      && !testing && !credentialDeleted
       && store.providers.first(where: { $0.id == original.id })?.keychainID == original.keychainID
   }
   private func authorizeCredentialMigration(shared: Bool) {
@@ -720,11 +723,10 @@ struct ProviderEditor: View {
     }
   }
   private var hasActiveCredentialDependents: Bool {
-    let activeModels = Set(store.chats.filter { $0.active }.map(\.model))
-    return dependents.contains { activeModels.contains($0.id) }
+    store.providerInUse(original.id)
   }
   private func deleteCredential() {
-    guard canManageSavedCredential else { return }
+    guard canManageSavedCredential, !store.busy else { return }
     guard !hasActiveCredentialDependents else {
       error = "关联模型还有未完成回合，请先恢复并结束。"
       return
@@ -737,7 +739,9 @@ struct ProviderEditor: View {
     alert.buttons[0].keyEquivalent = ""
     alert.window.defaultButtonCell = nil
     guard alert.runModal() == .alertFirstButtonReturn, canManageSavedCredential,
-      !hasActiveCredentialDependents else { return }
+      !store.busy, !hasActiveCredentialDependents,
+      let worker = store.configurationWorker ?? store.handle, let principal = store.currentIdentity?.id else { return }
+    let workQueue = store.configurationWorker == nil ? store.queue : store.configurationQueue
     let attempt = UUID()
     let instance = editorInstance
     let epoch = store.identityEpoch
@@ -746,15 +750,19 @@ struct ProviderEditor: View {
     credentialDeletion = attempt
     commandCredentialAuthorized = false
     error = ""
-    DispatchQueue.global(qos: .userInitiated).async { [self] in
-      let deleted = deleteProviderCredential(reference)
+    store.configSaving = true
+    workQueue.async { [self] in
+      let retained = store.credentialRetained(worker, principal: principal, reference: reference)
+      let deleted = retained == false && deleteProviderCredential(reference)
       DispatchQueue.main.async { [self] in
+        if store.identityEpoch == epoch { store.configSaving = false }
         guard credentialDeletion == attempt, editorInstance == instance else { return }
         credentialDeletion = nil
         guard store.identityEpoch == epoch,
           store.providers.first(where: { $0.id == providerID })?.keychainID == reference else { return }
         guard deleted else {
-          error = "未能确认所有凭据均已删除。请检查钥匙串后重试。"
+          error = retained == true ? "该凭据仍被待恢复的回合使用。"
+            : "未能确认所有凭据均已删除。请检查钥匙串后重试。"
           return
         }
         secret = ""

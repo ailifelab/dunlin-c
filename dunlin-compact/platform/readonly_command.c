@@ -152,8 +152,15 @@ invalid_segments:
     return NULL;
 }
 static const char *system_program(const char *name,const char *program,char selected[256]) {
-    const char *dirs[]={"/usr/bin","/bin"};
-    for(size_t i=0;i<2;i++) {
+    const char *dirs[]={"/usr/bin","/bin"
+#ifdef __APPLE__
+        ,"/usr/sbin"
+#endif
+    };
+    for(size_t i=0;i<sizeof dirs/sizeof *dirs;i++) {
+#ifdef __APPLE__
+        if(i==2&&strcmp(program,"lsof"))continue;
+#endif
         snprintf(selected,256,"%s/%s",dirs[i],program);
         if(strcmp(name,program) && strcmp(name,selected)) continue;
         struct stat st;
@@ -343,3 +350,6 @@ int dc_inventory_program_probe(J *argv,J *inventory) {
     }
     return 0;
 }
+#ifdef __APPLE__
+#include "readonly_command_macos.inc"
+#endif

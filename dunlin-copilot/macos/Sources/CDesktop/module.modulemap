@@ -4,6 +4,7 @@ module CDesktop [system] {
  header "../../../../include/dunlin/skill_draft_proposal.h"
  header "../../../../include/dunlin/identity.h"
  header "../../../../include/dunlin/context_budget.h"
+ header "../../../../include/dunlin/compact/protocol.h"
  header "../../../../include/dunlin/knowledge.h"
  header "../../../../include/dunlin/local_index_host.h"
  header "../../../../include/dunlin/realtime.h"

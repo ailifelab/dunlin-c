@@ -46,6 +46,14 @@ dunlin_http_result dunlin_curl_post_observed_v2(const dunlin_http_request_v2 *,
  * loopback addresses. Proxy configuration is ignored for this call. */
 dunlin_http_result dunlin_curl_post_loopback_observed_v2(const dunlin_http_request_v2 *,
                                                         long *,dunlin_http_observation_v2 *);
+#ifdef __APPLE__
+/* Same synchronous request and errors as observed_v2. Caller owns up to 16
+ * named decimal observations for this call only. Missing, duplicate or invalid
+ * final fields yield empty values. Do not share output across threads. */
+typedef struct { const char *name; char value[32]; } dunlin_http_decimal;
+dunlin_http_result dunlin_curl_post_decimals(const dunlin_http_request_v2 *,long *,
+    dunlin_http_observation_v2 *,dunlin_http_decimal *,size_t);
+#endif
 const char *dunlin_http_failure_name(dunlin_http_failure_kind); /* borrowed static name */
 #ifdef __cplusplus
 }

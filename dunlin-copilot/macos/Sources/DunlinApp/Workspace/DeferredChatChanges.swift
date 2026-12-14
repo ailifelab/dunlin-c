@@ -110,7 +110,7 @@ extension WorkspaceStore {
       completion(true)
       return
     }
-    guard !changes.applying, changes.reviewID == nil, !busy, !isChatRunning(chat),
+    guard !changes.applying, changes.reviewID == nil, canNavigateChats, !isChatRunning(chat),
           selected == chat, !needsUnknownEffectReview, !workspaceTransitioning, !switchingModel else {
       completion(false)
       return
@@ -199,29 +199,5 @@ extension WorkspaceStore {
 }
 
 struct DeferredChatModelPicker: View {
-  @EnvironmentObject private var store: WorkspaceStore
-
-  var body: some View {
-    Menu {
-      ForEach(store.chatModelGroups) { group in
-        Menu(group.name) {
-          ForEach(group.models) { model in
-            if model.availableEfforts.count > 1 {
-              Menu(model.name) {
-                ForEach(model.availableEfforts, id: \.self) { effort in
-                  Button(effortLabel(effort)) { store.deferChatModel(model, effort: effort) }
-                }
-              }
-            } else {
-              Button(model.name) {
-                store.deferChatModel(model, effort: model.availableEfforts.first ?? "default")
-              }
-            }
-          }
-        }
-      }
-    } label: {
-      Label("选择下轮模型…", systemImage: "cpu")
-    }.accessibilityIdentifier("model.switch")
-  }
+  var body: some View { ChatModelPicker(deferred: true) }
 }

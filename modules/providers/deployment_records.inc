@@ -99,7 +99,7 @@ static char *deployment_error(const char *error){
  char message[160];snprintf(message,sizeof message,"{\"ok\":false,\"error\":\"%s\"}",error);return strdup(message);
 }
 static int deployment_idle(dc_store *s,const char *id,int *idle){
- sqlite3_stmt *q=prep(s,"SELECT DISTINCT " DC_CHAT_MODEL_ID " FROM chat_properties m JOIN chats c ON c.id=m.chat " DC_ACTIVE_RUN_JOIN " WHERE m.active<>0");
+ sqlite3_stmt *q=prep(s,"SELECT DISTINCT " DC_CHAT_MODEL_ID " FROM chat_properties m JOIN chats c ON c.id=m.chat " DC_ACTIVE_RUN_JOIN " WHERE " DC_MODEL_CONFIGURATION_LOCKED);
  if(!q)return 0;*idle=1;int rc;
  while((rc=sqlite3_step(q))==SQLITE_ROW){const char *active=(const char*)sqlite3_column_text(q,0);if(!active||!strcmp(active,id))*idle=0;}
  sqlite3_finalize(q);return rc==SQLITE_DONE;

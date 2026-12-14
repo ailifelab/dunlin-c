@@ -9,35 +9,39 @@ struct WebSearchSettingsView: View {
   @State private var working = false
 
   var body: some View {
-    Form {
-      Section("Exa") {
-        if let settings {
-          Text(settings.enabled != 0 ? "网页搜索已启用" : "网页搜索未启用")
-            .accessibilityIdentifier("web-search.status")
-          if settings.pending_cleanup != 0 {
-            Text("有已停用的凭据待从钥匙串清理。")
-          }
+    SettingsPanel("Exa") {
+      if let settings {
+        Text(settings.enabled != 0 ? "网页搜索已启用" : "网页搜索未启用")
+          .accessibilityIdentifier("web-search.status")
+        if settings.pending_cleanup != 0 {
+          Text("有已停用的凭据待从钥匙串清理。")
         }
-        if !canMigrateCredentialForCommand() {
-          Text("当前应用缺少共享钥匙串权限。")
-        } else {
-          SecureField("Exa API 密钥", text: $key)
-            .accessibilityIdentifier("web-search.key")
-          HStack {
-            Button("保存并启用") { update(key) }
-              .disabled(key.isEmpty)
-              .accessibilityIdentifier("web-search.save")
-            if let settings, settings.enabled != 0 || settings.pending_cleanup != 0 {
-              Button("停用并移除凭据", role: .destructive) { update(nil) }
-                .accessibilityIdentifier("web-search.remove")
-            }
-          }
-          .disabled(store.busy || working || settings == nil)
-        }
-        if !message.isEmpty { Text(message).accessibilityIdentifier("web-search.result") }
       }
+      if !canMigrateCredentialForCommand() {
+        Text("当前应用缺少共享钥匙串权限。")
+      } else {
+        HStack {
+          Text("API 密钥")
+          Spacer()
+          SecureField("Exa API 密钥", text: $key)
+            .labelsHidden().textFieldStyle(.roundedBorder)
+            .frame(maxWidth: 360)
+            .accessibilityIdentifier("web-search.key")
+        }
+        HStack {
+          Spacer()
+          Button("保存并启用") { update(key) }
+            .disabled(key.isEmpty)
+            .accessibilityIdentifier("web-search.save")
+          if let settings, settings.enabled != 0 || settings.pending_cleanup != 0 {
+            Button("停用并移除凭据", role: .destructive) { update(nil) }
+              .accessibilityIdentifier("web-search.remove")
+          }
+        }
+        .disabled(store.busy || working || settings == nil)
+      }
+      if !message.isEmpty { Text(message).accessibilityIdentifier("web-search.result") }
     }
-    .formStyle(.grouped)
     .onAppear { refresh() }
     .onChange(of: store.identityEpoch) {
       key = ""

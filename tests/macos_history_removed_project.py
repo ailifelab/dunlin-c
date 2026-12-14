@@ -49,6 +49,7 @@ def seed(sdk, root):
         for project, title in ((TARGET, "Owned First"), (OTHER, "Owned Other")):
             workspace = root / project
             workspace.mkdir()
+            (workspace / "preserve.txt").write_text(title)
             sdk.get(store, "projects.create", id=project, name=title, path=str(workspace), model="fixture",
                     policy="noTools", instructions="", context=[])
             chat = project + "-chat"
@@ -61,13 +62,15 @@ def seed(sdk, root):
     return data
 
 
-def check_ui(driver, evidence, database, baseline):
+def check_ui(driver, evidence, database, baseline, root, context_menu=None):
     def wait(find, label, timeout=15):
         until = time.monotonic() + timeout
+        tree = "No accessibility tree was returned."
         while time.monotonic() < until:
             try:
                 tree = driver("dump")
-            except subprocess.CalledProcessError:
+            except subprocess.CalledProcessError as error:
+                tree = f"Accessibility driver exit {error.returncode}: {error.output or ''}"
                 continue
             if find(tree):
                 return tree
@@ -99,17 +102,31 @@ def check_ui(driver, evidence, database, baseline):
     def projects():
         return {row[0] for row in query("SELECT id FROM projects")}
 
-    def removal(project, confirm):
-        press("project.list")
-        press("projects.settings." + project)
+    def removal(project, confirm, right_click=False):
+        if right_click:
+            show("project.home." + project)
+            try:
+                assert driver(context_menu, "project.home." + project) == "0"
+            except subprocess.TimeoutExpired:
+                pass  # Showing a native contextual menu can keep AX action tracking open.
+        else:
+            press("project.list")
+            press("projects.settings." + project)
         show("移除项目…")
         try:
             driver("press", "移除项目…")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass  # AppKit may keep the accessibility action open while the alert is modal.
-        show("保留聊天并移除", "归档聊天并移除")
-        press(confirm)
-        show(absent=("归档聊天并移除",))
+        if baseline:
+            show("保留聊天并移除", "归档聊天并移除")
+            press("保留聊天并移除" if confirm == "project.remove.confirm" else "取消")
+            show(absent=("归档聊天并移除",))
+        else:
+            observed = show("project.remove.confirm", "project.remove.cancel", str(root / project), "文件内容会保留")
+            if right_click:
+                (evidence / "right-click-confirm.ax").write_text(observed + "\n")
+            press(confirm)
+            show(absent=("project.remove.confirm",))
 
     original = query("SELECT id,state FROM chats ORDER BY id")
     press("chat.search")
@@ -117,7 +134,7 @@ def check_ui(driver, evidence, database, baseline):
     assert driver("set", "search.input", QUERY) == "0"
     press("search.submit")
     show(TARGET_HIT, absent=(OTHER_HIT,))
-    removal(TARGET, "取消")
+    removal(TARGET, "project.remove.cancel", right_click=context_menu)
     assert projects() == {TARGET, OTHER}
     press("chat.search")
     show(TARGET_HIT, absent=(OTHER_HIT,))
@@ -127,7 +144,7 @@ def check_ui(driver, evidence, database, baseline):
         db.execute("CREATE TRIGGER fixture_remove_rollback BEFORE DELETE ON projects "
                    "WHEN OLD.id='owned-first' BEGIN SELECT RAISE(ABORT,'fixture'); END")
     try:
-        removal(TARGET, "保留聊天并移除")
+        removal(TARGET, "project.remove.confirm")
         show("storage_error")
         assert projects() == {TARGET, OTHER}
         press("chat.search")
@@ -137,16 +154,17 @@ def check_ui(driver, evidence, database, baseline):
         with closing(sqlite3.connect(database, timeout=2)) as db, db:
             db.execute("DROP TRIGGER fixture_remove_rollback")
 
-    removal(OTHER, "保留聊天并移除")
+    removal(OTHER, "project.remove.confirm")
     show(absent=("project.settings." + OTHER,))
     assert projects() == {TARGET}
     press("chat.search")
     show(TARGET_HIT, absent=(OTHER_HIT,))
     print("PASS removing an unrelated project keeps the selected search scope", flush=True)
 
-    removal(TARGET, "保留聊天并移除")
+    removal(TARGET, "project.remove.confirm")
     assert not projects()
-    assert query("SELECT id,state FROM chats ORDER BY id") == original
+    assert query("SELECT id,state FROM chats ORDER BY id") == (original if baseline else [])
+    assert all((root / p / "preserve.txt").is_file() for p in (TARGET, OTHER))
     press("chat.search")
     if baseline:
         tree = show(TARGET_HIT, absent=(OTHER_HIT,))
@@ -157,15 +175,15 @@ def check_ui(driver, evidence, database, baseline):
     assert any("search.input" in row and row.strip().endswith(QUERY) for row in tree.splitlines())
     (evidence / "reset.ax").write_text(tree)
     press("search.submit")
-    show(TARGET_HIT, OTHER_HIT)
-    press(TARGET_HIT)
-    show("命中的原话", QUERY + " Owned First")
-    print("PASS removal clears the deleted project filter and cached hit; explicit search finds retained sources", flush=True)
+    show(absent=(TARGET_HIT, OTHER_HIT))
+    print("PASS removal clears the deleted project filter and search cache, and keeps the on-disk files", flush=True)
 
 
 def main():
     app, ax, evidence = [Path(arg).resolve() for arg in sys.argv[1:4]]
-    baseline = len(sys.argv) == 5 and sys.argv[4] == "--baseline"
+    baseline = "--baseline" in sys.argv[4:]
+    context_menu = "right" if "--context-menu" in sys.argv[4:] else (
+        "show-menu" if "--accessible-menu" in sys.argv[4:] else None)
     assert any(part.startswith("history-project-removal.") for part in app.parts)
     evidence.mkdir()
     executable = app / "Contents/MacOS/Dunlin Copilot"
@@ -176,7 +194,7 @@ def main():
             (root / name).mkdir(mode=0o700)
         data = seed(sdk, root)
         with open_app(executable, ax, root, evidence) as driver:
-            check_ui(driver, evidence, data / "conversations.sqlite", baseline)
+            check_ui(driver, evidence, data / "conversations.sqlite", baseline, root, context_menu)
         store = sdk.lib.dc_open(os.fsencode(data))
         assert store
         try:
@@ -184,10 +202,13 @@ def main():
             assert sdk.take(sdk.lib.dc_search_filtered(store, QUERY.encode(), TARGET.encode(), 0)) == []
             old = sdk.request(store, "index.source", project=TARGET, **source)
             assert not old["ok"] and old["error"] == "source_changed"
-            assert sdk.get(store, "index.source", **source)[0]["text"] == source["text"]
+            if baseline:
+                assert sdk.get(store, "index.source", **source)[0]["text"] == source["text"]
+            else:
+                assert not sdk.request(store, "index.source", **source)["ok"]
         finally:
             sdk.lib.dc_close(store)
-        print("PASS the C store excludes removed scope and retains the actual source", flush=True)
+        print("PASS the C store removes the project chat and its search source", flush=True)
     if baseline:
         return 1
     return 0

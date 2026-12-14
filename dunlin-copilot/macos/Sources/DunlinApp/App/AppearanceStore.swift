@@ -32,6 +32,7 @@ extension WorkspaceStore {
     return .object(["id":.string(theme.preference ?? theme.id),"name":.string(theme.name),"colorScheme":.string(theme.scheme),"tokens":.object(tokens.mapValues{.string($0)}),"owner":.string(theme.id.split(separator:":").dropFirst().first.map(String.init) ?? "")])
   }
   var themeText:Color {themeColor("text",fallback:.primary)}
+  var themeSecondary: Color { themeColor("secondary", fallback: .secondary) }
   var themeTint:Color {
     guard let value=installedThemes.first(where:{$0.id==theme})?.accent,value.count==7,let rgb=UInt32(value.dropFirst(),radix:16) else{return .accentColor}
     return Color(red:Double((rgb>>16)&255)/255,green:Double((rgb>>8)&255)/255,blue:Double(rgb&255)/255)
@@ -110,7 +111,7 @@ struct AppearanceSettingsView: View {
   @State private var browsing = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 28) {
+    VStack(alignment: .leading, spacing: 20) {
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 18)], spacing: 18) {
         tile("科技白", id: "light", dark: false)
         tile("科技黑", id: "dark", dark: true)
@@ -144,7 +145,7 @@ struct AppearanceSettingsView: View {
       VStack {
         HStack { Text("皮肤商店").font(.title2); Spacer(); Button("完成") { browsing = false } }
         ScrollView { CatalogView(initialKind: "theme", closeMarketplace: { browsing = false }) }
-      }.padding(26).frame(width: 950, height: 680)
+      }.padding(26).frame(width: 950, height: 680).settingsSheetSurface(store)
     }
   }
 

@@ -178,50 +178,57 @@ struct MediaSettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var configuringService = false
   var body: some View {
-    VStack(alignment:.leading,spacing:0) {
-      Text("TODO · 音视频为暂未开发完成的试验性功能，后续再进行实际设备与模型联调。").font(.callout).foregroundStyle(.orange).padding(16)
-      row("麦克风") {
-        Picker("麦克风",selection:Binding(get:{store.mediaPreferences.inputDevice ?? ""},set:{store.mediaPreferences.inputDevice=$0})) {
-          Text("系统默认").tag("");ForEach(MediaDevices.audio(input:true)) {Text($0.name).tag($0.id)}
-        }.labelsHidden().frame(width:300).tint(store.themeText)
-      }
-      Divider()
-      row("扬声器") {
-        Picker("扬声器",selection:Binding(get:{store.mediaPreferences.outputDevice ?? ""},set:{store.mediaPreferences.outputDevice=$0})) {
-          Text("系统默认").tag("");ForEach(MediaDevices.audio(input:false)) {Text($0.name).tag($0.id)}
-        }.labelsHidden().frame(width:300).tint(store.themeText)
-      }
-      Divider()
-      row("摄像头") {
-        Picker("摄像头",selection:Binding(get:{store.mediaPreferences.cameraDevice ?? ""},set:{store.mediaPreferences.cameraDevice=$0})) {
-          Text("系统默认").tag("");ForEach(MediaDevices.cameras,id:\.uniqueID) {Text($0.localizedName).tag($0.uniqueID)}
-        }.labelsHidden().frame(width:300).tint(store.themeText)
-      }
-      Divider()
-      row("实时 AI 服务") {
-        Picker("服务商",selection:$store.mediaPreferences.providerID) {
-          Text("选择已配置的服务").tag("");ForEach(store.providers) {Text($0.name).tag($0.id)}
-        }.labelsHidden().frame(width:300).tint(store.themeText)
-      }
-      Divider()
-      Spacer().frame(height:32)
-      row("保存通话文本",detail:"服务商文本或本地最终转写；无法转写的片段会标记缺失。") {
-        Toggle("保存通话文本",isOn:$store.mediaPreferences.saveText).labelsHidden().toggleStyle(.switch)
-      }
-      row("保存视频关键帧",detail:"按时间回看，可能包含敏感画面 · 最多每 10 秒一张。") {
-        Toggle("保存视频关键帧",isOn:Binding(get:{store.mediaPreferences.saveFrames ?? false},set:{store.mediaPreferences.saveFrames=$0})).labelsHidden().toggleStyle(.switch)
-      }
-      if store.mediaPreferences.saveFrames == true {
-        row("关键帧保留期限") {
-          Stepper("\(store.mediaPreferences.frameRetentionDays ?? 30) 天",value:Binding(get:{store.mediaPreferences.frameRetentionDays ?? 30},set:{store.mediaPreferences.frameRetentionDays=$0}),in:1...365).fixedSize()
+    VStack(alignment: .leading, spacing: 16) {
+      Label("音视频通话仍在试验阶段，部分设备和模型尚未完成验证。", systemImage: "info.circle")
+        .font(.callout).foregroundStyle(store.themeSecondary)
+      SettingsPanel("设备与服务") {
+        row("麦克风") {
+          Picker("麦克风",selection:Binding(get:{store.mediaPreferences.inputDevice ?? ""},set:{store.mediaPreferences.inputDevice=$0})) {
+            Text("系统默认").tag("");ForEach(MediaDevices.audio(input:true)) {Text($0.name).tag($0.id)}
+          }.labelsHidden().buttonSizing(.flexible).frame(width:300).tint(store.themeText)
+            .help("选择通话使用的麦克风")
+        }
+        Divider()
+        row("扬声器") {
+          Picker("扬声器",selection:Binding(get:{store.mediaPreferences.outputDevice ?? ""},set:{store.mediaPreferences.outputDevice=$0})) {
+            Text("系统默认").tag("");ForEach(MediaDevices.audio(input:false)) {Text($0.name).tag($0.id)}
+          }.labelsHidden().buttonSizing(.flexible).frame(width:300).tint(store.themeText)
+            .help("选择通话使用的扬声器")
+        }
+        Divider()
+        row("摄像头") {
+          Picker("摄像头",selection:Binding(get:{store.mediaPreferences.cameraDevice ?? ""},set:{store.mediaPreferences.cameraDevice=$0})) {
+            Text("系统默认").tag("");ForEach(MediaDevices.cameras,id:\.uniqueID) {Text($0.localizedName).tag($0.uniqueID)}
+          }.labelsHidden().buttonSizing(.flexible).frame(width:300).tint(store.themeText)
+            .help("选择通话使用的摄像头")
+        }
+        Divider()
+        row("实时 AI 服务") {
+          Picker("服务商",selection:$store.mediaPreferences.providerID) {
+            Text("选择已配置的服务").tag("");ForEach(store.providers) {Text($0.name).tag($0.id)}
+          }.labelsHidden().buttonSizing(.flexible).frame(width:300).tint(store.themeText)
+            .help("选择实时 AI 服务商")
         }
       }
-      row("保存完整录音录像",detail:"默认关闭。保存发送/接收的原始音频与本机连续摄像画面；包含服务端已生成但可能未播放的声音。每次最多 1 GB，达到上限后标为不完整。") {
-        Toggle("保存完整录音录像",isOn:Binding(get:{store.mediaPreferences.saveOriginal ?? false},set:{store.mediaPreferences.saveOriginal=$0})).labelsHidden().toggleStyle(.switch).accessibilityIdentifier("media.save-original")
-      }
-      if store.mediaPreferences.saveOriginal == true {
-        row("原始媒体保留期限",detail:"与关键帧使用同一保留期限。录像为 VGA 采样画面，最高每秒 15 帧，不包含对方未提供的视频。") {
-          Stepper("\(store.mediaPreferences.frameRetentionDays ?? 30) 天",value:Binding(get:{store.mediaPreferences.frameRetentionDays ?? 30},set:{store.mediaPreferences.frameRetentionDays=$0}),in:1...365).fixedSize()
+      SettingsPanel("通话记录") {
+        row("保存通话文本",detail:"服务商文本或本地最终转写；无法转写的片段会标记缺失。") {
+          Toggle("保存通话文本",isOn:$store.mediaPreferences.saveText).labelsHidden().toggleStyle(.switch)
+        }
+        row("保存视频关键帧",detail:"按时间回看，可能包含敏感画面 · 最多每 10 秒一张。") {
+          Toggle("保存视频关键帧",isOn:Binding(get:{store.mediaPreferences.saveFrames ?? false},set:{store.mediaPreferences.saveFrames=$0})).labelsHidden().toggleStyle(.switch)
+        }
+        if store.mediaPreferences.saveFrames == true {
+          row("关键帧保留期限") {
+            Stepper("\(store.mediaPreferences.frameRetentionDays ?? 30) 天",value:Binding(get:{store.mediaPreferences.frameRetentionDays ?? 30},set:{store.mediaPreferences.frameRetentionDays=$0}),in:1...365).fixedSize()
+          }
+        }
+        row("保存完整录音录像",detail:"默认关闭。保存发送/接收的原始音频与本机连续摄像画面；包含服务端已生成但可能未播放的声音。每次最多 1 GB，达到上限后标为不完整。") {
+          Toggle("保存完整录音录像",isOn:Binding(get:{store.mediaPreferences.saveOriginal ?? false},set:{store.mediaPreferences.saveOriginal=$0})).labelsHidden().toggleStyle(.switch).accessibilityIdentifier("media.save-original")
+        }
+        if store.mediaPreferences.saveOriginal == true {
+          row("原始媒体保留期限",detail:"与关键帧使用同一保留期限。录像为 VGA 采样画面，最高每秒 15 帧，不包含对方未提供的视频。") {
+            Stepper("\(store.mediaPreferences.frameRetentionDays ?? 30) 天",value:Binding(get:{store.mediaPreferences.frameRetentionDays ?? 30},set:{store.mediaPreferences.frameRetentionDays=$0}),in:1...365).fixedSize()
+          }
         }
       }
       DisclosureGroup("配置实时模型",isExpanded:$configuringService) {
@@ -243,7 +250,7 @@ struct MediaSettingsView: View {
           }.labelsHidden().frame(width:300).tint(store.themeText)
         }
       }
-      }.padding(.vertical,20)
+      }.padding(.vertical, 4)
       Text("到期关键帧和原始媒体会在客户端启动及通话结束后清理；退出客户端期间不运行后台清理。").font(.caption).foregroundStyle(.secondary).padding(.top,16)
     }.onChange(of:store.mediaPreferences) {_,_ in store.saveSettings()}
   }
@@ -257,7 +264,7 @@ struct MediaSettingsView: View {
     HStack(spacing:24) {
       VStack(alignment:.leading,spacing:8) {Text(title).font(.body.weight(.medium));if let detail {Text(detail).font(.callout).foregroundStyle(.secondary)}}
       Spacer(minLength:16);control()
-    }.frame(minHeight:76).padding(.vertical,4)
+    }.frame(minHeight: 32).padding(.vertical, 4)
   }
 }
 struct MediaCallSetup: View {
@@ -267,7 +274,7 @@ struct MediaCallSetup: View {
   @Environment(\.openSettings) private var openSettings
   var body: some View {
     VStack(alignment:.leading,spacing:24) {
-      HStack {Text("发起通话").font(.title2.bold());Spacer();Button("取消") {dismiss()}}
+      HStack {Text("发起通话").font(.title2.bold());Spacer();SheetDismissButton("取消", dismiss: dismiss)}
       Text("TODO · 试验性功能，暂未开发完成；实际通话效果尚待调试。").font(.callout).foregroundStyle(.orange)
       Text("选择与 AI 交流的方式").foregroundStyle(.secondary)
       HStack(spacing:16) {
@@ -344,7 +351,7 @@ struct MediaTranscriptView: View {
   @Environment(\.dismiss) private var dismiss
   var body: some View {
     VStack(alignment:.leading,spacing:18) {
-      HStack {Text("通话文字记录").font(.title2.bold());Spacer();Button("关闭") {dismiss()}}
+      HStack {Text("通话文字记录").font(.title2.bold());Spacer();SheetDismissButton("关闭", dismiss: dismiss)}
       ScrollView {LazyVStack(alignment:.leading,spacing:14) {
         ForEach(store.mediaTranscripts) {line in
           VStack(alignment:.leading,spacing:5) {
@@ -407,7 +414,7 @@ struct MediaRecordView: View {
   @State private var alive = false
   var body:some View {
     VStack(alignment:.leading,spacing:16) {
-      HStack {Text(call.mode == "video" ? "视频通话记录":"语音通话记录").font(.title2.bold());Spacer();Button("关闭") {dismiss()}}
+      HStack {Text(call.mode == "video" ? "视频通话记录":"语音通话记录").font(.title2.bold());Spacer();SheetDismissButton("关闭", dismiss: dismiss)}
       Text("\(call.model) · 文本与关键帧").font(.caption).foregroundStyle(.secondary)
       if let recording,["ready","partial"].contains(recording.state) {
         HStack {Text(recording.state=="partial" ? "原始媒体 · 不完整":"原始媒体");Spacer();Text(ByteCountFormatter.string(fromByteCount:recording.bytes ?? 0,countStyle:.file)).foregroundStyle(.secondary);Button("播放录音录像"){showingRecording=true}}

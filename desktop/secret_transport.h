@@ -17,6 +17,10 @@ typedef struct {
     dunlin_http_observation_v2 observation;
     dl_provider_retry_policy retry_policy;
     void (*observe)(void *,const dunlin_http_observation_v2 *);
+#ifdef __APPLE__
+    int allow_idle_retry, last_stream;
+    void (*quota)(void *,const char *); /* borrowed numeric projection during POST */
+#endif
     void (*renewal)(void *,int);
     void *observe_user;
     dunlin_http_v1 v1;

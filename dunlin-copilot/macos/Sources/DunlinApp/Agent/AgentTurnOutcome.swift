@@ -21,6 +21,15 @@ struct AgentTurnOutcome: Decodable, Identifiable, Equatable {
   let commandIssue: String?
   let canSkipBlockedCommand: Bool?
 
+  var originalProfileID: String? = nil
+  var isPaused: Bool { status == 2 && retryRun != nil }
+  var isRateLimit: Bool {
+    detail == "model HTTP 429 (quota exhausted)" || detail == "model HTTP 429 (rate limited)"
+  }
+  func changedModel(_ current: String) -> Bool {
+    originalProfileID.map { !$0.isEmpty && $0 != current } == true
+  }
+
   var isOutputLimit: Bool { budgetKind == "model_output" }
   var isFileConflict: Bool { continuationKind == "file_version_conflict" }
   var needsReceiptCheck: Bool { retryBlocked == "tool_receipts" }

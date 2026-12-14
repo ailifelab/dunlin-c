@@ -9,6 +9,9 @@ int dc_extensions_share(dc_store *,dc_store *);
 void dc_extensions_enforce(dc_store *,const dc_hooks *);
 void dc_extensions_close(dc_store *);
 int dc_extensions_chat_busy(dc_store *,const char *);
+#ifdef __APPLE__
+int dc_extensions_chat_executing(dc_store *,const char *);
+#endif
 int dc_extensions_forget_chat(dc_store *,const char *);
 /* Native SDK jobs cannot run until their original admission is reported and
  * owner/version/configuration are still valid. Normal C jobs remain unchanged. */

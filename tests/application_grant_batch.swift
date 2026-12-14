@@ -16,7 +16,7 @@ private final class Fixture {
   var tools: [Int64: StoredGrant] = [:]
   var platforms: [String: PlatformGrant] = [:]
   var requests: [String] = []
-  var scheduled: [() -> Void] = []
+  var scheduled: [ApplicationGrantBatchHost.ScheduledAction] = []
   var pendingRevokes: [(Bool) -> Void] = []
   var pendingToolReads: [() -> Void] = []
   var failReads = false
@@ -51,15 +51,16 @@ private final class Fixture {
       schedule: { self.scheduled.append($0) }
     ))
   }
-  func tick() { precondition(!scheduled.isEmpty); scheduled.removeFirst()() }
-  func drain(_ limit: Int = 1000) {
+  @MainActor func tick() { precondition(!scheduled.isEmpty); scheduled.removeFirst()() }
+  @MainActor func drain(_ limit: Int = 1000) {
     var n = 0
     while !scheduled.isEmpty { precondition(n < limit, "unexpected unbounded polling"); tick(); n += 1 }
   }
 }
 
-@main struct ApplicationGrantBatchChecks {
+@main @MainActor struct ApplicationGrantBatchChecks {
   static func main() {
+    mainQueueDelivery()
     completeSnapshotAndCancel()
     actualCancellationAndSettlement()
     stopAndEndWait()
@@ -68,6 +69,24 @@ private final class Fixture {
     pendingAndUnknown()
     duplicateAndLateCallbacks()
     print("PASS actual production batch coordinator: complete401+401 snapshot, exact C ownership, settlement, stop, stale/late/error/unknown safety")
+  }
+
+  private static func mainQueueDelivery() {
+    let start = DispatchTime.now()
+    var delivered = false
+    ApplicationGrantBatchHost.scheduleOnMain {
+      MainActor.preconditionIsolated()
+      dispatchPrecondition(condition: .onQueue(.main))
+      precondition(!delivered)
+      delivered = true
+    }
+    precondition(!delivered, "grant polling must not reenter the caller")
+    let deadline = Date().addingTimeInterval(5)
+    while !delivered && Date() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(delivered && DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds >= 150_000_000)
+    print("PASS delayed grant callback on main actor and main queue")
   }
 
   private static func completeSnapshotAndCancel() {

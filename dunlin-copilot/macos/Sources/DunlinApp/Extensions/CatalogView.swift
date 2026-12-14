@@ -151,9 +151,11 @@ struct CatalogView:View {
           install:{version,offline,destination in install(source,entry,version,offline:offline,destination:destination)})
       } else {
       if managingSources {
-        HStack {if onTitleChange == nil {Text("商店来源").font(.title2.weight(.semibold))};Spacer()
-          Button("添加来源…"){adding=true}.accessibilityIdentifier("catalog.add")
+        HStack {
           Button("返回商城"){managingSources=false}.accessibilityIdentifier("catalog.back")
+          if onTitleChange == nil {Text("商店来源").font(.title2.weight(.semibold))}
+          Spacer()
+          Button("添加来源…"){adding=true}.accessibilityIdentifier("catalog.add")
         }
       } else {
       HStack {
@@ -168,7 +170,7 @@ struct CatalogView:View {
             Text(compatibility?.healthy == true ? "支持的插件可安装，未验证的版本请谨慎安装。" : compatibility?.state == "outdated" ? "升级前可查看兼容性风险。完成升级并验证后可安装支持的插件。" : "开启并验证兼容环境后可安装 DSH 插件。Python 插件单独检查解释器。").font(.caption).foregroundStyle(.secondary)
           }
           Spacer()
-          Button("查看兼容环境") {closeMarketplace?();store.settingsSection="DSH 兼容环境";openSettings()}
+          Button("查看兼容环境") {closeMarketplace?();store.showSettings("DSH 兼容环境", using: openSettings)}
         }.padding(18).background((compatibility?.state=="outdated" ? Color.orange : store.themeTint).opacity(0.09),in:RoundedRectangle(cornerRadius:12))
       }
 
@@ -504,9 +506,8 @@ private struct CatalogPackageDetail:View {
         }
         Spacer(minLength:20)
         HStack {
-          if entry.kind == "skill" {Button("返回商城",action:back).accessibilityIdentifier("catalog.detail.back")}
+          Button("返回商城", action: back).accessibilityIdentifier("catalog.detail.back")
           Spacer()
-          if entry.kind != "skill" {Button("返回商城",action:back).accessibilityIdentifier("catalog.detail.back")}
           if selected.reason == "dependencies_not_resolved" {
             Button("查看依赖方案…") { loadDependencyReview(selected.version) }
               .disabled(busy || dependencyReviewLoading)
@@ -589,7 +590,7 @@ private struct CatalogDependencyReviewSheet: View {
           ProgressView().controlSize(.small)
           Button("取消下载") { request.cancel() }
         } else {
-          Button("关闭") { dismiss() }
+          SheetDismissButton("关闭", dismiss: dismiss)
           if !installed {
             Button("安装所列版本", action: install).buttonStyle(.borderedProminent)
           }

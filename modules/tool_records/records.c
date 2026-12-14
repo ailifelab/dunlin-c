@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../desktop/tool_records.h"
+#ifdef __APPLE__
+#include "../../desktop/authorization_v2.h"
+#endif
 #include "../../desktop/ptc.h"
 #include "../../desktop/tool_origin.h"
 #include "dunlin/compact/json.h"
@@ -259,6 +262,12 @@ char *dc_tool_records_running_summary(dc_tool_record_run *r,const char *id,size_
  json_object_put(payload);
  return encoded;
 }
+#ifdef __APPLE__
+int dc_tool_records_serial_before(const dc_tool_record_run *r,size_t message_count){
+ const dc_tool_record_call *call=r?r->serial:NULL;
+ return !call||call->proposal<0||(uint64_t)call->proposal<message_count;
+}
+#endif
 const char *dc_tool_records_serial_id(const dc_tool_record_run *r,const char *name){
  const dc_tool_record_call *call=r?r->serial:NULL;
  return call&&call->started_ms&&!call->returned&&!call->denied&&eq(call->name,name)?call->call:NULL;
@@ -422,6 +431,11 @@ J *dc_tool_records_request(dc_store *s,J *r){
  if(eq(op,"tools.detail")){
   J *id=get(r,"id");if(!json_object_is_type(id,json_type_int)||json_object_get_int64(id)<=0)return fail("invalid_tool_record_query");char query[1024];snprintf(query,sizeof query,"%s WHERE chat=? AND id=?",selection);sqlite3_stmt *q=prep(s,query);if(q){bind(q,1,chat);sqlite3_bind_int64(q,2,json_object_get_int64(id));}J *v=q&&sqlite3_step(q)==SQLITE_ROW?row(q,1):NULL;sqlite3_finalize(q);if(!v)return fail("tool_record_not_found");
   add_execution_detail(s,v,json_object_get_int64(id));
+#ifdef __APPLE__
+  J *grant=get(v,"grantID");
+  if(!grant)grant=get(v,"grantId");
+  if(grant)dc_authorization_audit_read(s,json_object_get_int64(grant),v);
+#endif
   if(eq(str(v,"name"),"run_code")){
    J *children=dc_ptc_receipts(s,chat,str(v,"run"),json_object_get_int64(get(v,"sourceSequence")),str(v,"callID"));
    if(children)json_object_object_add(v,"subcalls",children);

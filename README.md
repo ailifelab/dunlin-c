@@ -2,112 +2,92 @@
 
 # Dunlin C
 
-Dunlin C 受 **DeepSeek Harness** 启发，最初面向资源有限的嵌入式设备。项目借助 Codex 搭建了基于 **C11** 的紧凑核心，并在此基础上逐步实现选定的 Harness 能力和兼容接入。
+Dunlin C 是一个用 C11 实现的 AI Agent。你可以在桌面或终端连接本地和云端模型，让 Agent 阅读项目、修改文件、执行命令、协作处理任务，并通过工具记录和文件历史核对结果。
 
-项目由共享核心 **Dunlin Compact**、命令行外壳 **Dunlin Command** 和分平台客户端 **Dunlin Copilot** 组成。模型推理由外部服务提供，设备端与桌面端按各自的资源条件组合能力。
+## 当前功能
 
-## 安装与平台状态
+### Dunlin Copilot · macOS
 
-| 平台 | 当前状态 |
+原生客户端面向 Apple Silicon 和 macOS 26 及以上系统。以下按当前源码列出功能，模型、工具和扩展的可用范围取决于服务商、配置与授权。
+
+#### 对话与项目
+
+| 功能 | 可以做什么 |
 | --- | --- |
-| macOS | [Dunlin Copilot 0.3.1 RC 1](https://github.com/ailifelab/dunlin-c/releases/tag/macos-v0.3.1-rc.1) 已提供签名并公证的 DMG。构建目标为 macOS 26.0 及以上、Apple Silicon。 |
-| Ubuntu 18.04 / 24.04 | 原生 GTK 3 / WebKitGTK 客户端，提供 ARM64 / AMD64 Debian 包构建入口。目标物理桌面的完整验收仍待完成。见 [Ubuntu 客户端](dunlin-copilot/linux/README.md)。 |
-| ESP32 / ESP32-S3 | 独立设备 Agent 和板级固件，能力随目标配置。见 [ESP32 实现与验证](docs/esp32.md)。 |
-| Windows | 仓库已有 Dunlin Command 的 Windows 入口和核心平台适配。Dunlin Copilot 的 Windows 目录预留给原生界面。见 [Windows 开发状态](docs/windows.md)。 |
+| 聊天与工作区 | 创建普通聊天或关联项目目录，在同一项目中分开讨论多个任务。从已有对话创建分支，重新关联工作区，按项目和时间筛选、检索、归档或恢复聊天。 |
+| 消息与附件 | 查看流式回复、Markdown、代码块和工具活动。拖入文件、引用项目文件、粘贴 PNG 或截取屏幕。可复制消息、编辑并重发最近的提问。图片需要支持视觉输入的模型。 |
+| 运行中交互 | 在任务执行时补充要求、排队发送后续消息或中断当前轮次。分开查看任务清单、实际工具结果和中断原因。 |
+| 计划模式 | 保存计划草稿、提交审核、批准或退回修改，查看历史版本。批准计划后，具体工具调用仍按权限策略处理。 |
+| 聊天目标 | 为聊天设置目标和总轮数，让 Agent 连续推进。可以编辑目标，查看已用轮数和每轮摘要。 |
+| 计划任务 | 按延时、指定时刻、固定间隔、每天、每周或 Cron 表达式安排聊天任务。 |
+| 多 Agent 协作 | 选择模型、分配子任务、运行队列、向协作会话发送消息。最多同时运行两个任务，同一工作目录的写入任务依次执行。 |
+| 文件与回退 | 浏览、搜索和分段读取项目文件，写入或编辑文件，查看修改前后的快照并回退。文件回退只处理记录中的文件，无法撤销命令产生的其他影响。 |
 
-macOS 预发布版已在 macOS 27.2.1 上用真实模型验证流式聊天、停止后续问、项目文件读写审批、文件回退和待审批时异常退出后的恢复。macOS 26 实机首次安装、全新模型配置及升级仍待验证。任意 Shell 命令需单独配置[工作区来宾](dunlin-copilot/macos/README.md#命令运行环境)。完整验收条件见[发布范围](docs/release-scope.md#github-macos-首发)。
+#### 模型与资料
 
-从源码运行 macOS 客户端时，在 Xcode 打开 [DunlinCopilot.xcodeproj](dunlin-copilot/macos/DunlinCopilot.xcodeproj)，选择 **DunlinCopilot → My Mac** 并按 **⌘R**。命令行、独立内核和各平台的构建入口见[构建与开发](docs/build.md)。
-
-## 项目架构
-
-Dunlin Compact 将微内核、运行时装配、插件和平台能力分层。微内核负责上下文、作用域、服务、依赖和事件；Agent 循环与模型协议由插件提供；网络、存储和进程执行由平台层实现。
-
-Dunlin Command 调用共享运行时，负责终端交互和审批呈现。Dunlin Copilot 的 macOS 客户端使用 SwiftUI / AppKit，Ubuntu 客户端使用 GTK 3 / WebKitGTK，两端通过共同的 C 接口处理项目、会话和工具记录。ESP32 客户端复用微内核，由独立的设备 Agent 和板级适配提供设备功能。
-
-```mermaid
-flowchart TB
-    Command["Dunlin Command · 命令行"]
-    Mac["Dunlin Copilot · macOS / SwiftUI"]
-    Ubuntu["Dunlin Copilot · Ubuntu / GTK 3 + WebKitGTK"]
-    Device["Dunlin Copilot · ESP32 / ESP32-S3"]
-    Desktop["desktop · 桌面编排服务"]
-    Modules["modules · 独立 C 模块"]
-    Runtime["Dunlin Compact · runtime 运行时装配"]
-    Plugins["plugins · Agent Loop / 模型协议"]
-    Platform["platform · 网络 / 存储 / 进程"]
-    Kernel["kernel · C11 微内核"]
-    Embedded["设备 Agent / 串口 / IO / ESP-IDF"]
-    Hosts["可选 Node / Python 宿主与 DSH 兼容接入"]
-    Model["外部模型服务"]
-    Command --> Runtime
-    Command -. "可选桌面任务接入" .-> Desktop
-    Mac --> Desktop
-    Ubuntu --> Desktop
-    Desktop --> Modules
-    Desktop --> Runtime
-    Desktop --> Hosts
-    Runtime --> Plugins
-    Runtime --> Platform
-    Plugins --> Kernel
-    Platform --> Model
-    Device --> Embedded
-    Embedded --> Kernel
-    Embedded --> Model
-```
-
-独立模块通过明确的 C API 供宿主组合；SwiftUI、解释器和板级业务不进入微内核。兼容接入位于独立边界内，按需启用。
-
-## 源码目录
-
-| 目录 | 内容 |
+| 功能 | 可以做什么 |
 | --- | --- |
-| `dunlin-compact/kernel/` | C11 微内核：上下文、作用域、服务、依赖与事件 |
-| `dunlin-compact/runtime/` | 配置、运行时装配和共享调用入口 |
-| `dunlin-compact/plugins/agent/` | Agent Loop 和工具回合调度 |
-| `dunlin-compact/plugins/model/` | 模型接口实现及各服务商协议适配 |
-| `dunlin-compact/platform/` | 网络传输、会话存储、工具执行和操作系统适配 |
-| `dunlin-command/` | 命令行组件，`src/` 包含命令入口、终端交互、显示和审批策略 |
-| `dunlin-copilot/macos/` | Xcode 工程与配置，`Sources/DunlinApp/` 包含原生界面，`Sources/CDesktop/` 导入共享 C 接口 |
-| `dunlin-copilot/linux/` | Ubuntu GTK 3 / WebKitGTK 客户端、Xorg / Wayland 测试和 Debian 打包 |
-| `dunlin-copilot/esp32/` | 设备 Agent、串口、IO 和 Python 适配，`esp32/` 子目录包含 ESP-IDF 板级工程 |
-| `dunlin-copilot/windows/` | 原生 Windows 客户端预留目录，仅含说明 |
-| `dunlin-copilot/assets/` | 客户端共享图标资源 |
-| `desktop/` | 桌面 C 编排、来源存储、项目与会话管理 |
-| `modules/` | 可独立组合的身份、上下文、技能、知识、索引、附件、工具记录、轨迹与文件历史等 C 模块 |
-| `include/dunlin/` | 公开 C 头文件，`compact/` 为运行时接口，同级含桌面与独立模块接口 |
-| `compat/dsh/` | 固定版本的 DeepSeek Harness 兼容环境与装配接入 |
-| `compat/context/` | 可选上下文压缩策略 |
-| `hosts/` | 可选 Node / Python 扩展宿主 |
-| `catalogs/` | DSH 插件目录、测试固定版本和目录源样例 |
-| `config/` | 运行时与模型配置样例 |
-| `scripts/` | 构建、打包和验证入口 |
-| `tests/` | 内核、运行时、协议、工具、宿主与设备回归 |
-| `docs/` | 架构、接口、协议与平台说明，`assets/` 保存文档资源 |
-| `vendor/` | 随仓库分发的部分第三方源码、许可和构建依赖固定版本 |
-| `docker/` | 容器构建与运行环境 |
-| `.agents/skills/` | 项目维护与验证技能 |
+| 服务商与账号 | 配置 API 密钥、本地服务和自定义端点，读取可用模型列表。支持 [DeepSeek / DSH、Kimi Code、ChatGPT / Codex 账号连接](docs/account-plans.md)。凭据保存在 macOS 钥匙串。 |
+| 模型协议 | 支持 Chat Completions、Responses、Anthropic Messages、Ollama 原生 API 和 Gemini GenerateContent。流式输出、推理内容、图片和工具调用的支持范围见[协议表](docs/model-protocol.md)。 |
+| 模型切换与用量 | 在聊天中切换模型并保留上下文，预览输入预算和附件兼容性。查看用量、参考价格和服务商返回的配额提示。支持配额复查的任务可在额度恢复后自动继续，也可暂停等待。 |
+| 上下文与记忆 | 整理长对话，核对摘要引用的原文。将消息保存为记忆候选，查看记忆来源，修正、暂停使用或删除记忆。 |
+| 知识与搜索 | 将文档和说明书加入知识库，按身份、项目或对话限定检索范围。管理本地聊天索引，按原文词语或短语搜索。可单独配置 Exa 网页搜索。 |
+| 本地身份 | 在同一系统账户下切换独立资料空间，分别管理聊天、配置和授权。支持移除、恢复和确认永久删除身份。 |
+| 数据与偏好 | 预览并导入 JSON / YAML 配置，调整主题、上下文和权限偏好。聊天可导出为 Markdown 或 JSON，JSON 可将正文恢复到新聊天，附件、工具记录和授权不会随正文导入。 |
 
-公开克隆包含源码、构建资源、测试和文档。构建可在本地生成 `build/` 和 `dist/`。仓库内运行状态、验收报告和台账分别保存在维护者本地的 `runtime-data/`、`reports/` 和 `validation/`。原生 macOS App 默认使用 `~/Library/Application Support/Dunlin C`。
+#### 工具、权限与恢复
 
-## 源码实现的能力
+- **本机与远程命令**　查看本机可用程序，在绑定的项目中运行命令、使用持久 Bash 会话，在支持后台作业的环境中提交任务、查询状态和请求取消。macOS 本机命令子进程保留 App Sandbox，也可配置独立虚拟机。远程命令只能选择当前身份已登记的 SSH 主机。
+- **Docker 与 Compose**　查询容器和镜像，构建、启动、查看和停止项目服务。清理时可核对容器或镜像 ID。普通聊天中的镜像删除支持搜索、勾选和复核清单，勾选本身不会执行删除。
+- **分级审批**　按聊天选择「请求批准」「帮我批准」或「完全访问」，查看命令和参数，撤销临时路径授权。符合规则的只读操作直接执行。「帮我批准」结合宿主检查和模型评审处理授权，范围不明确时交由用户确认。运行中切换模式会影响后续判断，已经弹出的请求仍需单独处理。三档均保留[硬性限制](docs/permissions.md)。
+- **执行记录**　查看任务进度、工具参数、返回结果、授权记录和运行轨迹。消息中显示的进度与工具实际执行结果分别保存。
+- **中断恢复**　从检查点继续可恢复的任务。遇到流式响应停顿时，只在符合条件时有限重试。写入或命令已经发出但结果未知时，阻止自动重放。取消连接也无法保证远程进程已经退出。
 
-| 功能层 | 当前能力 |
+#### 技能与扩展
+
+| 类型 | 当前能力 |
 | --- | --- |
-| 微内核 | Context / Scope、服务注册与依赖、插件生命周期、事件分发和可撤销资源 |
-| Agent 运行时 | 模型与工具循环、参数校验、预算、取消、审批、检查点和会话恢复；外部效果不明时阻止自动重放 |
-| 模型接入 | Chat Completions、Responses、Anthropic Messages、Ollama 原生 API 与 Gemini GenerateContent 的选定协议能力，见[模型协议](docs/model-protocol.md) |
-| 工具 | 文件读写、命令与进程执行、计算及受限 HTTP 请求，结合宿主权限策略执行 |
-| 命令行 | 单次任务、交互对话、显式续聊、多模型配置、结构化结果和执行事件 |
-| 桌面 | 原生聊天与项目界面、模型配置、文件引用、工具记录、历史索引及可选扩展接入 |
-| 独立模块 | 身份与上下文管理、技能快照、知识记录、附件存储、执行轨迹和文件历史；各模块按宿主组合接入 |
-| 设备 | ESP32 / ESP32-S3 串口与板级 IO、远程模型调用和有界对话记忆；具体能力随目标固件组合 |
-| Harness 兼容 | 固定版本的来源与行为对照，以及独立的可选宿主接入；逐步扩展兼容范围 |
+| Skills | 管理、启用和分享可复用技能，保存任务使用的技能快照。 |
+| MCP | 通过本机标准输入输出或 Streamable HTTP 连接外部服务，设置工具允许列表、凭据和等待时限。也可启用[入站 MCP 服务](docs/mcp-server.md)，让外部客户端请求 Dunlin 执行模型回合。 |
+| 插件管理 | 同步[社区目录](docs/stores.md)、查看兼容性、安装、启停、切换版本和卸载，查看插件故障日志。同步目录只更新列表，下载的插件默认停用。 |
+| DSH 插件 | 可接入侧栏文件管理、Catppuccin 主题、图片与画布、市场收藏、项目看板和检查点回退。具体插件、版本及支持的操作见[兼容清单](docs/dsh-compatibility.md)。 |
 
-macOS 和 Ubuntu 共享聊天、项目、协作调度及扩展服务。各平台的功能验收范围见[发布范围](docs/release-scope.md)。
+### 命令行、嵌入与其他平台
 
-## 开发状态与插件清单
+| 入口 | 当前能力 |
+| --- | --- |
+| [Dunlin Command](docs/cli.md) | 运行单次任务或交互对话，选择模型、指定会话续聊、审批工具调用，输出结构化结果和执行事件。可用 `/files` 查看文件、`/last` 核对工具结果、`/permissions` 查看授权。新进程默认创建独立会话。 |
+| [Dunlin Compact](docs/runtime.md) | 通过 C API 嵌入 Agent，按需装配模型、工具、存储、时钟和审批服务。宿主也可单独复用[身份、上下文、技能、知识、附件、轨迹和文件历史等组件](docs/reusable-components.md)。 |
+| [Ubuntu](dunlin-copilot/linux/README.md) | GTK 3 / WebKitGTK 原生客户端提供聊天、项目、模型设置、协作和扩展管理。面向 Ubuntu 18.04 / 24.04，提供 ARM64 和 AMD64 的 Debian 包构建入口。 |
+| [ESP32 / ESP32-S3](docs/esp32.md) | 设备 Agent 复用 C11 微内核，按固件配置提供串口交互、板级 I/O、远程模型调用和有容量限制的对话记忆。 |
+| [Windows](docs/windows.md) | 已有命令行入口和部分核心平台适配，原生桌面客户端待实现。 |
 
-macOS 和 Ubuntu 中的语音及视频通话仍为实验功能，真实设备、实时模型和回看流程待验证。
+## 对 DeepSeek Harness（DSH）做了哪些改造？
 
-社区索引与项目维护清单参见 [商店与同步](docs/stores.md)。目录同步只更新列表，不执行远程安装命令；DSH 兼容范围仍按插件逐项验证。
+Dunlin C 保留了 DSH 用组件组合服务、让模型和工具交替工作的设计。为了让桌面、终端和资源有限的设备按需复用，Dunlin 用 C11 重写了核心机制，把系统权限交给宿主管理，把需要 JavaScript 的插件放在独立兼容环境中运行。
+
+下表对照仓库固定的 [DSH 基线](docs/baseline.md) `dsh-v0.2.1-rc.3`。功能名称相近时，仍需分别核对数据格式和执行行为。
+
+| 对比项 | DSH 基线 | Dunlin C |
+| --- | --- | --- |
+| 组件与生命周期 | TypeScript / Cordis 管理上下文、作用域、服务和插件生命周期 | C11 微内核提供版本化服务、依赖检查、事件分发和资源撤销。核心可独立嵌入，无需 Node.js。 |
+| Agent 循环 | 通过 Agent、模型、工具和生命周期钩子组织多轮请求 | 桌面和终端共享 C 运行循环，统一管理上下文预算、取消、工具参数校验和结果回填。 |
+| 工具执行 | 通过工具执行管线和守卫处理调用、结果及界面展示 | 宿主按实际参数审批，执行前记录待处理操作，结果与调用 ID 一起保存。文件、命令、Docker 和 SSH 分别受对应策略约束。 |
+| 会话恢复 | 追加会话事件，从事件记录生成不同视图 | 以持久化检查点恢复任务，同一会话只允许一个写入者。流式片段用于即时显示，工具效果未知时暂停恢复。 |
+| 任务进度 | `todo` 工具维护整份任务列表，客户端展示步骤和变化 | [独立 C 组件](docs/agent-task-progress.md)维护待办、进行中、已完成三种状态。桌面端从已提交的工具结果读取进度，审批和执行结果单独记录。 |
+| 界面与插件 | 使用 Electron / React 客户端和 JavaScript 插件生态 | macOS 使用 SwiftUI / AppKit，Ubuntu 使用 GTK / WebKitGTK。可选 Node.js、Python 宿主与核心分离，选定的 DSH 插件可使用原有 React 界面。 |
+
+## 待完成项目
+
+### 功能开发
+
+- 补齐选定的 DSH 兼容行为，包括异步插件生命周期、会话事件格式、跨进程订阅和工具钩子。第三方插件按版本和操作逐项核对。
+- 完善 AI 语音、视频通话及录制回看。macOS 的实验性通话可选用本机中英文输入转写，完整通话流程仍需实机验证。
+- 完善 Windows 平台服务和原生桌面客户端。机器人平台的家庭成员路由仍为预留能力，ROS 2 与蓝牙硬件接入需通过独立代理插件实现。
+
+### 实机与集成验证
+
+- **macOS**　核验首次安装、升级、账号续期和跨身份访问限制。补测真实模型流式停顿后的恢复，以及从聊天选择镜像、修改要求、审批到逐项执行的完整流程。
+- **命令执行**　验证虚拟机中的后台作业、取消与崩溃恢复。检查本机命令取消或宿主退出后，残留进程是否仍会写入项目。
+- **Ubuntu**　在目标架构的真实桌面上核验安装包、系统密钥环、模型对话、项目文件操作和中断恢复。
+- **模型与扩展**　补测真实服务的协议差异、图片输入、工具调用、插件升级和权限撤销。具体范围见[桌面验收清单](docs/release-scope.md)。

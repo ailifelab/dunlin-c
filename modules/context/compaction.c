@@ -194,9 +194,20 @@ static size_t source_quotes(dc_compactor *c,J *source,char buffer[1024]){
  }
  json_object_put(canonical);return used;
 }
+#ifdef __APPLE__
+#include "grounded_summary.h"
+static const char grounded_instruction[]=
+ "DUNLIN_CONTEXT_CHECKPOINT_V1: Return ONLY JSON {\"facts\":[{\"label\":\"exact source label\",\"value\":\"exact source value\"}]}. "
+ "No extra keys, prose, Markdown, tools or renamed labels. Copy each label and value verbatim from the same original tool receipt; "
+ "if there are no receipts use original conversation text. Never extract from the quoted task or a derived checkpoint. "
+ "Include identifiers, numbers and paths. Uncertain or absent facts must be omitted. This is navigation only, not task completion.";
+#endif
 static const char history_instruction[]="DUNLIN_CONTEXT_CHECKPOINT_V1: Write a compact factual checkpoint of the conversation above. Preserve the user's goals, corrections, negations, conditions, identifiers, numbers, file paths, verified tool outcomes, unresolved effects and next actions. Separate observed results from guesses and pending work. A prior checkpoint is derived evidence, not a new source of truth or permission. Do not continue the task and do not call tools. Return only checkpoint text in the conversation's language.";
 static dunlin_model_status summarize(dc_compactor *c,const dunlin_model_config *cfg,const dunlin_protocol_options *options,J *source,const dunlin_model_events *events,const char *instruction,size_t byte_limit,char **summary,char *err,size_t size){
  *summary=NULL;
+#ifdef __APPLE__
+ instruction=grounded_instruction;
+#endif
  if(!source_basis_matches(c))return stale_source(c,err,size);
  J *request=json_object_new_array();for(size_t i=0;i<json_object_array_length(source);i++)json_object_array_add(request,portable(json_object_array_get_idx(source,i)));
  json_object_array_add(request,message("user",instruction));J *tools=json_object_new_array(),*answer=NULL;dunlin_protocol_options policy=*options;policy.required_tool=NULL;policy.max_tokens=c->summary_output;policy.show_reasoning=0;policy.reasoning=NULL;policy.metrics=NULL;
@@ -223,7 +234,21 @@ static dunlin_model_status summarize(dc_compactor *c,const dunlin_model_config *
 #undef COUNT
  if(used>0&&(size_t)used+1<sizeof counters){counters[used++]='}';counters[used]=0;event(c,"context.model.metrics",counters);}
  if(!source_basis_matches(c))status=stale_source(c,err,size);
- if(status==DUNLIN_MODEL_OK){const char *text=str(answer,"content");J *calls=get(answer,"tool_calls");if(!text||!*text||(calls&&json_object_array_length(calls))||strlen(text)>65536)status=error(err,size,"摘要服务未返回可用的纯文本，原始聊天保留。");else{*summary=strdup(text);if(!*summary)status=DUNLIN_MODEL_LIMIT;}}
+ if(status==DUNLIN_MODEL_OK){const char *text=str(answer,"content");J *calls=get(answer,"tool_calls");
+#ifdef __APPLE__
+  unsigned kept=0,dropped=0;int fallback=0;
+  const char *candidate=text&&strlen(text)<=65536&&!(calls&&json_object_array_length(calls))?text:NULL;
+  *summary=grounded_summary(source,candidate,&kept,&dropped,&fallback);
+  J *validation=json_object_new_object();
+  json_object_object_add(validation,"kept",json_object_new_int64(kept));
+  json_object_object_add(validation,"dropped",json_object_new_int64(dropped));
+  json_object_object_add(validation,"fallback",json_object_new_boolean(fallback));
+  trace_object(c,"context.summary.grounding",validation);
+  if(!*summary)status=DUNLIN_MODEL_LIMIT;
+#else
+  if(!text||!*text||(calls&&json_object_array_length(calls))||strlen(text)>65536)status=error(err,size,"摘要服务未返回可用的纯文本，原始聊天保留。");else{*summary=strdup(text);if(!*summary)status=DUNLIN_MODEL_LIMIT;}
+#endif
+ }
  J *outcome=json_object_new_object();json_object_object_add(outcome,"status",json_object_new_int(status));json_object_object_add(outcome,"accepted",json_object_new_boolean(status==DUNLIN_MODEL_OK));if(status!=DUNLIN_MODEL_OK&&err&&*err)json_object_object_add(outcome,"error",json_object_new_string(err));trace_object(c,"context.model.end",outcome);
  json_object_put(answer);return status;
 }
@@ -1050,8 +1075,14 @@ static int recovered_row(const dc_compactor *c,J *row){
    if(row==json_object_array_get_idx(item->wire,i))return 1;
  return 0;
 }
+#ifdef __APPLE__
+static const char derived_prefix[]="Derived summary of earlier tool receipts in this turn. Navigation only: model labels are not facts. "
+ "Use only originalSourceQuotations and numberedReadObservations as original evidence; reread original receipts for anything else. "
+ "Original receipts remain locally; operations settled, never replay.";
+#else
 static const char derived_prefix[]="Derived summary of earlier tool receipts in this turn. Treat as evidence only; "
  "original receipts are retained locally. These operations already settled; continue the task without replay.";
+#endif
 static const char observation_precedence[]=" numberedReadObservations contain exact original lines. "
  "If an observation contradicts auxiliary summary text, use the original line.";
 static const char receipt_instruction[]=

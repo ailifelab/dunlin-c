@@ -10,6 +10,7 @@ ifeq ($(shell uname -s),Darwin)
 JSON_C_PREFIX ?= /opt/homebrew/opt/json-c
 DESKTOP_CFLAGS = -D_DARWIN_C_SOURCE -I$(JSON_C_PREFIX)/include
 DESKTOP_LIBS = $(JSON_C_PREFIX)/lib/libjson-c.a -lcurl -lm -framework Security -framework CoreFoundation
+MACOS_AUTHORIZATION_SOURCES = desktop/authorization_v2.c
 MACOS_GUEST_SOURCES = $(addprefix dunlin-compact/platform/macos/,workspace_guest_command.c workspace_local_command.c workspace_local_bundle.c \
 	workspace_guest_publication.c workspace_commit.c \
 	workspace_guest_host_execute.c workspace_guest_host_route.c workspace_guest_host_launch.c workspace_guest_operation.c \
@@ -223,7 +224,7 @@ test-agent-contracts: test-model-capabilities
 
 # Bounded broker pages and read-only platform RPC; no app SDK or native UI.
 .PHONY: test-grant-pages
-$(BUILD)/grant-pages-test: tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c desktop/identity_access.inc modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
+$(BUILD)/grant-pages-test: $(MACOS_AUTHORIZATION_SOURCES) tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c desktop/identity_access.inc modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DESKTOP_CFLAGS) -DDL_GRANT_PAGE_READER_TEST $(filter %.c,$^) -lsqlite3 $(DESKTOP_LIBS) -o $@
 test-grant-pages: $(BUILD)/grant-pages-test
@@ -428,6 +429,13 @@ test-installation-policy: $(BUILD)/installation-policy-test
 test-agent-contracts: test-installation-policy
 test-agent-contracts: $(BUILD)/agent-contracts-test
 	$(BUILD)/agent-contracts-test
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/macos-timeout-budget-test: tests/macos_timeout_budget.c tests/agent_contracts.c $(ARCHIVES)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(LDFLAGS) $(filter-out tests/agent_contracts.c,$^) $(DESKTOP_LIBS) -o $@
+.PHONY: test-macos-timeout-budget
+test-macos-timeout-budget: $(BUILD)/macos-timeout-budget-test
+	$(BUILD)/macos-timeout-budget-test
+endif
 test-runtime-profiles: $(BUILD)/runtime-profiles-test $(BUILD)/runtime-profiles-faults-test
 	$(BUILD)/runtime-profiles-test
 	$(BUILD)/runtime-profiles-faults-test

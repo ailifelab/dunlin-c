@@ -180,7 +180,7 @@ private struct ChatSchedulePanel: View {
   }
 
   private var editable: Bool {
-    available && (!store.busy || store.isChatRunning(chat))
+    available && (store.canNavigateChats || store.isChatRunning(chat))
   }
 
   var body: some View {
@@ -237,7 +237,7 @@ private struct ChatSchedulePanel: View {
             .disabled(nextPage == nil || loading || !available)
           }
           if loading { ProgressView().controlSize(.small) }
-          Button("关闭") { dismiss() }.accessibilityIdentifier("schedule.close")
+          SheetDismissButton("关闭", dismiss: dismiss).accessibilityIdentifier("schedule.close")
         } else {
           Button("返回") { editing = false; load(pagePath) }.disabled(loading)
             .accessibilityIdentifier("schedule.back")

@@ -2,7 +2,7 @@
 #define DUNLIN_DESKTOP_FILE_HISTORY_H
 #include "internal.h"
 #include "dunlin/file_journal.h"
-typedef struct {
+typedef struct dc_file_history_run {
     dc_store *store;const char *chat,*run;
     char call[257];long long proposal,grant;
     const char *parent,*plan;

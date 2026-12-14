@@ -3,6 +3,8 @@
 #include "internal.h"
 #include "package_store.h"
 #include "project_files.h"
+#include "authorization_v2.h"
+#include "background_jobs.h"
 #include "remote_ssh.h"
 #include "../dunlin-compact/platform/macos/workspace_guest_host_execute.h"
 #include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
@@ -104,6 +106,22 @@ ah_status dc_workspace_local_probe(void *user,int workspace,const char *const ar
     workspace_guest_host_store_close(&local);
     return status;
 }
+ah_status dc_workspace_local_discovery(void *user,int workspace,const char *const argv[],const char *input,
+    const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+    if(!out)return AH_FAILED;
+    *out=NULL;
+    dc_workspace_guest_route *route=user;
+    workspace_local_bundle paths;
+    if(!route||!route->local_state||!workspace_local_bundle_resolve(&paths))
+        return local_probe_unavailable(out);
+    workspace_guest_host_store local;
+    if(!workspace_local_host_store_open(&local,route->local_state)){
+        *out=strdup("Private probe runner unavailable");return AH_READ_FAILED;
+    }
+    ah_status status=workspace_local_host_discovery(&local,workspace,argv,input,hooks,cap,timeout,out);
+    workspace_guest_host_store_close(&local);
+    return status;
+}
 
 static ah_status execute(void *user, const ah_tool_service *tools, const char *operation,
     const char *name, struct json_object *args, const ah_hooks *hooks, size_t cap,
@@ -111,10 +129,22 @@ static ah_status execute(void *user, const ah_tool_service *tools, const char *o
     dc_workspace_guest_route *route = user;
     if (strcmp(name, "exec") && strcmp(name, "shell"))
         return tools->call(tools->ctx, name, args, hooks, cap, timeout, out);
+    const dc_file_history_run *turn=route->turn;
+    if(turn&&route->auto_node_grant&&*route->auto_node_grant>0&&*route->auto_node_grant==turn->grant){
+        if(!dc_authorization_host_rule(turn->store,turn->grant,DC_NODE_SNAPSHOT_RULE)||!dc_exact_tool_approval(turn,name,args)){
+            *out=strdup("Missing exact Node snapshot authorization");
+            return *out?AH_DENIED:AH_FAILED;
+        }
+        return dc_project_node_snapshot(route->project,name,args,hooks,cap,timeout,out);
+    }
     if (!route->guest && route->project && route->local_state) {
+        char ssh_error[192];
         int ssh = dc_remote_ssh_request(name, args);
         if (ssh < 0) {
-            *out = strndup("SSH request not executed: unsupported literal command/options. No local helper fallback.", cap);
+            dc_remote_ssh_request_detail(name, args, ssh_error, sizeof ssh_error);
+            char reason[320];
+            snprintf(reason,sizeof reason,"SSH request not executed: %s. No local helper fallback.",ssh_error);
+            *out = strndup(reason, cap);
             return *out ? AH_DENIED : AH_FAILED;
         }
         if (ssh) {

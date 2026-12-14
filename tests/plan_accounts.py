@@ -131,6 +131,18 @@ with tempfile.TemporaryDirectory(prefix='dunlin-plan-accounts-') as tmp:
     before=len(p.requests);assert p.request('poll')['data']['phase']=='waiting-browser' and len(p.requests)==before;time.sleep(1.05);ready=p.request('poll')['data']
    assert ready['signedIn'] and ready['planEnabled'] and ready['phase']=='succeeded',ready
    ref=ready['credentialID'];catalog=p.request('models');assert catalog['ok'] and [m['id'] for m in catalog['models']]==(['k3.1-pro'] if kind=='kimi' else ['owned-visible']),catalog;assert catalog['models'][0]['reasoningCapabilities']==(['low','high','max'] if kind=='kimi' else ['low','max']);old=p.resolve(ref);assert old.startswith('owned-access-');p.reopen();assert p.resolve(ref)==old
+   if kind=='kimi' and sys.platform=='darwin':
+    import fcntl,threading
+    with (p.directory/'.dunlin-plan-kimi.lock').open('r+') as lock:
+     fcntl.flock(lock,fcntl.LOCK_EX)
+     release=threading.Timer(0.08,lambda:fcntl.flock(lock,fcntl.LOCK_UN))
+     release.start()
+     try: assert p.resolve(ref)==old,'short account read lock misreported as signed out'
+     finally: release.join()
+    p.start();time.sleep(1.05);new=p.request('poll')['data']['credentialID']
+    assert new!=ref and p.resolve(ref) is None
+    ref=new;old=p.resolve(ref);assert old
+    print('PASS short account lock and new Kimi login rejects stale generation',flush=True)
    p.mode='model-token-capabilities'
    catalog=p.request('models')
    assert catalog['ok'],catalog

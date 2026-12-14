@@ -12,6 +12,8 @@ extern "C" {
 #endif
 /* Allocation-free C foundation, no database/model/desktop dependency.
  * Zero capability means unknown; never manufactures a guaranteed upper bound.
+ * On macOS, requested_output=0 reserves a bounded planning allowance for
+ * provider-default generation. The returned output is not a wire limit.
  * Units are tokens only when supplied by a compatible tokenizer/provider. */
 dc_context_status dc_context_budget(const dc_context_capabilities *,dc_context_range *);
 /* An independent provider input ceiling. With input-only metadata, maximum is

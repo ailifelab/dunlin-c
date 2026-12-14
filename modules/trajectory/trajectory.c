@@ -37,13 +37,23 @@ static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_
 static J *reply(int ok,const char *error,J *data){J *r=json_object_new_object();json_object_object_add(r,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(r,"error",json_object_new_string(error));if(data)json_object_object_add(r,"data",data);return r;}
 static int64_t scalar(dl_trajectory *t,const char *s){sqlite3_stmt *q=prep(t,s);int64_t n=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0):-1;sqlite3_finalize(q);return n;}
 static int safe_file(const char *p){struct stat s;return lstat(p,&s)?errno==ENOENT:S_ISREG(s.st_mode)&&s.st_nlink==1&&s.st_uid==geteuid();}
+/* macOS async model callbacks share a writer with progress polling.
+ * Request a recursive connection mutex even in a multi-thread SQLite host. */
+#ifdef __APPLE__
+#define TRACE_WRITE_FLAGS (SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX)
+#else
+#define TRACE_WRITE_FLAGS SQLITE_OPEN_READWRITE
+#endif
 static dl_trajectory *open_mode(const char *directory,int readonly){
     if(!directory||strlen(directory)>3968)return NULL;
     char parent[4096],path[4096];struct stat info;if(!realpath(directory,parent)||strlen(parent)>3968||stat(parent,&info)||!S_ISDIR(info.st_mode)||info.st_uid!=geteuid()||(info.st_mode&077))return NULL;snprintf(path,sizeof path,"%s/trajectory.sqlite",parent);if(!safe_file(path))return NULL;
     dl_trajectory *t=calloc(1,sizeof *t);if(!t)return NULL;t->lock=-1;
     t->readonly=readonly;
     if(!readonly){char lock[4096];snprintf(lock,sizeof lock,"%s/trajectory.lock",parent);t->lock=open(lock,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);if(t->lock<0||fstat(t->lock,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||info.st_uid!=geteuid()||flock(t->lock,LOCK_EX|LOCK_NB))goto failed;}
-    if(sqlite3_open_v2(path,&t->db,(readonly?SQLITE_OPEN_READONLY:SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE)|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK)goto failed;
+    if(sqlite3_open_v2(path,&t->db,(readonly?SQLITE_OPEN_READONLY:TRACE_WRITE_FLAGS|SQLITE_OPEN_CREATE)|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK)goto failed;
+#ifdef __APPLE__
+    if(!readonly&&!sqlite3_db_mutex(t->db))goto failed;
+#endif
     if(!readonly)chmod(path,0600);sqlite3_busy_timeout(t->db,1000);
     if(!readonly&&!sql(t,"PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA foreign_keys=ON;"
        "CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL DEFAULT 1,capture INTEGER NOT NULL DEFAULT 1,quota INTEGER NOT NULL DEFAULT 67108864);INSERT OR IGNORE INTO settings(id) VALUES(1);"
@@ -78,7 +88,10 @@ dl_trajectory *dl_trajectory_open_worker(dl_trajectory *owner){
     if(!owner||owner->readonly||owner->lock<0)return NULL;
     const char *path=sqlite3_db_filename(owner->db,"main");
     dl_trajectory *t=calloc(1,sizeof *t);if(!t)return NULL;t->lock=dup(owner->lock);
-    if(t->lock<0||!path||!safe_file(path)||sqlite3_open_v2(path,&t->db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK)goto failed;
+    if(t->lock<0||!path||!safe_file(path)||sqlite3_open_v2(path,&t->db,TRACE_WRITE_FLAGS|SQLITE_OPEN_NOFOLLOW,NULL)!=SQLITE_OK)goto failed;
+#ifdef __APPLE__
+    if(!sqlite3_db_mutex(t->db))goto failed;
+#endif
     fcntl(t->lock,F_SETFD,FD_CLOEXEC);sqlite3_busy_timeout(t->db,3000);t->counts_attempts=owner->counts_attempts;
     if(!sql(t,"PRAGMA foreign_keys=ON;PRAGMA synchronous=NORMAL;"))goto failed;
     sqlite3_stmt *q=prep(t,"SELECT enabled,capture,quota FROM settings WHERE id=1");
@@ -167,7 +180,7 @@ static void flush_delta(dl_trace_span *span){
     J *o=json_object_new_object();json_object_object_add(o,"text",json_object_new_string_len(span->delta,(int)span->delta_used));
     append(span,"model.visible_text",o,span->delta_partial);json_object_put(o);span->delta_used=0;span->delta_partial=0;
 }
-void dl_trajectory_event(dl_trace_span *span,const char *type,const char *data,size_t length){
+static void record_event(dl_trace_span *span,const char *type,const char *data,size_t length){
     if(!span||!type||strlen(type)>80||!data)return;
     /* Private reasoning deltas never enter the ledger, regardless of UI toggles. */
     if(!strcmp(type,"reasoning.delta")||!strncmp(type,"reasoning.",10))return;
@@ -191,6 +204,20 @@ void dl_trajectory_event(dl_trace_span *span,const char *type,const char *data,s
     if(detail&&!span->owner->capture){json_object_put(value);value=json_object_new_object();json_object_object_add(value,"omitted",json_object_new_string("detail capture disabled"));omitted=1;}
     else if(!value){if(length>262144){length=262144;while(length&&((unsigned char)data[length]&0xc0)==0x80)length--;omitted=1;}value=json_object_new_string_len(data,(int)length);}
     append(span,type,value,omitted);json_object_put(value);if(end)span->in_model=0;
+}
+void dl_trajectory_event(dl_trace_span *span,const char *type,const char *data,size_t length){
+#ifdef __APPLE__
+    if(!span)return;
+    /* Lock the complete event, including the delta buffer and first-text
+     * bookkeeping. SQLite alone would only serialize individual API calls.
+     * The host joins all producers before finish releases the span. */
+    sqlite3_mutex *mutex=sqlite3_db_mutex(span->owner->db);
+    sqlite3_mutex_enter(mutex);
+    record_event(span,type,data,length);
+    sqlite3_mutex_leave(mutex);
+#else
+    record_event(span,type,data,length);
+#endif
 }
 void dl_trajectory_finish(dl_trace_span *span,const char *status,long long end){
     if(!span)return;flush_delta(span);

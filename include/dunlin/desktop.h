@@ -14,6 +14,50 @@ typedef struct dc_store dc_store;
  * through is the last canonical sequence (including hidden messages), usable
  * with a separate dc_read_view chat.messages prefix read. Never replay effects. */
 typedef struct {void *user;void (*event)(void *,const char *,const char *);int (*approve)(void *,const char *,const char *);int (*cancelled)(void *);} dc_hooks;
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Classification only, never authorization or execution. Returns malloc-owned
+ * JSON for an admitted SSH connection (host/user/port and explicit identity /
+ * known-hosts references), or NULL. Uses the same literal parser as execution.
+ * Borrow inputs for this synchronous call; thread-safe, no IO or credentials. */
+char *dc_ssh_class_target(const char *tool,const char *arguments_json);
+#ifdef __APPLE__
+/* Host-only ephemeral command class. Borrowed strings; malloc result released
+ * with dc_free. NULL requires individual consent. No execution/persistence. */
+char *dc_local_command_class_target(const char *tool,const char *arguments_json,
+                                    const char *workspace,const char *home);
+/* For the trusted synchronous approval callback only, on its calling thread.
+ * Risk is host-checked and borrowed until the callback returns. NULL disables
+ * reuse outside that scope. The waiting marker records a trace fact only. */
+const char *dc_current_approval_risk(void);
+/* macOS approval callback thread only. Read-only Docker image listing for
+ * local image review. Returns owned JSON lines (dc_free), NULL on failure or
+ * outside the matching callback. This projection confers no authority. */
+char *dc_current_image_inventory(void);
+/* Borrowed JSON for display only on the synchronous callback thread, or
+ * NULL for full review. Offsets are UTF-8 bytes in the original command.
+ * Never replace the exact grant arguments with this projection. */
+const char *dc_current_command_review(void);
+void dc_approval_waiting_for_user(void);
+#endif
+/* Optional trusted-host decision provenance, NOT an authorization callback.
+ * Install/clear on the store's serialized queue outside an invocation. The
+ * copied provider and borrowed user remain valid until the synchronous run ends.
+ * take runs on that queue, must not reenter the store, and consumes only the
+ * matching just-reviewed tool/arguments. Return 1 with NULL for no provenance,
+ * 1 with malloc-owned JSON {via:manual|turn_class,firstApprovedAt:milliseconds,
+ * approvedBy:host identity}, or 0 on failure (dispatch fails closed). The JSON
+ * stores audit facts, never a reusable rule. Passing NULL clears the provider.
+ * No dc_hooks ABI change. Independently configure independently owned stores. */
+typedef struct {
+    void *user;
+    int (*take)(void *,const char *tool,const char *arguments,char **json);
+} dc_approval_audit_provider;
+int dc_set_approval_audit_provider(dc_store *,const dc_approval_audit_provider *);
+#ifdef __cplusplus
+}
+#endif
 /* One serialized host queue per store. The store holds an exclusive process lock.
  * All returned strings are owned; dc_free releases them. No secret in inventory. */
 dc_store *dc_open(const char *directory);

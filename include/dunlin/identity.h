@@ -19,6 +19,9 @@ void dc_identity_close(dc_identity_catalog *);
  * Returns caller-owned JSON, released with free(), or NULL if unavailable. */
 char *dc_identity_snapshot(const char *root);
 /* JSON op list/create/select/remove/restore. Switch requires expected epoch.
+ * macOS only: purge requires id and exact confirmName after native confirmation
+ * of a removed identity. Deletes its private directory, not external files or
+ * vault entries. A deletionPending row cannot be restored; retry purge explicitly.
  * Caller opens destination store successfully before committing select, and
  * invalidates old UI/runtime/plugin projections at its safe boundary.
  * Returns caller-owned JSON, released with free(). JSON errors have ok=false

@@ -5,6 +5,8 @@ struct GoalComposerRequest: Equatable, Identifiable {
   let chat: String
   let epoch: Int64
   let objective: String
+  var submittedDraft: String? = nil
+  var draftRevision: UUID? = nil
 
   static func objective(in input: String) -> String? {
     let parts = input.split(maxSplits: 1, whereSeparator: \.isWhitespace)
@@ -65,7 +67,7 @@ private struct ChatGoalRound: Decodable {
 extension WorkspaceStore {
   func changeGoal(_ goal: ChatGoal, chat: String, resume: Bool,
                   completion: @escaping (WorkspaceReply<ChatGoal>) -> Void) {
-    cancelGoalWake()
+    cancelGoalWake(chat: chat)
     let epoch = identityEpoch
     workspaceRequest(["op": resume ? "goal.resume" : "goal.pause", "chat": chat,
                       "id": goal.id, "revision": goal.revision], as: ChatGoal.self) { reply in
@@ -98,6 +100,7 @@ struct ChatGoalButton: View {
           ChatGoalPanel(chat: target.chat, initialObjective: target.objective) { goal in
             lastTarget = nil
             guard store.identityEpoch == target.epoch else { return }
+            store.consumeGoalDraft(target)
             store.scheduleGoal(GoalContinuation(id: goal.id, revision: goal.revision),
                                chat: target.chat, epoch: target.epoch)
           }.environmentObject(store)
@@ -114,8 +117,8 @@ struct ChatGoalButton: View {
 
   private func present(_ target: GoalComposerRequest) {
     guard store.selected == target.chat, store.identityEpoch == target.epoch else { return }
-    lastTarget = store.busy ? nil : target
-    if !store.busy { store.cancelGoalWake() }
+    lastTarget = store.selectedChatBusy ? nil : target
+    if !store.selectedChatBusy { store.cancelGoalWake(chat: target.chat) }
     presented = target
   }
 
@@ -123,7 +126,7 @@ struct ChatGoalButton: View {
     let target = lastTarget
     lastTarget = nil
     guard let target, store.selected == target.chat, store.identityEpoch == target.epoch,
-          !store.busy else { return }
+          !store.selectedChatBusy else { return }
     let chat = target.chat
     let epoch = target.epoch
     store.workspaceRequest(["op": "goal.get", "chat": chat], as: ChatGoal.self) { reply in
@@ -163,7 +166,7 @@ private struct ChatGoalPanel: View {
     return rounds
   }
   private var canSubmit: Bool {
-    !loading && !store.busy && store.selected == chat && validObjective &&
+    !loading && !store.selectedChatBusy && store.selected == chat && validObjective &&
       (proposedLimit != nil || (editing == nil && roundLimit.isEmpty))
   }
 
@@ -238,7 +241,7 @@ private struct ChatGoalPanel: View {
           }
         }
       }
-      .disabled(loading || store.busy)
+      .disabled(loading || store.selectedChatBusy)
       .accessibilityIdentifier(goal.canPause ? "goal.pause" : "goal.resume")
     }
     if let goal, goal.phase != "complete" {
@@ -248,7 +251,7 @@ private struct ChatGoalPanel: View {
         roundLimit = String(goal.maxGoalRounds)
         editing = goal
       }
-      .disabled(loading || store.busy)
+      .disabled(loading || store.selectedChatBusy)
       .accessibilityIdentifier("goal.edit")
     }
     Spacer()
@@ -262,7 +265,7 @@ private struct ChatGoalPanel: View {
       Button(store.selectedChatStopping ? "正在停止…" : "停止当前回合") { store.stopChatRun(chat) }
         .disabled(store.selectedChatStopping).accessibilityIdentifier("goal.stop")
     }
-    Button("关闭") { dismiss() }
+    SheetDismissButton("关闭", dismiss: dismiss)
       .accessibilityIdentifier("goal.close")
   }
 

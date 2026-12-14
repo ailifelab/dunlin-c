@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE 1
 #include "remote_ssh.h"
+#include "dunlin/desktop.h"
 #include <json-c/json.h>
 #include <assert.h>
 #include <fcntl.h>
@@ -30,6 +31,16 @@ static int descriptor_count(void) {
  * supply already-admitted synthetic operation identities to exercise transport.
  * No dependency on the App, registry, runtime or model. */
 int main(int argc,char **argv) {
+    if(argc==4 && !strcmp(argv[1],"diagnose")) {
+        struct json_object *a=json_tokener_parse(argv[3]),*out=json_object_new_object();char error[192];
+        int match=dc_remote_ssh_request_detail(argv[2],a,error,sizeof error);
+        json_object_object_add(out,"match",json_object_new_int(match));
+        json_object_object_add(out,"reason",json_object_new_string(error));
+        char *target=dc_ssh_class_target(argv[2],argv[3]);
+        if(target)json_object_object_add(out,"target",json_tokener_parse(target));
+        puts(json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN));
+        free(target);json_object_put(a);json_object_put(out);return 0;
+    }
     if(argc==4 && !strcmp(argv[1],"classify")) {
         struct json_object *a=json_tokener_parse(argv[3]);
         printf("%d\n",dc_remote_ssh_request(argv[2],a));json_object_put(a);return 0;

@@ -58,7 +58,7 @@ subprocess.run(command,cwd=root,check=True)
 plugins=root/'dunlin-compact/plugins'
 inputs=[*sources,*root.joinpath('dunlin-compact/platform/macos').glob('worker_guest_*.h'),*root.joinpath('modules').rglob('*.h'),*root.joinpath('modules').rglob('*.inc'),*root.joinpath('vendor/libyaml').rglob('*.h'),root/'vendor/libyaml/pin.json',root/'vendor/libyaml/License',*root.joinpath('desktop').glob('*.h'),*root.joinpath('desktop').glob('*.inc'),*root.joinpath('compat').rglob('*.h'),*root.joinpath('include').rglob('*.h'),*root.joinpath('dunlin-compact/runtime').glob('*.c'),
         *plugins.rglob('*.c'),*plugins.rglob('*.h'),
-        *root.joinpath('dunlin-compact/platform').glob('*.c'),*root.joinpath('dunlin-compact/platform').glob('*.h'),*root.joinpath('dunlin-compact/platform').glob('*.inc'),*root.joinpath('dunlin-compact/kernel').glob('*.c'),root/'Makefile',Path(__file__),*dependencies]
+        *root.joinpath('dunlin-compact/platform').glob('*.c'),*root.joinpath('dunlin-compact/platform').glob('*.h'),*root.joinpath('dunlin-compact/platform').glob('*.inc'),*root.joinpath('dunlin-compact/platform/macos').glob('*.inc'),*root.joinpath('dunlin-compact/kernel').glob('*.c'),root/'Makefile',Path(__file__),*dependencies]
 input_hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(inputs))}
 for path,expected in pcre2_sources.items():
  assert input_hashes[path]==expected,path

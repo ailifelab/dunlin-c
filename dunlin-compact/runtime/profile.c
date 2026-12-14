@@ -83,7 +83,7 @@ static int overlay(dunlin_profile *p,struct json_object *o,int profile,char *err
     struct json_object *v;
     if(json_object_object_get_ex(o,"max_tokens",&v)) {
         int64_t value=json_object_get_int64(v);
-        if(!json_object_is_type(v,json_type_int) || value<1 || value>65536) return fail(error,size,"invalid max_tokens");
+        if(!json_object_is_type(v,json_type_int) || value<DUNLIN_OUTPUT_TOKENS_MIN || value>DUNLIN_OUTPUT_TOKENS_MAX) return fail(error,size,"invalid max_tokens");
         p->max_tokens=(unsigned)value;
     }
     if(json_object_object_get_ex(o,"temperature",&v)) {

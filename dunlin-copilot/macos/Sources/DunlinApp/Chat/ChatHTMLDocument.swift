@@ -97,8 +97,28 @@ struct ChatHTMLDocument {
       url.user == nil, url.password == nil else { return nil }
     return url
   }
+  // Foundation's extended bare-URL parser can consume emphasis delimiters and
+  // full-width prose punctuation. Add explicit autolink boundaries where
+  // needed, leaving inline code and authored links to the Markdown parser.
+  private static let urlBoundaries = try! NSRegularExpression(
+    pattern: #"(`+)[\s\S]*?\1(?!`)|\*\*\[(https?://[^\s<>\[\]*\\（）。，、；：！？]+)\\\*\\\*([^\]\s]+)\]\(\2\*\*\3\)|\[[^\n\]]*\]\([^\n]*?\)|<[^\n<>]+>|(?<![\w\\])(?:\*\*)?(https?://[^\s<>\[\]*\\（）。，、；：！？]+)(?=\*\*|[（）。，、；：！？])"#)
+  private static func boundedURLs(_ text: String) -> String {
+    var output = ""
+    var start = text.startIndex
+    for match in urlBoundaries.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+      guard let range = Range(match.range, in: text) else { continue }
+      if let url = Range(match.range(at: 2), in: text),
+        let suffix = Range(match.range(at: 3), in: text), externalLink(String(text[url])) != nil {
+        output += text[start..<range.lowerBound] + "**<" + text[url] + ">**" + text[suffix]
+      } else if let url = Range(match.range(at: 4), in: text), externalLink(String(text[url])) != nil {
+        output += text[start..<url.lowerBound] + "<" + text[url] + ">"
+      } else { continue }
+      start = range.upperBound
+    }
+    return output + text[start...]
+  }
   private static func inline(_ text: String) -> String {
-    guard let attributed = try? AttributedString(markdown: text,
+    guard let attributed = try? AttributedString(markdown: boundedURLs(text),
       options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return escape(text) }
     return attributed.runs.map { run in
       var content = escape(String(attributed.characters[run.range]))

@@ -33,13 +33,15 @@ int ahp_fail(ahp_context *c,dunlin_model_status status,const char *reason) {
     c->status=status;snprintf(c->reason,sizeof c->reason,"%s",reason);return 0;
 }
 int ahp_append(ahp_context *c,ahp_buffer *b,const char *s,size_t n) {
-    if(n>c->cfg->max_response_bytes || b->n>c->cfg->max_response_bytes-n)
-        return ahp_fail(c,DUNLIN_MODEL_LIMIT,"model response exceeds byte limit");
+    size_t limit=ahp_response_buffer_limit(c->cfg);
+    if(n>limit || b->n>limit-n)
+        return ahp_fail(c,DUNLIN_MODEL_LIMIT,c->cfg->max_response_bytes ?
+            "model response exceeds byte limit" : "model response exceeds local payload limit");
     size_t need=b->n+n+1;
     if(need>b->capacity) {
         size_t cap=b->capacity?b->capacity*2:64;
         if(cap<need)cap=need;
-        if(cap>c->cfg->max_response_bytes+1)cap=c->cfg->max_response_bytes+1;
+        if(cap>limit+1)cap=limit+1;
         char *p=realloc(b->s,cap);
         if(!p)return ahp_fail(c,DUNLIN_MODEL_LIMIT,"model response allocation failed");
         b->s=p;b->capacity=cap;
@@ -182,12 +184,14 @@ const char *ahp_effort(dunlin_reasoning_level e) {
 }
 typedef struct {
     ahp_context *c;ahp_framing framing;ahp_consume consume;void *state;
-    ahp_buffer body,line,data,event;size_t received;int cr;
+    ahp_buffer body,line,data,event;size_t received,payload;int cr;
 } exchange;
 static int cancel(void *ptr) {
     exchange *x=ptr;return x->c->events && x->c->events->cancelled && x->c->events->cancelled(x->c->events->user);
 }
 static int dispatch(exchange *x,ahp_buffer *b,const char *event) {
+    if(!ahp_admit_stream_payload(x->c->cfg,&x->payload,b->n))
+        return ahp_fail(x->c,DUNLIN_MODEL_LIMIT,"model response exceeds local payload limit");
     ahp_json *o=dunlin_json_parse(b->s,b->n);
     if(!json_object_is_type(o,json_type_object)) {
         if(o)json_object_put(o);
@@ -225,9 +229,10 @@ static int end_line(exchange *x) {
 static int receive(void *ptr,const char *s,size_t n) {
     exchange *x=ptr;
     if(cancel(x))return ahp_fail(x->c,DUNLIN_MODEL_CANCELLED,"model request cancelled");
-    if(n>SIZE_MAX-x->received)return ahp_fail(x->c,DUNLIN_MODEL_LIMIT,"model response exceeds byte limit");
+    if(n>SIZE_MAX-x->received)return ahp_fail(x->c,DUNLIN_MODEL_LIMIT,"model response byte count overflow");
     x->received+=n;if(x->c->options->metrics)x->c->options->metrics->response_bytes=x->received;
-    if(x->received>x->c->cfg->max_response_bytes)return ahp_fail(x->c,DUNLIN_MODEL_LIMIT,"model response exceeds byte limit");
+    if(x->c->cfg->max_response_bytes && x->received>x->c->cfg->max_response_bytes)
+        return ahp_fail(x->c,DUNLIN_MODEL_LIMIT,"model response exceeds byte limit");
     if(!x->c->cfg->stream)return ahp_append(x->c,&x->body,s,n);
     while(n) {
         char ch=*s;
@@ -273,6 +278,10 @@ int ahp_exchange(ahp_context *c,const char *suffix,ahp_json *request,ahp_framing
     if(c->options->metrics)c->options->metrics->response_bytes_known=code>=200 && code<300;
     if(code==400 && result==DUNLIN_HTTP_CONTEXT_LIMIT)
         ahp_fail(c,DUNLIN_MODEL_CONTEXT_LIMIT,"model context window exceeded");
+#ifdef __APPLE__
+    else if(code==429&&result==DUNLIN_HTTP_QUOTA_EXHAUSTED)
+        ahp_fail(c,DUNLIN_MODEL_RATE_LIMIT,"model HTTP 429 (quota exhausted)");
+#endif
     else if(code==429)ahp_fail(c,DUNLIN_MODEL_RATE_LIMIT,"model HTTP 429 (rate limited)");
     else if(code && (code<200 || code>=300)) {
         char reason[128];snprintf(reason,sizeof reason,"model HTTP %ld (check protocol, credentials and model capabilities)",code);
@@ -280,6 +289,10 @@ int ahp_exchange(ahp_context *c,const char *suffix,ahp_json *request,ahp_framing
         ahp_fail(c,DUNLIN_MODEL_HTTP,hint?hint:reason);
     } else if(c->status==DUNLIN_MODEL_OK) {
         if(result==DUNLIN_HTTP_ABORTED || cancel(&x))ahp_fail(c,DUNLIN_MODEL_CANCELLED,"model request cancelled");
+#ifdef __APPLE__
+        else if(result==DUNLIN_HTTP_FIRST_BYTE_TIMEOUT)ahp_fail(c,DUNLIN_MODEL_FIRST_BYTE_TIMEOUT,"model_first_byte_timeout: no response bytes received");
+        else if(result==DUNLIN_HTTP_IDLE_TIMEOUT)ahp_fail(c,DUNLIN_MODEL_IDLE_TIMEOUT,"model_idle_timeout: response bytes stopped arriving");
+#endif
         else if(result==DUNLIN_HTTP_EXPIRED)ahp_fail(c,DUNLIN_MODEL_TIMEOUT,"model request timed out");
         else if(result!=DUNLIN_HTTP_OK || !code)ahp_fail(c,DUNLIN_MODEL_TRANSPORT,"model connection or TLS transfer failed");
         else if(!c->cfg->stream) {
@@ -329,7 +342,13 @@ dunlin_model_status ahp_proposal(const dunlin_model_config *cfg,const dunlin_pro
     if(assistant)*assistant=NULL;
     if(partial)*partial=NULL;
     if(!assistant || !cfg || !dunlin_model_url_valid(cfg->base_url) || !cfg->model || !*cfg->model ||
-       cfg->timeout_ms<1 || !cfg->max_response_bytes || cfg->max_response_bytes>=INT_MAX ||
+#ifdef __APPLE__
+       cfg->timeout_ms<0 ||
+#else
+       cfg->timeout_ms<1 ||
+       !cfg->max_response_bytes ||
+#endif
+       cfg->max_response_bytes>=INT_MAX ||
        !json_object_is_type(messages,json_type_array) || (tools && !json_object_is_type(tools,json_type_array)) ||
        options->protocol<DUNLIN_PROTOCOL_CHAT || options->protocol>DUNLIN_PROTOCOL_GEMINI ||
        !ahp_effort(options->reasoning_effort) || (options->reasoning_supported&~511u) ||

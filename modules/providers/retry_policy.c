@@ -95,9 +95,27 @@ int dl_provider_retry_resolve(const J *value, dl_provider_retry_policy *out)
             } else return 0;
         }
     }
+#ifdef __APPLE__
+    /* Leave the server/transport ceiling unchanged. Explicit backoff wins. */
+    J *options = NULL;
+    policy.rate_limit_max_ms = json_object_is_type(value,json_type_object) &&
+        json_object_object_get_ex(value,"backoff",&options) &&
+        json_object_object_get_ex(options,"maxDelayMs",NULL) ? policy.max_delay_ms : 60000;
+#endif
     *out = policy;
     return 1;
 }
+
+#ifdef __APPLE__
+dl_provider_retry_policy dl_provider_rate_limit_default(void)
+{
+    dl_provider_retry_policy policy = {.max_retries=5, .initial_delay_ms=500,
+        .max_delay_ms=60000, .rate_limit_max_ms=60000, .jitter_ratio=0.1};
+    for(unsigned i=0;i<sizeof retry_codes/sizeof *retry_codes;i++)
+        if(retry_codes[i].status==DUNLIN_MODEL_RATE_LIMIT)policy.retryable=1u<<i;
+    return policy;
+}
+#endif
 
 int dl_provider_retry_allows(const dl_provider_retry_policy *policy, dunlin_model_status status)
 {

@@ -41,6 +41,11 @@ int main(void){
  assert(s&&strstr(s,"0 个项目")&&!strstr(s,"还有更多"));free(s);
  s=dc_agent_action_summary("edit","{\"file_path\":\"docs/说明.md\"}","{}","completed");assert(s&&strstr(s,"更新文件")&&strstr(s,"docs/说明.md"));free(s);
  const char *states[]={"unknown","pending","cancelled","failed","denied","not_executed"};for(unsigned i=0;i<6;i++){s=dc_agent_action_summary("shell","{\"command\":\"echo hello\"}","{}",states[i]);assert(s&&!strstr(s,"执行成功"));free(s);}
+#ifdef __APPLE__
+ s=dc_agent_action_summary("shell","{\"command\":\"pip install --help\"}",
+   "Tool not executed. Automatic package installation is unavailable.","not_executed");
+ assert(s&&strstr(s,"未执行")&&!strstr(s,"前序操作"));free(s);
+#endif
  s=dc_agent_action_summary("read_file","{}","{}","completed");assert(s);free(s);
  assert(!dc_agent_action_summary("\xff","{}","","completed"));
  assert(strstr(dc_agent_feedback_prompt(),"not a final answer")&&strstr(dc_agent_feedback_prompt(),"grants no permissions"));

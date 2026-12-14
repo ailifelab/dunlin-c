@@ -29,6 +29,8 @@ if command_bundle.is_symlink() or command_bundle.exists() or command_bundle.reso
 info=plistlib.loads((app/'Contents/Info.plist').read_bytes());identifier=info.get('CFBundleIdentifier');assert identifier=='org.dunlin.desktop'
 if a.expected_executable and info.get('CFBundleExecutable')!=a.expected_executable:p.error('bundle entry does not match the intended compiled executable')
 command_entry=app/'Contents/MacOS/dunlin'
+host_broker=app/'Contents/Helpers/dunlin-docker-broker'
+ssh_broker=app/'Contents/Helpers/dunlin-ssh-broker'
 if info['CFBundleExecutable']!='dunlin':
  if command_entry.exists() or command_entry.is_symlink():
   if (command_entry.is_symlink() or command_entry.resolve()!=command_entry or
@@ -198,6 +200,32 @@ for path in sorted(app.rglob('*')):
  if path==command_entry:
   nested.append((path,hashlib.sha256(path.read_bytes()).hexdigest(),'command',None))
   continue
+ if path==host_broker:
+  # Existing unsandboxed host broker, exactly the identifier already required
+  # by the native loader. No entitlement or protocol expansion.
+  checked=subprocess.run(['codesign','--verify','--strict',
+      '-R=identifier "org.dunlin.desktop.docker-broker"',str(path)],
+      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+  if checked.returncode:p.error('invalid existing Docker broker signature')
+  claims=subprocess.run(['codesign','-d','--entitlements','-','--xml',str(path)],
+      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  if claims.returncode or (claims.stdout and plistlib.loads(claims.stdout)):
+   p.error('Docker broker must not acquire entitlements')
+  nested.append((path,hashlib.sha256(path.read_bytes()).hexdigest(),'docker-broker',None))
+  continue
+ if path==ssh_broker:
+  # Dedicated unsandboxed SSH capability at the exact native loader path/ID.
+  # Validate its existing signature and require an empty entitlement set.
+  checked=subprocess.run(['codesign','--verify','--strict',
+      '-R=identifier "org.dunlin.desktop.ssh-broker"',str(path)],
+      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+  if checked.returncode:p.error('invalid existing SSH broker signature')
+  claims=subprocess.run(['codesign','-d','--entitlements','-','--xml',str(path)],
+      stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  if claims.returncode or (claims.stdout and plistlib.loads(claims.stdout)):
+   p.error('SSH broker must not acquire entitlements')
+  nested.append((path,hashlib.sha256(path.read_bytes()).hexdigest(),'ssh-broker',None))
+  continue
  metadata=subprocess.run(['codesign','-d','--verbose=2',str(path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
  if metadata.returncode==0 and 'Authority=Developer ID Application:' in metadata.stdout and 'runtime' in metadata.stdout:
   if subprocess.run(['codesign','--verify','--strict',str(path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT).returncode:
@@ -258,6 +286,8 @@ try:
   if path in helpers:
    nested_identifier=helpers[path].identifier
    entitlements=['--entitlements',str(helpers[path].entitlements)]
+  if path==host_broker:nested_identifier='org.dunlin.desktop.docker-broker' 
+  if path==ssh_broker:nested_identifier='org.dunlin.desktop.ssh-broker'
   command=['codesign','--force','--options','runtime','--timestamp','--identifier',nested_identifier,*entitlements,'--sign',signing_identity,str(path)]
   run=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=90)
   result['commands'].append({'command':command,'exit_code':run.returncode,'output':run.stdout})

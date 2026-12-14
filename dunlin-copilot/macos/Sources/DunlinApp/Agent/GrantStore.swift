@@ -68,7 +68,7 @@ private extension StoredGrant {
   var record: GrantRecord {
     GrantRecord(chat: chat, tool: tool, arguments: arguments, allowed: allowed,
       date: Date(timeIntervalSince1970: Double(started)), recordID: id, status: status,
-      waitMs: waitMs, decided: decided, ended: ended, origin: origin, execution: execution)
+      waitMs: waitMs, decided: decided, ended: ended, origin: origin, execution: execution, audit: audit)
   }
 }
 
@@ -294,6 +294,21 @@ struct ToolGrantObservationView: View {
         Text("能力：\(capability)")
       }
       Text("执行：\(grant.execution?.label ?? "执行情况未记录或无法关联")")
+      if let audit = grant.audit {
+        switch audit.via {
+        case "host_policy": Text("授权方式：帮我批准 · 自动核验")
+        case "model_review": Text("授权方式：模型评审")
+        case "turn_class": Text("授权方式：本回合同类授权")
+        default: Text("授权方式：本次手动批准")
+        }
+        if audit.via == "host_policy" {
+          Text("Dunlin 已核验本次操作的目标和权限范围。")
+        } else if let reason = audit.reason {
+          Text("评审原因：\(reason)")
+        }
+        if let risk = audit.riskClass { Text("风险类别：\(risk)") }
+        Text((audit.via == "model_review" ? "评审时间：" : "首次批准：") + "\(Date(timeIntervalSince1970: Double(audit.firstApprovedAt) / 1000).formatted()) · \(audit.approvedBy)")
+      }
     }.font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
   }
 }

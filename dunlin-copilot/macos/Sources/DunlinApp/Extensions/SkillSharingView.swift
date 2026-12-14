@@ -89,7 +89,7 @@ struct SkillShareEditor: View {
       }
       if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
       HStack {
-        Button("取消") { dismiss() }
+        SheetDismissButton("取消", dismiss: dismiss)
         Spacer()
         if let review {
           Button("返回修改") { self.review = nil; status = "" }

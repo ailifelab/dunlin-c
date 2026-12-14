@@ -39,12 +39,15 @@ import Foundation
     store.send()
     guard let compose = store.goalComposerRequest else { fatalError("Missing /goal composer request") }
     precondition(compose.chat == chat && compose.epoch == store.identityEpoch)
+    precondition(store.draft == "/goal Owned native live Goal")
     store.goalComposerRequest = nil
     let reply: WorkspaceReply<ChatGoal> = await withCheckedContinuation { callback in
       store.workspaceRequest(["op": "goal.create", "chat": chat, "objective": compose.objective, "maxGoalRounds": 2],
         as: ChatGoal.self) { callback.resume(returning: $0) }
     }
     guard reply.ok, let goal = reply.data else { fatalError("Goal create failed") }
+    store.consumeGoalDraft(compose)
+    precondition(store.draft.isEmpty)
     store.scheduleGoal(GoalContinuation(id: goal.id, revision: goal.revision), chat: chat, epoch: compose.epoch)
 
     let first = await selection(1)

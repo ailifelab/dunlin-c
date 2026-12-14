@@ -12,7 +12,7 @@ extension WorkspaceStore {
       pendingIdentitySwitch == nil, !terminating else {
       return "配置正在使用或切换，请结束当前操作后重新审核。"
     }
-    guard !chats.contains(where: { $0.model == review.profile.id && $0.active }) else {
+    guard !chats.contains(where: { $0.model == review.profile.id && $0.locksModelConfiguration }) else {
       return "此模型还有活动或待恢复回合，请先处理原回合，再确认部署。"
     }
     let window = review.profile.deploymentLimit ?? 0

@@ -15,6 +15,20 @@ struct json_object *dc_literal_command_argv(const char *tool,struct json_object 
  * Only known probes, narrow trailing output suppression/merge and echo's $?
  * are inferred read-only; arbitrary operators/expansions/redirects are not. */
 struct json_object *dc_readonly_command(const char *tool,struct json_object *arguments);
+#ifdef __APPLE__
+/* macOS host policy, with explicit trusted path roots. Returns an owned bounded
+ * pipeline of literal argv arrays (pinned system programs), or NULL. Execute
+ * the plan, never the source. No expansion, assignments or arbitrary filters.
+ * Paths must exist without symlink/dot traversal. HOME is supplied by the host.
+ * Classification is not a filesystem lease: execution must reopen safely. */
+struct json_object *dc_macos_readonly_plan(const char *tool,struct json_object *arguments,
+                                         const char *workspace,const char *home);
+/* Owned class description; NULL means per-call consent. Pipelines/expansions
+ * never receive a reusable class. Unknown literal commands use full equality,
+ * including the trusted workspace and all argument bytes, never argv[0]. */
+struct json_object *dc_macos_command_class(const char *tool,struct json_object *arguments,
+                                         const char *workspace,const char *home);
+#endif
 #ifdef __cplusplus
 }
 #endif

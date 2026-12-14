@@ -81,7 +81,7 @@ struct ProjectsView: View {
             VStack(alignment: .leading, spacing: 8) {
               Text("新项目，从一个文件夹开始。").font(.headline)
               Text("项目指令会用于后续请求。文件内容仅在你选择或允许读取时发送。")
-              Text("移除项目只移除应用里的关联，不删除磁盘上的文件夹。")
+              Text("移除项目会删除应用内的项目聊天和相关缓存，磁盘上的文件夹和文件会保留。")
             }
             .font(.callout).foregroundStyle(.secondary).padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -419,8 +419,7 @@ struct ProjectEditor: View {
             VStack(alignment: .leading, spacing: 14) {
               Text("工具策略由本项目设置决定。修改文件和执行命令仍需对应操作的授权；Skills 不能自行扩大权限。")
               Button("查看授权记录") {
-                store.settingsSection = "授权记录"
-                openSettings()
+                store.showSettings("授权记录", using: openSettings)
               }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
           }
@@ -489,7 +488,7 @@ struct ProjectDocumentView: View {
       HStack {
         Label(document.path, systemImage: "doc.text").font(.headline)
         Spacer()
-        Button("完成") { dismiss() }
+        SheetDismissButton("完成", dismiss: dismiss)
       }
       ScrollView([.horizontal, .vertical]) {
         Text(document.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
@@ -521,8 +520,8 @@ struct ChatCleanupView: View {
       Text("删除聊天并清理？").font(.title2.weight(.semibold))
       Text("「"+chat.title+"」"+(store.projects.first { $0.id == chat.project }.map { " · "+$0.name } ?? ""))
         .foregroundStyle(.secondary)
-      if chat.active || store.isChatRunning(chat.id) {
-        Label("此聊天仍有运行或未决任务；任务结束并核对操作后才能删除。",systemImage:"hourglass")
+      if store.isChatRunning(chat.id) {
+        Label("此聊天的任务仍在运行，请等任务停止后再删除。",systemImage:"hourglass")
           .foregroundStyle(.orange)
       }
       VStack(alignment: .leading, spacing: 12) {
@@ -545,14 +544,14 @@ struct ChatCleanupView: View {
       HStack {
         if preview == nil && !feedback.isEmpty {Button("重新计算",action:load)}
         Spacer()
-        Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
+        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction)
         Button("删除并清理",role:.destructive){
           working=true
           store.deleteReviewedChats([chat],preserveMemories:keepMemories){count in
             working=false
-            if count==1 {dismiss()} else {feedback="聊天仍在运行或存在未决操作，请先处理后重试。"}
+            if count==1 {dismiss()} else {feedback="未能删除聊天，请核对正在运行的任务或本地存储状态。"}
           }
-        }.disabled(preview == nil || chat.active || store.isChatRunning(chat.id))
+        }.disabled(preview == nil || store.isChatRunning(chat.id))
           .accessibilityIdentifier("chat.cleanup.confirm")
       }.disabled(working)
     }.padding(28).frame(width:590).interactiveDismissDisabled(working).onAppear(perform:load)

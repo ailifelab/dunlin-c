@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "mcp_tools.h"
+#ifdef __APPLE__
+#include "authorization_v2.h"
+#endif
 #include "dunlin/mcp.h"
 #include "dunlin/mcp_host.h"
 #include "dunlin/content_hash.h"
@@ -273,6 +276,17 @@ static J *schema(void *raw){
 J *dc_mcp_session_owned_schemas(dc_mcp_session *s){
  return s?append_schemas(s,json_object_new_array()):NULL;
 }
+#ifdef __APPLE__
+J *dc_mcp_metadata_risk(dc_mcp_session *session,const char *name,J *args){
+ if(!session||!name||!json_object_is_type(args,json_type_object)||json_object_object_length(args))return NULL;
+ const char *operation=str(find(session,name),"resourceOperation");
+ if(!eq(operation,"list")&&!eq(operation,"templates"))return NULL;
+ J *action=json_object_new_object();if(!action)return NULL;
+ field(action,"tool",name);
+ J *risk=dc_authorization_scoped(action,"readonly","mcp-resource-catalog");
+ json_object_put(action);return risk;
+}
+#endif
 static ah_status check(void *raw,const char *name,J *args,int *approval,int *effect,char *error,size_t size){
  dc_mcp_session *s=raw;J *row=find(s,name);
  if(!row)return s->base->check(s->base->ctx,name,args,approval,effect,error,size);

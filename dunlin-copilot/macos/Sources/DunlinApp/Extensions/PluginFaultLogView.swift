@@ -251,7 +251,7 @@ private struct PluginFaultExportView:View {
       Text("插件日志导出预览").font(.title2.bold())
       Text("保存前检查插件标识和文件名是否适合分享。这里只导出选中的故障记录。").foregroundStyle(.secondary)
       ScrollView {Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}
-      HStack {Text(error).foregroundStyle(.orange);Spacer();Button("取消"){dismiss()};Button("保存 JSON…") {save()}.buttonStyle(.borderedProminent)}
+      HStack {Text(error).foregroundStyle(.orange);Spacer();SheetDismissButton("取消", dismiss: dismiss);Button("保存 JSON…") {save()}.buttonStyle(.borderedProminent)}
     }.padding(24).frame(width:780,height:600)
   }
   private func save() {

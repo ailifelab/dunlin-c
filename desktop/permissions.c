@@ -2,13 +2,48 @@
 #include "persistent_shell.h"
 #include "project_files.h"
 #include <string.h>
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "dunlin/compact/json.h"
+#endif
 typedef struct json_object J;
 static const char *text(J *o,const char *key){J *v=NULL;if(!json_object_object_get_ex(o,key,&v)||!json_object_is_type(v,json_type_string))return NULL;const char *s=json_object_get_string(v);return strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static J *reply(int ok,const char *error,const char *mode){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(o,"error",json_object_new_string(error));if(mode){J *data=json_object_new_object();json_object_object_add(data,"mode",json_object_new_string(mode));json_object_object_add(o,"data",data);}return o;}
 int dc_permissions_schema(dc_store *s){return sqlite3_exec(s->db,"CREATE TABLE IF NOT EXISTS chat_permission_modes(chat TEXT PRIMARY KEY,mode TEXT NOT NULL CHECK(mode IN('request','agent','full-access')));CREATE TABLE IF NOT EXISTS chat_shell_preferences(chat TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));CREATE TRIGGER IF NOT EXISTS shell_preference_chat_delete AFTER DELETE ON chats BEGIN DELETE FROM chat_shell_preferences WHERE chat=OLD.id;END;CREATE TRIGGER IF NOT EXISTS permission_chat_delete AFTER DELETE ON chats BEGIN DELETE FROM chat_permission_modes WHERE chat=OLD.id;END;",NULL,NULL,NULL)==SQLITE_OK;}
+/* Native settings live in the injected identity directory; never consult HOME.
+ * Missing, malformed or untrusted file types fail closed to request approval. */
+static const char *default_mode(dc_store *s){
+ const char *mode="request";
+#ifdef __APPLE__
+ char path[4096],buffer[65537];
+ int n=snprintf(path,sizeof path,"%s/settings.json",s->directory);
+ if(n<0||(size_t)n>=sizeof path)return mode;
+ int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+ if(fd<0)return mode;
+ struct stat st;
+ ssize_t used=0,got=0;
+ if(!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_size>=0&&st.st_size<=65536){
+  while(used<65537&&(got=read(fd,buffer+used,sizeof buffer-(size_t)used))>0)used+=got;
+ }
+ close(fd);
+ if(got<0||used<=0||used>65536)return mode;
+ J *root=dunlin_json_parse(buffer,(size_t)used),*general=NULL;
+ if(json_object_is_type(root,json_type_object))json_object_object_get_ex(root,"general",&general);
+ const char *value=json_object_is_type(general,json_type_object)?text(general,"defaultPermissionMode"):NULL;
+ if(value&&!strcmp(value,"agent"))mode="agent";
+ else if(value&&!strcmp(value,"full-access"))mode="full-access";
+ json_object_put(root);
+#else
+ (void)s;
+#endif
+ return mode;
+}
 int dc_permissions_mode(dc_store *s,const char *chat,dunlin_permission_mode *mode){
- sqlite3_stmt *q=NULL;if(!s||!chat||!mode||sqlite3_prepare_v2(s->db,"SELECT COALESCE(p.mode,'request') FROM chats c LEFT JOIN chat_permission_modes p ON p.chat=c.id WHERE c.id=?",-1,&q,NULL)!=SQLITE_OK)return 0;
- sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);int ok=sqlite3_step(q)==SQLITE_ROW&&dunlin_permission_mode_parse((const char*)sqlite3_column_text(q,0),mode);sqlite3_finalize(q);return ok;
+ sqlite3_stmt *q=NULL;if(!s||!chat||!mode||sqlite3_prepare_v2(s->db,"SELECT COALESCE(p.mode,?2) FROM chats c LEFT JOIN chat_permission_modes p ON p.chat=c.id WHERE c.id=?1",-1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);sqlite3_bind_text(q,2,default_mode(s),-1,SQLITE_STATIC);int ok=sqlite3_step(q)==SQLITE_ROW&&dunlin_permission_mode_parse((const char*)sqlite3_column_text(q,0),mode);sqlite3_finalize(q);return ok;
 }
 int dc_permissions_shell_enabled(dc_store *s,const char *chat)
 {

@@ -1,0 +1,4 @@
+FROM redis:8.10.3
+ARG FIXTURE_ARG
+COPY marker /fixture-note
+USER 65534:65534

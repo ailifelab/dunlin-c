@@ -33,7 +33,7 @@ struct RecoveryView: View {
         ProgressView("正在读取恢复记录…")
       } else {
         Text("无法读取恢复记录").font(.title2.weight(.semibold))
-        Button("关闭") { dismiss() }
+        SheetDismissButton("关闭", dismiss: dismiss)
       }
       if !error.isEmpty {
         Text(message(error)).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -92,7 +92,7 @@ struct RecoveryView: View {
     HStack {
       Text("恢复与未决结果").font(.title2.weight(.semibold))
       Spacer()
-      Button("完成") { dismiss() }.disabled(busy)
+      SheetDismissButton("完成", dismiss: dismiss).disabled(busy)
     }
     GroupBox {
       VStack(alignment: .leading, spacing: 12) {

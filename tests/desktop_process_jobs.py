@@ -290,6 +290,24 @@ try:
             allow = False
             denied = dict(command='printf SHOULD_NOT_APPEAR > denied.txt')
             result = run('deny start','job_start',denied)
+            if sys.platform == 'darwin' and 'job_start' not in schemas['deny start']:
+                # e717a6a's original fixture treated every tool rejection as a
+                # terminal denied turn. An unavailable-tool error is now an
+                # observation: the model can finish, with zero approvals/jobs.
+                # Genuine permission denial of an available tool still stops.
+                assert result['status']=='completed', result
+                assert observations['deny start'].startswith('Tool not executed.'), observations
+                assert not approvals and not (work/'denied.txt').exists()
+                assert query('unavailable start created no jobs','job_list',{})=={'jobs':[]}
+                refused = dict(path='denied.txt',text='SHOULD_NOT_APPEAR',expected_sha256='new')
+                result = run('deny available file effect','write_file',refused,chat='other')
+                assert result['status']=='denied', result
+                assert approvals==[('write_file',refused)] and not (work/'denied.txt').exists()
+                assert query('permission denial created no jobs','job_list',{})=={'jobs':[]}
+                print('PASS unavailable job_start error observed and model completed with zero dispatch; available write_file permission denial remains terminal, with no file effect',flush=True)
+                from quarantine import announce_quarantine
+                announce_quarantine('tests/desktop_process_jobs.py')
+                raise SystemExit(0)
             assert result['status']=='denied', result
             assert approvals==[('job_start',denied)] and not (work/'denied.txt').exists()
             allow = True

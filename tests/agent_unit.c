@@ -49,11 +49,13 @@ static int cancel(void *p) {
 }
 /* Cross the injected deadline only after the subprocess actually starts.
  * A real-time backstop makes failure to reach the marker a bounded failure. */
+#ifndef __APPLE__
 static uint64_t deadline_start;
 static uint64_t armed_clock(void *ctx) {
     if(access("work/armed",F_OK)==0) return 100;
     return ah_linux_now_ms(ctx)-deadline_start>=5000?100:0;
 }
+#endif
 static int model_requests;
 static dunlin_model_status mock(const dunlin_model_config *cfg,J *msgs,J *tools,
         const dunlin_model_events *events,J **answer,char *error,size_t size) {
@@ -111,6 +113,29 @@ int main(void) {
     assert(access("work/armed",F_OK));
     ok(ah_agent_run(&a,"deny",NULL),AH_DENIED,NULL);
     approved=1;
+#ifdef __APPLE__
+    /* The generic macOS backend deliberately has no command executor. Its
+     * refusal is a known tool observation, not an executed command timeout. */
+    a.limits.tool_timeout_ms=100;
+    int requested=model_requests;
+    ok(ah_agent_run(&a,"unavailable","test"),AH_DONE,"ok");
+    assert(model_requests==requested+2);
+    assert(access("work/armed",F_OK) && access("work/late",F_OK));
+    assert(sessions.open(sessions.ctx,"unavailable",&lease,&state)==AH_DONE && state);
+    J *messages=NULL,*observation=NULL,*content=NULL,*pending=NULL;
+    assert(json_object_object_get_ex(state,"messages",&messages));
+    assert(json_object_array_length(messages)==4);
+    observation=json_object_array_get_idx(messages,2);
+    assert(json_object_object_get_ex(observation,"content",&content));
+    assert(strstr(json_object_get_string(content),"requires a configured Dunlin guest or authenticated local executor"));
+    assert(!json_object_object_get_ex(state,"pending",&pending));
+    assert(!json_object_object_get_ex(state,"pending_arguments",&pending));
+    json_object_put(state);state=NULL;sessions.close(lease);
+    requested=model_requests;
+    ok(ah_agent_run(&a,"unavailable",NULL),AH_DONE,"ok");
+    assert(model_requests==requested);
+    puts("PASS macOS generic executor refusal, no command effects/pending and completed resume without replay");
+#else
     a.limits.tool_timeout_ms=100;
     deadline_start=ah_linux_now_ms(NULL); a.hooks.now_ms=armed_clock;
     ok(ah_agent_run(&a,"timeout","test"),AH_UNKNOWN,"timeout");
@@ -129,6 +154,7 @@ int main(void) {
     int leftover; assert(waitpid(-1,&leftover,WNOHANG)<0 && errno==ECHILD);
     ok(ah_agent_run(&a,"cancel",NULL),AH_UNKNOWN,NULL);
     puts("PASS review binding, exclusive session, tool deadline, cancellation, descendant kill and durable no replay");
+#endif
 
     run_tool(&tools,&hooks,"write_file","{\"path\":\"ok\",\"text\":\"data\"}",100,AH_DONE,"written");
     run_tool(&tools,&hooks,"read_file","{\"path\":\"ok\"}",100,AH_DONE,"data");
@@ -170,6 +196,12 @@ int main(void) {
     FILE *file=fopen("outside","r"); assert(file); char line[64]; assert(fgets(line,sizeof line,file));
     assert(!strcmp(line,"secret")); fclose(file);
     assert(!setenv("DUNLIN_TEST_PRIVATE","secret",1));
+#ifdef __APPLE__
+    run_tool(&tools,&hooks,"exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"echo forbidden > late\"]}",100,AH_DENIED,"requires a configured Dunlin guest or authenticated local executor");
+    assert(!ah_linux_tool_enable(&tools,"shell",1));
+    run_tool(&tools,&hooks,"shell","{\"command\":\"echo forbidden > late\"}",100,AH_DENIED,"requires a configured Dunlin guest or authenticated local executor");
+    assert(access("work/late",F_OK));
+#else
     char *child_home=NULL;
     J *home_args=json_tokener_parse("{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"printf %s \\\"$HOME\\\"\"]}");
     assert(tools.call(tools.ctx,"exec",home_args,&hooks,1024,1000,&child_home)==AH_DONE);
@@ -185,10 +217,15 @@ int main(void) {
     assert(!strcmp(preview+strlen(preview)-3,"END"));
     free(preview); json_object_put(listing);
     run_tool(&tools,&hooks,"shell","{\"command\":\"yes x\"}",80,AH_UNKNOWN,"output limit");
+#endif
     assert(!ah_linux_tool_enable(&tools,"exec",0));
     run_tool(&tools,&hooks,"exec","{\"executable\":\"/bin/true\",\"argv\":[]}",100,AH_FAILED,"disabled");
     ah_linux_tools_close(&tools); ah_linux_sessions_close(&sessions);
     assert(!chdir("/")); assert(!nftw(temp,rm_item,16,FTW_DEPTH|FTW_PHYS));
+#ifdef __APPLE__
+    puts("PASS capped file reads, safe replacement, traversal, FIFO, hardlink, symlink swaps, unavailable exec/shell and tool revocation");
+#else
     puts("PASS capped file reads, safe replacement, traversal, FIFO, hardlink, symlink swaps, clean child environment and tool revocation");
+#endif
     return 0;
 }

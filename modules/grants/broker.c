@@ -1,7 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../desktop/grants.h"
+#ifdef __APPLE__
+#include "../../desktop/authorization_v2.h"
+#endif
 #include "../../desktop/platform_grants.h"
 #include "dunlin/content_hash.h"
+#include "dunlin/compact/json.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,13 +29,44 @@ static const char execution_status[]=
  "WHEN t.stage IN('proposed','validating','awaiting') THEN 'not_started' "
  "WHEN t.stage='running' THEN 'running' WHEN t.stage='returned' THEN 'settling' "
  "WHEN t.stage='committed' THEN COALESCE(NULLIF(t.outcome,''),'unconfirmed') ELSE 'unconfirmed' END";
+int dc_set_approval_audit_provider(dc_store *s,const dc_approval_audit_provider *provider){
+ if(!s||(provider&&!provider->take))return 0;
+ s->approval_audit=provider?*provider:(dc_approval_audit_provider){0};return 1;
+}
 int dc_grants_schema(dc_store *s){return sqlite3_exec(s->db,
- "CREATE TABLE IF NOT EXISTS grant_records(id INTEGER PRIMARY KEY,chat TEXT NOT NULL,tool TEXT NOT NULL,args TEXT NOT NULL,args_hash TEXT NOT NULL,allowed INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'awaiting',started INTEGER NOT NULL DEFAULT(unixepoch()),decided INTEGER,ended INTEGER,wait_ms INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS grant_chat ON grant_records(chat,id DESC);UPDATE grant_records SET status='interrupted',ended=unixepoch() WHERE status IN('awaiting','issued_once');",NULL,NULL,NULL)==SQLITE_OK;}
+ "CREATE TABLE IF NOT EXISTS grant_records(id INTEGER PRIMARY KEY,chat TEXT NOT NULL,tool TEXT NOT NULL,args TEXT NOT NULL,args_hash TEXT NOT NULL,allowed INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'awaiting',started INTEGER NOT NULL DEFAULT(unixepoch()),decided INTEGER,ended INTEGER,wait_ms INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS grant_chat ON grant_records(chat,id DESC);UPDATE grant_records SET status='interrupted',ended=unixepoch() WHERE status IN('awaiting','issued_once');"
+ "CREATE TABLE IF NOT EXISTS grant_decision_audit(grant_id INTEGER PRIMARY KEY,via TEXT NOT NULL CHECK(via IN('manual','turn_class')),first_approved_at INTEGER NOT NULL CHECK(first_approved_at>0),approved_by TEXT NOT NULL);"
+ "CREATE TRIGGER IF NOT EXISTS grant_audit_delete AFTER DELETE ON grant_records BEGIN DELETE FROM grant_decision_audit WHERE grant_id=OLD.id;END;",NULL,NULL,NULL)==SQLITE_OK;}
 long long dc_grant_begin(dc_store *s,const char *chat,const char *tool,const char *args){
  if(!s||!chat||!tool||!args)return 0;char digest[65];dc_sha256(args,strlen(args),digest);sqlite3_stmt *q=prep(s,"INSERT INTO grant_records(chat,tool,args,args_hash) VALUES(?,?,?,?)");if(q){bind(q,1,chat);bind(q,2,tool);bind(q,3,args);bind(q,4,digest);}return step(q)?sqlite3_last_insert_rowid(s->db):0;
 }
-int dc_grant_decide(dc_store *s,long long id,int allow,unsigned long long elapsed){
+static int grant_decide_plain(dc_store *s,long long id,int allow,unsigned long long elapsed){
  sqlite3_stmt *q=prep(s,"UPDATE grant_records SET allowed=?,status=?,decided=unixepoch(),wait_ms=? WHERE id=? AND status='awaiting'");if(q){sqlite3_bind_int(q,1,allow);bind(q,2,allow?"issued_once":"denied");sqlite3_bind_int64(q,3,(sqlite3_int64)elapsed);sqlite3_bind_int64(q,4,id);}return step(q)&&sqlite3_changes(s->db)==1;
+}
+int dc_grant_decide(dc_store *s,long long id,int allow,unsigned long long elapsed){
+ if(!s->approval_audit.take)return grant_decide_plain(s,id,allow,elapsed);
+ sqlite3_stmt *q=prep(s,"SELECT tool,args FROM grant_records WHERE id=? AND status='awaiting'");
+ if(!q)return 0;sqlite3_bind_int64(q,1,id);
+ char *raw=NULL;int taken=0;
+ if(sqlite3_step(q)==SQLITE_ROW)taken=s->approval_audit.take(s->approval_audit.user,
+  (const char*)sqlite3_column_text(q,0),(const char*)sqlite3_column_text(q,1),&raw);
+ sqlite3_finalize(q);
+ if(!taken){free(raw);return 0;}
+ if(!raw)return grant_decide_plain(s,id,allow,elapsed);
+ size_t bytes=strnlen(raw,4097);J *audit=bytes<=4096?dunlin_json_parse(raw,bytes):NULL;free(raw);
+ const char *via=str(audit,"via"),*actor=str(audit,"approvedBy");J *first=get(audit,"firstApprovedAt");
+ int valid=json_object_is_type(audit,json_type_object)&&json_object_object_length(audit)==3&&
+  via&&(!strcmp(via,"manual")||!strcmp(via,"turn_class"))&&actor&&*actor&&strlen(actor)<=512&&
+  strlen(via)==(size_t)json_object_get_string_len(get(audit,"via"))&&
+  strlen(actor)==(size_t)json_object_get_string_len(get(audit,"approvedBy"))&&
+  json_object_is_type(first,json_type_int)&&json_object_get_int64(first)>0;
+ if(!valid||sqlite3_exec(s->db,"SAVEPOINT grant_decision_source",NULL,NULL,NULL)!=SQLITE_OK){json_object_put(audit);return 0;}
+ q=prep(s,"INSERT INTO grant_decision_audit(grant_id,via,first_approved_at,approved_by) VALUES(?,?,?,?)");
+ if(q){sqlite3_bind_int64(q,1,id);bind(q,2,via);sqlite3_bind_int64(q,3,json_object_get_int64(first));bind(q,4,actor);}
+ int ok=step(q)&&grant_decide_plain(s,id,allow,elapsed)&&
+  sqlite3_exec(s->db,"RELEASE grant_decision_source",NULL,NULL,NULL)==SQLITE_OK;
+ if(!ok)sqlite3_exec(s->db,"ROLLBACK TO grant_decision_source;RELEASE grant_decision_source",NULL,NULL,NULL);
+ json_object_put(audit);return ok;
 }
 int dc_grant_interrupt(dc_store *s,long long id,unsigned long long elapsed){
  sqlite3_stmt *q=prep(s,"UPDATE grant_records SET status='interrupted',ended=unixepoch(),wait_ms=? WHERE id=? AND status='awaiting'");
@@ -68,23 +103,25 @@ J *dc_grants_request(dc_store *s,J *r){
   J *record=get(r,"recordID");
   if(record&&(!json_object_is_type(record,json_type_int)||json_object_get_int64(record)<=0))return reply(0,"invalid_grant_record",NULL);
   if(get(r,"scope")&&(!scope||(strcmp(scope,"active")&&strcmp(scope,"history"))))return reply(0,"invalid_grant_scope",NULL);
-  int records=table_exists(s,"tool_records"),origins=table_exists(s,"tool_record_origins");
-  if(records<0||origins<0)return reply(0,"storage_error",NULL);
+  int records=table_exists(s,"tool_records"),origins=table_exists(s,"tool_record_origins"),audits=table_exists(s,"grant_decision_audit");
+  if(records<0||origins<0||audits<0)return reply(0,"storage_error",NULL);
   const char *record_join=records?
    "LEFT JOIN tool_records t ON t.id=(SELECT CASE WHEN count(*)=1 THEN min(id) END FROM tool_records WHERE grant_id=g.id AND chat=g.chat AND name=g.tool) ":
    "LEFT JOIN (SELECT NULL AS id,NULL AS stage,NULL AS outcome) t ON 0 ";
   const char *origin_join=origins?
    "LEFT JOIN tool_record_origins o ON o.record=t.id ":
    "LEFT JOIN (SELECT NULL AS kind,NULL AS source,NULL AS package,NULL AS version,NULL AS capability) o ON 0 ";
+  const char *audit_join=audits?"LEFT JOIN grant_decision_audit a ON a.grant_id=g.id ":
+   "LEFT JOIN (SELECT NULL AS via,NULL AS first_approved_at,NULL AS approved_by) a ON 0 ";
   char query[8192];
   int n=snprintf(query,sizeof query,
    "SELECT g.id,g.chat,g.tool,g.args,g.args_hash,g.allowed,g.status,g.started,COALESCE(g.decided,0),COALESCE(g.ended,0),g.wait_ms,"
-   "COALESCE(o.kind,'unrecorded'),COALESCE(o.source,''),COALESCE(o.package,''),COALESCE(o.version,''),COALESCE(o.capability,''),t.id,t.stage,t.outcome,%s AS execution_status "
-   "FROM grant_records g %s%s WHERE (?1='' OR g.chat=?1) AND (?2=0 OR g.id<?2) "
+   "COALESCE(o.kind,'unrecorded'),COALESCE(o.source,''),COALESCE(o.package,''),COALESCE(o.version,''),COALESCE(o.capability,''),t.id,t.stage,t.outcome,%s AS execution_status,a.via,a.first_approved_at,a.approved_by "
+   "FROM grant_records g %s%s%s WHERE (?1='' OR g.chat=?1) AND (?2=0 OR g.id<?2) "
    "AND (?3='' OR (?3='active')=(g.status IN('awaiting','issued_once'))) AND (?5 IS NULL OR g.id=?5) "
    "AND (?6='' OR g.tool=?6) AND (?7='' OR g.status=?7) AND (?8='' OR COALESCE(o.kind,'unrecorded')=?8) "
    "AND (?9='' OR o.source=?9) AND (?10='' OR o.package=?10) AND (?11='' OR o.capability=?11) "
-   "AND (?12='' OR (%s)=?12) ORDER BY g.id DESC LIMIT ?4",execution_status,record_join,origin_join,execution_status);
+   "AND (?12='' OR (%s)=?12) ORDER BY g.id DESC LIMIT ?4",execution_status,record_join,origin_join,audit_join,execution_status);
   if(n<0||(size_t)n>=sizeof query)return reply(0,"storage_error",NULL);
   sqlite3_stmt *q=prep(s,query);
   if(!q)return reply(0,"storage_error",NULL);
@@ -102,6 +139,16 @@ J *dc_grants_request(dc_store *s,J *r){
    json_object_object_add(execution,"outcome",sqlite3_column_type(q,18)==SQLITE_NULL?NULL:json_object_new_string((const char*)sqlite3_column_text(q,18)));
    json_object_object_add(execution,"status",json_object_new_string((const char*)sqlite3_column_text(q,19)));
    json_object_object_add(v,"origin",origin);json_object_object_add(v,"execution",execution);
+   if(sqlite3_column_type(q,20)!=SQLITE_NULL){
+    J *audit=json_object_new_object();
+    json_object_object_add(audit,"via",json_object_new_string((const char*)sqlite3_column_text(q,20)));
+    json_object_object_add(audit,"firstApprovedAt",json_object_new_int64(sqlite3_column_int64(q,21)));
+    json_object_object_add(audit,"approvedBy",json_object_new_string((const char*)sqlite3_column_text(q,22)));
+    json_object_object_add(v,"audit",audit);
+   }
+#ifdef __APPLE__
+   dc_authorization_audit_read(s,sqlite3_column_int64(q,0),v);
+#endif
    json_object_array_add(a,v);
   }
   sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(a);return reply(0,"storage_error",NULL);}return reply(1,NULL,a);

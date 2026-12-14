@@ -129,7 +129,7 @@ private struct QueuedMessageEditor: View {
       Text("只修改正文，保留原队列位置和附件。消息如已送达，不会覆盖或重新发送。")
         .font(.callout).foregroundStyle(.secondary)
       TextEditor(text: $text)
-        .font(.system(size: 16))
+        .font(.system(size: store.generalPreferences.textSize.points))
         .frame(minHeight: 180, idealHeight: 260, maxHeight: 380)
         .disabled(saving)
         .accessibilityIdentifier("chat.followups.editor.text")
@@ -141,7 +141,7 @@ private struct QueuedMessageEditor: View {
       if let error { Text(error).foregroundStyle(.red).font(.callout) }
       HStack {
         Spacer()
-        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction).disabled(saving)
         Button(saving ? "正在保存…" : "保存编辑") {
           saving = true
           error = nil

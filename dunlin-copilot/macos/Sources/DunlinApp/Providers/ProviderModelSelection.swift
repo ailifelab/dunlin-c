@@ -82,25 +82,11 @@ extension WorkspaceStore {
     for i in models.indices where models[i].providerID == provider.id { models[i].chatVisible = selected.contains(models[i].model) }
     for choice in choices where selected.contains(choice.id) {
       if let i = models.firstIndex(where:{$0.providerID == provider.id && $0.model == choice.id}) { models[i].chatVisible = true
-        if let toggle = choice.thinkingToggleSupported { models[i].thinkingToggleSupported = toggle }
-        if let inputs = choice.inputModalities { models[i].inputModalities = inputs }
-        if let inputLimit = choice.inputLimit, inputLimit > 0 {
-          models[i].inputLimit = inputLimit
-          if models[i].contextSource == nil { models[i].contextSource = "provider-model-inventory" }
-        }
-        if let caps = choice.reasoningCapabilities {
-          models[i].reasoningCapabilities = caps
-          if !models[i].availableEfforts.contains(models[i].reasoningEffort ?? "default") { models[i].reasoningEffort = nil }
-        }
+        models[i].applyInventoryChoice(choice)
         continue }
       var model = provider.applying(to:ModelProfile())
       model.name = choice.name; model.model = choice.id; model.chatVisible = true
-      model.maxOutput = min(4096,choice.outputLimit ?? 4096)
-      if let limit = choice.contextLimit, limit > 512 { model.contextLimit = limit; model.maxOutput = min(model.maxOutput,limit-512) }
-      if let inputLimit = choice.inputLimit, inputLimit > 0 { model.inputLimit = inputLimit }
-      model.outputLimit = choice.outputLimit; model.reasoningCapabilities = choice.reasoningCapabilities
-      model.thinkingToggleSupported = choice.thinkingToggleSupported; model.inputModalities = choice.inputModalities
-      if model.contextLimit != nil || model.inputLimit != nil { model.contextSource = "provider-model-inventory" }
+      model.applyInventoryChoice(choice)
       models.append(model)
     }
     var chosenProvider=provider
@@ -172,7 +158,7 @@ struct ProviderModelSelection: View {
           .accessibilityIdentifier("configuration.batch")
         }
         Button("保存选择") { store.saveProviderModels(provider,choices:choices,selected:selected) { ok,message in issue = ok ? "已保存" : message } }
-          .disabled(loading || store.busy || store.configSaving).accessibilityIdentifier("provider.models.save."+provider.id)
+          .disabled(loading || !store.managingConfigurationAvailable || store.configurationWaitingForAdmission).accessibilityIdentifier("provider.models.save."+provider.id)
       }
       if attempted && !loading && choices.isEmpty {
         Button("手动添加模型…") { store.settingsSection = "模型" }
@@ -184,7 +170,7 @@ struct ProviderModelSelection: View {
     }.onDisappear { cancellation?.cancel(); generation = UUID() }
   }
   private func load() {
-    guard !loading, !store.busy, !store.configSaving else { return }
+    guard !loading, store.managingConfigurationAvailable else { return }
     loading = true; attempted = true; issue = ""
     let stamp = UUID(); generation = stamp; let epoch = store.identityEpoch; let directory = store.directory
     let callback = Callbacks(); cancellation = callback
@@ -204,26 +190,29 @@ struct ProviderModelSelection: View {
 
 struct ChatModelPicker: View {
   @EnvironmentObject var store: WorkspaceStore
+  var deferred = false
   @State private var showing=false
   var body:some View {
     Button { showing=true } label: {
       HStack(spacing: 6) {
-        NavigationSymbol(name: "cpu", slot: 16)
-        Text(store.requiresModelSelection ? "选择模型" : store.profiles.first(where: {
-          $0.id == store.profileID
-        })?.name ?? "选择模型")
-          .font(.system(size: 16)).fixedSize(horizontal:false,vertical:true)
-          .frame(maxWidth:210,alignment:.leading)
+        Image(systemName: "cpu").font(.body)
+        Text(store.requiresModelSelection ? "选择模型" : store.profiles.first(where: { $0.id == store.profileID })?.name ?? "选择模型")
+          .font(.body).lineLimit(2).truncationMode(.middle)
           .layoutPriority(1)
         Image(systemName: "chevron.down").font(.caption2)
-      }
+      }.frame(maxWidth: 230, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+        .contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityIdentifier("model.switch")
-      .popover(isPresented:$showing,arrowEdge:.top) { ChatModelPickerPanel(showing:$showing) }
+      .help(deferred ? "查看额度或选择下轮模型" : "查看额度、切换模型与思考强度")
+      .popover(isPresented:$showing,arrowEdge:.top) { ChatModelPickerPanel(showing:$showing, deferred:deferred) }
+      .onChange(of: store.selected) { showing=false }
+      .onChange(of: store.identityEpoch) { showing=false }
   }
 }
 private struct ChatModelPickerPanel:View {
   @EnvironmentObject var store:WorkspaceStore
   @Binding var showing:Bool
+  let deferred: Bool
   @State private var groupID=""
   @State private var modelID=""
   @State private var effort="default"
@@ -238,21 +227,60 @@ private struct ChatModelPickerPanel:View {
             Divider()
             VStack(alignment:.leading,spacing:12) {
               Text("思考强度").font(.headline)
-              Picker("思考强度",selection:$effort) { ForEach(model?.availableEfforts ?? ["default"],id:\.self) { Text(effortLabel($0)).tag($0) } }.labelsHidden().pickerStyle(.radioGroup)
-                .disabled((model?.availableEfforts.count ?? 1) <= 1).accessibilityIdentifier("model.quick.effort")
-              if (model?.availableEfforts.count ?? 1) <= 1 { Text("此模型未提供可调强度，使用默认设置。").font(.caption).foregroundStyle(.secondary) }
+              ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                  ForEach(model?.availableEfforts ?? [], id: \.self) { value in
+                    choice(effortLabel(value), selected: effort == value) { effort = value }
+                  }
+                }
+              }.accessibilityIdentifier("model.quick.effort")
+              if deferred {
+                Text("只调整下一轮，当前请求继续使用原模型。").font(.caption).foregroundStyle(.secondary)
+              } else if let model, effort != model.selectedThinkingControl {
+                Text("保存后会更新此模型的思考设置。").font(.caption).foregroundStyle(.secondary)
+              }
             }.frame(width:150,alignment:.leading)
-          }.frame(height:260)
+          }.frame(height:224)
+          if let model {
+            if let receipt = store.usageReceipt(for: model) {
+              Divider()
+              Text("最近一次请求 · \(receipt.observed.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary)
+              UsageSummary(snapshot: receipt.snapshot)
+            } else if let provider = store.providers.first(where: { $0.id == model.providerID }),
+               ProviderUsageView.supports(provider) {
+              Divider()
+              ProviderUsageView(provider: provider, sessions: store.authorizationSessions())
+            } else if (model.providerID ?? "").isEmpty,
+                      dc_provider_usage_supported(model.authentication ?? "auto", model.endpoint) != 0 {
+              Divider()
+              ProviderUsageView(model: model, sessions: store.authorizationSessions())
+            } else if OpenAIBillingLink.supports(model.authentication, model.endpoint) {
+              OpenAIBillingLink()
+            } else if model.authentication == "chatgpt-account" {
+              Text("当前连接还没有返回额度信息。").font(.caption).foregroundStyle(.secondary)
+            }
+          }
           Divider()
           HStack {
-            SettingsLink { Text("管理模型…") }.simultaneousGesture(TapGesture().onEnded { store.settingsSection="服务商"; showing=false })
-            Spacer(); Button("取消") { showing=false }; Button("使用模型") { if let model { store.chooseChatModel(model,effort:effort) }; showing=false }.buttonStyle(.borderedProminent).disabled(model == nil).accessibilityIdentifier("model.quick.apply")
+            SettingsLink { Text("管理模型…") }.simultaneousGesture(TapGesture().onEnded { store.settingsSection="模型"; showing=false })
+            Spacer()
+            Button("取消") { showing=false }.keyboardShortcut(.cancelAction)
+            Button(deferred ? "设为下轮模型" : "使用模型") {
+              guard let model else { return }
+              if deferred { store.deferChatModel(model, effort: effort) }
+              else { store.chooseChatModel(model, effort: effort) }
+              showing=false
+            }.buttonStyle(.borderedProminent).disabled(model == nil || !(model?.availableEfforts.contains(effort) ?? false))
+              .accessibilityIdentifier("model.quick.apply")
           }
         }.padding(20).frame(width:650)
     .onAppear {
-      let current=store.chatModelGroups.first {$0.models.contains(where:{$0.id == store.profileID})} ?? store.chatModelGroups.first
-      groupID=current?.id ?? "";modelID=current?.models.first(where:{$0.id == store.profileID})?.id ?? current?.models.first?.id ?? ""
-      effort=model.flatMap {$0.availableEfforts.contains($0.selectedThinkingControl) ? $0.selectedThinkingControl:nil} ?? "default"
+      let pending = deferred ? store.selectedChatChanges?.model : nil
+      let selected = pending?.id ?? store.profileID
+      let current=store.chatModelGroups.first {$0.models.contains(where:{$0.id == selected})} ?? store.chatModelGroups.first
+      groupID=current?.id ?? "";modelID=current?.models.first(where:{$0.id == selected})?.id ?? current?.models.first?.id ?? ""
+      effort=pending?.effort ?? model.flatMap {$0.availableEfforts.contains($0.selectedThinkingControl) ? $0.selectedThinkingControl:nil} ?? "default"
     }
   }
 
@@ -261,6 +289,6 @@ private struct ChatModelPickerPanel:View {
   }
   private func choice(_ title:String,selected:Bool,action:@escaping ()->Void)->some View {
     Button(action:action) { HStack { Text(title).fixedSize(horizontal:false,vertical:true); Spacer(minLength:4); if selected { Image(systemName:"checkmark") } }.padding(8).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle()) }
-      .buttonStyle(.plain).background(selected ? Color.accentColor.opacity(0.12) : Color.clear,in:RoundedRectangle(cornerRadius:6))
+      .buttonStyle(.plain).background(selected ? store.themeTint.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:6))
   }
 }

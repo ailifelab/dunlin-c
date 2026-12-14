@@ -348,7 +348,7 @@ struct AgentCollaborationView:View {
         }
         if store.agentHasOlderJobs,let cursor=store.agentJobs.last?.sequence {Button("加载更早的任务") {store.reloadAgentJobs(before:cursor)}}
         if !project.isEmpty {
-        Text("子 Agent").font(.system(size:19,weight:.semibold))
+        Text("子 Agent").font(.title2.weight(.semibold))
         if rows.allSatisfy({$0.parent.isEmpty}) { Text("尚未创建子任务").foregroundStyle(.secondary) }
         ForEach(rows.filter{!$0.parent.isEmpty}) { job in
           HStack(spacing:20) {
@@ -530,7 +530,7 @@ private struct AgentContinuation:View {
         .accessibilityLabel("续办内容")
       HStack {
         Spacer()
-        Button("取消") { dismiss() }
+        SheetDismissButton("取消", dismiss: dismiss)
         Button("添加任务") {
           store.continueAgent(job,task:task,onQueued:onQueued)
           dismiss()
@@ -556,7 +556,7 @@ private struct AgentProjectTree:View {
         Text(store.projects.first{$0.id==project}?.name ?? "任务树").font(.title2.bold())
         Spacer()
         Button("刷新"){revision=UUID()}
-        Button("关闭"){dismiss()}
+        SheetDismissButton("关闭", dismiss: dismiss)
       }
       ScrollView {
         AgentTreeLevel(project:project,parent:"",queuedContinuation:queuedContinuation,
@@ -748,6 +748,7 @@ final class AgentApprovalOrigin: @unchecked Sendable {
 
 // One request per worker; the main thread presents sheets in FIFO order.
 final class AgentApprovalRequest: @unchecked Sendable {
+  let review = dc_current_command_review().map { String(cString: $0) }
   let worker:Callbacks,job:AgentJob,tool:String,arguments:String
   let origin: AgentJobOrigin?
   var sourceChat: String { origin?.chat ?? job.chat }
@@ -932,7 +933,7 @@ extension WorkspaceStore {
       if knowledgePolicy.memory || knowledgePolicy.rag {settings["desktop_knowledge"]=["memory":knowledgePolicy.memory,"rag":knowledgePolicy.rag]}
       let budget = profile.contextRange
       if budget != nil || profile.knownInputLimit != nil {
-        if let budget { settings["max_tokens"] = Int(budget.output) }
+        if profile.maxOutput > 0, let budget { settings["max_tokens"] = Int(budget.output) }
         settings["desktop_context"]=contextPolicy.request(for:profile, budget:budget)
       }
       let raw=String(data:(try? JSONSerialization.data(withJSONObject:settings)) ?? Data(),encoding:.utf8) ?? "{}"
@@ -988,8 +989,8 @@ extension WorkspaceStore {
     reloadAgentJobs()
     if status == "completed" {startNativePluginJobs()}
   }
-  private func agentApprovalArguments(_ tool: String, _ arguments: String, width: CGFloat) -> NSView {
-    ApprovalArgumentsView(tool: tool, arguments: arguments, width: width)
+  private func agentApprovalArguments(_ request: AgentApprovalRequest, width: CGFloat) -> NSView {
+    ApprovalArgumentsView(tool: request.tool, arguments: request.arguments, width: width, review: request.review)
   }
 
   private func presentAgentApproval() {
@@ -1013,7 +1014,7 @@ extension WorkspaceStore {
         let panel = ToolApprovalPanel()
         panel.messageText = title
         panel.informativeText = description
-        let scroll = agentApprovalArguments(request.tool, request.arguments, width: 520)
+        let scroll = agentApprovalArguments(request, width: 520)
         let accessory = NSStackView(views: [scroll])
         accessory.orientation = .vertical
         accessory.alignment = .leading
@@ -1037,7 +1038,7 @@ extension WorkspaceStore {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = description
-        alert.accessoryView = agentApprovalArguments(request.tool, request.arguments, width: 600)
+        alert.accessoryView = agentApprovalArguments(request, width: 600)
         alert.addButton(withTitle: "仅允许这一次")
         alert.addButton(withTitle: "拒绝")
         alert.buttons[0].keyEquivalent = ""
@@ -1085,7 +1086,7 @@ struct AgentTaskMonitor:View {
           }
           .accessibilityIdentifier("agents.permissions.mode."+job.id)
         }
-        Button("关闭"){dismiss()}
+        SheetDismissButton("关闭", dismiss: dismiss)
       }
       Text(job.task).textSelection(.enabled)
       Picker("任务视图",selection:$tab) {Text("聊天").tag("chat");Text("工具记录").tag("tools");Text("运行轨迹").tag("trace")}.pickerStyle(.segmented)

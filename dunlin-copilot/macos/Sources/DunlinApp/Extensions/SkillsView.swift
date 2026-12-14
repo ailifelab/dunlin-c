@@ -235,7 +235,7 @@ struct SkillDraftEditor: View {
         Text(status).foregroundStyle(.secondary)
       }
       HStack {
-        Button("关闭") { dismiss() }.disabled(saving)
+        SheetDismissButton("关闭", dismiss: dismiss).disabled(saving)
         Spacer()
         if let proposalCancellation {
           ProgressView().controlSize(.small)
@@ -356,7 +356,7 @@ private struct SkillDraftBrowser: View {
       }
       if busy { ProgressView() }
       if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
-      HStack { Spacer(); Button("完成") { dismiss() }.disabled(busy) }
+      HStack { Spacer(); SheetDismissButton("完成", dismiss: dismiss).disabled(busy) }
     }.padding(24).frame(width: 620, height: 460)
       .onAppear { load() }
       .onChange(of: store.identityEpoch) { _, _ in dismiss() }
@@ -428,6 +428,11 @@ struct SkillsView: View {
     let version: String
     let epoch: Int64
   }
+  private var scopeLocked: Bool {
+    if scope != "chat" { return store.busy }
+    return store.selected != scopeID || store.selectedChatBusy || store.workspaceTransitioning
+      || store.pendingIdentitySwitch != nil || store.terminating
+  }
   private var configured: [SkillRow] {
     scope == "global" ? rows : rows.filter { $0.origin != "none" || $0.scopeMode != "inherit" }
   }
@@ -456,7 +461,7 @@ struct SkillsView: View {
         } else {
           Button("从本地仓库选择") { librarySelection=[];libraryQuery="";library=true }.accessibilityIdentifier("skills.library")
         }
-        Button("浏览商店") { shop=true }.accessibilityIdentifier("skills.shop")
+        Button("浏览商店") { shop=true }.disabled(store.busy).accessibilityIdentifier("skills.shop")
       }
       if configured.isEmpty {
         ContentUnavailableView(scope == "global" ? "本地库还没有 Skills" : "尚未配置 Skills",systemImage:"square.stack.3d.up",description:Text(scope == "global" ? "导入本地目录或浏览商店，下载后可在右侧单独启用。" : "从本地仓库选择已下载的 Skills，或浏览商店。全局项会在这里继承。"))
@@ -484,7 +489,7 @@ struct SkillsView: View {
               Button("版本 · " + skill.version) { versionList = skill }
                 .accessibilityIdentifier("skill.version.\(skill.package)")
               Spacer()
-              Button("更新") { update(skill) }.accessibilityIdentifier("skill.update.\(skill.package)")
+              Button("更新") { update(skill) }.disabled(store.busy).accessibilityIdentifier("skill.update.\(skill.package)")
               Button("详情") { detail=skill.selected }
               if scope == "global", skill.source.hasPrefix("learned:"), skill.selected != nil {
                 Button("卸载…") { uninstallReview = UninstallReview(skill: skill, epoch: store.identityEpoch) }
@@ -506,7 +511,7 @@ struct SkillsView: View {
       }
       if !error.isEmpty {Text(error).foregroundStyle(.red).textSelection(.enabled)}
       Text("Skills 提供操作说明，不增加文件、命令或网络权限。运行中的回合使用启动时冻结的版本。").font(.caption).foregroundStyle(.secondary)
-    }.disabled(store.busy || uninstallingLearned).onAppear(perform:reload).onChange(of:store.identityEpoch) {_,_ in
+    }.disabled(scopeLocked || uninstallingLearned).onAppear(perform:reload).onChange(of:store.identityEpoch) {_,_ in
       uninstallReview = nil
       uninstallingLearned = false
       rows=[];error="";detail=nil;versionReview=nil;versionList=nil;library=false;librarySelection=[];applyingSelection=false;shop=false;sharedPackage=nil;importingShared=false;reload()
@@ -572,7 +577,7 @@ struct SkillsView: View {
           }.padding(24).frame(width:780,height:600)
         }
       }
-      .sheet(isPresented:$draftBrowser,onDismiss:reload){ SkillDraftBrowser() }
+      .sheet(isPresented:$draftBrowser,onDismiss:reload){ SkillDraftBrowser().settingsSheetSurface(store) }
       .sheet(item: $sharedPackage) { package in
         VStack(alignment: .leading, spacing: 14) {
           Text("审核分享的 Skill").font(.title2)
@@ -639,7 +644,7 @@ struct SkillsView: View {
   }
   private func applySelection(){
     let items=rows.filter{librarySelection.contains($0.id)}.map{["source":$0.source,"package":$0.package,"version":$0.version]}
-    guard !applyingSelection,!items.isEmpty,items.count == librarySelection.count else{return}
+    guard !scopeLocked,!applyingSelection,!items.isEmpty,items.count == librarySelection.count else{return}
     applyingSelection=true
     store.workspaceRequest(["op":"skills.enableSelection","scope":scope,"scopeID":scopeID,"items":items],as:NoData.self){result in
       applyingSelection=false
@@ -724,6 +729,7 @@ struct SkillsView: View {
   }
 
   private func bind(_ skill:SkillRow,mode:String,version:String,completion:(()->Void)?=nil) {
+    guard !scopeLocked else { return }
     store.workspaceRequest(["op":"skills.bind","scope":scope,"scopeID":scopeID,"source":skill.source,"package":skill.package,"mode":mode,"version":version],as:NoData.self) { result in
       if result.ok {reload();completion?()} else {error=message(result.error)}
     }
@@ -745,7 +751,7 @@ struct SkillsSheet: View {
   let target: SkillScope
   var body: some View {
     VStack {
-      HStack {Spacer();Button("完成"){dismiss()}}
+      HStack {Spacer();SheetDismissButton("完成", dismiss: dismiss)}
       ScrollView {SkillsView(scope:target.scope,scopeID:target.scopeID)}
     }.padding(24).frame(width:850,height:620)
   }

@@ -73,7 +73,9 @@ extension WorkspaceStore {
 
   func stageFuturePermission(_ mode: String, chat: String, epoch: Int64) {
     guard selected == chat, identityEpoch == epoch, pendingIdentitySwitch == nil, !terminating else { return }
+    guard ["request", "agent", "full-access"].contains(mode) else { return }
     futureChatPermissions[chat] = FutureChatPermission(mode: mode, epoch: epoch)
+    rememberDefaultPermission(mode)
   }
 
   func readFollowups(_ chat: String, completion: ((ChatFollowupQueue?) -> Void)? = nil) {

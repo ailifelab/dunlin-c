@@ -125,7 +125,11 @@ const char *ah_status_name(ah_status st) {
 }
 ah_limits ah_default_limits(void) {
     /* Zero means no model-request-count ceiling; other budgets still apply. */
+#ifdef __APPLE__
+    return (ah_limits){0,256,16,2*1024*1024,64*1024,128*1024,0,120000};
+#else
     return (ah_limits){0,256,16,2*1024*1024,64*1024,128*1024,0,10000};
+#endif
 }
 ah_status ah_tool_admit(const ah_tool_service *tools,const ah_tool_pipeline_v1 *pipeline,
     const char *id,const char *name,J **arguments,ah_tool_admission *admission,char *error,size_t error_size) {
@@ -587,6 +591,10 @@ static ah_status model_status(dunlin_model_status s) {
     case DUNLIN_MODEL_LIMIT:
     case DUNLIN_MODEL_CONTEXT_LIMIT: return AH_BUDGET;
     case DUNLIN_MODEL_TIMEOUT: return AH_TIMEOUT;
+#ifdef __APPLE__
+    case DUNLIN_MODEL_FIRST_BYTE_TIMEOUT:
+    case DUNLIN_MODEL_IDLE_TIMEOUT: return AH_TIMEOUT;
+#endif
     default: return AH_FAILED;
     }
 }
@@ -1151,12 +1159,18 @@ static int empty_completion(J *assistant) {
 static int retry_candidate(dunlin_model_status status,int deadline_only) {
     return status==DUNLIN_MODEL_HTTP||status==DUNLIN_MODEL_RATE_LIMIT||
         status==DUNLIN_MODEL_TRANSPORT||status==DUNLIN_MODEL_TIMEOUT||
+#ifdef __APPLE__
+        status==DUNLIN_MODEL_IDLE_TIMEOUT||
+#endif
         status==DUNLIN_MODEL_EMPTY_RESPONSE||(deadline_only&&(status==DUNLIN_MODEL_PROTOCOL||status==DUNLIN_MODEL_STREAM_INTERRUPTED));
 }
 static ah_result model_step(turn *t,const dunlin_model_events *events,const char *required,int omitted,
     J **assistant,dunlin_model_status *status,char *error,size_t size) {
     const ah_agent *a=t->agent;
     J *scheduled=get(t->state,"model_retry");
+#ifdef __APPLE__
+    if(scheduled)retry_event(t,"model.retry.resumed",scheduled);
+#endif
     unsigned retries=scheduled?(unsigned)json_object_get_int(get(scheduled,"attempt")):0;
     int deadline_only=t->retry&&t->retry->max_retries==AH_MODEL_RETRY_TO_DEADLINE;
     for(;;) {
@@ -1208,6 +1222,9 @@ static ah_result model_step(turn *t,const dunlin_model_events *events,const char
         assign(t,scheduled,"delay_ms",json_object_new_int64(delay));
         assign(t,scheduled,"remaining_ms",json_object_new_int64(remaining==UINT_MAX?-1:(int64_t)remaining));
         assign(t,scheduled,"status",json_object_new_int(*status));
+#ifdef __APPLE__
+        if(*status==DUNLIN_MODEL_RATE_LIMIT)assign(t,scheduled,"rateLimited",json_object_new_boolean(1));
+#endif
         assign(t,t->state,"model_retry",scheduled);
         assign(t,t->state,"version",json_object_new_int(3));
         if(!save(t))return reply(AH_FAILED,"cannot checkpoint model retry schedule");
@@ -1325,7 +1342,11 @@ static ah_result ask_model(turn *t) {
          * transparently or close the turn on a recoverable stream failure. The next
          * explicit resume starts from the accepted input and paired results. */
         int stream_failed=rc==DUNLIN_MODEL_TRANSPORT || rc==DUNLIN_MODEL_STREAM_INTERRUPTED ||
-            rc==DUNLIN_MODEL_TIMEOUT;
+            rc==DUNLIN_MODEL_TIMEOUT
+#ifdef __APPLE__
+            ||rc==DUNLIN_MODEL_FIRST_BYTE_TIMEOUT||rc==DUNLIN_MODEL_IDLE_TIMEOUT
+#endif
+            ;
         if(stream_failed && t->visible_delta && !correcting && !regenerating &&
            (!a->limits.max_rounds||json_object_get_int64(get(t->state,"rounds"))<(int64_t)a->limits.max_rounds)) {
             if(!save(t)) return reply(AH_FAILED,"cannot checkpoint interrupted model stream");
@@ -1612,13 +1633,33 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
     int reported_failure=rc==AH_TOOL_REPORTED_FAILURE;
     if(concludes_batch)rc=AH_DONE;
     if(reported_failure)rc=AH_EXEC_FAILED;
+#ifdef __APPLE__
+    /* Once dispatched, a timed-out effect cannot be confirmed or replayed.
+     * Keep the existing unknown/pending settlement path below. */
+    int effect_timeout=effect&&rc==AH_TIMEOUT;
+    if(effect_timeout)rc=AH_UNKNOWN;
+#endif
     if(rc==AH_READ_FAILED&&effect)rc=AH_UNKNOWN; /* Contract misuse cannot confirm an effect. */
     ah_status execution_status=rc==AH_TOOL_CONCLUDE?AH_DONE:rc;
     if(batched&&(rc==AH_UNKNOWN||rc==AH_EXEC_FAILED))rc=AH_FAILED;
     if(rc==AH_UNKNOWN) {
         /* pending remains durable; never dispatch this ID again. */
         emit(t,"tool.outcome_unknown",id,strlen(id));
-        ah_result r=reply(AH_UNKNOWN,output?output:"external outcome unknown");
+        const char *unknown_detail="external outcome unknown";
+#ifdef __APPLE__
+        if(effect_timeout)unknown_detail="tool_timeout: effect outcome is unknown; inspect before any new execution";
+#endif
+        ah_result r=reply(AH_UNKNOWN,output?output:unknown_detail);
+#ifdef __APPLE__
+        if(effect_timeout&&output){
+            /* Keep the diagnostic while making the execution timeout distinct
+             * from a pre-dispatch turn_budget_reserved receipt. */
+            size_t n=strlen(output)+sizeof "tool_timeout: ";
+            char *detail=malloc(n);
+            if(detail)snprintf(detail,n,"tool_timeout: %s",output);
+            free(r.text);r.text=detail?detail:strdup(unknown_detail);
+        }
+#endif
         free(output);
         return r;
     }
@@ -1626,7 +1667,13 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
      * still follow, so observers must not treat this as a committed result. */
     if(returned)emit(t,"tool.post_execute",id,strlen(id));
     const ah_tool_result_pipeline_v2 *pipeline=t->result_pipeline;
-    const char *fallback=rc==AH_TIMEOUT?"task timed out":"tool returned no result";
+    const char *fallback=rc==AH_TIMEOUT?
+#ifdef __APPLE__
+        "tool_timeout: tool execution deadline reached":
+#else
+        "task timed out":
+#endif
+        "tool returned no result";
     ah_tool_projection projection;
     result_stop stop_after_post=project_tool_result(&a->limits,&a->hooks,batched?NULL:t->pipeline,pipeline,id,name,
         execution_status,output,fallback,returned&&execution_status==AH_DONE&&output,&projection);
@@ -1768,6 +1815,23 @@ static ah_result invoke_core(turn *t,J *call) {
         json_object_put(args);
         return terminal(t,AH_FAILED,"tool correction alternative is not an admitted read-only workspace operation");
     }
+#ifdef __APPLE__
+    unsigned call_timeout=a->limits.tool_timeout_ms;
+    J *individual=get(args,"timeout_ms");
+    if(rc==AH_DONE&&individual&&(!strcmp(name,"shell")||!strcmp(name,"exec"))){
+        int64_t value=json_object_get_int64(individual);
+        if(!json_object_is_type(individual,json_type_int)||value<1||(uint64_t)value>call_timeout){
+            json_object_put(args);
+            return invalid_arguments(t,name,id,"timeout_ms must be an integer within 1..tool_timeout_ms",0);
+        }
+        call_timeout=(unsigned)value;
+    }
+    if(rc==AH_DONE&&effect&&strcmp(name,"job_start")&&task_remaining(t)<call_timeout){
+        json_object_put(args);
+        if(a->hooks.cancelled&&a->hooks.cancelled(a->hooks.user))return terminal_cancelled_tools(t);
+        return terminal(t,AH_BUDGET,"turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start");
+    }
+#endif
     const char *detail=error;
     J *envelope=message(t,"tool","");
     if(!envelope){json_object_put(args);return terminal_with_partial_save(t,AH_FAILED,"cannot allocate tool admission envelope");}
@@ -1786,6 +1850,14 @@ static ah_result invoke_core(turn *t,J *call) {
     if(stop!=AH_DONE) { rc=stop; detail=ah_status_name(stop); }
     if(rc!=AH_DONE) { json_object_put(args); return terminal(t,rc,detail); }
 
+#ifdef __APPLE__
+    /* Approval can consume time: reserve the full effect window again before
+     * pending is written. job_start owns its separate process deadline. */
+    if(effect&&strcmp(name,"job_start")&&task_remaining(t)<call_timeout){
+        json_object_put(args);
+        return terminal(t,AH_BUDGET,"turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start");
+    }
+#endif
     const ah_approved_effects_v1 *dispatch=effect&&approval?t->approved_effects:NULL;
     char operation_id[65];
     if(dispatch) {
@@ -1815,9 +1887,14 @@ static ah_result invoke_core(turn *t,J *call) {
         emit(t,"tool.start",id,strlen(id));
         stop=interrupted(t);
     }
-    unsigned timeout=a->limits.tool_timeout_ms;
     unsigned remaining=task_remaining(t);
+#ifdef __APPLE__
+    unsigned timeout=call_timeout;
+    if(!effect&&timeout>remaining)timeout=remaining;
+#else
+    unsigned timeout=a->limits.tool_timeout_ms;
     if(timeout>remaining) timeout=remaining;
+#endif
     if(stop!=AH_DONE||!remaining) {
         json_object_put(args);
         if(stop==AH_DONE)stop=AH_TIMEOUT;

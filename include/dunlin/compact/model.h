@@ -14,7 +14,8 @@ typedef enum {
     DUNLIN_MODEL_TOOL_FORMAT, /* explicit provider rejection, no accepted proposal */
     DUNLIN_MODEL_EMPTY_RESPONSE, /* a complete assistant envelope with no text or calls */
     DUNLIN_MODEL_CONTEXT_LIMIT, /* confirmed upstream context-window limit */
-    DUNLIN_MODEL_STREAM_INTERRUPTED /* stream ended after valid text but before completion */
+    DUNLIN_MODEL_STREAM_INTERRUPTED, /* stream ended after valid text but before completion */
+    DUNLIN_MODEL_FIRST_BYTE_TIMEOUT, DUNLIN_MODEL_IDLE_TIMEOUT
 } dunlin_model_status;
 typedef struct {
     const char *base_url;        /* http(s) API root, e.g. http://localhost:8080/v1 */
@@ -22,7 +23,7 @@ typedef struct {
     const char *key_env;         /* optional name of the environment variable */
     long timeout_ms;
     int stream;
-    size_t max_response_bytes;   /* total wire body, including SSE framing */
+    size_t max_response_bytes;   /* wire body including framing; macOS zero caps parsed payload instead */
     const struct dunlin_http_v1 *http; /* NULL selects the desktop libcurl transport */
 } dunlin_model_config;
 typedef struct {

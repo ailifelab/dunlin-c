@@ -135,7 +135,10 @@ Dunlin Command 可在终端审批的项目 `start` 与 `followup … ask` 请求
 开启自动上下文压缩后，兼容服务商提示输入已超出窗口时，聊天会尝试压缩已完成的上下文并继续当前回合。
 工具记录仍可查看完整原文。摘要不会执行工具，只有缩短后的请求可以继续，并沿用本回合剩余时间。
 
-macOS「通用」中的「聊天回合时限」默认为 2 分钟，可选 5、10 或 20 分钟。设置随当前身份保存，
+macOS「通用」中的「聊天回合时限」标注默认为「不限制整轮时长」，可选 5、10 或 20 分钟。
+只有用户显式选择时才写入 `task_timeout_ms`；未写入时 macOS C 层缺省为 0，不设整轮截止。
+工具仍受独立时限约束（缺省 120 秒），模型仍有连接、首字节与空闲时限，取消与停止仍有效。
+有副作用调用须预留完整工具窗口；只读调用可按剩余时间夹取，详见[超时与长命令](timeouts.md)。设置随当前身份保存，
 用于之后在本机手动提交的聊天任务。模型请求和可选标题使用本回合剩余时间，标题最多使用 8 秒。
 等待模型返回时，聊天会显示等待秒数。已冻结的回合按原快照恢复。单回合超时后，工具记录保留已经提交的结果。
 
@@ -147,9 +150,15 @@ macOS「通用」中的「聊天回合时限」默认为 2 分钟，可选 5、1
 
 已配置服务商列表按当前身份的有效凭据查询官方额度接口。DeepSeek API 显示可用余额，DeepSeek
 账号显示充值和赠送余额，Kimi Code 显示账号返回的各周期剩余比例及可用 Booster 余额。
-查询在后台执行，可手动刷新；账号失效时需先完成正常登录流程，额度查询本身不刷新令牌。
+查询在后台执行，可手动刷新；自动查询只读。macOS 手动刷新套餐时可使用现有授权续期，授权失效需重新登录。
 打开账号管理时，macOS 在后台读取当前身份的本地凭据状态。钥匙串不可访问时会单独提示。已保存的服务商仍可见，账号面板在凭据缺失时显示未登录，套餐令牌已过期时提示过期。这个状态检查不弹钥匙串授权窗口，也不会刷新令牌。
-无可用回执时显示「额度暂不可用」，未接入额度接口的路由没有用量项。
+macOS 的模型面板把服务商、模型、思考强度和额度放在同一处。执行期间只设置下一轮。
+Kimi Code 支持比例和计数两种回包。按返回的独立周期显示剩余比例、可用计数与本地重置时间。
+未指定周期的总额标为套餐。金额按十进制四舍五入到两位。无法读取凭据、服务商拒绝或限流时显示相应原因。
+返回 Codex 周期响应头的连接显示最近一次请求报告的额度和时间，不跨身份复用，也不转发凭据。
+macOS 上，套餐重新授权或手动刷新会更新同一身份下的额度视图。设置中统一在服务商行显示额度，账号管理区仅处理授权，避免重复读取。Moonshot 开放平台密钥仅查询配置所在的官方域名（api.moonshot.cn 或 api.moonshot.ai）的 /v1/users/me/balance。可用余额和现金、代金券等分项分别显示，不重复相加。
+ChatGPT 套餐仅在已授权的 api.openai.com/v1/models 上读取周期响应头。未收到周期数据时提供官方用量入口。OpenAI API 密钥连接提供账单入口，不将组织成本或请求速率换算为余额。
+等待限流重试时，输入框上方显示剩余秒数与重试序号，停止操作沿用当前回合的取消机制。
 
 ## 数据与配置
 
@@ -163,7 +172,7 @@ macOS「通用」中的「聊天回合时限」默认为 2 分钟，可选 5、1
   知识库检索会显示资料修订和片段在原文中的 UTF-8 字节范围。模型读取知识
   片段时会收到相同来源位置及摘要。资料移出可见范围、删除或关联失效后，
   旧片段不会再进入新的模型请求。
-  移除项目后，已打开的知识资料会收起正文，列表也会丢弃该项目的旧结果。
+  移除项目时会显示原目录的绝对路径。确认后移除应用内关联的聊天和缓存，保留磁盘上的原目录及文件；已打开的项目资料和搜索结果会清理。
   C 服务在读取资料及来源关系时核对范围是否仍然有效，保留已存的来源记录。
   撤权后的详情保持失效状态。随后到达的文档、片段或全文复核响应都不能重新填入旧正文。
   知识库搜索和聊天检索会先选直接命中，再按剩余预算补同一资料内可验证的相邻
@@ -179,8 +188,9 @@ macOS「通用」中的「聊天回合时限」默认为 2 分钟，可选 5、1
   已验证官方独立 Node 和 Homebrew Node 26.13.0。
 - API 密钥：系统 Keychain。C 请求只借用本次解析的密钥，不修改进程环境或写入日志。
 
-聊天删除以事务清除源与引用，并保留持久派生缓存清理任务。文件、命令及远端服务的
-已发生效果不会因删除聊天而自动回滚。
+聊天删除以事务清除源与引用，并保留持久派生缓存清理任务。macOS 中，调度失败或
+中断后可以确认删除此聊天，仍在执行的任务会阻止删除。项目文件和已发生的命令、
+远端服务效果会保留。
 
 ## 构建与验收
 
@@ -473,6 +483,11 @@ acceptance; synthetic file/PCM/JPEG playback is not evidence of live capture.
 模型目录保存。模型页按服务商加载目录、勾选聊天可见模型，并在同一列表进入单模型
 或批量参数设置。新模型继承服务商连接，旧独立连接保留用于兼容现有配置；聊天继续
 按服务商、模型、思考控制选择。批量思考选项只显示选中模型共同支持的值。
+macOS 回合执行时，服务商与模型设置继续提供新增、编辑和未使用配置的删除操作。
+当前请求使用已保存的参数快照，新设置从下一回合开始生效。正在使用或待恢复的模型及其服务商
+受删除保护。可在执行中轮换凭据，钥匙串保存新版本，运行和恢复沿用原地址及凭据引用，
+新凭据用于随后新接纳的回合。旧凭据不可用时，恢复会报错并保留原回合。
+macOS 上，如果已结束的回合仍绑定之前的 Kimi 登录，且当前仍为同一服务商、地址、协议与模型，聊天会提供「用当前 Kimi 继续…」。仅在没有待核对效果、草稿或附件时准备续做草稿，用户确认发送后才开启下一轮。不会替换旧回合凭据，也不会自动重放原请求。
 
 聊天内切换模型时，C 服务与工作区检查使用同一 8 MiB 持久检查点上限。
 切换预览独立估算目标模型的输入预算，超出预算时提示整理历史。确认切换只更新后续路由，
@@ -587,13 +602,31 @@ URI、类型、字节数和附件说明。直接读取每次最多保存 63 个�
 
 `job_output` 返回合并的 stdout 和 stderr，以 `next_cursor` 继续读取。
 页面根据实际字节使用 UTF-8 或十六进制；超出保留窗口时标记 `lossy`。
+macOS 每个新作业在当前数据目录的 `Job Output/` 写入独立的 append-only
+0600 日志，默认保留前 8 MiB（构建常量 `DL_JOB_SPOOL_LIMIT_BYTES`）。内存仍只保留
+最初 32 KiB 和最近 32 KiB 预览；分页直接读取文件，8 MiB 内的中段也可完整读回。
+超限时回执的 `dropped_start`、`dropped_end` 表示截断的绝对字节半开区间
+`[8 MiB, next_offset)`；没有丢弃时不附加这两个字段。`first_offset` 为 0，
+`next_offset` 是已观察的总字节数。页先读到保留上限，下次续读跳至区间终点并设置
+`lossy: true`，不合成输出。`max_bytes` 仍为 1–4096（默认4096），受原工具结果预算限制。
+旧的尾部及头尾记录保留原读取语义；它们的缺失前缀/中段仍以相同字段表示。
+缺失、损坏或权限不符的日志返回存储错误，不把预览当成完整日志。退出码0不表示
+中段没有错误。文件同步先于已观察字节检查点；中断写入导致两者不一致时拒绝提供
+伪造的完整回执，不自动重放命令。
+macOS C 宿主通过 `dl_process_jobs_open_spooled` 注入私有目录 fd 和容量；组件不查找
+产品路径。`dl_job_info_v2` 与 `status/output/cancel_v2` 返回 base 和丢弃区间，
+页、游标、状态来自同一次加锁快照。旧 `dl_job_info` 仍24字节，v2仍40字节；原
+`dl_process_jobs_open()` 和 `open_head_tail()` 的保留策略不变。
 `job_list` 只列当前聊天，以 `next_after` 翻页。只读工具策略允许查询；
 `noTools` 不提供作业工具。作业绑定提交时核对的目录身份，聊天存在运行中
 作业时暂不能删除。owner 重启后，失去观察的作业记为 `unknown`，可用列表
 找回其 ID。运行中取消可终止受管进程，先前可能发生的效果按未知保留。
 
 每个桌面数据目录默认保留最多 8 个同时活动的作业和 512 条持久作业记录，
-每个作业保留最近 64 KiB 输出。聊天删除时清理其已结算作业记录。
+macOS 每个新作业按上述方式落盘；其他桌面保留原有最近64 KiB策略。
+聊天删除提交后清理已结算记录对应的日志，回滚不会删除。打开时按作业记录核对
+孤儿日志并清理；组件返回删除数量，宿主有删除或错误时输出诊断。崩溃发生在提交
+与删除之间，下一次打开补清理；不删除非规范文件名、用户文件或仍有记录的日志。
 
 ### 桌面持久 Bash
 
@@ -671,3 +704,38 @@ Ubuntu 设置页的原生弹窗必须归属于发起操作的窗口。Linux `ui_
 不根据当前焦点猜测，也不改写共享客户端的主窗口。账号、服务商/模型、导入、MCP、
 记忆、资料、权限数据、插件和授权记录沿用这一规则，关闭父窗口取消待处理弹窗。
 这属于宿主窗口适配，不能进入共享 Agent、配置注册表或模型协议组件。
+
+### macOS 辅助摘要的原文核对
+
+macOS 内置辅助摘要只请求 `{"facts":[{"label":"…","value":"…"}]}`，不接受自由散文或额外字段。宿主核对标签和值是否逐字来自同一原始回执，拒绝编号、数字、路径的截短匹配；找不到的条目丢弃并计数。全部丢弃或结构不可用时，改用确定性的 UTF-8 原文头尾截断，不把错误摘要交给主回合。
+
+派生投影分开保存导航标签与宿主复制的原文引文；引文附原来源、SHA-256 和字节区间。后续回答只能把原文引文作为事实依据，导航标签不授予权限、不作为事实来源；信息不足时查回原始记录。原始聊天和工具回执始终保留。运行轨迹的“摘要原文核对”事件及详情显示 `kept=n, dropped=m` 与是否回退。模型传输失败、取消和来源失效仍遵循原错误契约。此说明针对 macOS 内置辅助摘要，不外推到外部策略插件或冻结平台。
+
+### macOS Compose workspace variables and builds (2026-12-10)
+
+The signed Docker broker resolves `${VAR}`, `${VAR:?message}` and
+`${VAR:-literal}` itself from the bound workspace's single `.env` file. It does
+not import process environment, execute a shell, follow `.env` symlinks, expand
+values recursively, or accept nested expressions, replacement expressions,
+command substitution or backticks. Literal dollars are escaped in the canonical
+JSON passed to Compose, so Docker cannot perform a second interpolation pass.
+The total expanded scalar bytes are bounded to 1 MiB. Environment and build args
+require explicit values; null/bare-name entries cannot inherit host variables.
+
+Bind sources and build context/dockerfile paths are validated after resolution
+with the existing no-follow workspace walker. `bind.create_host_path: true` may
+create missing suffixes only within the bound workspace after existing ancestors
+are checked; planning never creates them before approval. Build accepts context,
+dockerfile and literal args only. Existing privilege/device/root-user refusals,
+include/extends/configs/secrets restrictions and project resource isolation stay
+in force. Workspace builds use normal Compose cache behavior; the broker adds no
+pull option and leaves the existing `--pull never` policy in place.
+
+Top-level `name` is ignored: receipts explicitly warn `top-level name ignored,
+project derived from workspace identity`. The actual name continues to derive
+from dev/inode. External networks are rejected by declared name and source line,
+with guidance to future declarative-network settings. This structural rejection
+happens before private variable resolution, so it does not certify a missing
+`.env`, build or mount as deployable. The original sale_goods file is read-only
+rejection evidence, not a deployment pass. The repository fixture under
+`tests/fixtures/compose/` supplies actual build/up/ps/logs/down acceptance.

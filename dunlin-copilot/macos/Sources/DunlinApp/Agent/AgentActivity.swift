@@ -14,6 +14,14 @@ func agentActivityLabel(for event: String, payload: String) -> String? {
     guard let continuation = try? JSONDecoder().decode(Continuation.self, from: Data(payload.utf8)),
           continuation.segment > 1 else { return nil }
     return "正在继续第 \(continuation.segment) 段"
+  case "model.retry.scheduled", "model.retry.resumed", "model.retry.started":
+    struct Retry: Decodable { let attempt: Int; let delay_ms: Int; let rateLimited: Bool? }
+    guard let retry = try? JSONDecoder().decode(Retry.self, from: Data(payload.utf8)),
+          retry.attempt > 0, retry.delay_ms > 0 else { return nil }
+    if event == "model.retry.started" { return "正在第 \(retry.attempt) 次重试模型请求…" }
+    let reason = retry.rateLimited == true ? "服务商限流" : "模型请求暂时失败"
+    let seconds = (retry.delay_ms - 1) / 1000 + 1
+    return "\(reason)，等待 \(seconds) 秒后进行第 \(retry.attempt) 次重试"
   case "model.progress":
     let field = "elapsed_ms="
     guard payload.hasPrefix(field), let milliseconds = UInt64(payload.dropFirst(field.count))

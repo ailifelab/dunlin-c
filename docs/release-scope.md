@@ -103,9 +103,35 @@ Ubuntu 验证顺序为 ARM64、AMD64，均在 macOS 功能收口后继续。
 | 命令子进程脱离进程组的后代可能存活 | 见 `docs/permissions.md` 生命周期边界；不得宣称完整回收 |
 | 家庭路由未实现 | UI 标注"路由功能未启用"，`members` 不得用于授权 |
 | ROS2 / 蓝牙插件未实现 | 仅边界文档，无运行时能力 |
-| 音视频为实验性 | 明确标注，不宣传可用 |
+| AI 语音 / 视频通话入口为 TODO、暂未开发完成 | 设置、发起通话和通话窗口均显示 TODO；当前首发不提供可用的音视频通话能力，不宣传可用，实际设备与实时模型联调仍待完成 |
+| 聊天检索的本地语义检索禁用 | 开关固定关闭且不可操作；当前只按原文词语与短语匹配，改用同义词或语义相近的问法可能找不到聊天。知识库另有需配置本机嵌入服务的语义索引入口，不属于这里的聊天检索能力 |
+| Qwen 辅助摘要事实保真缺陷（`known_limitation`） | 摘要可能丢失或改标事实标签、数值，或输出形似工具调用的文本，影响后续回答的依据；这种文本不代表实际执行。现有编号原文保护只覆盖有界 ASCII 标签/整数行，应核对原始回执，不能宣称一般摘要保真已修复 |
+| 原多文件数值任务仍有模型能力失败 | 可读结论、正常结束或工具读取成功不保证表格、统计数值正确或文件全部读完；原八文件区间计算及 Qwen/Kimi 长任务的 fail 保留，不能用新的界面走查替代 |
 | Linux / Windows / ESP32 未验 | 不纳入首发声明 |
 | 非空 live 插件投影切换、全 App sanitizer / LSan 未覆盖 | 不宣称 |
+
+上述入口限制对照当前 Swift 源码：[音视频 TODO](../dunlin-copilot/macos/Sources/DunlinApp/Platform/Media/MediaViews.swift)、
+[聊天检索设置](../dunlin-copilot/macos/Sources/DunlinApp/Knowledge/IndexSettingsView.swift)及
+[聊天检索界面](../dunlin-copilot/macos/Sources/DunlinApp/Workspace/WorkspaceView.swift)。
+知识库的独立配置见 [LocalIndexControls.swift](../dunlin-copilot/macos/Sources/DunlinApp/Knowledge/LocalIndexControls.swift)。
+这是 2026-12-08 的源码与历史证据核对，没有新增设备、模型或原生运行验收。
+
+### 2026-12-08 历史聚合检查与当前证据的处置
+
+旧检查的 status、输入与证据 SHA-256 保留。新增 `disposition-*` 只说明处置；
+新增当前范围或 supersession 检查须记录其候选和实际覆盖，不能把旧 fail 改成 pass。
+`known_limitation` 不改变台账 readiness；模型能力失败继续保留为真实失败。
+
+| 原检查 | 新证据可说明的范围与保留的缺口 |
+| --- | --- |
+| `TIMEOUT-20261207 / existing-regressions` | 将 agent/contracts/alloc/protocol/http-poll、ASan/UBSan 和历史引用哈希核对分开记录。旧聚合 fail 保留；新的专项通过仅覆盖其记录的输入、环境和测试，不证明整 App sanitizer 或自然首传输字节至少 20 秒的真实服务条件。 |
+| `DEV-03-MACOS-PROJECT-LOCAL-EXECUTOR-20261203 / macos-normal-client-no-template-required` | 同源 Release `aef7bca3c5f6` 的项目读取、人工批准/拒绝、Shell/Node/npm、权限不足、取消及异常恢复有分层证据；原生界面、签名 helper 与真实模型的范围分别记录。旧聚合 fail 保留，脱离进程组后代完整回收仍失败；这些结果也不证明 Guest VM。 |
+| `MACOS-DEFAULT-READABLE-TASK-RESULT / native-original-interval-fixture-local-provider` | 同源 Release 的可读结果、默认折叠与工具跳转只说明呈现。原八文件区间计算的数值失败、原 Kimi 路线及完整工作负载仍按各自证据判断；不把显示正确当作答案正确。 |
+| `MACOS-CONTEXT-RECEIPT-SUMMARY-FIDELITY / local-model-label-and-value-fidelity` | 保留 fail 与 `known_limitation`；三事实编号原文保护的有限通过不消除原始辅助摘要漏事实、跑题及一般保真缺口，用户可见后果见上表。 |
+
+核对与新增 checks 映射保存在维护者目录 `reports/macos-feature-closeout-20261208/p4-p5/`。
+同源 Release 的既有证据见 `reports/macos-release-native-20261207/`；本次仅引用其原候选，
+不把它升级为当前 Debug 候选已复验。
 
 历史 fail 条目（`MACOS-BUILD103-*`、`MACOS-BUILD93-*`、`DESKTOP-BUILD25-*`、
 `MACOS-TRUSTED-PYTHON-*`）对应旧候选与失效环境，修复价值低，
@@ -123,3 +149,31 @@ Ubuntu 验证顺序为 ARM64、AMD64，均在 macOS 功能收口后继续。
 现有 18.04/24.04 包与导航证据可以保留为明确子集，不要求无差别重跑不相关硬件和历史
 DSH 功能。每次执行完按 `AGENTS.md` 的缓存保留规则清理任务目录；最终证据放在
 `reports/` 或可核验的紧凑档案，避免只存于随后会删除的 build 临时树。
+
+## 2026-12-07 调整：超时策略与本地容器验证
+
+1. **超时不再以「总墙钟」为唯一标准**。用户报告执行命令时常被「等待模型或工具超时，本轮未完成」
+   打断。真实原因与目标策略见[超时与长命令](timeouts.md)：模型请求当前受 30 秒总墙钟约束，
+   工具超时被本轮剩余预算夹取，整轮默认值在界面、C 层与文档三处不一致。修复按该页验收条件执行，
+   未通过前不得宣称已支持长任务。
+2. **SSH 暂停**。`192.168.8.150:22622` 不可达判定为远端环境问题，由用户自行修复；
+   `MACOS-SSH-OPTIONS-AND-REMOTE-LITERALS-20261207` 的真实端点检查保持 `unverified`，
+   理由为「需要可达端点」。本轮不改 SSH 准入、重试与诊断。
+3. **执行器验证改走本地容器**。命令路径、取消与超时用例在本地容器中验证；
+   容器结果不替代 Workspace Guest 的真实 VM 结论，也不替代原生客户端走查。
+4. 本轮不改动：命令子进程 App Sandbox（`D1`）、审批与审计、输出字节上限、
+   未知效果不重放，以及 `.agents/AI-MEMORY.md` 列出的冻结符号。
+
+## W6 外部条件与后置范围（2026-12-09）
+
+以下是可执行的条件清单，不把“用户有配置”推断为当前真实服务验收已通过，也不把本地容器替代实机。
+
+| 条目 | 当前状态与缺什么 | 谁提供 | 条件齐备后跑哪条验收 |
+| --- | --- | --- | --- |
+| 真实云服务商账号 | 用户已声明配置Kimi Code K2.7、DeepSeek Flash；本包未发送云请求，尚缺本候选上经授权的可用凭据路由、配额/窗口/effort、续期与401/429观察。凭据保留在原生vault，不能导出到fixture或证据。 | 用户确认可用配置和服务商配额；维护者准备隔离聊天与只读输入 | 从签名原生客户端选择该配置，验收连接/流式/工具/错误凭据/429/重启续期。按原路线复验`MACOS-DEFAULT-READABLE-TASK-RESULT`八文件、`AGENT-PORTABLE-LIMIT-CONFIG`及`AGENT-QWEN-LIVE-52-FILES`各自原输入；其它模型的新增通过不改原检查。 |
+| Workspace Guest VM实机 | 当前普通macOS fixture不提供Guest job_start。缺获准的真实VM模板/内核/ramdisk、可启动的硬件虚拟化环境、绑定并初始化的隔离fixture；模拟或Docker不是该条件。 | 用户/环境负责人提供模板与使用授权，运行时维护者接入既有Guest配置API | `MACOS-W2-OWNED-GUEST-JOB-INTEGRATION-20261209/full-owned-guest-execution`：在批准的fixture中登记真实Guest后运行`tests/desktop_process_jobs.py`完整执行/效果/前台提升/取消/崩溃恢复，满足后才移除`tests/quarantine.json`到期项。原`MACOS-SUPPORTED-SUBPROCESS-ISOLATION`不因本轮本机helper通过而变绿。 |
+| SSH远端 | 旧端点不可达记录仍保留；缺可达host/port/user、允许的identity/known_hosts绑定、指定的只读目录与命令授权。未探测或改变旧远端。 | 用户和远端管理员提供可达端点与最小授权 | 按`MACOS-SSH-OPTIONS-AND-REMOTE-LITERALS-20261207`真实端点检查，先验`tests/macos_remote_ssh.py`/`tests/mac_desktop_remote_ssh_route.py`对应实机路由，再验证允许命令、拒绝、断联/取消与字面参数；mock/fault测试单列，不能替代远端效果。 |
+
+**本轮后置项**：App Store发行、Ubuntu（18.04/24.04）、Windows、ESP32均不在本轮；不做代码改动或新验证。Ubuntu旧发行目标作为后续阶段要求保留，不删除其要求，也不把本机macOS或容器结果外推为这些平台的通过。音视频/机器人硬件/家庭路由仍按各自现行范围和D1–D3约束处理。
+
+本轮12项限制的复核日期与具体触发见[macOS候选说明](macos-release-notes-0.3.1.md)。W4的抽取式摘要及原文引文已有当前限定范围的新通过，旧失败仍保留其原候选；本轮分发证据以`reports/W6-20261208/`中的实际候选提交、DMG哈希、公证票号和Gatekeeper结果为准，不因旧公证通过推断新候选通过。

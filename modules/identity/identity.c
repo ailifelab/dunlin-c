@@ -24,9 +24,16 @@ static J *reply(int ok,const char *error,J *data){J *r=json_object_new_object();
 static int ident(const char *s){return s&&*s&&strlen(s)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==strlen(s);}
 static J *list(dc_identity_catalog *c){
  sqlite3_stmt *q=prep(c,"SELECT id,name,kind,members,hidden,(id=(SELECT selected FROM identity_state)),(SELECT epoch FROM identity_state) FROM identities ORDER BY hidden,name,id");if(!q)return NULL;J *a=json_object_new_array();int rc;
- while((rc=sqlite3_step(q))==SQLITE_ROW){J *o=json_object_new_object();const char *keys[]={"id","name","kind","members","hidden","selected","epoch"};for(int i=0;i<7;i++){const char *s=(const char*)sqlite3_column_text(q,i);J *v=i==3?json_tokener_parse(s):i==4||i==5?json_object_new_boolean(sqlite3_column_int(q,i)):i==6?json_object_new_int64(sqlite3_column_int64(q,i)):json_object_new_string(s);json_object_object_add(o,keys[i],v);}char path[PATH_MAX];const char *id=str(o,"id");int n=!strcmp(id,"local")?snprintf(path,sizeof path,"%s",c->root):snprintf(path,sizeof path,"%s/Identities/%s",c->root,id);if(n<0||n>=(int)sizeof path){json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;}json_object_object_add(o,"directory",json_object_new_string(path));json_object_array_add(a,o);}
+ while((rc=sqlite3_step(q))==SQLITE_ROW){J *o=json_object_new_object();const char *keys[]={"id","name","kind","members","hidden","selected","epoch"};for(int i=0;i<7;i++){const char *s=(const char*)sqlite3_column_text(q,i);J *v=i==3?json_tokener_parse(s):i==4||i==5?json_object_new_boolean(sqlite3_column_int(q,i)):i==6?json_object_new_int64(sqlite3_column_int64(q,i)):json_object_new_string(s);json_object_object_add(o,keys[i],v);}
+#ifdef __APPLE__
+ if(sqlite3_column_int(q,4)==2)json_object_object_add(o,"deletionPending",json_object_new_boolean(1));
+#endif
+ char path[PATH_MAX];const char *id=str(o,"id");int n=!strcmp(id,"local")?snprintf(path,sizeof path,"%s",c->root):snprintf(path,sizeof path,"%s/Identities/%s",c->root,id);if(n<0||n>=(int)sizeof path){json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;}json_object_object_add(o,"directory",json_object_new_string(path));json_object_array_add(a,o);}
  sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(a);return NULL;}return a;
 }
+#ifdef __APPLE__
+#include "purge_macos.inc"
+#endif
 static J *request(dc_identity_catalog *c,J *r){
  const char *op=str(r,"op");if(!op)return reply(0,"invalid_request",NULL);
  if(!strcmp(op,"list")){J *a=list(c);return reply(a!=NULL,a?NULL:"storage_error",a);}
@@ -45,8 +52,16 @@ static J *request(dc_identity_catalog *c,J *r){
   J *epoch=get(r,"epoch");if(!json_object_is_type(epoch,json_type_int))return reply(0,"missing_epoch",NULL);
   sqlite3_stmt *q=prep(c,"UPDATE identity_state SET selected=?,epoch=epoch+1 WHERE epoch=? AND EXISTS(SELECT 1 FROM identities WHERE id=? AND hidden=0)");if(q){bind(q,1,id);sqlite3_bind_int64(q,2,json_object_get_int64(epoch));bind(q,3,id);}int ok=step(q)&&sqlite3_changes(c->db)==1;return reply(ok,ok?NULL:"identity_missing_or_stale_epoch",ok?list(c):NULL);
  }
+#ifdef __APPLE__
+ if(!strcmp(op,"purge"))return purge_identity(c,id,str(r,"confirmName"));
+#endif
  if(!strcmp(op,"remove")||!strcmp(op,"restore")){
-  int hidden=!strcmp(op,"remove");sqlite3_stmt *q=prep(c,"UPDATE identities SET hidden=? WHERE id=? AND id<>'local' AND id<>(SELECT selected FROM identity_state) AND NOT EXISTS(SELECT 1 FROM identities g,json_each(g.members) m WHERE g.hidden=0 AND m.value=identities.id)");
+  int hidden=!strcmp(op,"remove");sqlite3_stmt *q=prep(c,"UPDATE identities SET hidden=? WHERE id=? "
+#ifdef __APPLE__
+   "AND hidden IN (0,1) AND (?1=1 OR NOT EXISTS (SELECT 1 FROM json_each(identities.members) m "
+   "JOIN identities member ON member.id=m.value WHERE member.hidden<>0)) "
+#endif
+   "AND id<>'local' AND id<>(SELECT selected FROM identity_state) AND NOT EXISTS(SELECT 1 FROM identities g,json_each(g.members) m WHERE g.hidden=0 AND m.value=identities.id)");
   if(q){sqlite3_bind_int(q,1,hidden);bind(q,2,id);}int ok=step(q)&&sqlite3_changes(c->db)==1;return reply(ok,ok?NULL:"identity_selected_or_shared_member",ok?list(c):NULL);
  }
  return reply(0,"unsupported_operation",NULL);

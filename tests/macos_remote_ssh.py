@@ -111,21 +111,53 @@ def main():
             for command in ["echo ssh host true", "mkdir /tmp/local", "env ssh host true", "/tmp/ssh host true",
                             "python -c 'ssh host true'", "echo one\necho two", "echo one; echo two"]:
                 classify(command, "shell", {"command": command}, 0, suffix)
-            for command in ["ssh host true && mkdir /tmp/local", "ssh host true; echo done", "ssh host true | cat",
-                            "ssh host true >/tmp/output", "ssh host true 2>&1", "ssh host $(id)", "ssh host `id`",
-                            "ssh host true &", "ssh host", "ssh host ''", "ssh host -oProxyCommand=evil",
+            # These operators belong to the remote payload after the destination;
+            # the adapter still spawns only /usr/bin/ssh, never a local shell.
+            for command in ["ssh host true && mkdir /tmp/remote", "ssh host true; echo done", "ssh host true | cat",
+                            "ssh host true >/tmp/output", "ssh host true 2>&1", "ssh host true &",
+                            "ssh host ( true )", "ssh -oIdentitiesOnly=no host true"]:
+                classify("remote literal " + command, "shell", {"command": command}, 1, suffix)
+            for command in ["ssh host $(id)", "ssh host `id`", "ssh ; host true", "ssh -p 22 ; host true",
+                            "ssh -o BatchMode=yes; host true", "ssh host", "ssh host ''", "ssh host -oProxyCommand=evil",
                             "ssh -p 0 host true", "ssh -p 65536 host true", "ssh -p +22 host true",
                             "ssh -p 22 -p 23 host true", "ssh -l a a@host true", "ssh -i relative host true",
                             "ssh -oUserKnownHostsFile=/tmp/%h host true", "ssh -i '/tmp/key with spaces' host true",
-                            "ssh -oIdentitiesOnly=no host true", "ssh -oUserKnownHostsFile=/tmp/a -oUserKnownHostsFile=/tmp/b host true",
+                            "ssh -oUserKnownHostsFile=/tmp/a -oUserKnownHostsFile=/tmp/b host true",
                             "ssh host true\n", "ssh host 'unfinished"]:
                 classify(command, "shell", {"command": command}, -1, suffix)
+            accepted = {"BatchMode": ["yes", "no"], "ConnectTimeout": ["1", "300"],
+                        "ServerAliveInterval": ["1", "3600"], "ServerAliveCountMax": ["1", "10"],
+                        "StrictHostKeyChecking": ["yes", "accept-new"], "PreferredAuthentications": ["publickey"],
+                        "PasswordAuthentication": ["no"], "PubkeyAuthentication": ["yes", "no"],
+                        "IdentitiesOnly": ["yes", "no"], "UserKnownHostsFile": ["/tmp/owned-known"]}
+            rejected = {"ConnectTimeout": ["0", "301", "+1", "1x", "99999999999999999999"],
+                        "ServerAliveInterval": ["0", "3601"], "ServerAliveCountMax": ["0", "11"],
+                        "StrictHostKeyChecking": ["no", "ask"], "PreferredAuthentications": ["password", "publickey,password"],
+                        "PasswordAuthentication": ["yes"], "BatchMode": ["YES", "", "yes-extra"],
+                        "PubkeyAuthentication": ["maybe"], "IdentitiesOnly": ["maybe"]}
+            for mapping, wanted in [(accepted, 1), (rejected, -1)]:
+                for key, values in mapping.items():
+                    for value in values:
+                        for form in [["-o" + key + "=" + value], ["-o", key + "=" + value]]:
+                            classify("option " + repr(form), "exec", {"executable": "ssh", "argv": form + ["host", "true"]}, wanted, suffix)
+            for key in [*accepted, "ProxyCommand", "LocalCommand", "PermitLocalCommand", "KnownHostsCommand",
+                        "IdentityAgent", "Match", "RemoteCommand"]:
+                classify("no prefix match " + key, "exec", {"executable": "ssh", "argv": ["-o" + key + "Extra=yes", "host", "true"]}, -1, suffix)
+            for command, reason in [("ssh -oProxyCommand=evil host true", "ProxyCommand"), ("ssh ; host true", "byte 4 (0x3b)")]:
+                detail = json.loads(run([out / ("host" + suffix), "diagnose", "shell", json.dumps({"command": command})])["stdout"])
+                expect("diagnostic rejected " + command + suffix, detail["match"], -1)
+                expect("diagnostic detail " + command + suffix, reason in detail["reason"], True)
+            def target(host, remote):
+                body = {"executable": "ssh", "argv": ["-i/tmp/key", "-oUserKnownHostsFile=/tmp/known", host, remote]}
+                return json.loads(run([out / ("host" + suffix), "diagnose", "exec", json.dumps(body)])["stdout"])["target"]
+            expect("class ignores remote arguments" + suffix, target("user@HOST", "echo first"), target("user@host", "echo second"))
+            expect("class distinguishes host" + suffix, target("one", "true") == target("two", "true"), False)
             for option in ["-F/tmp/config", "-Jproxy", "-L1234:host:80", "-R1234:host:80", "-D1234", "-A", "-X", "-Y",
                            "-f", "-t", "-T", "-N", "-S/tmp/control", "-Oexit", "-Wtarget:22", "-I/tmp/pkcs", "-E/tmp/log",
                            "-oProxyCommand=touch_marker", "-oLocalCommand=touch_marker", "-oPermitLocalCommand=yes",
                            "-oPKCS11Provider=/tmp/provider", "-oSecurityKeyProvider=/tmp/provider", "-oControlMaster=yes",
                            "-oControlPersist=yes", "-oForkAfterAuthentication=yes", "-oIdentityAgent=/tmp/agent",
-                           "-oKnownHostsCommand=touch_marker", "-oStrictHostKeyChecking=no"]:
+                           "-oKnownHostsCommand=touch_marker", "-oMatch=exec", "-oRemoteCommand=touch_marker", "-oStrictHostKeyChecking=no"]:
                 classify(option, "exec", {"executable": "ssh", "argv": [option, "host", "true"]}, -1, suffix)
             classify("embedded NUL", "exec", {"executable": "ssh", "argv": ["host\x00evil", "true"]}, -1, suffix)
             classify("wrong tagged argv", "exec", {"executable": "ssh", "argv": ["host", 3]}, -1, suffix)

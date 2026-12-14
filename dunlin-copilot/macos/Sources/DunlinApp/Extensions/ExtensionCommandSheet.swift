@@ -27,7 +27,7 @@ struct ExtensionCommandSheet:View {
   @State private var cancel:Callbacks?
   var body:some View {
     VStack(alignment:.leading,spacing:18){
-      HStack{Text(selection.title).font(.title2.weight(.semibold));Spacer();Button("完成"){dismiss()}.disabled(busy)}
+      HStack{Text(selection.title).font(.title2.weight(.semibold));Spacer();SheetDismissButton("完成", dismiss: dismiss).disabled(busy)}
       Text("当前聊天：\(store.selectedChat?.title ?? "未选择")").font(.callout).foregroundStyle(.secondary)
       if selection.command.hasPrefix("slash:") {
         Text("命令参数").font(.headline)

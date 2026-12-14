@@ -69,7 +69,15 @@ static void protected_floor(void) {
  assert(dc_context_budget_with_protected_input(&c,UINT64_MAX,UINT64_MAX-641,&r)==DC_CONTEXT_VALID);
  assert(r.minimum==UINT64_MAX&&r.maximum==UINT64_MAX&&r.input_budget==UINT64_MAX-640);
  c.requested_output=0;
+#if defined(__APPLE__)
+ /* Zero on macOS is provider-default output with a planning allowance.
+    It still rejects protected input at the independent input ceiling. */
+ assert(dc_context_budget_with_protected_input(&c,385,256,&r)==DC_CONTEXT_VALID);
+ assert(r.output==1024&&r.input_budget==257&&r.minimum==1409);
+ assert(dc_context_budget_with_protected_input(&c,385,257,&r)==DC_CONTEXT_INVALID);
+#else
  assert(dc_context_budget_with_protected_input(&c,385,256,&r)==DC_CONTEXT_INVALID&&r.minimum==0);
+#endif
  r.minimum=123;
  assert(dc_context_budget_with_protected_input(NULL,0,256,&r)==DC_CONTEXT_INVALID&&r.minimum==0);
  assert(dc_context_budget_with_protected_input(&c,0,256,NULL)==DC_CONTEXT_INVALID);

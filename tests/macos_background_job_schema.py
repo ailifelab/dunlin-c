@@ -35,7 +35,8 @@ def main():
         func.argtypes, func.restype = args, result
 
     proposal = None
-    schemas, receipts, events, approval_requests = [], [], [], []
+    schemas, receipts, text_receipts, receipt_branches, events, approval_requests = [], [], [], [], [], []
+    branch_counts = dict(json=0, text=0)
     job_id = 'a' * 64
 
     class Model(BaseHTTPRequestHandler):
@@ -47,7 +48,23 @@ def main():
             schemas.append({tool['function']['name'] for tool in request.get('tools', [])})
             last = request['messages'][-1]
             if last['role'] == 'tool':
-                receipts.append(json.loads(last['content']))
+                content = last['content']
+                assert isinstance(content, str), last
+                media = last.get('content_type', '').split(';', 1)[0].strip().lower()
+                if media == 'application/json' or content.lstrip().startswith('{'):
+                    receipt = json.loads(content)
+                    assert isinstance(receipt, dict), receipt
+                    receipts.append(receipt)
+                    receipt_branches.append('json')
+                    branch_counts['json'] += 1
+                else:
+                    # An unavailable tool is an asserted textual observation,
+                    # not a broken JSON response or a model transport failure.
+                    assert content.startswith('Tool not executed.'), content
+                    assert 'Continue without this tool.' in content, content
+                    text_receipts.append(content)
+                    receipt_branches.append('text')
+                    branch_counts['text'] += 1
                 message = dict(role='assistant', content='Observed the existing job.')
             else:
                 name, args = proposal
@@ -57,6 +74,7 @@ def main():
             body = json.dumps(dict(choices=[dict(message=message,
                 finish_reason='tool_calls' if 'tool_calls' in message else 'stop')])).encode()
             self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -95,6 +113,8 @@ def main():
                 proposal = name, args
                 schemas.clear()
                 receipts.clear()
+                text_receipts.clear()
+                receipt_branches.clear()
                 events.clear()
                 approval_requests.clear()
                 cfg = json.dumps(dict(config, desktop_tools=policy)).encode()
@@ -111,22 +131,30 @@ def main():
             assert all('job_start' not in schema for schema in schemas), schemas[0]
             assert all(inspection | {'job_cancel'} <= schema for schema in schemas), schemas
             assert result['status'] == 'completed' and receipts[0]['jobs'][0]['job_id'] == job_id
+            assert receipt_branches == ['json'] and not text_receipts
 
             result = run('job_status', dict(job_id=job_id))
             assert result['status'] == 'completed' and receipts[0]['state'] == 'completed', result
+            assert receipt_branches == ['json'] and not text_receipts
             result = run('job_output', dict(job_id=job_id), policy='readOnly')
             assert result['status'] == 'completed' and receipts[0]['output'] == 'end', result
+            assert receipt_branches == ['json'] and not text_receipts
             assert all(inspection <= schema and not {'job_start', 'job_cancel'} & schema
                        for schema in schemas), schemas
 
             result = run('job_start', dict(command='printf blocked > unexpected.txt'), chat=b'stale')
             assert schemas and all('job_start' not in schema for schema in schemas), schemas
-            assert result['status'] == 'denied' and b'tool.pre_execute' not in events, result
+            # The old terminal-denied expectation conflated unavailable-tool
+            # errors with permission rejection. Current errors are observations
+            # the model may use to finish; no execution or approval is allowed.
+            assert result['status'] == 'completed' and b'tool.pre_execute' not in events, result
+            assert receipt_branches == ['text'] and len(text_receipts) == 1 and not receipts
             assert not approval_requests, approval_requests
             with closing(isolated_sqlite.connect(database)) as db:
                 assert db.execute('SELECT scope,id FROM process_jobs').fetchall() == [('jobs', job_id)]
             assert not list(workspace.iterdir())
-            print('PASS: no Guest job_start advertised, existing jobs inspectable, stale start denied')
+            assert branch_counts == dict(json=3, text=1), branch_counts
+            print('PASS: JSON receipts=3, textual error receipts=1; no Guest job_start advertised, existing jobs inspectable, stale start unexecuted and observed')
         finally:
             if store:
                 lib.dc_close(store)

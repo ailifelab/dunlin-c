@@ -79,6 +79,32 @@ struct ProviderProfile: Codable, Identifiable, Hashable {
     return value
   }
 }
+// This route is issued by the bound C store for the exact checkpoint or retry.
+struct TurnCredentialRoute: Decodable {
+  let endpoint: String
+  let model: String
+  let protocolName: String
+  let providerID: String?
+  let authentication: String
+  let credentialID: String?
+  let credentialRevision: Int
+
+  enum CodingKeys: String, CodingKey {
+    case endpoint = "base_url", model, protocolName = "protocol"
+    case providerID = "desktop_provider_id", authentication = "desktop_auth"
+    case credentialID = "desktop_credential_id", credentialRevision = "desktop_credential_revision"
+  }
+
+  func apply(to settings: inout [String: Any]) {
+    settings["base_url"] = endpoint
+    settings["model"] = model
+    settings["protocol"] = protocolName
+    settings["desktop_provider_id"] = providerID
+    settings["desktop_auth"] = authentication
+    settings["desktop_credential_id"] = credentialID
+    settings["desktop_credential_revision"] = credentialRevision
+  }
+}
 struct ConfigRegistry: Decodable {
   let revision: Int64
   let models: [ModelProfile]
@@ -143,16 +169,29 @@ struct ConfigImportPlan: Decodable, Identifiable {
   let lifetimeSeconds: Int
 }
 extension WorkspaceStore {
+  var managingConfigurationAvailable: Bool {
+    configurationReady && (!busy || hasChatRuns) && !creatingChat && !switchingModel
+      && !workspaceTransitioning && !terminating && !configSaving && !checkingConnection
+  }
+
+  func providerInUse(_ id: String) -> Bool {
+    profiles.contains { $0.providerID == id && modelInUse($0.id) }
+  }
+
   func deleteConfiguration(provider: ProviderProfile? = nil, model: ModelProfile? = nil,
                            completion: @escaping (Bool, String) -> Void) {
-    guard configurationReady, !busy, !configSaving, !checkingConnection else {
-      completion(false, "配置正在使用，请稍后重试。")
+    guard managingConfigurationAvailable, !configurationWaitingForAdmission else {
+      completion(false, "配置暂不可用，请稍后重试。")
       return
     }
     let epoch = identityEpoch
     let revision = configRevision
     let removed = profiles.filter { provider != nil ? $0.providerID == provider?.id : $0.id == model?.id }
     let removedIDs = Set(removed.map(\.id))
+    guard !removedIDs.contains(where: modelInUse) else {
+      completion(false, "此配置关联正在运行或待恢复的回合，暂时无法删除。")
+      return
+    }
     let alert = NSAlert()
     alert.messageText = provider.map { "删除服务商“" + $0.name + "”？" }
       ?? ("删除模型“" + (model?.name ?? "") + "”？")
@@ -167,17 +206,33 @@ extension WorkspaceStore {
       completion(false, "配置或身份已变化，请重新确认删除。")
       return
     }
+    guard !removedIDs.contains(where: modelInUse) else {
+      completion(false, "此配置关联正在运行或待恢复的回合，暂时无法删除。")
+      return
+    }
     let remainingModels = profiles.filter { !removedIDs.contains($0.id) }
     let remainingProviders = providers.filter { $0.id != provider?.id }
+    guard let worker = configurationWorker ?? handle, let principal = currentIdentity?.id else {
+      completion(false, "身份配置尚未就绪。")
+      return
+    }
+    let workQueue = configurationWorker == nil ? queue : configurationQueue
     let references = Set(removed.filter { ($0.providerID ?? "").isEmpty }.map(\.keychainID)
       + (provider.map { [$0.keychainID] } ?? []))
       .subtracting(remainingModels.map(\.keychainID))
       .subtracting(remainingProviders.map(\.keychainID))
+      .subtracting(runningCredentialReferences)
     saveConfiguration(models: remainingModels, providers: remainingProviders) { ok, message in
       guard ok else { completion(false, message); return }
       self.configSaving = true
-      self.queue.async {
-        let failed = references.filter { !deleteProviderCredential($0) }
+      workQueue.async {
+        let failed = references.filter { reference in
+          switch self.credentialRetained(worker, principal: principal, reference: reference) {
+          case .some(true): return false
+          case .some(false): return !deleteProviderCredential(reference)
+          case .none: return true
+          }
+        }
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else { return }
           self.configSaving = false
@@ -234,6 +289,23 @@ extension WorkspaceStore {
     }
     return (data, nil)
   }
+  nonisolated func credentialRetained(_ h: NativeStoreReference, principal: String, reference: String) -> Bool? {
+    let request = ["op": "config.credentialRetained", "principal": principal, "reference": reference]
+    guard let encoded = try? JSONEncoder().encode(request),
+      let result = decode(dc_workspace_request(h.raw, String(decoding: encoded, as: UTF8.self)),
+                          as: WorkspaceReply<Bool>.self), result.ok else { return nil }
+    return result.data
+  }
+
+  nonisolated func turnCredential(
+    _ h: NativeStoreReference, principal: String, chat: String, profile: String, retry: String?
+  ) -> WorkspaceReply<TurnCredentialRoute>? {
+    var request = ["op": "config.turnCredential", "principal": principal, "chat": chat, "profile": profile]
+    request["retry"] = retry
+    guard let encoded = try? JSONEncoder().encode(request) else { return nil }
+    return decode(dc_workspace_request(h.raw, String(decoding: encoded, as: UTF8.self)),
+                  as: WorkspaceReply<TurnCredentialRoute>.self)
+  }
   nonisolated func loadConfiguration(_ h:NativeStoreReference)->ConfigRegistry? {
     let reply=decode(dc_workspace_request(h.raw,"{\"op\":\"config.list\"}"),as:WorkspaceReply<ConfigRegistry>.self)
     return reply?.ok == true ? reply?.data:nil
@@ -269,10 +341,17 @@ extension WorkspaceStore {
     contextAdviceApplication: ContextAdviceApplication? = nil,
     completion: @escaping (Bool, String) -> Void
   ) {
-    guard configurationReady, !configSaving, !busy, !creatingChat, !switchingModel,
-      !checkingConnection, let h = handle
+    guard managingConfigurationAvailable, !configurationWaitingForAdmission,
+      let h = configurationWorker ?? handle
     else {
       completion(false, "配置正在使用或尚未就绪，请稍后重试。")
+      return
+    }
+    guard runningModelIDs.allSatisfy({ id in
+      let before = profiles.first { $0.id == id }
+      return models.contains { $0.id == id && $0.providerID == before?.providerID }
+    }) else {
+      completion(false, configurationError("configuration_active_route"))
       return
     }
     do {
@@ -292,9 +371,15 @@ extension WorkspaceStore {
       }
       configSaving = true
       let epoch = identityEpoch
-      queue.async {
-        let reply = self.decode(
-          dc_workspace_request(h.raw, raw), as: WorkspaceReply<ConfigRegistry>.self)
+      let principal = currentIdentity?.id
+      let workQueue = configurationWorker == nil ? queue : configurationQueue
+      workQueue.async {
+        let reply: WorkspaceReply<ConfigRegistry>?
+        if let principal, let error = dc_identity_access_error(h.raw, principal) {
+          reply = WorkspaceReply(ok: false, error: String(cString: error), data: nil)
+        } else {
+          reply = self.decode(dc_workspace_request(h.raw, raw), as: WorkspaceReply<ConfigRegistry>.self)
+        }
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else {
             // A successful reply already refers to a durable commit in the old identity.
@@ -323,7 +408,7 @@ extension WorkspaceStore {
     _ provider: ProviderProfile, secret: String?, cancel: Callbacks,
     completion: @escaping (ProviderConnectionTest?, String?) -> Void
   ) {
-    guard !busy, !checkingConnection, !configSaving, configurationReady, let h = handle,
+    guard managingConfigurationAvailable, let h = configurationWorker ?? handle,
       (secret ?? "").utf8.count <= 16384, !(secret ?? "").contains("\r"), !(secret ?? "").contains("\n"),
       !(secret ?? "").utf8.contains(0),
       let bytes = try? JSONEncoder().encode(provider),
@@ -335,7 +420,8 @@ extension WorkspaceStore {
     let epoch = identityEpoch
     checkingConnection = true
     let credentialDirectory = directory
-    queue.async {
+    let workQueue = configurationWorker == nil ? queue : configurationQueue
+    workQueue.async {
       let token: String
       if let secret { token = secret }
       else {
@@ -383,8 +469,9 @@ extension WorkspaceStore {
   func configurationError(_ value: String?, diagnostic: ConfigDiagnostic? = nil) -> String {
     if let diagnostic { return configDiagnosticMessage(diagnostic) }
     switch value {
-    case "configuration_active_route": return "关联模型还有未完成回合。请先恢复并结束，再修改连接或凭据。"
+    case "configuration_active_route": return "这项更改会影响正在运行或待恢复的回合。请先结束相关回合，再删除配置或修改关联服务商。"
     case "configuration_invalid": return "配置包含无效或不支持的模型参数，请核对协议、能力与预算。"
+    case "configuration_turn_changed": return "原回合已变化。请刷新聊天后再继续。"
     case "configuration_model_missing": return "模型配置已移除，请重新选择模型。"
     case "configuration_model_options_unsupported": return "这个模型含有与协议不兼容的旧参数，请在模型设置中修复后保存。"
     case "configuration_capability_conflict": return "服务窗口无法容纳当前协议余量，请核对部署能力与预留后重新检查。"

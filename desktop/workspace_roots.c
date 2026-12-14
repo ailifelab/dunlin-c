@@ -23,7 +23,35 @@ struct dc_workspace_roots {
     pthread_mutex_t mutex;
     atomic_uint owners;
     root_lease *head;
+#ifdef __APPLE__
+    dc_chat_operation *chat_operations;
+#endif
 };
+
+#ifdef __APPLE__
+int dc_chat_operation_begin(dc_store *s,const char *chat,dc_chat_operation *operation){
+    struct dc_workspace_roots *pool=s?s->roots:NULL;
+    if(!pool||!chat||!operation)return 0;
+    pthread_mutex_lock(&pool->mutex);
+    for(dc_chat_operation *item=pool->chat_operations;item;item=item->next){
+        if(!strcmp(item->chat,chat)){pthread_mutex_unlock(&pool->mutex);return 0;}
+    }
+    operation->chat=chat;
+    operation->next=pool->chat_operations;
+    pool->chat_operations=operation;
+    pthread_mutex_unlock(&pool->mutex);
+    return 1;
+}
+
+void dc_chat_operation_end(dc_store *s,dc_chat_operation *operation){
+    struct dc_workspace_roots *pool=s->roots;
+    pthread_mutex_lock(&pool->mutex);
+    dc_chat_operation **link=&pool->chat_operations;
+    while(*link&&*link!=operation)link=&(*link)->next;
+    if(*link)*link=operation->next;
+    pthread_mutex_unlock(&pool->mutex);
+}
+#endif
 
 void dc_root_unreserve(root_lease *root){
     if(!root)return;

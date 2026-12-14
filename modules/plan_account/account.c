@@ -324,8 +324,26 @@ char *dc_plan_account_request(dc_plan_account *a,const char *raw){
  }else reply=fail("invalid_plan_request");
  flock(a->lock,LOCK_UN);json_object_put(j);return reply;
 }
+static int lock_for_resolution(dc_plan_account *a)
+{
+#ifdef __APPLE__
+    /* A simultaneous status/usage read must not invalidate a valid login.
+       Wait only for the lock. Never repeat OAuth or the model request. */
+    if (a->kimi) {
+        uint64_t until = now() + 500;
+        const struct timespec pause = {0, 10000000};
+        while (flock(a->lock, LOCK_EX | LOCK_NB)) {
+            if (errno != EWOULDBLOCK || now() >= until || atomic_load(&a->cancelled)) return 0;
+            nanosleep(&pause, NULL);
+        }
+        return 1;
+    }
+#endif
+    return flock(a->lock, LOCK_EX | LOCK_NB) == 0;
+}
+
 char *dc_plan_account_resolve(dc_plan_account *a,const char *ref){
- if(!a||!ref||flock(a->lock,LOCK_EX|LOCK_NB))return NULL;atomic_store(&a->cancelled,0);a->storage_error=0;a->error=NULL;J *bundle=resolve_bundle(a,ref,NULL);char *expected=reference(a,bundle),*token=expected&&eq(expected,ref)?strdup(str(bundle,"access_token")):NULL;free(expected);json_object_put(bundle);flock(a->lock,LOCK_UN);return token;
+ if(!a||!ref||!lock_for_resolution(a))return NULL;atomic_store(&a->cancelled,0);a->storage_error=0;a->error=NULL;J *bundle=resolve_bundle(a,ref,NULL);char *expected=reference(a,bundle),*token=expected&&eq(expected,ref)?strdup(str(bundle,"access_token")):NULL;free(expected);json_object_put(bundle);flock(a->lock,LOCK_UN);return token;
 }
 char *dc_plan_account_renew_rejected(dc_plan_account *a,const char *ref,const char *rejected,
                                      long timeout_ms,int (*check_cancel)(void *),void *user)

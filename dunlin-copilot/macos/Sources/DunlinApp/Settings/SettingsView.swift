@@ -2,6 +2,48 @@ import CDesktop
 import AppKit
 import SwiftUI
 
+extension View {
+  func settingsSheetSurface(_ store: WorkspaceStore) -> some View {
+    font(.body)
+      .foregroundStyle(store.themeText)
+      .tint(store.themeTint)
+      .background(store.themeBackground.ignoresSafeArea())
+  }
+}
+
+struct SettingsValueStyle: LabeledContentStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    HStack(spacing: 16) {
+      configuration.label
+      Spacer(minLength: 8)
+      configuration.content
+    }.frame(minHeight: 26)
+  }
+}
+
+// A single scrolling column owns the settings page. Embedded groups size to
+// their content so they follow the theme without nesting a system Form.
+struct SettingsPanel<Content: View>: View {
+  @EnvironmentObject private var store: WorkspaceStore
+  let title: String
+  let content: Content
+
+  init(_ title: String, @ViewBuilder content: () -> Content) {
+    self.title = title
+    self.content = content()
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+      content
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(18)
+    .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+  }
+}
+
 struct SettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var editing: ModelProfile?
@@ -10,68 +52,102 @@ struct SettingsView: View {
   @State private var selectedModel: String?
   @State private var modelPage = "budget"
   @State private var editingProvider: ProviderProfile?
-  private let sidebarInset: CGFloat = 16
-  private let sidebarRowInset: CGFloat = 14
-  private let sections: [(String, String)] = [
-    ("通用", "gearshape"), ("身份与家庭", "person.2"), ("命令执行环境", "terminal"), ("服务商", "network"), ("模型", "cpu"),
-    ("上下文压缩", "text.alignleft"), ("导入配置", "square.and.arrow.down"),
-    ("Skills", "square.stack.3d.up"), ("插件", "puzzlepiece.extension"),
-    ("DSH 兼容环境", "puzzlepiece.extension"), ("MCP 工具", "wrench.and.screwdriver"), ("商店与来源", "storefront"),
-    ("网页搜索", "globe"),
-    ("外观", "paintpalette"), ("授权记录", "lock.shield"), ("权限与数据", "externaldrive"),
-    ("语音与视频", "phone"), ("记忆与知识库", "brain.head.profile"), ("聊天检索", "magnifyingglass"),
-    ("运行轨迹", "point.3.connected.trianglepath.dotted"),
+  @State private var shownSection = ""
+  @State private var editorDirty = false
+  @State private var confirmLeaving = false
+  @State private var pendingSection: String?
+  @State private var pendingProvider: ProviderProfile?
+  private var currentSection: String { shownSection.isEmpty ? store.settingsSection : shownSection }
+  private var canEditDuringRun: Bool { ["模型", "服务商", "授权记录", "身份与家庭"].contains(currentSection) }
+  private let sidebarInset: CGFloat = 10
+  private let sidebarRowInset: CGFloat = 10
+  private let builtInSections = [
+    "通用", "身份与家庭", "命令执行环境", "远程主机", "服务商",
+    "模型", "上下文压缩", "导入配置", "Skills", "插件",
+    "DSH 兼容环境", "MCP 工具", "商店与来源", "网页搜索", "外观",
+    "授权记录", "权限与数据", "语音与视频", "记忆与知识库", "聊天检索",
+    "运行轨迹",
   ]
+
+  private var sidebarSections: [(id: String, title: String)] {
+    builtInSections.map { ($0, $0) } + store.pluginPages.filter { $0.contribution.kind == "settings" }.map {
+      ("plugin:" + $0.id, $0.contribution.title ?? $0.package)
+    }
+  }
+
   var body: some View {
     HStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 20) {
-        Text("设置").font(.title.weight(.semibold)).padding(.horizontal, sidebarInset + sidebarRowInset).padding(
+        Text("设置").font(.title2.weight(.semibold)).padding(.horizontal, sidebarInset + sidebarRowInset).padding(
           .top, 24)
         ScrollViewReader { proxy in
           ScrollView {
-            VStack(spacing:4) {
-              ForEach(sections,id:\.0) {title,_ in settingsSidebarButton(title,id:title)}
-              ForEach(store.pluginPages.filter {$0.contribution.kind == "settings"}) {page in
-                settingsSidebarButton(page.contribution.title ?? page.package,id:"plugin:"+page.id)
+            VStack(spacing:2) {
+              ForEach(sidebarSections, id: \.id) { section in
+                settingsSidebarButton(section.title, id: section.id)
               }
             }.padding(.horizontal, sidebarInset)
           }.scrollIndicators(.hidden)
-            .onChange(of:store.settingsSection) {_,value in proxy.scrollTo(value)}
+            .onChange(of:currentSection) {_,value in proxy.scrollTo(value)}
             .onMoveCommand {direction in
-              guard let index=sections.firstIndex(where:{$0.0==store.settingsSection}) else{return}
-              if direction == .down,index+1<sections.count {store.settingsSection=sections[index+1].0}
-              if direction == .up,index>0 {store.settingsSection=sections[index-1].0}
+              let sections = sidebarSections
+              guard let index = sections.firstIndex(where: { $0.id == currentSection }) else { return }
+              if direction == .down,index+1<sections.count {requestNavigation(sections[index+1].id)}
+              if direction == .up,index>0 {requestNavigation(sections[index-1].id)}
             }
         }
         Text("Dunlin Copilot").font(.caption).foregroundStyle(.secondary)
           .padding(.horizontal, sidebarInset + sidebarRowInset).padding(.bottom, 20)
-      }.frame(width: 260).background {SidebarBackdrop().ignoresSafeArea()}
-      ScrollView {
+      }.frame(width: 224).background {SidebarBackdrop().ignoresSafeArea()}
+      if currentSection == "模型", editing != nil {
         VStack(alignment: .leading, spacing: 20) {
-          VStack(alignment:.leading,spacing:8) {
-            Text(contentTitle).font(.title.weight(.semibold))
-            Text(subtitle).foregroundStyle(.secondary).font(.body)
+          sectionHeader
+          content.id(store.identityEpoch)
+            .disabled(store.creatingChat || store.switchingModel || store.workspaceTransitioning)
+        }.frame(maxWidth: 920).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background { PluginAppearanceBackdrop(conversation: false) }.foregroundStyle(store.themeText)
+      } else {
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+              sectionHeader
+              content.id(store.identityEpoch).disabled(
+                (store.busy && !canEditDuringRun) || store.creatingChat || store.switchingModel || store.workspaceTransitioning
+              )
+            }
+            .frame(maxWidth: 920, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+            .id("settings.top")
           }
-          Divider()
-          if store.busy && (store.settingsSection == "模型" || store.settingsSection == "服务商") {
-            runningModelInventory.padding(.top, 4)
-          } else {
-            content.id(store.identityEpoch).padding(.top,4).disabled(
-              (store.busy && store.settingsSection != "授权记录" && store.settingsSection != "身份与家庭")
-                || store.creatingChat || store.switchingModel || store.workspaceTransitioning
-            )
-          }
-          Spacer(minLength: 20)
-        }.padding(.horizontal,32).padding(.top,24).padding(.bottom,36).frame(maxWidth: .infinity, alignment: .topLeading)
-      }.frame(maxWidth: .infinity, maxHeight: .infinity).background {PluginAppearanceBackdrop(conversation:false)}.foregroundStyle(store.themeText)
+          .onChange(of: currentSection) { _, _ in proxy.scrollTo("settings.top", anchor: .top) }
+          .onChange(of: contentTitle) { _, _ in proxy.scrollTo("settings.top", anchor: .top) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { PluginAppearanceBackdrop(conversation: false) }
+      }
     }.frame(minWidth: 940, idealWidth: 1360, minHeight: 620, idealHeight: 830)
     .preferredColorScheme(
       store.themeScheme
     )
+    .font(.body)
+    .foregroundStyle(store.themeText)
     .tint(store.themeTint)
     .environment(\.chatHTMLPalette,store.themeHTMLPalette)
-    .onAppear { migrateCommandEnvironmentSection() }
-    .onChange(of: store.settingsSection) { _,value in migrateCommandEnvironmentSection();contextStrategies=false;if value != "记忆与知识库" {store.knowledgePage = .overview};if value != "插件" {store.pluginSettingsPage = .inventory};store.saveSettings() }
+    .onAppear { migrateCommandEnvironmentSection(); shownSection = store.settingsSection }
+     .onChange(of: store.settingsSection) { _, value in
+      if value != currentSection { requestNavigation(value) }
+    }
+    .confirmationDialog("放弃未保存的更改？", isPresented: $confirmLeaving) {
+      Button("放弃更改", role: .destructive) {
+        if let section = pendingSection { applyNavigation(section, provider: pendingProvider) }
+      }
+      Button("继续编辑", role: .cancel) {
+        pendingSection = nil
+        pendingProvider = nil
+        store.settingsSection = currentSection
+      }
+    }
     .onChange(of: store.theme) { _, _ in store.saveSettings() }
     .onChange(of: store.showReasoning) { _, _ in store.saveSettings() }
     .onChange(of: store.generalPreferences) { _, _ in store.saveSettings() }
@@ -79,6 +155,11 @@ struct SettingsView: View {
       editing = nil
       selectedModel = nil
       editingProvider = nil
+      editorDirty = false
+      pendingSection = nil
+      pendingProvider = nil
+      confirmLeaving = false
+      shownSection = store.settingsSection
     }
     .onChange(of: store.profiles) { _, models in
       if let editing, let saved = models.first(where: { $0.id == editing.id }) {
@@ -88,40 +169,65 @@ struct SettingsView: View {
     .onChange(of: store.knowledgePreferences) { _, _ in store.saveSettings() }
     .onChange(of: store.contextPreferences) { _, _ in store.saveSettings() }
   }
-  private func settingsSidebarButton(_ title:String,id:String)->some View {
-    Button {store.settingsSection=id} label: {
-      Text(title).font(.body.weight(store.settingsSection==id ? .semibold:.regular))
-        .foregroundStyle(store.themeText).frame(maxWidth:.infinity,alignment:.leading)
-        .padding(.horizontal, sidebarRowInset).padding(.vertical, 5).frame(minHeight: 30)
-        .background(store.settingsSection==id ? store.themeTint.opacity(0.16):Color.clear,in:RoundedRectangle(cornerRadius:8))
-        .contentShape(Rectangle())
-    }.buttonStyle(.plain).id(id).accessibilityAddTraits(store.settingsSection==id ? .isSelected:[])
+  private func requestNavigation(_ section: String, provider: ProviderProfile? = nil) {
+    if editorDirty {
+      pendingSection = section
+      pendingProvider = provider
+      confirmLeaving = true
+    } else { applyNavigation(section, provider: provider) }
   }
-  private var contentTitle: String {
-    if store.settingsSection == "导入配置", store.configImportPlan != nil { return "确认导入" }
-    if store.settingsSection == "上下文压缩",contextStrategies {return "压缩策略"}
-    if store.settingsSection == "插件",store.pluginSettingsPage != .inventory {return "错误日志"}
-    if store.settingsSection == "模型", let editing {
-      return modelPage == "advanced" ? "模型高级设置" : editing.name
+  private func applyNavigation(_ section: String, provider: ProviderProfile?) {
+    editing = nil
+    editingProvider = provider
+    selectedModel = nil
+    editorDirty = false
+    pendingSection = nil
+    pendingProvider = nil
+    shownSection = section
+    store.settingsSection = section
+    contextStrategies = false
+    if section != "记忆与知识库" { store.knowledgePage = .overview }
+    if section != "插件" { store.pluginSettingsPage = .inventory }
+    store.saveSettings()
+  }
+  private func settingsSidebarButton(_ title:String,id:String)->some View {
+    Button {requestNavigation(id)} label: {
+      Text(title).font(.body.weight(currentSection==id ? .semibold:.regular))
+        .foregroundStyle(store.themeText).frame(maxWidth:.infinity,alignment:.leading)
+        .padding(.horizontal, sidebarRowInset).padding(.vertical, 4).frame(minHeight: 28)
+        .background(currentSection==id ? store.themeTint.opacity(0.16):Color.clear,in:RoundedRectangle(cornerRadius:8))
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).id(id).accessibilityAddTraits(currentSection==id ? .isSelected:[])
+  }
+  @ViewBuilder private var sectionHeader: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(contentTitle).font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
+      Text(subtitle).font(.callout).foregroundStyle(store.themeSecondary).fixedSize(horizontal: false, vertical: true)
     }
-    if store.settingsSection == "服务商", let editingProvider {
+    Divider()
+  }
+
+  private var contentTitle: String {
+    if currentSection == "导入配置", store.configImportPlan != nil { return "确认导入" }
+    if currentSection == "上下文压缩",contextStrategies {return "压缩策略"}
+    if currentSection == "插件",store.pluginSettingsPage != .inventory {return "错误日志"}
+    if currentSection == "模型", let editing {
+      return editing.name
+    }
+    if currentSection == "服务商", let editingProvider {
       return store.providers.contains(where: { $0.id == editingProvider.id }) ? "编辑服务商" : "添加服务商"
     }
-    if store.settingsSection.hasPrefix("plugin:"),let page=store.pluginPages.first(where:{"plugin:"+$0.id == store.settingsSection}) {return page.contribution.title ?? page.package}
-    if store.settingsSection == "记忆与知识库" {return store.knowledgePage.title}
-    if store.settingsSection == "商店与来源",let catalogTitle{return catalogTitle}
-    if store.settingsSection == "外观" { return "外观与皮肤" }
-    return store.settingsSection
+    if currentSection.hasPrefix("plugin:"),let page=store.pluginPages.first(where:{"plugin:"+$0.id == currentSection}) {return page.contribution.title ?? page.package}
+    if currentSection == "记忆与知识库" {return store.knowledgePage.title}
+    if currentSection == "商店与来源",let catalogTitle{return catalogTitle}
+    if currentSection == "外观" { return "外观与皮肤" }
+    return currentSection
   }
   private var subtitle: String {
-    switch store.settingsSection {
+    switch currentSection {
     case "插件": return store.pluginSettingsPage == .inventory ? "管理已下载的插件与独立扩展环境。":"插件故障 · 来源与处理结果"
     case "模型":
-      if let editing {
-        return modelPage == "budget"
-          ? "模型配置 · 上下文与输出"
-          : modelPage == "advanced" ? "\(editing.name) · 修改默认请求参数" : "模型名称与 ID · 连接由服务商统一管理"
-      }
+      if editing != nil { return "模型配置 · 连接、能力预算与请求选项" }
       return "按服务商加载并勾选聊天模型，在同一处管理模型参数。"
     case "DSH 兼容环境": return "按需开启，检测并准备独立的插件运行环境。"
     case "语音与视频": return "选择设备、AI 服务与通话记录方式。"
@@ -129,6 +235,7 @@ struct SettingsView: View {
     case "通用": return "为日常聊天设置默认行为。"
     case "服务商": return editingProvider == nil ? "仅管理服务地址、协议与账号认证；模型在“模型”页管理。" : "连接信息与模型参数分开管理。"
     case "外观": return "选择整体外观；第三方主题可以先预览，再决定应用。"
+    case "远程主机": return "登记当前身份允许使用的 SSH 目标；密钥只保存路径，执行仍需审批。"
     case "命令执行环境": return "查看命令执行器的实际状态与启用方式；工作区访问和聊天权限分别管理。"
     case "身份与家庭": return "每个身份有独立聊天、偏好与授权。"
     case "上下文压缩": return contextStrategies ? "选择适合当前平台的策略，查看依赖与信息损失。" : "控制达到请求预算时如何整理历史。"
@@ -148,7 +255,9 @@ struct SettingsView: View {
       default: return "版本、来源与运行要求。"
       }
     case "记忆与知识库": return store.knowledgePage == .documents ? "为当前身份添加可检索资料，保持来源范围与版本清晰。" : (store.currentIdentity?.name ?? "当前身份") + " · 可查看、纠正或忘记使用过的个人信息。"
-    case "权限与数据": return "每一份上下文都知道来自哪里。"
+    case "MCP 工具": return "管理工具服务器的连接方式、访问凭据和响应限制。"
+    case "网页搜索": return "管理 Exa 搜索连接和存储在钥匙串中的密钥。"
+    case "权限与数据": return "管理本地文件、聊天归档、导入与删除。"
     case "运行轨迹": return "设置模型运行记录的保留方式。"
     default: return "管理当前客户端的设置。"
     }
@@ -160,26 +269,11 @@ struct SettingsView: View {
     if store.settingsSection == "命令运行环境" { store.settingsSection = "命令执行环境" }
   }
 
-  private var runningModelInventory: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("回合运行中。可在聊天工具栏选择下一轮模型。")
-        .font(.callout).foregroundStyle(.secondary)
-      if store.settingsSection == "模型" {
-        ForEach(store.profiles) { model in
-          LabeledContent(model.name, value: model.model)
-        }
-      } else {
-        ForEach(store.providers) { provider in
-          LabeledContent(provider.name, value: provider.protocolName)
-        }
-      }
-    }.accessibilityIdentifier("settings.runningModelInventory")
-  }
-
   @ViewBuilder private var content: some View {
-    if store.settingsSection.hasPrefix("plugin:") {
-      PluginPageView(pageID:String(store.settingsSection.dropFirst(7)))
-    } else { switch store.settingsSection {
+    if currentSection.hasPrefix("plugin:") {
+      PluginPageView(pageID:String(currentSection.dropFirst(7)), showsTitle:false)
+    } else { switch currentSection {
+    case "远程主机": RemoteHostsSettingsView()
     case "命令执行环境": commandEnvironmentSettings
     case "语音与视频": MediaSettingsView()
     case "身份与家庭": IdentitiesSettings()
@@ -203,11 +297,13 @@ struct SettingsView: View {
       CatalogView(onTitleChange:{catalogTitle=$0})
     case "模型":
       if let editing {
-        ModelEditor(profile: editing, page: $modelPage) { self.editing = nil }.id(editing.id)
+        ModelEditor(profile: editing, page: $modelPage,
+          onEditProvider: { requestNavigation("服务商", provider: $0) },
+          onDirtyChange: { editorDirty = $0 }) { requestNavigation("模型") }.id(editing.id)
       } else {
         models.disabled(!store.configurationReady || store.configSaving)
       }
-    case "服务商": ProviderSettingsView(editing: $editingProvider)
+    case "服务商": ProviderSettingsView(editing: $editingProvider, onDirtyChange: { editorDirty = $0 }, onRequestClose: { requestNavigation("服务商") })
     case "通用":
       GeneralSettingsView()
     case "外观":
@@ -287,6 +383,8 @@ struct ModelEditor: View {
   @EnvironmentObject var store: WorkspaceStore
   @Binding var page: String
   let onClose: () -> Void
+  let onEditProvider: (ProviderProfile) -> Void
+  let onDirtyChange: (Bool) -> Void
   @State private var draft: ModelProfile
   @State private var secret = ""
   @State private var originalSecret: String?
@@ -296,11 +394,12 @@ struct ModelEditor: View {
   @State private var credentialSave: UUID?
   @State private var saveRequiresAuthorization = false
   @State private var editorInstance = UUID()
-  private let original: ModelProfile
+  @State private var original: ModelProfile
   @State private var error = ""
   @State private var ownerEpoch: Int64?
   @State private var warning = ""
   @State private var deploymentVisible = false
+  @State private var manualCapabilityOverride: Bool
   @State private var capabilityDetailsVisible = false
   @State private var deploymentReview: ModelDeploymentReview?
   @State private var deploymentConfirmationWorking = false
@@ -337,25 +436,30 @@ struct ModelEditor: View {
   @State private var appliedReferencePlanningInput: Int?
   @State private var usedReferenceAdvice = false
   @State private var referenceApplicationNeedsRefresh = false
-  init(profile: ModelProfile, page: Binding<String>, onClose: @escaping () -> Void) {
-    original = profile
+  init(profile: ModelProfile, page: Binding<String>,
+    onEditProvider: @escaping (ProviderProfile) -> Void = { _ in },
+    onDirtyChange: @escaping (Bool) -> Void = { _ in }, onClose: @escaping () -> Void) {
+    _original = State(initialValue: profile)
+    _manualCapabilityOverride = State(initialValue: profile.deploymentLimit != nil || profile.outputLimit != nil)
+    self.onEditProvider = onEditProvider
+    self.onDirtyChange = onDirtyChange
     _page = page
     self.onClose = onClose
     _draft = State(initialValue: profile)
   }
-  private var hasActiveChat: Bool { store.chats.contains { $0.active && $0.model == draft.id } }
+  private var hasUnsavedChanges: Bool {
+    draft != original || secret != (originalSecret ?? "") || invalidBudgetInput
+  }
+  private var hasConfigurationLock: Bool { store.modelInUse(draft.id) }
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
       HStack(spacing: 18) {
         Button("‹ 模型列表", action: onClose).buttonStyle(.plain)
         Spacer()
-        Button("模型名称与 ID") { page = "connection" }.disabled(page == "connection")
-        Button("高级设置") { page = "advanced" }.disabled(page == "advanced")
-        Button("上下文预算") { page = "budget" }.disabled(page == "budget")
       }.font(.callout)
+      ScrollViewReader { editorScroll in
       Form {
-        if page == "connection" {
-          Section("模型") {
+          Section("连接与身份") {
             TextField("名称", text: $draft.name).accessibilityIdentifier("model.name")
             Picker(
               "服务商",
@@ -385,7 +489,15 @@ struct ModelEditor: View {
               Text("DeepSeek / DSH 专用账号认证；api.deepseek.com 是服务域名，/anthropic 是 DeepSeek 的 Messages 兼容路径，不是 Anthropic 服务。")
                 .font(.caption).foregroundStyle(.secondary)
             }
-            } else { Text("服务地址、协议与凭据在服务商设置中统一管理。").font(.caption).foregroundStyle(.secondary) }
+            } else {
+              LabeledContent("服务地址", value: draft.endpoint).accessibilityIdentifier("model.endpoint")
+              LabeledContent("协议", value: draft.protocolName).accessibilityIdentifier("model.protocol")
+              LabeledContent("认证方式", value: draft.authentication ?? "auto")
+              LabeledContent("API 密钥", value: "由服务商钥匙串管理").accessibilityIdentifier("model.key")
+              Button("到服务商页修改") {
+                if let provider = store.providers.first(where: { $0.id == draft.providerID }) { onEditProvider(provider) }
+              }
+            }
             ModelInventoryField(profile: $draft, secret: draft.providerID == nil && secret != (originalSecret ?? "") ? secret : nil)
             TextField("模型 ID（可手动填写）", text: connectionField(\.model)).accessibilityIdentifier("model.id")
             if draft.providerID == nil {
@@ -435,9 +547,8 @@ struct ModelEditor: View {
             }
 
           }
-        }
-        if page == "advanced" {
-          Section("输入能力声明") {
+          Section("能力与预算") {
+            Text("输入能力声明").font(.headline)
             Picker(
               "支持的输入",
               selection: Binding(
@@ -465,65 +576,11 @@ struct ModelEditor: View {
               ? "按服务实际支持的输入填写。含图片的聊天不会静默丢弃图片后切换到文本模型。"
               : "输入能力来自当前连接的服务观察。重新检查服务可刷新；手动声明不会覆盖这份观察。")
               .font(.caption).foregroundStyle(.secondary)
-          }
-          Section("请求选项") {
-            Toggle("在聊天快捷选择中显示",isOn:Binding(get:{draft.isChatVisible},set:{draft.chatVisible=$0})).accessibilityIdentifier("model.chatVisible")
-            Button {
-              page = "budget"
-            } label: {
-              LabeledContent(
-                "上下文预算",
-                value: draft.contextRange.map { "\($0.selected) / 最大 \($0.maximum)  ›" }
-                  ?? "能力待确认  ›")
-            }.buttonStyle(.plain)
-            TextField("最大输出 tokens", value: $draft.maxOutput, format: .number)
-              .accessibilityIdentifier("model.output")
-            Text("请按服务部署能力设置输出限制；当前不将未知窗口显示为已确认能力。").font(.caption).foregroundStyle(.secondary)
-            Toggle(
-              "自定义温度",
-              isOn: Binding(
-                get: { draft.temperature != nil }, set: { draft.temperature = $0 ? 1 : nil })
-            ).disabled(draft.protocolName == "anthropic")
-            if draft.temperature != nil {
-              TextField(
-                "温度（0–2）",
-                value: Binding(get: { draft.temperature ?? 1 }, set: { draft.temperature = $0 }),
-                format: .number
-              )
-              .accessibilityIdentifier("model.temperature")
-            }
-            Picker(
-              "推理强度",
-              selection: Binding(
-                get: { draft.selectedThinkingControl },
-                set: { draft.setThinkingControl($0) })
-            ) {
-              ForEach(draft.availableEfforts,id: \.self) { Text(effortLabel($0)).tag($0) }
-            }.disabled(draft.availableEfforts.count <= 1).accessibilityIdentifier("model.reasoningEffort")
-            DisclosureGroup("推理能力声明") {
-              Toggle("支持独立思考开关（Chat）",isOn:Binding(get:{draft.thinkingToggleSupported == true},set:{draft.thinkingToggleSupported=$0})).disabled(draft.protocolName != "chat")
-              capability("允许关闭推理", id: "none")
-              capability("支持低／中／高强度", id: "levels")
-              capability("支持 xhigh（Chat／Responses）", id: "xhigh").disabled(
-                !["chat", "responses"].contains(draft.protocolName))
-              ForEach(["minimal","low","medium","high","max","ultra"],id: \.self) { value in capability("支持" + effortLabel(value),id:value) }
-              Text("按实际服务能力填写；能力声明不代表已完成真实模型验证。").font(.caption).foregroundStyle(.secondary)
-            }
-            Toggle(
-              "关闭模型思考（兼容服务选项）",
-              isOn: Binding(
-                get: { draft.enableThinking == false },
-                set: { draft.enableThinking = $0 ? false : nil })
-            ).disabled(draft.protocolName != "chat")
-            LabeledContent("上下文压缩", value: draft.compactionStrategy ?? "跟随全局策略")
-            Text("不支持的参数不会发送。保存后从下一回合生效。").font(.caption).foregroundStyle(.secondary)
-          }
-        }
-        if page == "budget" {
-          Section("当前聊天草稿") {
+            Divider()
+            Text("当前聊天草稿").font(.headline)
             chatBudgetPreviewSection
-          }
-          Section("全局模型能力与预算") {
+            Divider()
+            Text("全局模型能力与预算").font(.headline)
             if capabilityConnectionMatchesSaved, let record = draft.capabilitiesRecord {
               Text(record.sourceDescription).font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -562,6 +619,15 @@ struct ModelEditor: View {
               Text(source ?? "服务能力信息").font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("部署能力与协议余量", isExpanded: $deploymentVisible) {
+              Toggle("手动覆盖", isOn: $manualCapabilityOverride)
+                .onChange(of: manualCapabilityOverride) { _, enabled in
+                  if !enabled {
+                    draft.deploymentLimit = nil
+                    draft.outputLimit = nil
+                    draft.contextBudget = nil
+                  }
+                }
+              if manualCapabilityOverride {
               TextField(
                 "部署窗口上限（0 表示未知）",
                 value: Binding(
@@ -577,6 +643,12 @@ struct ModelEditor: View {
                 value: Binding(
                   get: { draft.outputLimit ?? 0 }, set: { draft.outputLimit = $0 > 0 ? $0 : nil }),
                 format: .number)
+              Text("手动值仅作为部署声明，不会变成已核验服务能力。").font(.caption).foregroundStyle(.secondary)
+              } else {
+                LabeledContent("盘点窗口上限", value: draft.contextLimit.map { "\($0) tokens" } ?? "未知")
+                LabeledContent("盘点输出上限", value: draft.advertisedOutputLimit.map { "\($0) tokens" } ?? "未知")
+                Text("从连接与身份的模型盘点读取；需要额外部署约束时启用手动覆盖。").font(.caption).foregroundStyle(.secondary)
+              }
               TextField(
                 "协议与工具余量",
                 value: Binding(
@@ -629,7 +701,7 @@ struct ModelEditor: View {
                     budgetInput = value
                   }))
                 .accessibilityIdentifier("model.contextBudget.precise")
-              if invalidBudgetInput {
+              if budgetInput.map({ Int($0) == nil }) == true {
                 Text("请输入有效的整数；规划上限须在 0 到 \(Int32.max) 之间。保存前请修正无效输入。")
                   .font(.caption).foregroundStyle(.red)
                   .accessibilityIdentifier("model.contextBudget.invalidInput")
@@ -646,7 +718,6 @@ struct ModelEditor: View {
               )
             } else {
               Text(
-                draft.maxOutput <= 0 ? "最大输出必须大于 0，请先填写有效的输出限制。" :
                 draft.hasContextBudgetConflict
                   ? "输出或协议余量与可用窗口、输入上限不匹配，请调整预算参数。" : "总窗口上限未知。确认模型总窗口或部署窗口后，可调整总预算。"
               )
@@ -665,7 +736,11 @@ struct ModelEditor: View {
               }
             }
             TextField("最大输出 tokens", value: $draft.maxOutput, format: .number)
-              .accessibilityIdentifier("model.outputBudget")
+              .accessibilityIdentifier("model.outputBudget").id("output-budget")
+            Text(draft.protocolName == "anthropic"
+                 ? "Anthropic 要求填写大于 0 的输出上限。"
+                 : "填 0 由服务商决定输出长度。客户端仍校验响应内容和聊天容量。")
+              .font(.caption).foregroundStyle(.secondary)
             Picker(
               "压缩策略",
               selection: Binding(
@@ -677,35 +752,77 @@ struct ModelEditor: View {
               Text("仅保留近期原文").tag("recent")
             }
           }
-        }
-      }.formStyle(.grouped)
+          Section("推理与工具") {
+            Toggle("在聊天快捷选择中显示",isOn:Binding(get:{draft.isChatVisible},set:{draft.chatVisible=$0})).accessibilityIdentifier("model.chatVisible")
+            LabeledContent("最大输出 tokens", value: "\(draft.maxOutput)")
+              .accessibilityIdentifier("model.output")
+            Button("到能力与预算修改输出上限") { editorScroll.scrollTo("output-budget", anchor: .center) }
+            Picker(
+              "推理强度",
+              selection: Binding(
+                get: { draft.selectedThinkingControl },
+                set: { draft.setThinkingControl($0) })
+            ) {
+              ForEach(draft.availableEfforts,id: \.self) { Text(effortLabel($0)).tag($0) }
+            }.disabled(draft.availableEfforts.count <= 1).accessibilityIdentifier("model.reasoningEffort")
+            DisclosureGroup("推理能力声明") {
+              Toggle("支持独立思考开关（Chat）",isOn:Binding(get:{draft.thinkingToggleSupported == true},set:{draft.thinkingToggleSupported=$0})).disabled(draft.protocolName != "chat")
+              capability("允许关闭推理", id: "none")
+              capability("支持低／中／高强度", id: "levels")
+              capability("支持 xhigh（Chat／Responses）", id: "xhigh").disabled(
+                !["chat", "responses"].contains(draft.protocolName))
+              ForEach(["minimal","low","medium","high","max","ultra"],id: \.self) { value in capability("支持" + effortLabel(value),id:value) }
+              Text("按实际服务能力填写；能力声明不代表已完成真实模型验证。").font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          Section("高级") {
+            Toggle(
+              "自定义温度",
+              isOn: Binding(
+                get: { draft.temperature != nil }, set: { draft.temperature = $0 ? 1 : nil })
+            ).disabled(draft.protocolName == "anthropic")
+            if draft.temperature != nil {
+              TextField(
+                "温度（0–2）",
+                value: Binding(get: { draft.temperature ?? 1 }, set: { draft.temperature = $0 }),
+                format: .number
+              )
+              .accessibilityIdentifier("model.temperature")
+            }
+            Toggle(
+              "关闭模型思考（兼容服务选项）",
+              isOn: Binding(
+                get: { draft.enableThinking == false },
+                set: { draft.enableThinking = $0 ? false : nil })
+            ).disabled(draft.protocolName != "chat")
+            LabeledContent("上下文压缩", value: draft.compactionStrategy ?? "跟随全局策略")
+            Text("不支持的参数不会发送。保存后从下一回合生效。").font(.caption).foregroundStyle(.secondary)
+          }
+      }.formStyle(.grouped).scrollContentBackground(.hidden)
+      }
       if !warning.isEmpty { Text(warning).font(.callout).foregroundStyle(.orange) }
       if !error.isEmpty { Text(error).foregroundStyle(.red) }
-      if invalidBudgetInput {
-        Text("上下文预算有无效整数。请返回「上下文预算」修正输入后保存。")
-          .font(.caption).foregroundStyle(.red)
-          .accessibilityIdentifier("model.contextBudget.saveBlocked")
-      }
       HStack {
         if store.profiles.contains(where: { $0.id == draft.id }) {
-          Button("删除模型…", role: .destructive) { remove() }.disabled(hasActiveChat || credentialSave != nil)
+          Button("删除模型…", role: .destructive) { remove() }.disabled(hasConfigurationLock || credentialSave != nil)
         }
         Spacer()
         Button("取消", action: onClose)
         if saveRequiresAuthorization {
           Button("授权并保存") { save(allowInteraction: true) }
             .accessibilityIdentifier("model.authorizeSave")
-            .disabled(credentialSave != nil || credentialRead != nil || invalidBudgetInput || referenceApplyWorking || referencePriceLoading)
+            .disabled(credentialSave != nil || credentialRead != nil || referenceApplyWorking || referencePriceLoading)
         }
         Button("保存") { save(allowInteraction: false) }.buttonStyle(.borderedProminent).accessibilityIdentifier(
           "model.save"
         ).disabled(credentialRead != nil || credentialSave != nil || store.checkingConnection
-          || draft.maxOutput <= 0 || draft.hasContextBudgetConflict || invalidBudgetInput || referenceApplyWorking || referencePriceLoading)
+          || !draft.hasValidOutputLimit || draft.hasContextBudgetConflict || referenceApplyWorking || referencePriceLoading
+          || store.configurationWaitingForAdmission)
         if credentialSave != nil {
           ProgressView("正在保存密钥…").controlSize(.small)
         }
       }
-    }.frame(maxWidth: .infinity, minHeight: 530).disabled(store.configSaving).onAppear(
+    }.frame(maxWidth: .infinity, maxHeight: .infinity).disabled(store.configSaving).onAppear(
       perform: {
         ownerEpoch = store.identityEpoch
         budgetPreviewVisible = true
@@ -718,7 +835,7 @@ struct ModelEditor: View {
           warning = "旧配置包含当前协议不支持的兼容选项。保存后将移除这些选项；尚未发送测试或聊天请求。"
         }
         if draft.chatTemplate?.isEmpty == true { draft.chatTemplate = nil }
-        if page == "connection" { loadSecret() }
+        loadSecret()
       }
     )
     .onChange(of: store.identityEpoch) { _, _ in
@@ -753,13 +870,9 @@ struct ModelEditor: View {
         planningInput = nil
       }
     }
+    .onChange(of: hasUnsavedChanges, initial: true) { _, dirty in onDirtyChange(dirty) }
     .onChange(of: secret) { _, _ in saveRequiresAuthorization = false }
     .onChange(of: draft.authentication) { _, _ in loadSecret() }
-    .onChange(of: page) { _, next in
-      if next == "connection" && !credentialLoaded { loadSecret() }
-      if next == "budget" { loadSavedReferencePrice() }
-      scheduleBudgetPreview()
-    }
     .onChange(of: budgetPreviewKey) { _, key in
       if let appliedReferenceKey, !appliedReferenceKey.hasSameAdviceSource(as: key) {
         clearReferenceApplication()
@@ -790,6 +903,7 @@ struct ModelEditor: View {
         draft.credentialRevision == before.credentialRevision, draft.keyEnvironment == before.keyEnvironment,
         draft.hasSameDeploymentRoute(as: after)
       else { return }
+      let wasClean = draft == before && secret == (originalSecret ?? "") && !invalidBudgetInput
       // A fresh bound observation owns these fields. Keeping a dirty manual
       // modality beside its read-only receipt would make the editor unsavable.
       let observed = after.capabilitiesRecord != nil
@@ -812,11 +926,12 @@ struct ModelEditor: View {
       draft.deploymentCapabilitiesRecord = after.deploymentCapabilitiesRecord
       draft.deploymentCapabilitiesRevision = after.deploymentCapabilitiesRevision
       draft.deploymentCapabilityIssue = after.deploymentCapabilityIssue
-    }
-    .sheet(item: $deploymentReview) { review in
-      DeploymentConfirmationView(review: review,
-        issue: deploymentReviewIssue(review), working: deploymentConfirmationWorking,
-        cancel: { deploymentReview = nil }, confirm: { confirmDeployment(review) })
+      if wasClean {
+        // Receipts and service observations are not unsaved user edits.
+        original = after
+        draft = after
+        onDirtyChange(false)
+      }
     }
   }
   private var savedDeploymentProfile: ModelProfile? {
@@ -824,11 +939,11 @@ struct ModelEditor: View {
   }
   private var deploymentDraftIssue: String? {
     guard ownerEpoch == store.identityEpoch, let saved = savedDeploymentProfile else {
-      return "请先保存模型配置，再审核其部署声明。"
+      return "请先用下方保存按钮保存模型，再在此审核其部署声明。"
     }
     guard credentialRead == nil, credentialSave == nil,
       secret == (originalSecret ?? ""), draft == saved else {
-      return "本页有未保存的编辑或凭据变化，请先保存，再审核保存版本。"
+      return "本页有未保存的编辑或凭据变化，请用下方保存按钮保存后在此审核。"
     }
     return nil
   }
@@ -869,7 +984,7 @@ struct ModelEditor: View {
           }
         }.accessibilityIdentifier("model.deployment.review")
           .disabled(deploymentDraftIssue != nil || !store.configurationReady || store.busy
-            || store.hasChatRuns || store.configSaving || store.checkingConnection || hasActiveChat)
+            || store.hasChatRuns || store.configSaving || store.checkingConnection || hasConfigurationLock)
         Button("重新读取保存配置") {
           let epoch = store.identityEpoch, instance = editorInstance
           store.reloadDeploymentConfiguration { ok, message in
@@ -893,6 +1008,11 @@ struct ModelEditor: View {
           }
         }.accessibilityIdentifier("model.deployment.reload")
           .disabled(store.busy || store.hasChatRuns || store.configSaving || store.checkingConnection)
+      }
+      if let review = deploymentReview {
+        DeploymentConfirmationView(review: review,
+          issue: deploymentReviewIssue(review), working: deploymentConfirmationWorking,
+          cancel: { deploymentReview = nil }, confirm: { confirmDeployment(review) })
       }
       if !deploymentConfirmationStatus.isEmpty {
         Text(deploymentConfirmationStatus).font(.callout).textSelection(.enabled)
@@ -924,7 +1044,7 @@ struct ModelEditor: View {
         || !ChatBudgetPreview.matchesPersistedConnection(preview, original))
   }
   private var matchingBudgetPreview: ChatBudgetPreview? {
-    guard budgetPreviewVisible, page == "budget", budgetPreviewResultKey == budgetPreviewKey,
+    guard budgetPreviewVisible, budgetPreviewResultKey == budgetPreviewKey,
       budgetPreviewKey.unavailableReason == nil,
       let budgetPreview, budgetPreview.hasMeasurement else { return nil }
     return budgetPreview
@@ -1002,7 +1122,7 @@ struct ModelEditor: View {
   }
   private func scheduleBudgetPreview(immediate: Bool = false, keepMeasurement: Bool = false) {
     invalidateBudgetPreview(keepMeasurement: keepMeasurement)
-    guard budgetPreviewVisible, page == "budget" else { return }
+    guard budgetPreviewVisible else { return }
     let key = budgetPreviewKey
     guard key.unavailableReason == nil else { return }
     let request = budgetPreviewRequest
@@ -1010,10 +1130,10 @@ struct ModelEditor: View {
     let planning = draft.contextPlanningInputLimit
     budgetPreviewLoading = true
     let work = DispatchWorkItem {
-      guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
+      guard budgetPreviewVisible, budgetPreviewRequest == request,
         store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
       store.previewChatBudget(key, referencePrice: price, referencePlanningInput: planning) { reply, raw in
-        guard budgetPreviewVisible, page == "budget", budgetPreviewRequest == request,
+        guard budgetPreviewVisible, budgetPreviewRequest == request,
           store.identityEpoch == key.epoch, budgetPreviewKey == key else { return }
         budgetPreviewWork = nil
         budgetPreviewLoading = false
@@ -1052,6 +1172,10 @@ struct ModelEditor: View {
           budgetNotice = ""
         }))
         .accessibilityIdentifier("model.contextBudget.planningInput")
+      if let value = planningInput, Int(value).map({ !(0...Int(Int32.max)).contains($0) }) ?? true {
+        Text("请输入0到\(Int32.max)之间的整数；修正后再保存。").font(.caption).foregroundStyle(.red)
+          .accessibilityIdentifier("model.contextBudget.saveBlocked")
+      }
       Text("可按部署容量或单次费用计划填写，单位为输入 token，包含协议余量。")
         .font(.caption).foregroundStyle(.secondary)
       if draft.contextPlanningInputLimit != nil {
@@ -1082,7 +1206,7 @@ struct ModelEditor: View {
     return advice
   }
   private var referencePriceCanRefresh: Bool {
-    capabilityConnectionMatchesSaved && !hasActiveChat && !store.hasChatRuns
+    capabilityConnectionMatchesSaved && !hasConfigurationLock && !store.hasChatRuns
       && !store.busy && !store.configSaving && !store.checkingConnection
       && credentialRead == nil && credentialSave == nil && !referencePriceLoading
   }
@@ -1167,13 +1291,13 @@ struct ModelEditor: View {
     appliedReferencePlanningInput = nil
   }
   private func loadSavedReferencePrice() {
-    guard budgetPreviewVisible, page == "budget", referencePriceCanRefresh,
+    guard budgetPreviewVisible, referencePriceCanRefresh,
       referencePrice?.isFresh != true else { return }
     let request = UUID(), instance = editorInstance, id = draft.id
     referencePriceRequest = request
     store.readReferencePrice(model: id, revision: store.configRevision) { quote in
       guard referencePriceRequest == request, editorInstance == instance, draft.id == id,
-        budgetPreviewVisible, page == "budget", capabilityConnectionMatchesSaved,
+        budgetPreviewVisible, capabilityConnectionMatchesSaved,
         let quote else { return }
       referencePrice = quote
       referencePriceIssue = "已读取有效期内的公开参考价格。"
@@ -1227,7 +1351,7 @@ struct ModelEditor: View {
     }
   }
   private func applyReferenceAdvice() {
-    guard budgetPreviewVisible, page == "budget" else { return }
+    guard budgetPreviewVisible else { return }
     guard let price = referencePrice, price.isFresh else {
       referencePriceIssue = "公开参考记录已过期或不可用，请刷新公开价格。"
       clearReferenceApplication()
@@ -1244,7 +1368,7 @@ struct ModelEditor: View {
     store.previewChatBudget(key, referencePrice: price.id, referencePlanningInput: planning) { reply, raw in
       guard editorInstance == instance, referenceApplyRequest == request else { return }
       referenceApplyWorking = false
-      guard budgetPreviewVisible, page == "budget",
+      guard budgetPreviewVisible,
         budgetPreviewKey == key, referencePrice?.id == price.id,
         draft.contextPlanningInputLimit == planning else {
         referencePriceIssue = "草稿、价格或配置已变化，请核对新预览后应用。"
@@ -1337,7 +1461,7 @@ struct ModelEditor: View {
     readEditorCredential(submittedDraft.keychainID, allowInteraction: allowInteraction) { [self] result in
       guard credentialRead == attempt else { return }
       credentialRead = nil
-      guard store.identityEpoch == epoch, store.configRevision == revision, page == "connection",
+      guard store.identityEpoch == epoch, store.configRevision == revision,
         draft == submittedDraft, secret == submittedSecret else { return }
       switch result {
       case .success(let saved):
@@ -1366,7 +1490,7 @@ struct ModelEditor: View {
     budgetInput = nil
     planningInput = nil
     guard credentialSave == nil, !allowInteraction || saveRequiresAuthorization else { return }
-    guard credentialRead == nil, ownerEpoch == store.identityEpoch, !store.busy, !store.configSaving else {
+    guard credentialRead == nil, ownerEpoch == store.identityEpoch, store.managingConfigurationAvailable else {
       error = "身份已变化或配置正在使用，请重新打开后操作。"
       return
     }
@@ -1378,8 +1502,7 @@ struct ModelEditor: View {
       !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !draft.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       let u = URL(string: draft.endpoint), ["http", "https"].contains(u.scheme ?? ""),
-      u.host != nil, u.user == nil, u.password == nil, u.query == nil, draft.maxOutput > 0,
-      draft.maxOutput <= min(draft.effectiveOutputLimit, 65536)
+      u.host != nil, u.user == nil, u.password == nil, u.query == nil, draft.hasValidOutputLimit
     else {
       error = "请检查模型名称、服务地址、模型 ID 与输出限制。"
       return
@@ -1393,12 +1516,6 @@ struct ModelEditor: View {
       return
     }
     let keyChanged = draft.providerID == nil && credentialLoaded && secret != (originalSecret ?? "")
-    var comparable = draft
-    comparable.name = original.name
-    if hasActiveChat && (comparable != original || keyChanged) {
-      error = "这个模型仍有未完成的回合。可更改显示名称；连接、预算与凭据需要在回合结束后修改。"
-      return
-    }
     guard keyChanged else {
       commit(draft, credentialID: nil)
       return
@@ -1424,7 +1541,7 @@ struct ModelEditor: View {
           return
         }
         credentialSave = nil
-        guard store.configRevision == revision, draft == submittedDraft, secret == token, !hasActiveChat else {
+        guard store.configRevision == revision, draft == submittedDraft, secret == token else {
           error = "配置或会话状态已变化，密钥未应用。请核对后重试。"
           if case .success = result { discardStagedCredential(id, instance: editorInstance) }
           return
@@ -1479,7 +1596,16 @@ struct ModelEditor: View {
       guard current else { return }
       if ok {
         store.connectionStatus = ""
-        onClose()
+        if let saved = store.profiles.first(where: { $0.id == profile.id }) {
+          original = saved
+          draft = saved
+          secret = ""
+          originalSecret = nil
+          onDirtyChange(false)
+          deploymentReview = nil
+          error = ""
+          warning = "已保存，可在本页继续审核部署声明。"
+        }
       } else {
         error = message
       }

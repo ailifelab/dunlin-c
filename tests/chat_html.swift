@@ -9,6 +9,21 @@ import Foundation
     for value in ["<h1>清楚的回复</h1>", "<strong>重点</strong>", "<code>code</code>",
       "<table>", "<th>项目</th>", "<td>已完成</td>", "<blockquote>", "class='list-item'",
       "href='dunlin-copy:\(doc.sourceID)/0'", "&lt;&amp;&gt;"] { precondition(doc.html.contains(value), value) }
+    let localURL = "http://127.0.0.1:8787/"
+    let boldURL = ChatHTMLDocument("刷新 **\(localURL)**（建议 `Cmd + Shift + R` 强刷一次）", dark: false, fontSize: 16)
+    let previouslyLinked = ChatHTMLDocument(
+      #"刷新 **[http://127.0.0.1:8787/\*\*（建议](http://127.0.0.1:8787/**（建议) `Cmd + Shift + R` 强刷一次）"#,
+      dark: false, fontSize: 16)
+    for result in [boldURL, previouslyLinked] {
+      precondition(result.html.contains("href='\(localURL)'") && result.html.contains("<strong>\(localURL)</strong>"))
+      precondition(result.html.contains("（建议 <code>Cmd + Shift + R</code> 强刷一次）"))
+    }
+    let bareURL = ChatHTMLDocument("刷新 \(localURL)，再继续。", dark: false, fontSize: 16)
+    precondition(bareURL.html.contains("href='\(localURL)'") && bareURL.html.contains("</a>，再继续。"))
+    let literalURL = ChatHTMLDocument("`**\(localURL)**（建议）` [example](https://example.com/a_(b))",
+      dark: false, fontSize: 16)
+    precondition(literalURL.html.contains("<code>**\(localURL)**（建议）</code>"))
+    precondition(literalURL.html.contains("href='https://example.com/a_(b)'"))
     let hostile = "[x](javascript:alert(1)) [local](file:///private/fixture) [web](https://example.com/test)\n\n<script>alert('x')</script><img src='http://127.0.0.1:1/pixel'><iframe src='file:///private/fixture'></iframe>"
     let safe = ChatHTMLDocument(hostile, dark: true, fontSize: .infinity).html
     precondition(!safe.contains("<script>") && !safe.contains("<img ") && !safe.contains("<iframe "))

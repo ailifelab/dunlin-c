@@ -66,6 +66,10 @@ class Model(BaseHTTPRequestHandler):
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.close_connection = True
             return
+        if sys.platform == 'darwin' and self.server.mode == 'ok':
+            self.server.guidance = sum(
+                4 + (len(m['content'].encode('utf-16-le')) + 7) // 8
+                for m in request['messages'] if m['role'] == 'system' and m.get('content'))
         summary = 'DUNLIN_CONTEXT_CHECKPOINT_V1:' in request['messages'][-1]['content']
         self.server.requests.append('summary' if summary else 'model')
         if summary and self.server.mode == 'fail':
@@ -116,13 +120,19 @@ def check(server, work, handle, scenario):
     before = unpack(lib.dc_messages(handle, chat))
     # Fail the required summary above the actual token cap. Below that cap
     # the failed optional summary now deliberately continues the original run.
-    config['desktop_context'] = dict(modelLimit=1900, deploymentLimit=0, selectedLimit=1900,
+    limit, repetitions = 1900, 255
+    if sys.platform == 'darwin':
+        # Match token_estimate.c for the current native guidance. With 2200
+        # input tokens left, five turns (~930) plus the new prompt (~1500)
+        # force compaction, while two retained turns plus the prompt fit.
+        limit, repetitions = server.guidance + 2200 + 128 + 128, 600
+    config['desktop_context'] = dict(modelLimit=limit, deploymentLimit=0, selectedLimit=limit,
                                      outputLimit=512, requestedOutput=128, reserve=128,
                                      strategy='semantic', automatic=True, threshold=.4,
                                      retainTurns=2, summaryOutput=128)
     server.requests.clear()
     server.mode = scenario
-    prompt = b'verify ' + b'next step ' * 255 + b'end'
+    prompt = b'verify ' + b'next step ' * repetitions + b'end'
     outcome, committed = run(prompt)
     expected = 'cancelled' if scenario == 'hold' else 'failed'
     assert outcome['status'] == expected and committed, outcome

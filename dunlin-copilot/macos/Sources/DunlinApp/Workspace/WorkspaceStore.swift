@@ -4,6 +4,13 @@ import Combine
 import Security
 import SwiftUI
 
+// Known/accepted ImplicitStrongCapture diagnostic: an inner weak self capture
+// differs from the outer run closure's strong ownership. execute explicitly
+// retains self for the run. finish must stay weak because deferredFollowupResumes
+// stores completion; making it strong creates Store -> deferred callback -> Store.
+// Keep both capture lists and the existing run lifetime; do not refactor finish
+// or finishAndCheckFollowups merely to silence this diagnostic.
+
 // Opaque C references cross queues as values; all dereferences occur on queue.
 final class NativeStoreReference: @unchecked Sendable {
   let raw: OpaquePointer
@@ -50,6 +57,8 @@ struct LivePermissionSelection {
 
 @MainActor private final class ChatRun {
   let chat: String
+  let profile: String
+  let credentialReference: String
   let workspace: String
   let title: String
   let remoteTask: String?
@@ -64,15 +73,30 @@ struct LivePermissionSelection {
   var reasoning = ""
   var reasoningKind = "reasoning"
   var model: String?
+  var rateWait: ModelRateWait?
+  var retryAfter: Date?
+  var quotaSnapshot: ProviderUsageSnapshot?
+  var refreshQuotaAfterRun: ModelProfile?
   var activity: [String] = []
   var runningTools: [ActiveToolSummary] = []
   var compacting = false
   var approval: ToolApprovalPanel?
+  var imageQuestion: DockerImageQuestion?
+  var imageGrant = ImageChecklistGrant()
   var checkpointRun: String?
+  var restartable = false
+  var restartOnQuit = false
+  let credentialRevision: Int?
+  let workspaceRevision: Int64?
+  var capturedConfiguration = false
 
-  init(chat: String, row: Chat?, remoteTask: String?, foreground: Bool, scheduled: Bool, epoch: Int64,
+  init(chat: String, profile: ModelProfile, row: Chat?, remoteTask: String?, foreground: Bool, scheduled: Bool, epoch: Int64,
        livePermissions: NativeLivePermissions?, after sequence: Int) {
     self.chat = chat
+    self.profile = profile.id
+    self.credentialRevision = profile.credentialRevision
+    self.workspaceRevision = row?.workspaceRevision
+    self.credentialReference = profile.keychainID
     self.epoch = epoch
     self.livePermissions = livePermissions
     workspace = row?.workspace ?? ""
@@ -85,6 +109,8 @@ struct LivePermissionSelection {
 
   func cancel() {
     callbacks.cancel()
+    imageGrant = ImageChecklistGrant()
+    imageQuestion?.answer(.cancel)
     approval?.cancel()
   }
 }
@@ -98,11 +124,13 @@ private struct ChatRunIssue {
   var compactionCancelled = false
   var credential: (epoch: Int64, chat: String, model: String)?
   var recoverableCredential = false
+  var turnCredentialIssue = false
   var credentialGoal: GoalContinuation?
 }
 
 @MainActor final class WorkspaceStore: ObservableObject {
-  private var goalWake: (chat: String, task: Task<Void, Never>)?
+  private var goalChecks: [String: UUID] = [:]
+  private var goalWakes: [String: Task<Void, Never>] = [:]
   private var scanningSchedule = false
   private var scheduleCursor: String?
   private var scheduleEpoch: Int64?
@@ -131,6 +159,7 @@ private struct ChatRunIssue {
   @Published var goalComposerRequest: GoalComposerRequest?
   @Published var credentialRecovery: (epoch: Int64, chat: String, model: String)?
   private var credentialFailure: (epoch: Int64, chat: String, model: String, message: String)?
+  var hasTurnCredentialIssue: Bool { selected.flatMap { chatRunIssues[$0]?.turnCredentialIssue } == true }
   var canRecoverCredential: Bool {
     guard let recovery = credentialRecovery else { return false }
     let savedAction = failedTurn?.chat == selected || chatRunIssues[recovery.chat]?.credentialGoal != nil
@@ -172,12 +201,274 @@ private struct ChatRunIssue {
   @Published var liveModelName: String?
   @Published private(set) var activeToolSummary: ActiveToolSummary?
   private var chatRuns: [String: ChatRun] = [:]
+  var imageQuestion: DockerImageQuestion? { selected.flatMap { chatRuns[$0]?.imageQuestion } }
+  @Published private(set) var quittingChats = false
+  @Published private var launchRestarts: [ChatRestart] = []
+  private var restartsLoaded = false
+  @Published private var providerLimits = ProviderQuotaLimits()
+  private var quotaRefreshes: [String: UUID] = [:]
+
+  var selectedQuotaLimit: QuotaRecovery? {
+    guard let model = profiles.first(where: { $0.id == profileID }) else { return nil }
+    return providerLimits.limit(model)
+  }
+
+  var hasCurrentQuotaOutcome: Bool {
+    turnOutcomes.contains { $0.isRateLimit && $0.retryRun != nil && !$0.changedModel(profileID) }
+  }
+
+  private func saveLimits(_ updated: ProviderQuotaLimits) {
+    guard updated != providerLimits else { return }
+    providerLimits = updated
+    do { try updated.save(directory) }
+    catch { self.error = "无法保存本地额度记录，可手动重试。" }
+  }
+
+  private func expireLimits() {
+    var updated = providerLimits
+    updated.expire(at: .now)
+    if updated != providerLimits {
+      for model in profiles where updated.limit(model) != providerLimits.limit(model) {
+        reportedUsage.removeValue(forKey: model.id)
+      }
+      saveLimits(updated)
+    }
+  }
+
+  private func recordLimit(_ wait: QuotaRecovery, model: ModelProfile) {
+    guard !wait.blocked.isEmpty || wait.retryAfter != nil else { return }
+    var updated = providerLimits
+    updated.set(wait, for: model)
+    updated.expire(at: .now)
+    saveLimits(updated)
+  }
+
+  private func applyUsage(_ snapshot: ProviderUsageSnapshot, model: ModelProfile) {
+    let key = ProviderQuotaLimits.key(model)
+    for peer in profiles where ProviderQuotaLimits.key(peer) == key {
+      reportedUsage[peer.id] = ReportedUsage(model: peer, snapshot: snapshot)
+    }
+    var fresh = QuotaRecovery(route: QuotaRecovery.routeKey(model), checkAt: .now)
+    let old = providerLimits.limit(model)
+    fresh.known = old?.known ?? []
+    fresh.blocked = old?.blocked ?? []
+    _ = fresh.observe(snapshot, now: .now)
+    if !fresh.blocked.isEmpty {
+      for window in fresh.blocked where fresh.resetDates?[window] == nil {
+        if let date = old?.resetDates?[window] { fresh.resetDates?[window] = date }
+      }
+      recordLimit(fresh, model: model)
+    } else if !fresh.lookupUnavailable {
+      var updated = providerLimits
+      updated.set(nil, for: model)
+      saveLimits(updated)
+    }
+  }
+
+  private func refreshAfterRetry(_ model: ModelProfile, chat: String) {
+    let key = ProviderQuotaLimits.key(model)
+    let request = UUID(), epoch = identityEpoch, directory = self.directory, read = quotaReader
+    quotaRefreshes[key] = request
+    Task {
+      let snapshot = await Task.detached(priority: .utility) { read(model, directory) }.value
+      guard self.identityEpoch == epoch, self.quotaRefreshes[key] == request else { return }
+      self.quotaRefreshes.removeValue(forKey: key)
+      guard self.profiles.contains(where: { $0.id == model.id && ProviderQuotaLimits.key($0) == key }),
+            let snapshot else { return }
+      self.applyUsage(snapshot, model: model)
+      if var ticket = self.launchRestarts.first(where: { $0.chat == chat && $0.profile == model.id }),
+         ticket.quota?.automatic == true {
+        _ = ticket.quota?.observe(snapshot, now: .now)
+        self.enqueueQuota(ticket)
+      }
+    }
+  }
+  var quotaReader: @Sendable (ModelProfile, URL) -> ProviderUsageSnapshot? = {
+    ProviderUsageView.recoverySnapshot($0, directory: $1)
+  }
+  var supportsQuotaRead: (ModelProfile) -> Bool = {
+    dc_provider_usage_supported($0.authentication ?? "auto", $0.endpoint) != 0
+  }
+  private var checkingRestart = false
+  private var quitRestarts: Set<String> = []
+
+  private func rememberRun(_ run: ChatRun, token: String, exiting: Bool) {
+    guard run.restartable, let identity = currentIdentity?.id else { return }
+    do {
+      try ChatRestart(identity: identity, chat: run.chat, profile: run.profile,
+        credentialRevision: run.credentialRevision, workspaceRevision: run.workspaceRevision,
+        run: token, exiting: exiting).save(in: directory)
+    } catch { self.error = "无法保存自动恢复信息，请重新打开聊天后手动继续。" }
+  }
+
+  private func forgetRun(_ chat: String) {
+    launchRestarts.removeAll { $0.chat == chat }
+    do { try ChatRestart.clear(in: directory, chat: chat) }
+    catch { self.error = "无法清除任务恢复标记，请检查工作空间权限。" }
+  }
+
+  func pauseChatsForQuit() -> Bool {
+    guard !chatRuns.isEmpty, chatRuns.values.allSatisfy({ $0.restartable }),
+          agentWorkers.isEmpty, helperWorkers.isEmpty, mediaCallID == nil else { return false }
+    quittingChats = true
+    for run in chatRuns.values where !run.callbacks.isCancelled() {
+      quitRestarts.insert(run.chat)
+      run.restartOnQuit = true
+      if let token = run.checkpointRun { rememberRun(run, token: token, exiting: true) }
+      run.cancel()
+    }
+    return true
+  }
+
+  func cancelChatQuit() {
+    quittingChats = false
+    for chat in quitRestarts {
+      chatRuns[chat]?.restartOnQuit = false
+      forgetRun(chat)
+    }
+    quitRestarts.removeAll()
+  }
+
+  func quotaWait(for outcome: AgentTurnOutcome) -> QuotaRecovery? {
+    guard var wait = launchRestarts.first(where: { $0.chat == selected && $0.run == outcome.retryRun })?.quota
+    else { return nil }
+    if wait.automatic == false {
+      guard let current = selectedQuotaLimit else { return nil }
+      wait.blocked = current.blocked
+      wait.resetDates = current.resetDates
+      wait.retryAfter = current.retryAfter
+    }
+    return wait
+  }
+
+  func pauseQuotaWait(_ outcome: AgentTurnOutcome) {
+    guard let chat = selected, quotaWait(for: outcome) != nil else { return }
+    forgetRun(chat)
+  }
+
+  private func enqueueQuota(_ ticket: ChatRestart) {
+    do {
+      try ticket.save(in: directory)
+      launchRestarts.removeAll { $0.chat == ticket.chat }
+      launchRestarts.append(ticket)
+    } catch {
+      forgetRun(ticket.chat)
+      self.error = "无法保存额度复查时间，请手动继续。"
+    }
+  }
+
+  private func waitForQuota(_ run: ChatRun, token: String, model: ModelProfile, previous: QuotaRecovery?) {
+    guard let identity = currentIdentity?.id else { return }
+    var wait = QuotaRecovery(route: QuotaRecovery.routeKey(model), checkAt: .now)
+    wait.automatic = supportsQuotaRead(model)
+    wait.retryAfter = run.retryAfter
+    wait.needsPlanEvidence = QuotaRecovery.isPlan(model)
+    if let previous { wait.retryDepth = min(previous.retryDepth + 1, 5) }
+    if let snapshot = run.quotaSnapshot,
+       snapshot.windows?.contains(where: { $0.remainingPercent == 0 || $0.remaining == 0 }) == true {
+      _ = wait.observe(snapshot, now: .now)
+    }
+    // A subsequent 429 may carry just Retry-After or only one window.
+    // It cannot clear a longer-lived limit that the response omitted.
+    if let cached = providerLimits.limit(model) {
+      wait.known.formUnion(cached.known)
+      wait.blocked.formUnion(cached.blocked)
+      var dates = cached.resetDates ?? [:]
+      dates.merge(wait.resetDates ?? [:]) { _, latest in latest }
+      wait.resetDates = dates
+      wait.retryAfter = [wait.retryAfter, cached.retryAfter].compactMap { $0 }.max()
+      if let deadline = wait.resumeAfter { wait.checkAt = max(wait.checkAt, deadline) }
+    }
+    recordLimit(wait, model: model)
+    if wait.automatic == false && wait.blocked.isEmpty && wait.retryAfter == nil {
+      forgetRun(run.chat)
+      return
+    }
+    enqueueQuota(ChatRestart(identity: identity, chat: run.chat, profile: run.profile,
+      credentialRevision: run.credentialRevision, workspaceRevision: run.workspaceRevision,
+      run: token, exiting: false, quota: wait))
+  }
+
+  private var canCheckRestarts: Bool {
+    !busy && !terminating && !quittingChats && configurationReady && pendingIdentitySwitch == nil &&
+      !switchingModel && !configSaving && !checkingConnection && !creatingChat && !workspaceTransitioning
+  }
+
+  private func restoreNextChat() {
+    guard !checkingRestart, canCheckRestarts,
+          let ticket = launchRestarts.first(where: { $0.quota?.automatic != false && ($0.quota?.checkAt ?? .distantPast) <= Date.now }) else { return }
+    guard currentIdentity?.id == ticket.identity else {
+      launchRestarts.removeAll { $0 == ticket }
+      return
+    }
+    checkingRestart = true
+    validateRestart(ticket, quotaConfirmed: false)
+  }
+
+  private func validateRestart(_ ticket: ChatRestart, quotaConfirmed: Bool) {
+    let epoch = identityEpoch
+    readLocalView(["op":"chat.outcomes", "chat":ticket.chat], as: [AgentTurnOutcome].self) { reply in
+      self.checkingRestart = false
+      guard self.identityEpoch == epoch, self.currentIdentity?.id == ticket.identity,
+            self.canCheckRestarts, self.launchRestarts.contains(ticket) else { return }
+      guard ChatRestart.read(in: self.directory, chat: ticket.chat) == ticket,
+            reply.ok, let outcome = reply.data?.last,
+            let row = self.chats.first(where: { $0.id == ticket.chat }),
+            !row.archived, row.workspaceAvailable != false, row.unsupportedCheckpoint != true,
+            row.model == ticket.profile, row.workspaceRevision == ticket.workspaceRevision,
+            let model = self.profiles.first(where: { $0.id == ticket.profile }),
+            model.credentialRevision == ticket.credentialRevision,
+            self.pendingChatChanges(for: ticket.chat) == nil,
+            ticket.permits(outcome, active: row.active) else {
+        self.forgetRun(ticket.chat)
+        return
+      }
+      if let wait = ticket.quota {
+        guard wait.route == QuotaRecovery.routeKey(model) else { self.forgetRun(ticket.chat); return }
+        guard self.quotaRefreshes[ProviderQuotaLimits.key(model)] == nil else { return }
+        if let until = self.providerLimits.limit(model)?.resumeAfter, until > Date.now, wait.blocked.isEmpty {
+          var deferred = ticket
+          deferred.quota?.checkAt = until
+          self.enqueueQuota(deferred)
+          return
+        }
+        if !quotaConfirmed {
+          self.checkingRestart = true
+          let read = self.quotaReader, directory = self.directory
+          Task {
+            let snapshot = await Task.detached(priority: .utility) { read(model, directory) }.value
+            guard self.identityEpoch == epoch else { return }
+            self.checkingRestart = false
+            guard self.launchRestarts.contains(ticket), !self.terminating, !self.quittingChats else { return }
+            if let snapshot { self.applyUsage(snapshot, model: model) }
+            var updated = ticket
+            updated.quota?.needsPlanEvidence = QuotaRecovery.isPlan(model)
+            if updated.quota?.observe(snapshot, now: .now) == true {
+              self.checkingRestart = true
+              self.validateRestart(ticket, quotaConfirmed: true)
+            } else {
+              self.enqueueQuota(updated)
+            }
+          }
+          return
+        }
+      }
+      self.forgetRun(ticket.chat)
+      self.run(input: nil, retry: row.active ? nil : ticket.run, restart: ticket)
+    }
+  }
   private var chatRunIssues: [String: ChatRunIssue] = [:]
   var canNavigateChats: Bool { !busy || chatRuns.values.contains(where: \.allowsChatNavigation) }
   var selectedChatBusy: Bool { selected.map(isChatRunning) == true || (busy && !canNavigateChats) }
   var selectedChatStopping: Bool { selected.flatMap { chatRuns[$0] }?.callbacks.isCancelled() ?? stopping }
   func isChatRunning(_ chat: String) -> Bool { chatRuns[chat] != nil }
   var hasChatRuns: Bool { !chatRuns.isEmpty }
+  var configurationWaitingForAdmission: Bool { chatRuns.values.contains { !$0.capturedConfiguration } }
+  var runningModelIDs: Set<String> { Set(chatRuns.values.map(\.profile)) }
+  var runningCredentialReferences: Set<String> { Set(chatRuns.values.map(\.credentialReference)) }
+  func modelInUse(_ id: String) -> Bool {
+    runningModelIDs.contains(id) || chats.contains { $0.model == id && $0.locksModelConfiguration }
+  }
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
 
   var currentRunCheckpoint: String? {
@@ -203,7 +494,10 @@ private struct ChatRunIssue {
           current.epoch == target.epoch, current.run == target.run,
           let control = chatRuns[target.chat]?.livePermissions
     else { return }
-    if dc_live_permissions_set(control.raw, mode) != 0 { objectWillChange.send() }
+    if dc_live_permissions_set(control.raw, mode) != 0 {
+      rememberDefaultPermission(mode)
+      objectWillChange.send()
+    }
   }
 
   private func publishRun() {
@@ -212,6 +506,7 @@ private struct ChatRunIssue {
     liveReasoning = run?.reasoning ?? ""
     liveReasoningKind = run?.reasoningKind ?? "reasoning"
     liveModelName = run?.model
+    rateWait = run?.rateWait
     activity = run?.activity ?? []
     let currentTool = run?.runningTools.last
     if activeToolSummary != currentTool { activeToolSummary = currentTool }
@@ -316,6 +611,13 @@ private struct ChatRunIssue {
   @Published private(set) var commandTemplateError = ""
   @Published private(set) var commandTemplate: URL?
   @Published var activity: [String] = []
+  @Published private(set) var rateWait: ModelRateWait?
+  @Published private var reportedUsage: [String: ReportedUsage] = [:]
+
+  func usageReceipt(for model: ModelProfile) -> ReportedUsage? {
+    guard let receipt = reportedUsage[model.id], receipt.matches(model) else { return nil }
+    return receipt
+  }
   @Published var projects: [ProjectRecord] = []
   @Published var route = "chat"
   @Published var selectedProject: String?
@@ -413,6 +715,12 @@ private struct ChatRunIssue {
   var receiptRequestID = UUID()
   var grantRequestID = UUID()
   @Published var settingsSection = "通用"
+
+  func showSettings(_ section: String, using openSettings: OpenSettingsAction) {
+    settingsSection = section
+    openSettings()
+  }
+
   @Published var connectionStatus = ""
   @Published var checkingConnection = false
   @Published var connectionTests: [ProviderConnectionTest] = []
@@ -454,6 +762,13 @@ private struct ChatRunIssue {
           configSaving = false
         }
         accountAuthorizationSessions = nil
+        reportedUsage.removeAll()
+        providerLimits = ProviderQuotaLimits()
+        quotaRefreshes.removeAll()
+        checkingRestart = false
+        launchRestarts.removeAll()
+        restartsLoaded = false
+        rateWait = nil
         commandTemplateError = ""
       }
     }
@@ -710,6 +1025,8 @@ private struct ChatRunIssue {
   let agentMailQueue = DispatchQueue(label: "org.dunlin.desktop.agent-mail", qos: .userInitiated)
   let draftQueue = DispatchQueue(label: "org.dunlin.desktop.chat-drafts", qos: .userInitiated)
   var handle: NativeStoreReference?
+  let configurationQueue = DispatchQueue(label: "org.dunlin.desktop.configuration", qos: .utility)
+  var configurationWorker: NativeStoreReference?
   private var openingDesktop = false
   var inboundMCP: NativeMCPHost?
   var mcpReviewAlert: ToolApprovalPanel? {
@@ -850,6 +1167,7 @@ private struct ChatRunIssue {
       }
       let templateOpened = commandEnvironmentLoaded
       let registry = h.flatMap { self.loadConfiguration($0) }
+      let configurationWorker = h.flatMap { dc_open_agent_worker($0.raw) }.map { NativeStoreReference(raw: $0) }
       DispatchQueue.main.async {
         self.openingDesktop = false
         guard let h else {
@@ -866,6 +1184,7 @@ private struct ChatRunIssue {
         self.commandTemplateNeedsRestart = false
         self.commandEnvironmentLoaded = templateOpened
         self.handle = h
+        self.configurationWorker = configurationWorker
         if let registry {
           self.acceptConfiguration(registry)
         } else {
@@ -873,7 +1192,11 @@ private struct ChatRunIssue {
         }
         self.registerMemorySubjects()
         self.configureExtensionAssets()
-        self.reloadProjects();self.reload()
+        self.reloadProjects()
+        self.reload { loaded in
+          guard loaded else { return }
+          self.restoreNextChat()
+        }
         self.prepareIndex()
         self.reloadLocalIndex()
         self.startInboundMCP()
@@ -902,11 +1225,21 @@ private struct ChatRunIssue {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard let self else { return }
+        guard !self.quittingChats, !self.terminating else { continue }
+        self.expireLimits()
+        self.restoreNextChat()
         self.pollScheduledWake()
         self.pollLocalIndex()
       }
     }
   }
+  func rememberDefaultPermission(_ mode: String) {
+    guard ["request", "agent", "full-access"].contains(mode), handle != nil,
+      pendingIdentitySwitch == nil, !terminating else { return }
+    generalPreferences.defaultPermissionMode = mode
+    saveSettings()
+  }
+
   func saveSettings() {
     guard handle != nil else { return }
     do {
@@ -951,6 +1284,12 @@ private struct ChatRunIssue {
           if let project = self.currentProject { self.reloadProjectReferences(project) }
         }
         self.chatCatalogLoaded = true
+        if !self.restartsLoaded {
+          self.restartsLoaded = true
+          self.providerLimits = ProviderQuotaLimits.load(self.directory)
+          self.expireLimits()
+          self.launchRestarts = ChatRestart.pending(in: self.directory)
+        }
         if self.selected == nil && self.route == "chat" {
           self.selected = rows.first(where: { !$0.archived })?.id
           if self.selected == nil && !self.profiles.isEmpty && !self.creatingChat && !self.busy {
@@ -1044,7 +1383,44 @@ private struct ChatRunIssue {
   func removeChat(_ chat: Chat) {
     guard !workspaceTransitioning, handle != nil,
           chats.contains(where: { $0.id == chat.id }), chatRuns[chat.id] == nil else { return }
-    cleanupChat = chat
+    let epoch = identityEpoch
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.identityEpoch == epoch, !self.workspaceTransitioning,
+        let current = self.chats.first(where: { $0.id == chat.id }), !self.isChatRunning(chat.id) else { return }
+      self.cleanupChat = current
+    }
+  }
+
+  func projectHasRunningChats(_ project: String) -> Bool {
+    chats.contains { $0.project == project && chatRuns[$0.id] != nil }
+  }
+
+  func forgetRemovedProjectChats(_ ids: [String]) {
+    let removed = Set(ids)
+    let changes = directory.appendingPathComponent("changes")
+    queue.async {
+      for id in ids {
+        try? FileManager.default.removeItem(at: changes.appendingPathComponent(id + ".json"))
+      }
+    }
+    forgetDeletedChats(removed)
+  }
+
+  private func forgetDeletedChats(_ removed: Set<String>) {
+    chats.removeAll { removed.contains($0.id) }
+    hits.removeAll { removed.contains($0.chat) }
+    for id in removed {
+      drafts.removeValue(forKey: id)
+      reincludeSelections.removeValue(forKey: id)
+    }
+    if let selected, removed.contains(selected) {
+      draftSave?.cancel()
+      resetAttachments()
+      draft = ""
+      self.selected = nil
+      messages = []
+      if chats.isEmpty { route = "archive" }
+    }
   }
 
   func deleteReviewedChats(_ reviewed: [Chat], preserveMemories: Bool = false, completion: @escaping (Int) -> Void) {
@@ -1063,20 +1439,7 @@ private struct ChatRunIssue {
       DispatchQueue.main.async {
         self.deletingChats = false
         guard self.identityEpoch == epoch else { return }
-        self.chats.removeAll { removed.contains($0.id) }
-        self.hits.removeAll { removed.contains($0.chat) }
-        for id in removed {
-          self.drafts.removeValue(forKey: id)
-          self.reincludeSelections.removeValue(forKey: id)
-        }
-        if let selected = self.selected, removed.contains(selected) {
-          self.draftSave?.cancel()
-          self.resetAttachments()
-          self.draft = ""
-          self.selected = nil
-          self.messages = []
-          if self.chats.isEmpty { self.route = "archive" }
-        }
+        self.forgetDeletedChats(removed)
         self.reload()
         self.reloadProjects()
         self.reloadGrants()
@@ -1124,7 +1487,7 @@ private struct ChatRunIssue {
   }
 
   func find() {
-    guard !busy, let h = handle else { return }
+    guard canNavigateChats, let h = handle else { return }
     let query = search
     submittedHistoryQuery = query
     let project = searchProject, days = searchDays
@@ -1154,21 +1517,29 @@ private struct ChatRunIssue {
         error = "请先移除待发附件，再使用 /goal。"
         return
       }
-      goalComposerRequest = GoalComposerRequest(chat: chat, epoch: identityEpoch, objective: objective)
-      editDraft("")
-      draftSave?.cancel()
-      persistDraft(chat, text: "")
+      goalComposerRequest = GoalComposerRequest(chat: chat, epoch: identityEpoch, objective: objective,
+        submittedDraft: draft, draftRevision: draftRevisions[chat])
+      persistDraft(chat)
       return
     }
     run(input: draft)
   }
+  func consumeGoalDraft(_ request: GoalComposerRequest) {
+    guard request.epoch == identityEpoch, selected == request.chat,
+          let original = request.submittedDraft, draft == original,
+          request.draftRevision == draftRevisions[request.chat] else { return }
+    editDraft("")
+    draftSave?.cancel()
+    persistDraft(request.chat, text: "")
+  }
+
   func resume() { run(input: nil) }
   func retryFailedTurn() {
     guard let failedTurn, failedTurn.chat == selected else{return}
     run(input:nil,retry:failedTurn.run,expandContext:failedTurn.expandContext)
   }
   func retryTurn(_ outcome: AgentTurnOutcome) {
-    guard canRetryTurn(outcome), let retry = outcome.retryRun else { return }
+    guard !outcome.changedModel(profileID), canRetryTurn(outcome), let retry = outcome.retryRun else { return }
     run(input: nil, retry: retry, expandContext: outcome.expandContext == true)
   }
   func canRetryTurn(_ outcome: AgentTurnOutcome) -> Bool {
@@ -1220,21 +1591,21 @@ private struct ChatRunIssue {
   }
   func run(input: String?, agent: AgentJob? = nil, retry:String? = nil, remote:NativeMCPRun? = nil,
            expandContext:Bool = false, allowCredentialInteraction:Bool = false,
-           goal: GoalContinuation? = nil, scheduled: ScheduledWake? = nil,
-           followup: ChatFollowupTarget? = nil) {
+           goal: GoalContinuation? = nil, goalChat: String? = nil, scheduled: ScheduledWake? = nil,
+           followup: ChatFollowupTarget? = nil, restart: ChatRestart? = nil) {
     let foreground = agent == nil && remote == nil && scheduled == nil
-    guard (foreground ? canNavigateChats : !busy), !switchingModel, !checkingConnection,
+    guard !quittingChats, (foreground ? canNavigateChats : !busy), !switchingModel, !checkingConnection,
       !configSaving, configurationReady, !workspaceTransitioning, pendingIdentitySwitch == nil,
       !terminating, !creatingChat, let owner = handle,
-      let id = scheduled?.chat ?? followup?.chat ?? selected, chatRuns[id] == nil, followupChecks[id] == nil,
+      let id = restart?.chat ?? scheduled?.chat ?? followup?.chat ?? goalChat ?? selected, chatRuns[id] == nil, followupChecks[id] == nil,
       followup == nil || pendingChatChanges(for: id) == nil,
       let p = profiles.first(where: {
-        $0.id == (scheduled?.model ?? (followup == nil ? profileID : chats.first { $0.id == id }?.model))
+        $0.id == (restart?.profile ?? scheduled?.model ?? (followup == nil && goalChat == nil ? profileID : chats.first { $0.id == id }?.model))
       })
     else { return }
     let runRow = chats.first { $0.id == id }
     let backgroundSchedule = scheduled != nil && selected != id
-    if goalWake?.chat == id { cancelGoalWake() }
+    cancelGoalWake(chat: id)
     if runRow?.unsupportedCheckpoint == true {
       error = "此回合使用不再支持的存档格式，请新建聊天；原记录可查看或删除。"
       return
@@ -1247,7 +1618,7 @@ private struct ChatRunIssue {
       error = "请先配置当前模型的上下文预算，以便核对所选原文能否放入请求。"
       return
     }
-    if scheduled == nil && followup == nil {
+    if restart == nil && scheduled == nil && followup == nil && selected == id {
       jumpToMessage = nil
       credentialFailure = nil
       credentialRecovery = nil
@@ -1260,13 +1631,25 @@ private struct ChatRunIssue {
       _ = input
     }
     activeAgentID = agent?.id
-    let visibleGoal = goal != nil && input == nil && route == "chat" && conversationPage == "chat"
+    let visibleGoal = goal != nil && selected == id && input == nil && route == "chat" && conversationPage == "chat"
     let livePermissions = foreground && retry == nil && (runRow?.active == false || followup != nil) &&
       (visibleGoal || (goal == nil && input != nil)) ? NativeLivePermissions() : nil
     let nextPermission = foreground && input != nil && retry == nil ? futurePermission(for: id) : nil
-    let run = ChatRun(chat: id, row: runRow, remoteTask: remote?.task, foreground: foreground, scheduled: scheduled != nil,
+    let run = ChatRun(chat: id, profile: p, row: runRow, remoteTask: remote?.task, foreground: foreground, scheduled: scheduled != nil,
                       epoch: identityEpoch, livePermissions: livePermissions,
                       after: selected == id ? messages.compactMap(\.sequence).max() ?? -1 : -1)
+    run.restartable = foreground && goal == nil && followup == nil && goalChat == nil
+    if run.restartable {
+      quotaRefreshes.removeValue(forKey: ProviderQuotaLimits.key(p))
+      if restart == nil && (retry != nil || providerLimits.limit(p) != nil) {
+        run.refreshQuotaAfterRun = p
+      }
+      forgetRun(id)
+      if let restart, runRow?.active == true {
+        run.checkpointRun = restart.run
+        rememberRun(run, token: restart.run, exiting: false)
+      }
+    }
     chatRuns[id] = run
     let uiRun = run.id
     busy = true
@@ -1286,6 +1669,28 @@ private struct ChatRunIssue {
     box.event = { name, text in
       DispatchQueue.main.async {
         guard self.identityEpoch == runEpoch, let run = self.chatRuns[id], run.id == uiRun else { return }
+        if name == "model.quota" {
+          guard let windows = try? JSONDecoder().decode([ProviderUsageSnapshot.Window].self, from: Data(text.utf8)),
+                !windows.isEmpty, windows.count <= 2, windows.allSatisfy({ $0.displayText != nil }),
+                let model = self.profiles.first(where: { $0.id == run.profile }),
+                model.keychainID == run.credentialReference, model.endpoint == p.endpoint,
+                model.credentialRevision == p.credentialRevision, model.authentication == p.authentication else { return }
+          let snapshot = ProviderUsageSnapshot(balances: nil, windows: windows, remainingTokens: nil)
+          self.applyUsage(snapshot, model: model)
+          run.quotaSnapshot = snapshot
+          return
+        }
+        if name == "model.retry_after_ms", let ms = UInt64(text) {
+          run.retryAfter = Date.now.addingTimeInterval(min(Double(ms) / 1000, Date.distantFuture.timeIntervalSinceNow))
+          return
+        }
+        if name == "model.retry.scheduled" || name == "model.retry.resumed" {
+          run.rateWait = ModelRateWait(payload: text)
+        } else if name == "model.retry.started" || name == "model.request" {
+          run.rateWait = nil
+          run.retryAfter = nil
+          run.quotaSnapshot = nil
+        }
         if name == "permissions.live" {
           if self.selected == id { self.objectWillChange.send() }
           return
@@ -1296,7 +1701,6 @@ private struct ChatRunIssue {
         }
         if name == "model.request" {
           _ = run.cursor.requested(uiRun)
-          run.runningTools.removeAll()
           run.live = ""
           run.reasoning = ""
           run.reasoningKind = "reasoning"
@@ -1304,6 +1708,10 @@ private struct ChatRunIssue {
             (text.data(using: .utf8).flatMap {
               (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
             })?["model"] as? String
+        } else if name == "tool.start" {
+          if !run.runningTools.contains(where: { $0.callID == text }) {
+            run.runningTools.append(ActiveToolSummary(callID: text, summary: "正在执行工具…"))
+          }
         } else if name == "tool.running_summary" {
           guard let tool = try? JSONDecoder().decode(ActiveToolSummary.self, from: Data(text.utf8)) else { return }
           run.runningTools.removeAll { $0.callID == tool.callID }
@@ -1326,7 +1734,11 @@ private struct ChatRunIssue {
           let ticket = run.cursor.ticket(uiRun, through: commit.through, settlesModel: commit.settlesModel)
         {
           if run.checkpointRun != commit.run {
+            run.imageGrant = ImageChecklistGrant()
             run.checkpointRun = commit.run
+            if !run.callbacks.isCancelled() || run.restartOnQuit {
+              self.rememberRun(run, token: commit.run, exiting: run.restartOnQuit)
+            }
             if self.selected == id { self.objectWillChange.send() }
           }
           if commit.titleChanged == true { self.reload(refreshMessages: false) }
@@ -1360,8 +1772,11 @@ private struct ChatRunIssue {
     box.approve = { [weak box] tool, args in
       guard let box else { return 0 }
       if box.isCancelled() || (remote != nil && tool == "temporary_path_access") { return 0 }
+      let review = dc_current_command_review().map { String(cString: $0) }
+      let risk = dc_current_approval_risk().map { String(cString: $0) }
       if let remote, remote.terminalReview {
         guard remote.service.beginReview(remote.task,tool:tool,arguments:args) else { return 0 }
+        dc_approval_waiting_for_user()
         var value = remote.service.pollReview(remote.task,cancelled:box.isCancelled())
         while value < 0 {
           Thread.sleep(forTimeInterval:0.025)
@@ -1371,14 +1786,28 @@ private struct ChatRunIssue {
         return box.isCancelled() ? 0 : value
       }
       if let remote { remote.service.phase(remote.task,"waiting_approval") }
+      // Query the authenticated broker on the synchronous callback thread.
+      let inventory: [LocalDockerImage] = {
+        guard LocalDockerImage.requested(tool, args) != nil, let raw = dc_current_image_inventory() else { return [] }
+        defer { dc_free(raw) }
+        return LocalDockerImage.inventory(String(cString: raw))
+      }()
       let decision = DispatchSemaphore(value:0)
       var answer:Int32 = 0
+      var waitingForUser = false
       DispatchQueue.main.async {
         guard !box.isCancelled(), self.identityEpoch == runEpoch,
               let run = self.chatRuns[id], run.id == uiRun else { decision.signal(); return }
-        self.reviewTool(tool, args, run: run) { value in answer=value;decision.signal() }
+        self.reviewTool(tool, args, inventory: inventory, risk: risk, review: review, run: run, willPresent: {
+          waitingForUser = true
+          decision.signal()
+        }) { value in answer=value;decision.signal() }
       }
       decision.wait()
+      if waitingForUser {
+        dc_approval_waiting_for_user()
+        decision.wait()
+      }
       if let remote { remote.service.phase(remote.task,"running") }
       return box.isCancelled() ? 0 : answer
     }
@@ -1405,7 +1834,7 @@ private struct ChatRunIssue {
     let runProject = projects.first { $0.id == runRow?.project }
     let selfRunTools = remote.map { $0.tools == "ask" ? "ask" : "noTools" } ?? (runProject?.policy ?? "ask")
     let explicitReferences =
-      isProject && remote == nil && goal == nil && scheduled == nil && followup == nil
+      restart == nil && isProject && remote == nil && goal == nil && scheduled == nil && followup == nil
       ? selectedProjectReferences.keys.sorted().map {
         ["path": $0, "sha256": selectedProjectReferences[$0]!]
       } : []
@@ -1418,6 +1847,9 @@ private struct ChatRunIssue {
     let contextPolicy = contextPreferences
     let knowledgePolicy = knowledgePreferences
     let configurationRevision = configRevision
+    let principal = currentIdentity?.id ?? ""
+    let restoringTurn = retry != nil || (input == nil && agent == nil && remote == nil && goal == nil
+      && scheduled == nil && followup == nil && runRow?.active == true)
     let turnTimeoutSeconds = input != nil && agent == nil && remote == nil && goal == nil && scheduled == nil
       ? generalPreferences.turnTimeoutSeconds : nil
     let attachmentID = input == nil || remote != nil || followup != nil ? nil : pendingAttachment?.id
@@ -1425,9 +1857,15 @@ private struct ChatRunIssue {
     let preparesKnowledge = knowledgePolicy.rag && input != nil && runRow?.active != true
       && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil
     let pendingDrafts = draftQueue
-    let execute: @Sendable (NativeStoreReference, String?) -> Void = { h, prepared in
+    let execute: @Sendable (NativeStoreReference, String?) -> Void = { [self] h, prepared in
+      var auditProvider = dc_approval_audit_provider(user: nativeHooks.value.user, take: { ctx, tool, arguments, output in
+        guard let ctx, let tool, let arguments, let output else { return 0 }
+        return Unmanaged<Callbacks>.fromOpaque(ctx).takeUnretainedValue().takeApprovalAudit(
+          tool: String(cString: tool), arguments: String(cString: arguments), output: output)
+      })
       guard let control = box.grantCancellation.raw,
-            dc_set_grant_cancellation(h.raw, control) != 0 else {
+            dc_set_grant_cancellation(h.raw, control) != 0,
+            dc_set_approval_audit_provider(h.raw, &auditProvider) != 0 else {
         DispatchQueue.main.async {
           self.finishRunAdmission(id: id, runID: uiRun, input: input,
             restoreDraft: followup == nil,
@@ -1435,6 +1873,7 @@ private struct ChatRunIssue {
         }
         return
       }
+      defer { _ = dc_set_approval_audit_provider(h.raw, nil) }
       // The run may clear the submitted draft only after its queued save.
       pendingDrafts.sync {}
       let mapped = self.coreModelSettings(h, id: p.id, revision: configurationRevision)
@@ -1447,15 +1886,35 @@ private struct ChatRunIssue {
         }
         return
       }
+      let admittedTurn: TurnCredentialRoute?
+      if restoringTurn {
+        let recovery = self.turnCredential(h, principal: principal, chat: id, profile: p.id, retry: retry)
+        guard let recovery, recovery.ok else {
+          DispatchQueue.main.async {
+            self.finishRunAdmission(id: id, runID: uiRun, input: nil, restoreDraft: false,
+              issue: ChatRunIssue(message: self.configurationError(recovery?.error)))
+          }
+          return
+        }
+        admittedTurn = recovery.data
+        admittedTurn?.apply(to: &settings)
+      } else {
+        admittedTurn = nil
+      }
       if let remote { remote.service.phase(remote.task,"waiting_credential") }
       let credential = box.isCancelled() ? .success("")
-        : modelCredential(p,directory:credentialDirectory,allowInteraction:allowCredentialInteraction)
+        : modelCredential(p, directory: credentialDirectory, allowInteraction: allowCredentialInteraction,
+                          admittedTurn: admittedTurn)
       guard case .success(let secret) = credential else {
         if let remote { remote.service.finish(remote.task,state:"failed",text:"Native credential authorization required") }
         DispatchQueue.main.async {
           var issue: ChatRunIssue?
           if scheduled == nil, case .failure(let error) = credential {
             var failure = ChatRunIssue(message: error.localizedDescription)
+            failure.turnCredentialIssue = admittedTurn != nil
+            if admittedTurn != nil, case .missing = error {
+              failure.message = "原回合的 API 密钥已不可用，未发送恢复请求。恢复原钥匙串条目后可继续本轮。"
+            }
             if agent == nil && remote == nil {
               failure.credential = (runEpoch, id, p.id)
               if let retry { failure.retry = (id, retry, expandContext) }
@@ -1474,6 +1933,11 @@ private struct ChatRunIssue {
             restoreDraft: scheduled == nil && agent == nil && remote?.followupBasis == nil && followup == nil, issue: issue)
         }
         return
+      }
+      DispatchQueue.main.async {
+        guard let current = self.chatRuns[id], current.id == uiRun, self.identityEpoch == runEpoch else { return }
+        self.objectWillChange.send()
+        current.capturedConfiguration = true
       }
       if input != nil && agent == nil && remote == nil && scheduled == nil && goal == nil && retry == nil {
         settings["desktop_topic_title"] = true
@@ -1502,7 +1966,7 @@ private struct ChatRunIssue {
       }
       let budget = p.contextRange
       if budget != nil || p.knownInputLimit != nil {
-        if let budget { settings["max_tokens"] = Int(budget.output) }
+        if p.maxOutput > 0, let budget { settings["max_tokens"] = Int(budget.output) }
         var policy = contextPolicy.request(for:p, budget:budget)
         if expandContext, let budget { policy["selectedLimit"] = Int(budget.maximum) }
         if let sourceSelection { policy["reinclude"] = ["record":sourceSelection.record,"digests":sourceSelection.digests] }
@@ -1580,7 +2044,11 @@ private struct ChatRunIssue {
         dc_free(raw)
       }
       if let remote { remote.finish(result,secret:secret) }
-      if result["error"] == "account_token_expired" { rejectDeepSeekCredential(p,directory:credentialDirectory,secret:secret) }
+      if result["error"] == "account_token_expired" {
+        var failedProfile = p
+        if let admittedTurn { failedProfile.authentication = admittedTurn.authentication }
+        rejectDeepSeekCredential(failedProfile,directory:credentialDirectory,secret:secret)
+      }
       let checkGoal = agent == nil && remote == nil && retry == nil &&
         (goal != nil || acceptedInput) && result["status"] == "completed" && !box.isCancelled()
       DispatchQueue.main.async {
@@ -1592,6 +2060,15 @@ private struct ChatRunIssue {
           (result["status"] == "failed" && result["followupTerminal"] == "settled")
         let drainID = foreground && safeTerminal && !box.isCancelled() ? UUID() : nil
         if let drainID { self.followupChecks[id] = drainID }
+        if run.restartOnQuit, result["status"] == "cancelled", let token = result["retryRun"] {
+          self.rememberRun(run, token: token, exiting: true)
+        } else if run.restartable, !run.callbacks.isCancelled(), result["status"] == "failed",
+                  let token = result["retryRun"],
+                  result["text"] == "model HTTP 429 (quota exhausted)" || result["text"] == "model HTTP 429 (rate limited)" {
+          self.waitForQuota(run, token: token, model: p, previous: restart?.quota)
+        } else if run.restartable {
+          self.forgetRun(id)
+        }
         self.endChatRun(id)
         var issue = ChatRunIssue()
         issue.settledFollowupFailure = result["followupTerminal"] == "settled"
@@ -1627,6 +2104,10 @@ private struct ChatRunIssue {
           case "unknown":
             issue.unknownEffect = true
             issue.message = "执行结果尚未确认，请先核对工具记录，避免重复执行。"
+          case "failed" where result["text"] == "model HTTP 429 (quota exhausted)":
+            issue.message = "服务商报告额度已用尽或余额不足。请在模型面板核对额度后继续。"
+          case "failed" where result["text"] == "model HTTP 429 (rate limited)":
+            issue.message = "服务商暂时限流。已完成的工具结果已保存，可稍后继续本轮。"
           case "timeout": issue.message = "请求超时。已完成的操作保留，请查看工具记录。"
           case "budget" where outputLimit:
             issue.message = "模型达到本次输出上限，可以继续本轮。"
@@ -1649,7 +2130,7 @@ private struct ChatRunIssue {
           self.reloadGrants(chat: id)
           self.reloadReceipts()
         }
-        if scheduled == nil && followup == nil { self.persistDraft(id, text: self.selected == id ? self.draft : self.drafts[id] ?? "") }
+        if restart == nil && scheduled == nil && followup == nil && (goal == nil || self.selected == id) { self.persistDraft(id, text: self.selected == id ? self.draft : self.drafts[id] ?? "") }
         self.reload(refreshMessages: false)
         self.reloadProjects()
         self.prepareIndex()
@@ -1686,8 +2167,8 @@ private struct ChatRunIssue {
         storeQueue.async { execute(store, nil) }
       }
     }
-    // Goal activation belongs to the serialized owner's SQLite connection.
-    if foreground && goal == nil {
+    // Chat workers copy the matching activation and return it at settlement.
+    if foreground {
       queue.async {
         if let nextPermission {
           let request = ["op": "permissions.set", "chat": id, "mode": nextPermission.mode]
@@ -1775,28 +2256,33 @@ private struct ChatRunIssue {
 
   private func continueGoalAfterRun(owner: NativeStoreReference, worker: NativeStoreReference,
                                     chat: String, epoch: Int64, finishedRun: UUID) {
-    let selectedAtFinish = selected == chat
+    goalChecks[chat] = finishedRun
     queue.async {
       var revision: Int64 = 0
       let handedOff = worker === owner || dc_chat_worker_handoff_goal(owner.raw, worker.raw) != 0
-      let raw = handedOff && selectedAtFinish ? dc_goal_next(owner.raw, chat, &revision) : nil
+      let raw = handedOff ? dc_goal_next(owner.raw, chat, &revision) : nil
       let next: GoalContinuation? = raw.map { raw in
         defer { dc_free(raw) }
         return GoalContinuation(id: String(cString: raw), revision: revision)
       }
       DispatchQueue.main.async {
-        guard self.identityEpoch == epoch else { return }
-        guard let next, self.selected == chat else {
+        guard self.identityEpoch == epoch, self.goalChecks[chat] == finishedRun else { return }
+        self.goalChecks.removeValue(forKey: chat)
+        guard let next else {
           self.notifyCompletion(run: finishedRun, succeeded: true)
           return
         }
-        guard self.chatRuns[chat] == nil, self.goalWake == nil else { return }
+        guard self.chatRuns[chat] == nil, self.goalWakes[chat] == nil else { return }
         self.scheduleGoal(next, chat: chat, epoch: epoch)
       }
     }
   }
 
   private func endChatRun(_ chat: String) {
+    if let model = chatRuns[chat]?.refreshQuotaAfterRun {
+      refreshAfterRetry(model, chat: chat)
+    }
+    chatRuns[chat]?.callbacks.turnClasses.invalidate()
     chatRuns.removeValue(forKey: chat)
     if chatRuns.isEmpty {
       busy = false
@@ -1817,6 +2303,7 @@ private struct ChatRunIssue {
   private func finishRunAdmission(id: String, runID: UUID, input: String?, restoreDraft: Bool,
                                   issue: ChatRunIssue?) {
     guard chatRuns[id]?.id == runID else { return }
+    if chatRuns[id]?.restartable == true { forgetRun(id) }
     endChatRun(id)
     activeAgentID = nil
     agentQueueRunning = false
@@ -1830,7 +2317,7 @@ private struct ChatRunIssue {
 
   private struct DueChat: Decodable { let chat: String; let model: String }
   private func pollScheduledWake() {
-    guard !scanningSchedule, !busy, goalWake == nil, !workspaceTransitioning, pendingIdentitySwitch == nil,
+    guard !scanningSchedule, !busy, goalWakes.isEmpty, !workspaceTransitioning, pendingIdentitySwitch == nil,
           configurationReady, chatCatalogLoaded, !switchingModel, !checkingConnection,
           !configSaving,
           NSApp.windows.contains(where: { !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized) }),
@@ -1848,7 +2335,7 @@ private struct ChatRunIssue {
       let candidate = self.decode(dc_schedule_next_due(h.raw, now, cursor), as: DueChat.self)
       DispatchQueue.main.async {
         self.scanningSchedule = false
-        guard self.identityEpoch == epoch, self.pendingIdentitySwitch == nil, !self.busy, self.goalWake == nil,
+        guard self.identityEpoch == epoch, self.pendingIdentitySwitch == nil, !self.busy, self.goalWakes.isEmpty,
               NSApp.windows.contains(where: { !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized) }),
               let candidate, self.chats.contains(where: { $0.id == candidate.chat }) else { return }
         self.scheduleCursor = candidate.chat
@@ -1863,20 +2350,31 @@ private struct ChatRunIssue {
     }
   }
   func scheduleGoal(_ goal: GoalContinuation, chat: String, epoch: Int64) {
-    guard selected == chat else { return }
-    cancelGoalWake()
-    goalWake = (chat, Task { [weak self] in
+    guard epoch == identityEpoch, selected == chat || chats.contains(where: { $0.id == chat }) else { return }
+    cancelGoalWake(chat: chat)
+    goalWakes[chat] = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(180))
       guard !Task.isCancelled, let self else { return }
-      goalWake = nil
-      guard selected == chat, identityEpoch == epoch, pendingIdentitySwitch == nil,
-            !selectedChatBusy, draft.isEmpty, pendingAttachment == nil, queuedAttachments.isEmpty else { return }
-      run(input: nil, goal: goal)
-    })
+      goalWakes.removeValue(forKey: chat)
+      guard identityEpoch == epoch, pendingIdentitySwitch == nil, canNavigateChats,
+            !isChatRunning(chat), pendingChatChanges(for: chat) == nil,
+            followupSubmission(for: chat) == nil, !needsFollowupAcknowledgment(chat),
+            (drafts[chat] ?? "").isEmpty else { return }
+      if selected == chat && (!draft.isEmpty || pendingAttachment != nil ||
+          !queuedAttachments.isEmpty || attachmentInteraction) { return }
+      // C rechecks persistent drafts, attachments, revision and activation at admission.
+      run(input: nil, goal: goal, goalChat: chat)
+    }
   }
-  func cancelGoalWake() {
-    goalWake?.task.cancel()
-    goalWake = nil
+  func cancelGoalWake(chat: String? = nil) {
+    if let chat {
+      goalChecks.removeValue(forKey: chat)
+      goalWakes.removeValue(forKey: chat)?.cancel()
+    } else {
+      goalChecks.removeAll()
+      for task in goalWakes.values { task.cancel() }
+      goalWakes.removeAll()
+    }
   }
   // Capture these owners before an asynchronous grant lookup. The C control
   // validates the exact active grant at the cancellation linearization point.
@@ -1890,14 +2388,16 @@ private struct ChatRunIssue {
     }
   }
   func stopChatRun(_ chat: String) {
+    cancelGoalWake(chat: chat)
     guard let run = chatRuns[chat] else { return }
-    if goalWake?.chat == chat { cancelGoalWake() }
+    run.restartOnQuit = false
+    forgetRun(chat)
     run.cancel()
     if selected == chat { publishRun() }
   }
 
   func stopSelectedChat() {
-    if let selected, isChatRunning(selected) { stopChatRun(selected) }
+    if let selected, isChatRunning(selected) || goalWakes[selected] != nil || goalChecks[selected] != nil { stopChatRun(selected) }
     else if let selected, followupChecks.removeValue(forKey: selected) != nil { return }
     else if !canNavigateChats { stop() }
   }
@@ -1914,10 +2414,86 @@ private struct ChatRunIssue {
     agentQueueRunning = false
     guard !chatRuns.isEmpty else { return }
     stopping = true
-    for run in chatRuns.values { run.cancel() }
+    for run in chatRuns.values { run.restartOnQuit = false; forgetRun(run.chat); run.cancel() }
     publishRun()
   }
-  private func reviewTool(_ tool: String, _ arguments: String, run: ChatRun,
+  private func reviewImages(_ current: LocalDockerImage, inventory: [LocalDockerImage],
+                            arguments: String, run: ChatRun, willPresent: () -> Void,
+                            completion: @escaping (Int32) -> Void) {
+    let checkpointID = run.checkpointRun
+    func valid() -> Bool {
+      run.checkpointRun == checkpointID && identityEpoch == run.epoch && chatRuns[run.chat] === run && !run.callbacks.isCancelled()
+    }
+    func finish(_ audit: ToolApprovalAudit?) {
+      let allowed = valid() && audit != nil
+      guard run.callbacks.recordApprovalAudit(allowed ? audit : nil, tool: "host_exec", arguments: arguments)
+      else { run.imageGrant = ImageChecklistGrant(); completion(0); return }
+      if selected == run.chat {
+        grants.append(GrantRecord(chat: run.chat, tool: "host_exec", arguments: arguments,
+                                  allowed: allowed, audit: allowed ? audit : nil))
+      }
+      completion(allowed ? 1 : 0)
+    }
+    guard valid() else { completion(0); return }
+    if let audit = run.imageGrant.take(current) { finish(audit); return }
+    run.imageGrant = ImageChecklistGrant()
+    func steer(_ text: String, then: @escaping () -> Void) {
+      guard valid(), let handle, let checkpoint = run.checkpointRun else { finish(nil); return }
+      let request = ["op":"chat.followups.enqueue", "chat":run.chat, "steerRun":checkpoint,
+                     "id":UUID().uuidString.lowercased(), "text":text]
+      guard let data = try? JSONEncoder().encode(request) else { finish(nil); return }
+      draftQueue.async {
+        let raw = dc_chat_draft_request(handle.raw, String(decoding: data, as: UTF8.self))
+        let reply = self.decode(raw, as: WorkspaceReply<ChatFollowupQueue>.self)
+        DispatchQueue.main.async {
+          guard valid(), self.handle === handle, reply?.ok == true else {
+            if valid() { self.turnOutcomesError = "未能提交镜像清单或修改意见，本次删除未获授权。" }
+            finish(nil); return
+          }
+          self.readFollowups(run.chat)
+          then()
+        }
+      }
+    }
+    willPresent()
+    let choices = [current] + inventory.filter { $0.id != current.id }
+    run.imageQuestion = DockerImageQuestion(choices) { [self] answer in
+      run.imageQuestion = nil
+      objectWillChange.send()
+      guard valid() else { finish(nil); return }
+      switch answer {
+      case .cancel: finish(nil)
+      case .revise(let note): steer(note) { finish(nil) }
+      case .review(let items):
+        guard !items.isEmpty, Set(items).isSubset(of: choices) else { finish(nil); return }
+        let alert = ToolApprovalPanel()
+        alert.messageText = "允许删除清单中的 \(items.count) 个本机 Docker 镜像？"
+        alert.informativeText = "仅本回合有效，每个完整 ID 最多一次。逐项检查标签和所有容器引用，跳过使用中的镜像。不强删，不清理其他镜像。"
+        alert.accessoryView = DockerImageChecklist.preview(items)
+        alert.addButton(withTitle: "允许清单中的 \(items.count) 项")
+        alert.addButton(withTitle: "拒绝")
+        alert.buttons[0].setAccessibilityIdentifier("approval.allowChecklist")
+        alert.buttons[1].setAccessibilityIdentifier("approval.deny")
+        presentChatReview(alert, run: run) { [self] result in
+          guard valid(), result == .alertFirstButtonReturn else { finish(nil); return }
+          let audit = ToolApprovalAudit(via: "manual", firstApprovedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            approvedBy: currentIdentity.map { $0.id + " · " + $0.name } ?? "local user")
+          let rest = items.filter { $0.id != current.id }
+          guard !rest.isEmpty else { finish(audit); return }
+          let ids = rest.map(\.id).joined(separator: "\n")
+          let instruction = "清单中剩余待处理的本机镜像如下。每个完整 ID 单独调用 host_exec 的 docker image rm，核对 job_output。不要重复或扩大删除范围。\n" + ids
+          steer(instruction) {
+            run.imageGrant.replace(rest, audit: audit)
+            finish(items.contains(current) ? audit : nil)
+          }
+        }
+      }
+    }
+    objectWillChange.send()
+  }
+
+  private func reviewTool(_ tool: String, _ arguments: String, inventory: [LocalDockerImage], risk: String?, review: String?, run: ChatRun,
+                          willPresent: () -> Void,
                           completion: @escaping (Int32) -> Void) {
     if tool == "temporary_path_access" {
       guard let fields = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: String],
@@ -1938,6 +2514,7 @@ private struct ChatRunIssue {
       }
       alert.buttons[0].keyEquivalent = ""
       alert.window.defaultButtonCell = nil
+      willPresent()
       presentChatReview(alert, run: run) { response in
         let choice: Int32 = run.callbacks.isCancelled() ? 0 :
           (response == .alertFirstButtonReturn ? 1 : (response == .alertThirdButtonReturn ? 2 : 0))
@@ -1949,14 +2526,56 @@ private struct ChatRunIssue {
       return
     }
     if tool == "exit_plan_mode" {
-      reviewPlan(arguments, run: run, completion: completion)
+      reviewPlan(arguments, run: run, willPresent: willPresent, completion: completion)
       return
     }
-    let alert = toolReviewAlert(tool, arguments, workspace: run.workspace)
+    if run.foreground, run.remoteTask == nil, review == nil, risk == "host-effect",
+       let id = LocalDockerImage.requested(tool, arguments),
+       let current = inventory.first(where: { $0.id == id }) {
+      reviewImages(current, inventory: inventory, arguments: arguments, run: run,
+                   willPresent: willPresent, completion: completion)
+      return
+    }
+    let scopedClass = risk.flatMap { risk -> (TurnToolClass, String)? in
+      guard review == nil, risk != "blocked",
+            let kind = TurnToolClass.classify(tool, arguments, workspace: run.workspace),
+            kind.executable != "workspace-file" || risk == "workspace-write" else { return nil }
+      return (kind, risk)
+    }
+    guard identityEpoch == run.epoch, chatRuns[run.chat] === run, !run.callbacks.isCancelled() else {
+      run.callbacks.turnClasses.invalidate(); completion(0); return
+    }
+    if let (kind, risk) = scopedClass, let source = run.callbacks.turnClasses.source(for: kind, risk: risk) {
+      guard run.callbacks.recordApprovalAudit(source, tool: tool, arguments: arguments) else { completion(0); return }
+      if selected == run.chat { grants.append(GrantRecord(chat: run.chat, tool: tool, arguments: arguments, allowed: true, audit: source)) }
+      completion(1)
+      return
+    }
+    let alert = toolReviewAlert(tool, arguments, workspace: run.workspace, review: review)
+    if review == nil && tool != "docker_remove_stopped" && tool != "host_exec" {
+      alert.addButton(withTitle: "本回合内允许同类")
+      alert.buttons.last?.setAccessibilityIdentifier("approval.allowTurnClass")
+      alert.buttons.last?.isEnabled = scopedClass != nil
+      alert.informativeText += "\n" + (scopedClass?.0.explanation ?? "此操作需要逐次批准。")
+    }
+    willPresent()
     presentChatReview(alert, run: run) { [self] result in
-      let allowed = result == .alertFirstButtonReturn && !run.callbacks.isCancelled()
+      var allowed = (result == .alertFirstButtonReturn || result == .alertThirdButtonReturn) &&
+        !run.callbacks.isCancelled() && identityEpoch == run.epoch && chatRuns[run.chat] === run
+      var audit: ToolApprovalAudit?
+      if allowed {
+        audit = ToolApprovalAudit(via: "manual", firstApprovedAt: Int64(Date().timeIntervalSince1970 * 1000),
+          approvedBy: currentIdentity.map { $0.id + " · " + $0.name } ?? "local user")
+        if result == .alertThirdButtonReturn {
+          allowed = scopedClass.map { run.callbacks.turnClasses.remember(audit!, for: $0.0, risk: $0.1) } ?? false
+        }
+      }
+      if !run.callbacks.recordApprovalAudit(allowed ? audit : nil, tool: tool, arguments: arguments) {
+        run.callbacks.turnClasses.invalidate()
+        allowed = false
+      }
       if selected == run.chat {
-        grants.append(GrantRecord(chat: run.chat, tool: tool, arguments: arguments, allowed: allowed))
+        grants.append(GrantRecord(chat: run.chat, tool: tool, arguments: arguments, allowed: allowed, audit: allowed ? audit : nil))
       }
       completion(allowed ? 1 : 0)
     }
@@ -1993,7 +2612,8 @@ private struct ChatRunIssue {
       completion(response)
     }
   }
-  private func reviewPlan(_ arguments: String, run: ChatRun, completion: @escaping (Int32) -> Void) {
+  private func reviewPlan(_ arguments: String, run: ChatRun, willPresent: () -> Void,
+                          completion: @escaping (Int32) -> Void) {
     guard let values = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
           let plan = values["plan"] as? String else { completion(0); return }
     let reviewEpoch = identityEpoch
@@ -2072,6 +2692,7 @@ private struct ChatRunIssue {
         return false
       }
     }
+    willPresent()
     presentChatReview(alert, run: run) { [self] response in
       guard identityEpoch == reviewEpoch, !run.callbacks.isCancelled(),
             response != .abort else { completion(-1); return }
@@ -2079,15 +2700,33 @@ private struct ChatRunIssue {
     }
   }
 
-  private func toolReviewAlert(_ tool: String, _ arguments: String, workspace: String) -> ToolApprovalPanel {
+  private func toolReviewAlert(_ tool: String, _ arguments: String, workspace: String, review: String?) -> ToolApprovalPanel {
     let alert = ToolApprovalPanel()
     let fileChange = ["write_file", "patch_file", "write", "edit"].contains(tool)
     let externalTool = tool.hasPrefix("mcp__") || tool.hasPrefix("ext_")
     let delegation = tool == "delegate_agent"
+    let remoteSSH = tool == "ssh_exec"
     let values = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
-    if delegation {
+    let hostCommand = tool == "host_exec"
+    let argv = values?["argv"] as? [String] ?? []
+    let imageRemoval = hostCommand && (values?["program"] as? String) == "/usr/local/bin/docker"
+      && (argv.first == "rmi" || argv.starts(with: ["image", "rm"]) || argv.starts(with: ["image", "remove"]))
+    let removal = tool == "docker_remove_stopped" || imageRemoval
+    if imageRemoval {
+      alert.messageText = "删除这个本机 Docker 镜像？"
+      alert.informativeText = "当前无法显示批量清单。仅允许下方完整 ID 对应的镜像，执行前核对标签与全部容器引用。不强删，不清理其他镜像。"
+    } else if removal {
+      alert.messageText = "删除本机已停止的容器“" + (values?["name"] as? String ?? "") + "”？"
+      alert.informativeText = "此操作可跨项目。容器可写层中的数据将丢失，镜像和卷会保留。仅批准下方这一个容器，执行前会核对完整 ID、名称和退出状态。"
+    } else if hostCommand {
+      alert.messageText = "允许在本机执行这条命令？"
+      alert.informativeText = "签名代理将在命令沙箱外启动下方程序。请核对程序路径和参数，本次授权仅对这条命令有效。"
+    } else if delegation {
       alert.messageText = "允许委派这个任务？"
       alert.informativeText = "子任务独立执行，当前回合等待结果。请核对本次任务、模型和上下文。"
+    } else if remoteSSH {
+      alert.messageText = "允许在已登记远程主机上执行命令？"
+      alert.informativeText = "仅使用当前身份登记的目标与严格主机密钥校验。命令由远端 shell 解释，不经过本地 shell；请核对目标名称和完整命令。取消本地 SSH 不保证远端进程停止。"
     } else {
       alert.messageText = fileChange ? "允许修改这个文件？" : externalTool ? "允许调用这个外部工具？" : "允许执行这条命令？"
       alert.informativeText = fileChange ? "本次调用可能修改项目文件。" : externalTool ? "将调用已配置的外部工具服务器，请核对工具名称和本次参数。" : "本次调用可能读取或写入项目文件，并启动本地进程。"
@@ -2106,18 +2745,23 @@ private struct ChatRunIssue {
     }
     label("工具", heading: true)
     label(tool)
-    if !delegation {
+    if !delegation && !remoteSSH && !removal {
       label("工作目录", heading: true)
-      label(workspace)
+      label(hostCommand && workspace.isEmpty ? "当前聊天的默认工作目录" : workspace)
     }
-    label(fileChange ? "文件操作参数" : (externalTool || delegation) ? "调用参数" : "命令", heading: true)
+    label(imageRemoval ? "请求的命令" : removal ? "目标容器" : fileChange ? "文件操作参数" : (externalTool || delegation) ? "调用参数" : "命令", heading: true)
     if externalTool && values?.isEmpty == true { label("无参数（空 JSON 对象）") }
-    let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 230)
+    let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 230, review: review)
     stack.addArrangedSubview(scroll)
     scroll.widthAnchor.constraint(equalToConstant: 535).isActive = true
     scroll.heightAnchor.constraint(equalToConstant: 230).isActive = true
-    label("授权仅用于本次调用及当前参数。")
-    if !fileChange && !delegation { label("停止进程后，已写入的文件会保留。") }
+    if review != nil {
+      alert.messageText = "允许执行这些待确认命令？"
+      alert.informativeText = remoteSSH ? "请核对已登记的远程目标和待确认命令。" : "本次授权仅用于当前命令组。"
+    } else if !removal && !hostCommand {
+      label(remoteSSH ? "“仅允许这一次”只批准当前目标和本次命令。" : "“仅允许这一次”仅用于当前调用；“本回合内允许同类”的范围见上方说明。")
+    }
+    if !fileChange && !delegation && !remoteSSH && !removal { label("停止进程后，已写入的文件会保留。") }
     label("等待审批 · 未开始执行", heading: true)
     alert.accessoryView = stack
     alert.addButton(withTitle: "仅允许这一次")
@@ -2129,20 +2773,28 @@ private struct ChatRunIssue {
     return alert
   }
   func renameChat(_ chat: Chat) {
-    guard !busy, let h = handle else { return }
-    let a = NSAlert()
-    a.messageText = "重命名聊天"
-    let field = NSTextField(string: chat.title)
-    field.setAccessibilityIdentifier("chat.rename.input")
-    field.frame = NSRect(x: 0, y: 0, width: 320, height: 26)
-    a.accessoryView = field
-    a.addButton(withTitle: "保存")
-    a.addButton(withTitle: "取消")
-    guard a.runModal() == .alertFirstButtonReturn else { return }
-    let title = field.stringValue
-    queue.async {
-      let ok = dc_rename_chat(h.raw, chat.id, title)
-      DispatchQueue.main.async { if ok != 0 { self.reload() } else { self.error = "重命名失败" } }
+    let epoch = identityEpoch
+    // Let the context menu finish tracking before starting the modal event loop.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.identityEpoch == epoch, !self.busy, let h = self.handle else { return }
+      let a = NSAlert()
+      a.messageText = "重命名聊天"
+      let field = NSTextField(string: chat.title)
+      field.setAccessibilityIdentifier("chat.rename.input")
+      field.frame = NSRect(x: 0, y: 0, width: 320, height: 26)
+      a.accessoryView = field
+      a.addButton(withTitle: "保存")
+      a.addButton(withTitle: "取消")
+      a.window.initialFirstResponder = field
+      guard a.runModal() == .alertFirstButtonReturn, self.identityEpoch == epoch else { return }
+      let title = field.stringValue
+      self.queue.async {
+        let ok = dc_rename_chat(h.raw, chat.id, title)
+        DispatchQueue.main.async {
+          guard self.identityEpoch == epoch else { return }
+          if ok != 0 { self.reload() } else { self.error = "重命名失败" }
+        }
+      }
     }
   }
   func importModel() {

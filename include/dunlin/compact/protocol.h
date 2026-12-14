@@ -3,6 +3,15 @@
 #include "dunlin/compact/model.h"
 #include "dunlin/compact/http2.h"
 #include <stdint.h>
+
+/* Configuration bounds for explicit per-request output token limits. */
+#if defined(__APPLE__)
+#define DUNLIN_OUTPUT_TOKENS_MIN 0
+#define DUNLIN_OUTPUT_TOKENS_MAX 4194304
+#else
+#define DUNLIN_OUTPUT_TOKENS_MIN 1
+#define DUNLIN_OUTPUT_TOKENS_MAX 65536
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

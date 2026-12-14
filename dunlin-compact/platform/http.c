@@ -70,6 +70,9 @@ static dunlin_http_result curl_post(void *unused, const dunlin_http_request *r, 
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_NOSIGNAL, 1L);
+#ifdef __APPLE__
+    SET(CURLOPT_CONNECTTIMEOUT_MS, (long)DL_HTTP_CONNECT_TIMEOUT_MS);
+#endif
     SET(CURLOPT_TIMEOUT_MS, r->timeout_ms);
     SET(CURLOPT_HTTPHEADER, headers);
     SET(CURLOPT_POSTFIELDS, r->json);
@@ -79,8 +82,10 @@ static dunlin_http_result curl_post(void *unused, const dunlin_http_request *r, 
     SET(CURLOPT_XFERINFODATA, (void *)r);
     SET(CURLOPT_NOPROGRESS, 0L);
 #undef SET
-    CURLcode code = dl_http_perform(t.easy,r,status,NULL);
+    dunlin_http_result deadline=DUNLIN_HTTP_OK;
+    CURLcode code = dl_http_perform_deadlines(t.easy,r,status,NULL,&deadline);
     if (code == CURLE_OK) result = DUNLIN_HTTP_OK;
+    else if (deadline != DUNLIN_HTTP_OK) result = deadline;
     else if (code == CURLE_OPERATION_TIMEDOUT) result = DUNLIN_HTTP_EXPIRED;
     else if (code == CURLE_ABORTED_BY_CALLBACK) result = DUNLIN_HTTP_ABORTED;
 done:

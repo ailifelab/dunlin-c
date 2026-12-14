@@ -1,5 +1,14 @@
 #include "dunlin/agent_policy.h"
 #include "permissions.h"
+#ifdef __APPLE__
+#include "authorization_v2.h"
+#include "dunlin/account_credentials.h"
+#include "docker_broker.h"
+#include "macos_discovery_process.h"
+#include "ssh_broker.h"
+#include "macos_discovery.h"
+#include "macos_host_exec.h"
+#endif
 #include "plan_review.h"
 #include "goal.h"
 #include "schedules.h"
@@ -26,6 +35,7 @@
 #include "dunlin/agent_progress.h"
 #include "model_helpers.h"
 #include "media_records.h"
+#include "media_recording.h"
 #include "platform_grants.h"
 #include "config_registry.h"
 #include "tool_records.h"
@@ -143,6 +153,10 @@ typedef struct {
     dc_compactor *compactor;
     char context_origin[65];
     const char *trace_model,*trace_protocol,*trace_secret;
+#ifdef __APPLE__
+    dl_provider_retry_policy trace_retry;
+    int trace_retry_configured;
+#endif
     dl_trace_span *trace;
     dc_tool_record_run *tool_records;
     const dc_hooks *hooks;
@@ -517,9 +531,13 @@ dc_store *dc_open(const char *directory){
     if(!dc_index_schema(s)||!dc_catalog_schema(s)||!dc_extensions_schema(s)||!dc_mcp_schema(s)||!dc_knowledge_schema(s)||!dc_recovery_schema(s)||!dc_trajectory_schema(s)||!dc_file_history_schema(s)||!dc_config_schema(s)||!dc_tool_records_schema(s)||!dc_ptc_schema(s)||!dc_tool_records_import(s)||!dc_attachments_initialize(s,0)||!dc_schedules_initialize(s)){dc_close(s);return NULL;}
 #ifdef __APPLE__
     if(!dc_turn_feedback_recover_interruptions(s)){dc_close(s);return NULL;}
+    if(!dc_dispatch_recover_startup(s)){dc_close(s);return NULL;}
 #endif
     char canonical[4096];
     if(!realpath(p,canonical)||!(s->background_jobs=dc_background_jobs_open(canonical))){dc_close(s);return NULL;}
+#ifdef __APPLE__
+    if(!(s->discovery=dc_discovery_catalog_open())){dc_close(s);return NULL;}
+#endif
     s->shell_pool=dc_shell_pool_open();
     if(!(s->temporary_paths=dc_temporary_paths_open())){dc_close(s);return NULL;}
     snprintf(p,sizeof p,"%s/history.sqlite",directory);
@@ -556,6 +574,9 @@ dc_store *dc_open_agent_worker(dc_store *owner){
     if(owner->trajectory)s->trajectory=dl_trajectory_open_worker(owner->trajectory);
     s->live_stream=dl_live_stream_retain(owner->live_stream);
     s->background_jobs=dc_background_jobs_retain(owner->background_jobs);
+#ifdef __APPLE__
+    s->discovery=dc_discovery_catalog_retain(owner->discovery);
+#endif
     s->shell_pool=dc_shell_pool_retain(owner->shell_pool);
     s->temporary_paths=dc_temporary_paths_retain(owner->temporary_paths);
     s->mcp_vault=owner->mcp_vault;
@@ -606,6 +627,9 @@ void dc_close(dc_store *s){
 #endif
         dc_shell_pool_close(s->shell_pool);
         dc_temporary_paths_close(s->temporary_paths);
+#ifdef __APPLE__
+        dc_discovery_catalog_close(s->discovery);
+#endif
         dc_background_jobs_close(s->background_jobs);
         dc_roots_release(s->roots);
         dc_extensions_close(s);
@@ -684,7 +708,11 @@ int dc_rename_chat(dc_store *s,const char *id,const char *title){
 }
 char *dc_chats(dc_store *s){
     if(!s)return NULL;
-    sqlite3_stmt *q=prepare(s,"SELECT c.id,c.title,c.workspace,COALESCE(m.project,''),COALESCE(m.archived,0),COALESCE(m.pinned,0),COALESCE(m.active,0),COALESCE(" DC_CHAT_MODEL_ID ",''),(COALESCE(m.active,0) AND length(m.last_profile)=16),c.updated,(SELECT status FROM run_records WHERE chat=c.id ORDER BY started DESC,rowid DESC LIMIT 1),h.created FROM chats c LEFT JOIN chat_properties m ON m.chat=c.id LEFT JOIN chat_metadata h ON h.chat=c.id " DC_ACTIVE_RUN_JOIN " ORDER BY COALESCE(m.pinned,0) DESC,c.updated DESC,c.rowid DESC");
+    sqlite3_stmt *q=prepare(s,"SELECT c.id,c.title,c.workspace,COALESCE(m.project,''),COALESCE(m.archived,0),COALESCE(m.pinned,0),COALESCE(m.active,0),COALESCE(" DC_CHAT_MODEL_ID ",''),(COALESCE(m.active,0) AND length(m.last_profile)=16),c.updated,(SELECT status FROM run_records WHERE chat=c.id ORDER BY started DESC,rowid DESC LIMIT 1),h.created"
+#ifdef __APPLE__
+        "," DC_MODEL_CONFIGURATION_LOCKED
+#endif
+        " FROM chats c LEFT JOIN chat_properties m ON m.chat=c.id LEFT JOIN chat_metadata h ON h.chat=c.id " DC_ACTIVE_RUN_JOIN " ORDER BY COALESCE(m.pinned,0) DESC,c.updated DESC,c.rowid DESC");
     if(!q)return NULL;
     J *a=json_object_new_array();
     int row_status;
@@ -703,6 +731,9 @@ char *dc_chats(dc_store *s){
         json_object_object_add(o,"updated",json_object_new_int64(sqlite3_column_int64(q,9)));
         if(sqlite3_column_type(q,10)!=SQLITE_NULL)json_object_object_add(o,"lastStatus",json_object_new_string((const char*)sqlite3_column_text(q,10)));
         if(sqlite3_column_type(q,11)!=SQLITE_NULL)json_object_object_add(o,"created",json_object_new_int64(sqlite3_column_int64(q,11)));
+#ifdef __APPLE__
+        json_object_object_add(o,"modelConfigurationLocked",json_object_new_boolean(sqlite3_column_int(q,12)));
+#endif
         J *binding=dc_chat_workspace_view(s,(const char*)sqlite3_column_text(q,0));
         if(!binding){json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;}
         const char *binding_fields[]={"device","inode","revision","available","availability","origin"};
@@ -813,7 +844,7 @@ finish:
     return r;
 }
 char *dc_messages(dc_store *s,const char *id){return dc_messages_through(s,id,INT64_MAX);}
-static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
+static int chat_deletion_ready(dc_store *s,const char *id){
     if(!s||!valid(id)||dc_media_chat_busy(s,id)||dc_extensions_chat_busy(s,id))return 0;
     J *checkpoint=state(s,id);
     int unfinished=json_object_get_boolean(get(checkpoint,"active"))||get(checkpoint,"pending")!=NULL;
@@ -822,17 +853,18 @@ static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
         if(!check)return 0;bind(check,1,id);int rc=sqlite3_step(check);if(rc==SQLITE_ROW&&sqlite3_column_int(check,0))unfinished=1;else if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE)unfinished=1;sqlite3_finalize(check);
     }
     json_object_put(checkpoint);
-    if(unfinished||!dc_attachments_initialize(s,0)||!exec(s,"BEGIN IMMEDIATE"))return 0;
-    if(!dc_background_jobs_drop_chat(s,id)||!dc_shell_drop_chat(s->shell_pool,id)){exec(s,"ROLLBACK");return 0;}
+    return !unfinished;
+}
+static int delete_chat_rows(dc_store *s,const char *id,int preserve){
+    if(!dc_background_jobs_drop_chat(s,id)||!dc_shell_drop_chat(s->shell_pool,id))return 0;
     if(preserve){
         sqlite3_stmt *keep=prepare(s,"UPDATE graph_nodes SET independent=1,revision=revision+1,updated=unixepoch() "
             "WHERE source_chat=? AND kind='memory' AND independent=0 AND scope!='chat' AND state!='deleted'");
         if(keep)bind(keep,1,id);
         int saved=keep&&sqlite3_step(keep)==SQLITE_DONE;
         sqlite3_finalize(keep);
-        if(!saved){exec(s,"ROLLBACK");return 0;}
+        if(!saved)return 0;
     }
-    char *trace_key=dc_trajectory_chat_key(s,id);
     int derived_ok=dc_helpers_drop_chat(s,id)&&dc_media_drop_chat(s,id)&&dc_agents_forget_chat(s,id)&&dc_knowledge_drop_chat(s,id)&&dc_file_history_drop_chat(s,id)
         &&dc_ptc_drop_attachments(s,id)
         &&dc_attachment_queue_delete(s,id)
@@ -870,15 +902,88 @@ static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
     for(size_t i=0;ok&&i<sizeof cleanups/sizeof *cleanups;i++){
         q=prepare(s,cleanups[i]);if(q){bind(q,1,id);ok=sqlite3_step(q)==SQLITE_DONE;}else ok=0;sqlite3_finalize(q);
     }
-    if(ok)ok=dc_roots_commit(s);else exec(s,"ROLLBACK");
-    if(ok){dc_temporary_paths_revoke(s->temporary_paths,id);dc_extensions_forget_chat(s,id);dc_index_cleanup_deleted(s,8);if(trace_key)dl_trajectory_forget(s->trajectory,trace_key);dc_file_history_cleanup(s,8);}free(trace_key);
     return ok;
 }
+static void finish_chat_deletion(dc_store *s,const char *id,const char *trace_key){
+    dc_temporary_paths_revoke(s->temporary_paths,id);
+    dc_extensions_forget_chat(s,id);
+    if(trace_key)dl_trajectory_forget(s->trajectory,trace_key);
+}
+static void collect_deleted_chat_data(dc_store *s){
+#ifdef __APPLE__
+    dc_background_jobs_collect(s->background_jobs);
+    dc_recording_drain_deletions(s);
+#endif
+    dc_index_cleanup_deleted(s,8);
+    dc_file_history_cleanup(s,8);
+}
+static int delete_chat_unlocked(dc_store *s,const char *id,int preserve){
+#ifdef __APPLE__
+    if(!dc_attachments_initialize(s,0)||!exec(s,"BEGIN IMMEDIATE"))return 0;
+    /* Check scheduler ownership inside the transaction. Stored checkpoints
+     * belong to recovery and may persist after the worker has exited. */
+    sqlite3_stmt *active=prepare(s,"SELECT 1 FROM agent_jobs WHERE chat=? "
+        "AND state IN('running','waiting','cancel_requested') LIMIT 1");
+    if(active)bind(active,1,id);
+    int idle=active&&sqlite3_step(active)==SQLITE_DONE;
+    sqlite3_finalize(active);
+    if(!idle||dc_media_chat_busy(s,id)||dc_extensions_chat_executing(s,id)){
+        exec(s,"ROLLBACK");
+        return 0;
+    }
+#else
+    if(!chat_deletion_ready(s,id)||!dc_attachments_initialize(s,0)||!exec(s,"BEGIN IMMEDIATE"))return 0;
+#endif
+    char *trace_key=dc_trajectory_chat_key(s,id);
+    int ok=delete_chat_rows(s,id,preserve);
+    if(ok)ok=dc_roots_commit(s);else exec(s,"ROLLBACK");
+    if(ok){finish_chat_deletion(s,id,trace_key);collect_deleted_chat_data(s);}
+    free(trace_key);
+    return ok;
+}
+#ifdef __APPLE__
+/* The caller owns the transaction and extension scope. Return the trace
+ * epochs needed for best-effort cache cleanup only after successful commit. */
+J *dc_project_delete_chat_rows(dc_store *s,const char *project){
+    sqlite3_stmt *q=prepare(s,"SELECT chat FROM chat_properties WHERE project=? ORDER BY chat");
+    if(!q)return NULL;
+    bind(q,1,project);
+    J *ids=json_object_new_object();
+    int rc,ok=ids!=NULL;
+    while(ok&&(rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *id=(const char *)sqlite3_column_text(q,0);
+        char *key=chat_deletion_ready(s,id)?dc_trajectory_chat_key(s,id):NULL;
+        J *trace=key?json_object_new_string(key):NULL;
+        free(key);
+        if(!trace)ok=0;
+        else if(json_object_object_add(ids,id,trace)){json_object_put(trace);ok=0;}
+    }
+    sqlite3_finalize(q);
+    if(!ok||rc!=SQLITE_DONE){json_object_put(ids);return NULL;}
+    json_object_object_foreach(ids,id,key){
+        (void)key;
+        if(!delete_chat_rows(s,id,0)){json_object_put(ids);return NULL;}
+    }
+    return ids;
+}
+void dc_project_finish_chat_deletion(dc_store *s,J *ids){
+    json_object_object_foreach(ids,id,key){
+        finish_chat_deletion(s,id,json_object_get_string(key));
+    }
+    collect_deleted_chat_data(s);
+}
+#endif
 int dc_delete_chat_preserving_memories(dc_store *s,const char *id,int preserve){
+#ifdef __APPLE__
+    dc_chat_operation operation;
+    if(!valid(id)||!dc_chat_operation_begin(s,id,&operation))return 0;
+#endif
     void *scope=dc_extensions_scope_enter(s);
-    if(!scope)return 0;
-    int out=delete_chat_unlocked(s,id,preserve);
-    dc_extensions_scope_leave(scope);
+    int out=scope?delete_chat_unlocked(s,id,preserve):0;
+    if(scope)dc_extensions_scope_leave(scope);
+#ifdef __APPLE__
+    dc_chat_operation_end(s,&operation);
+#endif
     return out;
 }
 int dc_delete_chat(dc_store *s,const char *id){return dc_delete_chat_preserving_memories(s,id,0);}
@@ -1084,7 +1189,8 @@ int dc_chat_recovery_receipts_blocked(dc_store *s,const char *chat,J *state)
 {
     int verify=sent_correction(state)!=NULL;
 #ifdef __APPLE__
-    verify=verify||legacy_exec_batch_validation(state);
+    verify=verify||legacy_exec_batch_validation(state)||
+        json_object_get_int(get(state,"status"))==AH_CANCELLED;
 #endif
     size_t n=message_count(state);
     if(!verify&&n&&dc_agent_output_token_limit(json_object_get_int(get(state,"status")),
@@ -1104,12 +1210,136 @@ int dc_chat_retryable_input(dc_store *s,const char *chat,J *state){
     const char *role=json_object_get_string(get(last,"role"));
     int status=json_object_get_int(get(state,"status"));
     if(role&&!strcmp(role,"tool"))return status==AH_FAILED||status==AH_TIMEOUT||
+#ifdef __APPLE__
+        (status==AH_CANCELLED&&!get(state,AH_PENDING_OPERATION_KEY)&&!get(state,"parallel_reads"))||
+#else
         (status==AH_CANCELLED&&sent_correction(state))||
+#endif
         (status==AH_BUDGET&&(context_retry(state)||
          dc_agent_output_token_limit(status,json_object_get_string(get(state,"detail")))));
     return role&&!strcmp(role,"user")&&!get(last,AH_STEP_INPUT_MESSAGE_KEY)
         &&(status==AH_FAILED||status==AH_BUDGET||status==AH_TIMEOUT||status==AH_CANCELLED);
 }
+#ifdef __APPLE__
+static const char *turn_text(J *o,const char *key){
+    J *v=get(o,key);
+    if(!json_object_is_type(v,json_type_string))return NULL;
+    const char *text=json_object_get_string(v);
+    return strlen(text)==(size_t)json_object_get_string_len(v)?text:NULL;
+}
+
+static J *turn_public_settings(dc_store *s,const char *chat,const char *run){
+    if(!valid(run))return NULL;
+    sqlite3_stmt *q=prepare(s,"SELECT snapshot FROM run_records WHERE chat=? AND id=?");
+    if(q){bind(q,1,chat);bind(q,2,run);}
+    J *snapshot=NULL;
+    if(q&&sqlite3_step(q)==SQLITE_ROW){
+        const char *raw=(const char*)sqlite3_column_text(q,0);
+        int bytes=sqlite3_column_bytes(q,0);
+        if(raw&&bytes<=4194304)snapshot=dunlin_json_parse(raw,(size_t)bytes);
+    }
+    sqlite3_finalize(q);
+    J *settings=json_object_get(get(snapshot,"_public_settings"));
+    json_object_put(snapshot);
+    return settings;
+}
+
+static const char *const turn_route_keys[]={
+    "base_url","model","protocol","desktop_profile_id","desktop_provider_id",
+    "desktop_auth","desktop_credential_id","desktop_credential_revision"
+};
+
+static int turn_credential_pinned(J *saved){
+    J *revision=get(saved,"desktop_credential_revision");
+    const char *reference=turn_text(saved,"desktop_credential_id");
+    const char *provider=turn_text(saved,"desktop_provider_id");
+    const char *auth=turn_text(saved,"desktop_auth");
+    return valid(turn_text(saved,"desktop_profile_id"))&&auth&&*auth&&
+        json_object_is_type(revision,json_type_int)&&json_object_get_int64(revision)>=0&&
+        (!get(saved,"desktop_credential_id")||valid(reference))&&
+        (!get(saved,"desktop_provider_id")||valid(provider))&&
+        turn_text(saved,"base_url")&&turn_text(saved,"model")&&turn_text(saved,"protocol");
+}
+
+static int turn_route_matches(J *saved,J *provided){
+    for(size_t i=0;i<sizeof turn_route_keys/sizeof *turn_route_keys;i++)
+        if(!json_object_equal(get(saved,turn_route_keys[i]),get(provided,turn_route_keys[i])))return 0;
+    return 1;
+}
+
+static J *turn_credential_reply(const char *error,J *route){
+    J *result=json_object_new_object();
+    if(!result){json_object_put(route);return NULL;}
+    json_object_object_add(result,"ok",json_object_new_boolean(!error));
+    if(error)json_object_object_add(result,"error",json_object_new_string(error));
+    if(route)json_object_object_add(result,"data",route);
+    return result;
+}
+
+/* Trusted native settings host. Only the current checkpoint or its exact
+ * retry token may resolve a saved reference. Never expose historical keys
+ * through the general identity credential check or model tool surfaces. */
+J *dc_turn_credential_request(dc_store *s,J *request){
+    const char *chat=turn_text(request,"chat"),*profile=turn_text(request,"profile"),
+        *retry=turn_text(request,"retry"),*principal=turn_text(request,"principal");
+    if(!valid(chat)||!valid(profile)||(get(request,"retry")&&!valid(retry)))
+        return turn_credential_reply("configuration_invalid",NULL);
+    const char *error=dc_identity_access_error(s,principal);
+    if(error)return turn_credential_reply(error,NULL);
+    J *checkpoint=state(s,chat);
+    const char *run=turn_text(checkpoint,"_dunlin_run");
+    int allowed=retry?run&&!strcmp(run,retry)&&dc_chat_retryable_input(s,chat,checkpoint)&&
+        dc_chat_foreground_turn(s,chat,checkpoint):
+        json_object_get_boolean(get(checkpoint,"active"))&&!autonomous_source(checkpoint);
+    if(!allowed){
+        json_object_put(checkpoint);
+        return turn_credential_reply("configuration_turn_changed",NULL);
+    }
+    J *saved=turn_public_settings(s,chat,run);
+    json_object_put(checkpoint);
+    const char *saved_profile=turn_text(saved,"desktop_profile_id");
+    if(saved_profile&&strcmp(saved_profile,profile)){
+        json_object_put(saved);
+        return turn_credential_reply("configuration_turn_changed",NULL);
+    }
+    J *route=turn_credential_pinned(saved)?json_object_new_object():NULL;
+    if(route)for(size_t i=0;i<sizeof turn_route_keys/sizeof *turn_route_keys;i++){
+        const char *key=turn_route_keys[i];
+        if(get(saved,key))json_object_object_add(route,key,json_object_get(get(saved,key)));
+    }
+    json_object_put(saved);
+    return turn_credential_reply(NULL,route);
+}
+
+J *dc_turn_credential_retained(dc_store *s,J *request){
+    const char *reference=turn_text(request,"reference"),*principal=turn_text(request,"principal");
+    if(!valid(reference))return turn_credential_reply("configuration_invalid",NULL);
+    const char *error=dc_identity_access_error(s,principal);
+    if(error)return turn_credential_reply(error,NULL);
+    sqlite3_stmt *q=prepare(s,
+        "SELECT c.id,c.state FROM chats c JOIN run_records r ON r.chat=c.id AND "
+        "r.id=CASE WHEN json_valid(c.state) THEN json_extract(c.state,'$._dunlin_run') END "
+        "WHERE CASE WHEN json_valid(r.snapshot) THEN COALESCE("
+          "json_extract(r.snapshot,'$._public_settings.desktop_credential_id'),"
+          "json_extract(r.snapshot,'$._public_settings.desktop_provider_id'),"
+          "json_extract(r.snapshot,'$._public_settings.desktop_profile_id'))=? END");
+    if(!q)return turn_credential_reply("configuration_storage_error",NULL);
+    bind(q,1,reference);
+    int rc,retained=0;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *chat=(const char*)sqlite3_column_text(q,0),*raw=(const char*)sqlite3_column_text(q,1);
+        J *checkpoint=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(q,1)):NULL;
+        retained=json_object_get_boolean(get(checkpoint,"active"))||
+            (dc_chat_retryable_input(s,chat,checkpoint)&&dc_chat_foreground_turn(s,chat,checkpoint));
+        json_object_put(checkpoint);
+        if(retained)break;
+    }
+    sqlite3_finalize(q);
+    return retained||rc==SQLITE_DONE?turn_credential_reply(NULL,json_object_new_boolean(retained)):
+        turn_credential_reply("configuration_storage_error",NULL);
+}
+#endif
+
 /* This recovery belongs to the fresh owner that just settled the cap.
  * A durable receipt and its tool record must both exist before it can start. */
 static int settled_output_cap(lease *l,J *state)
@@ -1396,6 +1626,15 @@ static ah_status session_open(void *ctx,const char *id,void **out,J **value){
             }
         }
         J *m=get(*value,"messages");
+#ifdef __APPLE__
+        /* The cancelled question stays hidden on unrelated future turns.
+         * Only the validated retry above may reactivate that exact tail. */
+        if(l->retry_run&&json_object_get_int(get(j,"status"))==AH_CANCELLED&&message_count(j)){
+            J *tail=json_object_array_get_idx(m,message_count(j)-1);
+            const char *role=turn_text(tail,"role");
+            if(role&&!strcmp(role,"user"))json_object_object_del(tail,AH_CANCELLED_INPUT_MESSAGE_KEY);
+        }
+#endif
         if(json_object_is_type(m,json_type_array)&&!set_host_deferred_tool_context(*value,m)){
             json_object_put(*value);*value=NULL;
             return AH_FAILED;
@@ -1994,6 +2233,9 @@ static int session_save(void *ctx,J *value){
     }
     J *saved=clone_json(value);
     if(!saved)return -1;
+#ifdef __APPLE__
+    if(!dc_dispatch_checkpoint_mark(saved,l->original)){json_object_put(saved);return -1;}
+#endif
     if(synthesized){
         J *last=json_object_array_get_idx(get(saved,"messages"),message_count(saved)-1);
         J *body=json_object_new_string(synthesized);
@@ -2074,6 +2316,15 @@ static int session_save(void *ctx,J *value){
                 json_object_get_int(get(saved,"status"))==AH_CANCELLED&&
                 json_object_is_type(get(a,"role"),json_type_string)&& !strcmp(json_object_get_string(get(a,"role")),"user");
             if(mark_cancelled)json_object_object_del(y,AH_CANCELLED_INPUT_MESSAGE_KEY);
+            int reactivated=0;
+#ifdef __APPLE__
+            const char *original_run=turn_text(l->original,"_dunlin_run");
+            reactivated=l->retry_run&&original_run&&!strcmp(original_run,l->retry_run)&&
+                i+1==n&&!nm&&json_object_is_type(om,json_type_boolean)&&json_object_get_boolean(om)&&
+                json_object_get_int(get(l->original,"status"))==AH_CANCELLED&&
+                turn_text(a,"role")&&!strcmp(turn_text(a,"role"),"user");
+            if(reactivated)json_object_object_del(x,AH_CANCELLED_INPUT_MESSAGE_KEY);
+#endif
             int equal=json_object_equal(x,y);
             json_object_put(x);
             json_object_put(y);
@@ -2081,7 +2332,8 @@ static int session_save(void *ctx,J *value){
                 json_object_put(saved);
                 return -1;
             }
-            J *row=mark_cancelled?clone_json(a):json_object_get(a);
+            J *row=(mark_cancelled||reactivated)?clone_json(a):json_object_get(a);
+            if(row&&reactivated)json_object_object_del(row,AH_CANCELLED_INPUT_MESSAGE_KEY);
             if(!row||(mark_cancelled&&json_object_object_add(row,AH_CANCELLED_INPUT_MESSAGE_KEY,json_object_get(nm)))){
                 if(row)json_object_put(nm);
                 json_object_put(row);json_object_put(saved);return -1;
@@ -2442,7 +2694,19 @@ typedef struct dc_observer_grant {
     dl_grant_registration *registration;
     struct dc_observer_grant *next;
 } dc_observer_grant;
-typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;dc_observer_grant *grant_registrations;char *approved_arguments;dc_live_permissions *live_permissions;} dc_observer;
+typedef struct {const dc_hooks *hooks;dunlin_permission_mode permission_mode;uint64_t approval_ms;dc_store *store;const char *chat;int grant_error,require_interaction,approval_stopped;lease *session;dc_file_history_run *history;long long last_grant;dc_observer_grant *grant_registrations;char *approved_arguments;dc_live_permissions *live_permissions;
+#ifdef __APPLE__
+ dc_mcp_session *authorization_mcp;
+ const ah_tool_service *authorization_tools;dc_host_exec_run *authorization_host;dc_docker_tool_run *authorization_docker;
+ J *review_config,*review_cache,*current_risk,*current_review;
+ int host_policy_allowed,recovered;
+ size_t saved_messages;
+ const char *forced_review;
+ long long approval_grant,auto_node_grant;
+ const dc_secret_transport *review_transport;
+ const char *review_user;
+#endif
+} dc_observer;
 #ifdef __APPLE__
 typedef struct {
     dc_observer *observer;
@@ -2468,11 +2732,134 @@ static uint64_t desktop_slice_now(void *ctx){
     return desktop_now(clock->observer);
 }
 #endif
+#ifdef __APPLE__
+typedef struct {
+    dc_observer *observer;
+    int requested, waiting, assisted;
+} dc_approval_callback;
+static _Thread_local dc_approval_callback *current_approval;
+static void approval_phase(dc_observer *o,const char *type){
+    if(!o->session||!o->session->trace)return;
+    char event[64];
+    int n=snprintf(event,sizeof event,"{\"grant\":%lld}",o->approval_grant);
+    if(n>0&&(size_t)n<sizeof event)dl_trajectory_event(o->session->trace,type,event,(size_t)n);
+}
+const char *dc_current_approval_risk(void){
+    return current_approval?json_object_get_string(get(current_approval->observer->current_risk,"riskClass")):NULL;
+}
+char *dc_current_image_inventory(void){
+    if(!current_approval)return NULL;
+    dc_observer *observer=current_approval->observer;
+    const char *rule=json_object_get_string(get(observer->current_risk,"rule"));
+    dc_docker_tool_run *run=observer->authorization_docker;
+    char broker[PATH_MAX],device[32],inode[32],home_env[PATH_MAX+8];
+    const char *home=getenv("HOME");
+    if(!rule||strcmp(rule,"manual-local-image")||!run||!run->root||
+       !home||home[0]!='/'||strlen(home)>=PATH_MAX||!dc_docker_broker_path(broker))return NULL;
+    snprintf(device,sizeof device,"%llu",(unsigned long long)run->device);
+    snprintf(inode,sizeof inode,"%llu",(unsigned long long)run->inode);
+    snprintf(home_env,sizeof home_env,"HOME=%s",home);
+    const char *args[]={broker,run->root,"docker_images","-",device,inode,NULL};
+    const char *env[]={home_env,"PATH=/usr/bin:/bin","LANG=C","LC_ALL=C",NULL};
+    int code=-1,truncated=0;
+    char *rows=NULL;
+    ah_status result=dc_discovery_process(args,env,-1,1,NULL,NULL,NULL,1024*1024,3000,&rows,&code,&truncated);
+    if(result==AH_DONE&&code==0&&!truncated)return rows;
+    free(rows);return NULL;
+}
+const char *dc_current_command_review(void){
+    if(!current_approval||!current_approval->assisted)return NULL;
+    J *review=get(current_approval->observer->current_risk,"commandReview");
+    return review?json_object_to_json_string_ext(review,JSON_C_TO_STRING_PLAIN):NULL;
+}
+void dc_approval_waiting_for_user(void){
+    if(!current_approval||current_approval->waiting)return;
+    current_approval->waiting=1;
+    approval_phase(current_approval->observer,"approval.manual");
+}
+static int approval_request_callback(void *ctx,const char *name,const char *args){
+    dc_approval_callback *call=ctx;
+    const dc_hooks *hooks=call->observer->hooks;
+    if(!hooks||!hooks->approve)return 0;
+    dc_approval_callback *previous=current_approval;
+    current_approval=call;
+    call->requested=1;
+    int result=hooks->approve(hooks->user,name,args);
+    current_approval=previous;
+    return result;
+}
+static int approval_reused(dc_store *store,long long grant){
+    sqlite3_stmt *q=prepare(store,"SELECT 1 FROM grant_decision_audit WHERE grant_id=? AND via='turn_class'");
+    if(!q)return 0;
+    sqlite3_bind_int64(q,1,grant);
+    int reused=sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);
+    return reused;
+}
+#endif
 static dunlin_permission_decision desktop_permission_decide(void *unused,const char *name,const char *args){
+#ifdef __APPLE__
+    dc_observer *o=unused;(void)name;(void)args;
+    const char *risk=json_object_get_string(get(o->current_risk,"riskClass"));
+    if(!risk||!strcmp(risk,"blocked"))return DUNLIN_PERMISSION_DECISION_DENY;
+    const char *rule=json_object_get_string(get(o->current_risk,"rule"));
+    if(!strcmp(risk,"readonly")||!strcmp(risk,"remote-connect")||
+       (rule&&(!strcmp(rule,"registered-ssh-inspection")||!strcmp(rule,"scoped-host-command")||!strcmp(rule,"builtin-action")))||
+       !strcmp(risk,"workspace-write")||!strcmp(risk,"workspace-command")||!strcmp(risk,"workspace-container")){
+        o->host_policy_allowed=1;
+        return DUNLIN_PERMISSION_DECISION_ALLOW;
+    }
+    if(!json_object_get_boolean(get(o->current_risk,"modelMayApprove")))return DUNLIN_PERMISSION_DECISION_ASK;
+    J *action=get(o->current_risk,"action"),*target=get(action,"target");
+    if(!target||!o->review_user||!o->review_transport)return DUNLIN_PERMISSION_DECISION_ASK;
+    char key[65];J *identity=json_object_new_array();if(!identity)return DUNLIN_PERMISSION_DECISION_ASK;
+    json_object_array_add(identity,json_object_new_string(risk));json_object_array_add(identity,json_object_get(target));
+    json_object_array_add(identity,json_object_get(get(action,"workspace")));
+    const char *encoded=json_object_to_json_string_ext(identity,JSON_C_TO_STRING_PLAIN);dc_sha256(encoded,strlen(encoded),key);json_object_put(identity);
+    J *cached=get(o->review_cache,key);
+    if(cached)o->current_review=json_object_get(cached);
+    else{
+        J *source=json_object_new_object();if(!source)return DUNLIN_PERMISSION_DECISION_ASK;
+        json_object_object_add(source,"action",json_object_get(action));json_object_object_add(source,"riskClass",json_object_new_string(risk));
+        size_t n=strlen(o->review_user);if(n>1024){n=1024;while(n&&((unsigned char)o->review_user[n]&0xc0)==0x80)n--;}
+        json_object_object_add(source,"user",json_object_new_string_len(o->review_user,(int)n));
+        approval_phase(o,"approval.model");
+        o->current_review=dc_model_authorization_review(o->review_config,o->review_transport,source,o->hooks,5000);
+        approval_phase(o,"approval.model.end");
+        json_object_put(source);
+        if(!o->current_review)return DUNLIN_PERMISSION_DECISION_ASK;
+        /* A transport/schema failure is not an opinion about this target. */
+        if(json_object_get_boolean(get(o->current_review,"validVerdict"))){
+            if(!o->review_cache)o->review_cache=json_object_new_object();
+            if(!o->review_cache)return DUNLIN_PERMISSION_DECISION_ASK;
+            J *entry=json_object_get(o->current_review);
+            if(json_object_object_add(o->review_cache,key,entry)){
+                json_object_put(entry);return DUNLIN_PERMISSION_DECISION_ASK;
+            }
+        }
+    }
+    /* Recheck the current host class after the response/cache hit. Never use a
+     * model's risk label as authority. A failed fresh check asks, not allows. */
+    J *parsed=dunlin_json_parse(args,strlen(args));
+    J *fresh=dc_project_authorization_risk(o->authorization_tools,name,parsed);json_object_put(parsed);
+    const char *current=json_object_get_string(get(fresh,"riskClass"));
+    const char *decision=json_object_get_string(get(o->current_review,"decision"));
+    int same=current&&!strcmp(current,risk)&&json_object_equal(get(fresh,"action"),action);
+    if(decision&&!strcmp(decision,"allow")&&(!same||!json_object_get_boolean(get(fresh,"modelMayApprove")))){
+        if(fresh){json_object_put(o->current_risk);o->current_risk=json_object_get(fresh);}
+        json_object_object_add(o->current_review,"decision",json_object_new_string("ask"));
+        json_object_object_add(o->current_review,"reason",json_object_new_string("outside_envelope_allow_downgraded"));
+        json_object_object_add(o->current_review,"downgraded",json_object_new_boolean(1));decision="ask";
+    }
+    json_object_put(fresh);
+    return decision&&!strcmp(decision,"allow")?DUNLIN_PERMISSION_DECISION_ALLOW:
+           decision&&!strcmp(decision,"deny")?DUNLIN_PERMISSION_DECISION_DENY:DUNLIN_PERMISSION_DECISION_ASK;
+#else
     (void)unused;(void)args;
     return !strcmp(name,"write_file")||!strcmp(name,"patch_file")||
            !strcmp(name,"mkdir_workspace")||
            !strcmp(name,"write")||!strcmp(name,"edit")?DUNLIN_PERMISSION_DECISION_ALLOW:DUNLIN_PERMISSION_DECISION_ASK;
+#endif
 }
 /* Retire control before the next step, independently of SQL finalization.
  * No UI/progress event can register or request this control. */
@@ -2485,14 +2872,55 @@ static void end_grant_registration(dc_observer *o){
 static void end_grant_registrations(dc_observer *o){
     while(o->grant_registrations)end_grant_registration(o);
 }
+#ifdef __APPLE__
+static int interrupted_batch(const dc_observer *o){
+    return o->saved_messages&&dc_tool_records_serial_before(
+        o->session?o->session->tool_records:NULL,o->saved_messages);
+}
+static int nested_assisted(void *ctx){
+    dc_observer *o=ctx;
+    if(!o||o->require_interaction||interrupted_batch(o))return 0;
+    return (o->live_permissions?atomic_load(&o->live_permissions->mode):(int)o->permission_mode)==DUNLIN_PERMISSION_AGENT;
+}
+#endif
 static int approval(void *ctx,const char *name,const char *args){
     dc_observer *o=ctx;const dc_hooks *h=o->hooks;
     /* Decide the mode before publishing the pending grant. A blocked native
      * review keeps its original decision path while the next call may switch. */
     dunlin_permission_mode mode=o->permission_mode;
     if(o->live_permissions)mode=(dunlin_permission_mode)atomic_load(&o->live_permissions->mode);
+#ifdef __APPLE__
+    o->host_policy_allowed=0;
+    json_object_put(o->current_risk);o->current_risk=NULL;json_object_put(o->current_review);o->current_review=NULL;
+    J *normalized_args=dunlin_json_parse(args,strlen(args));
+    if(!strcmp(name,"host_exec")&&o->authorization_host)o->current_risk=dc_host_exec_risk(o->authorization_host,normalized_args);
+    else if(o->authorization_docker&&(!strcmp(name,"docker_compose_up")||!strcmp(name,"docker_compose_down")))
+        o->current_risk=dc_docker_compose_risk(o->authorization_docker,name,normalized_args);
+    else {
+        o->current_risk=dc_mcp_metadata_risk(o->authorization_mcp,name,normalized_args);
+        if(!o->current_risk)o->current_risk=dc_project_authorization_risk(o->authorization_tools,name,normalized_args);
+    }
+    /* Checked built-ins have no independent program or filesystem selector.
+     * A delegated tool effect still goes through its own approval. */
+    if(!strcmp(name,"web_search")||!strcmp(name,"job_cancel")||!strcmp(name,"shell_session_close")||
+       !strcmp(name,"delegate_agent")||!strcmp(name,"workflow")||!strcmp(name,"send_agent_message")||
+       !strcmp(name,"send_child_message")||!strcmp(name,"send_parent_message")||!strcmp(name,"interrupt_agent")){
+        J *action=json_object_new_object();
+        json_object_object_add(action,"tool",json_object_new_string(name));
+        json_object_put(o->current_risk);
+        o->current_risk=dc_authorization_scoped(action,"host-effect","builtin-action");
+        json_object_put(action);
+    }
+    json_object_put(normalized_args);
+    if(!o->current_risk){J *action=json_object_new_object();json_object_object_add(action,"tool",json_object_new_string(name));o->current_risk=dc_authorization_risk(action,0,0,0,0);json_object_put(action);}
+    if(!o->current_risk){o->grant_error=1;return 0;}
+    if(!strcmp(json_object_get_string(get(o->current_risk,"riskClass")),"blocked"))return 0;
+#endif
     long long grant=dc_grant_begin(o->store,o->chat,name,args);
     if(!grant){o->grant_error=1;return 0;}
+#ifdef __APPLE__
+    o->approval_grant=grant;
+#endif
     if(!dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,DC_TOOL_APPROVAL_PENDING,0)){o->grant_error=1;return 0;}
     if(o->store->grant_cancellation){
         dc_observer_grant *entry=calloc(1,sizeof *entry);
@@ -2503,29 +2931,102 @@ static int approval(void *ctx,const char *name,const char *args){
     J *review=json_object_new_object();json_object_object_add(review,"grant",json_object_new_int64(grant));json_object_object_add(review,"tool",json_object_new_string(name));json_object_object_add(review,"arguments",json_object_new_string(args));
     const char *raw=json_object_to_json_string_ext(review,JSON_C_TO_STRING_PLAIN);dl_trajectory_event(o->session?o->session->trace:NULL,"approval.request",raw,strlen(raw));json_object_put(review);
     uint64_t start=ah_linux_now_ms(NULL);
-    dunlin_permission_adapter_v1 adapter={NULL,desktop_permission_decide};
+    dunlin_permission_adapter_v1 adapter={
+#ifdef __APPLE__
+        o,
+#else
+        NULL,
+#endif
+        desktop_permission_decide};
     int collaboration_consent=dc_agents_live_permissions(o->store,o->chat)&&
         (!strcmp(name,"workflow")||!strcmp(name,"send_agent_message")||
          !strcmp(name,"send_child_message")||!strcmp(name,"send_parent_message")||
          !strcmp(name,"interrupt_agent"));
+    int interactive=collaboration_consent||!strcmp(name,"delegate_agent")||
+        !strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name);
+#ifdef __APPLE__
+    /* Agent decisions use the current per-effect risk. Mandatory human
+     * intervention and interrupted batches always take precedence. */
+    const char *approval_rule=json_object_get_string(get(o->current_risk,"rule"));
+    int removing_image=!strcmp(name,"host_exec")&&approval_rule&&!strcmp(approval_rule,"manual-local-image");
+    interactive=removing_image||!strcmp(name,"docker_remove_stopped")||interrupted_batch(o)||(mode!=DUNLIN_PERMISSION_AGENT&&
+        (interactive||(!strcmp(name,"ssh_exec")&&mode!=DUNLIN_PERMISSION_FULL_ACCESS)));
+    dc_approval_callback callback={.observer=o,.assisted=mode==DUNLIN_PERMISSION_AGENT&&!interactive&&!o->require_interaction};
+    dunlin_permission_v2 permission={&callback,approval_request_callback,
+#else
     dunlin_permission_v2 permission={h?h->user:NULL,h?h->approve:NULL,
-        o->require_interaction||collaboration_consent||!strcmp(name,"delegate_agent")||!strcmp(name,"web_search")||dc_background_tool_effect(name)||dc_shell_tool_effect(name)?
-        DUNLIN_PERMISSION_REQUEST:mode,&adapter};
+#endif
+        o->require_interaction||interactive?DUNLIN_PERMISSION_REQUEST:mode,&adapter};
+#ifdef __APPLE__
+    if(!strcmp(name,"host_exec")&&o->authorization_host)o->authorization_host->permission_mode=permission.mode;
+#endif
     int path_review=!strcmp(name,"temporary_path_access");
-    int result=path_review?(h&&h->approve?h->approve(h->user,name,args):0):
+    int direct_review=path_review;
+#ifdef __APPLE__
+    int removing_container=!strcmp(name,"docker_remove_stopped");
+    direct_review|=removing_container||removing_image;
+#endif
+    int result=direct_review?(permission.request?permission.request(permission.request_user,name,args):0):
         dunlin_permission_authorize(&permission,name,args);
     if(path_review&&result!=1&&result!=2)result=0;
+#ifdef __APPLE__
+    if((removing_container||removing_image)&&result!=1)result=0;
+#endif
     uint64_t elapsed=ah_linux_now_ms(NULL)-start;o->approval_ms+=elapsed;
     o->approval_stopped=dl_grant_cancellation_requested(o->store->grant_cancellation)||(h&&h->cancelled&&h->cancelled(h->user));
     if(o->approval_stopped)result=0;
+#ifdef __APPLE__
+    int audit_saved=dc_authorization_audit(o->store,grant,o->current_risk,o->current_review,
+        o->current_review?json_object_get_string(get(o->review_config,"model")):NULL,result&&o->host_policy_allowed);
+    if(!audit_saved){o->grant_error=1;result=0;}
+    if(o->session&&o->session->trace){
+        J *audit=json_object_new_object();
+        if(audit){json_object_object_add(audit,"grant",json_object_new_int64(grant));json_object_object_add(audit,"riskClass",json_object_get(get(o->current_risk,"riskClass")));json_object_object_add(audit,"rule",json_object_get(get(o->current_risk,"rule")));if(o->current_review)json_object_object_add(audit,"modelReview",json_object_get(o->current_review));if(result&&o->host_policy_allowed)json_object_object_add(audit,"via",json_object_new_string("host_policy"));
+        const char *reason=o->forced_review?o->forced_review:
+            interrupted_batch(o)?"interrupted_batch":path_review?"temporary_access":
+            collaboration_consent&&!o->host_policy_allowed?"collaboration":permission.mode!=mode?"tool_policy":
+            mode==DUNLIN_PERMISSION_REQUEST?"request_mode":callback.requested?"risk_review":"none";
+        json_object_object_add(audit,"mode",json_object_new_string(dunlin_permission_mode_name(mode)));
+        json_object_object_add(audit,"effectiveMode",json_object_new_string(dunlin_permission_mode_name(permission.mode)));
+        json_object_object_add(audit,"recovered",json_object_new_boolean(o->recovered));
+        json_object_object_add(audit,"forcedReview",json_object_new_boolean(o->require_interaction));
+        json_object_object_add(audit,"reviewReason",json_object_new_string(reason));
+        const char *safe=json_object_to_json_string_ext(audit,JSON_C_TO_STRING_PLAIN);if(safe)dl_trajectory_event(o->session->trace,"approval.envelope",safe,strlen(safe));json_object_put(audit);}
+    }
+#endif
     int committed=o->approval_stopped?dc_grant_interrupt(o->store,grant,elapsed):dc_grant_decide(o->store,grant,result!=0,elapsed);
     dc_tool_approval state=o->approval_stopped?DC_TOOL_APPROVAL_INTERRUPTED:
         result?DC_TOOL_APPROVAL_GRANTED:DC_TOOL_APPROVAL_REFUSED;
     committed=committed&&dc_tool_records_approval(o->session?o->session->tool_records:NULL,grant,state,elapsed);
-    char decision[256];int n=snprintf(decision,sizeof decision,"{\"grant\":%lld,\"allowed\":%s,\"wait_ms\":%llu,\"committed\":%s,\"interrupted\":%s}",grant,result?"true":"false",(unsigned long long)elapsed,committed?"true":"false",o->approval_stopped?"true":"false");
+    const char *via="mode_policy";
+#ifdef __APPLE__
+    if(callback.requested)via=committed&&approval_reused(o->store,grant)?"turn_class":"manual";
+    else if(o->host_policy_allowed)via="host_policy";
+    else if(o->current_review)via="model_review";
+    else if(permission.mode==DUNLIN_PERMISSION_FULL_ACCESS)via="full_access";
+#endif
+    char decision[256];int n=snprintf(decision,sizeof decision,"{\"grant\":%lld,\"allowed\":%s,\"wait_ms\":%llu,\"committed\":%s,\"interrupted\":%s,\"via\":\"%s\"}",grant,result?"true":"false",(unsigned long long)elapsed,committed?"true":"false",o->approval_stopped?"true":"false",via);
     if(n>0&&(size_t)n<sizeof decision)dl_trajectory_event(o->session?o->session->trace:NULL,"approval.decision",decision,(size_t)n);
     if(o->store->grant_cancellation&&(!committed||!result))end_grant_registration(o);
+#ifdef __APPLE__
+    committed=committed&&audit_saved;
+#endif
     if(!committed){o->grant_error=1;return 0;}
+#ifdef __APPLE__
+    if(removing_image&&result&&callback.requested&&o->authorization_host)
+        o->authorization_host->manual_image_grant=grant;
+    if(removing_container&&result&&callback.requested&&o->authorization_docker)
+        o->authorization_docker->manual_removal_grant=grant;
+    if(result&&o->host_policy_allowed){
+        const char *rule=json_object_get_string(get(o->current_risk,"rule"));
+        if(!strcmp(rule,DC_NODE_SNAPSHOT_RULE))o->auto_node_grant=grant;
+        else if(!strcmp(rule,DC_DOCKER_AUTOMATIC_RULE)&&o->authorization_docker){
+            const char *digest=json_object_get_string(get(get(o->current_risk,"action"),"target"));
+            o->authorization_docker->auto_grant=grant;
+            snprintf(o->authorization_docker->auto_plan,sizeof o->authorization_docker->auto_plan,"%s",digest?digest:"");
+        }
+    }
+#endif
     o->last_grant=result?grant:0;
     free(o->approved_arguments);o->approved_arguments=result?strdup(args):NULL;
     return result;
@@ -2574,6 +3075,11 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
         if(!dc_grant_end(o->store,o->last_grant))o->grant_error=2;
         o->last_grant=0;
     }
+#ifdef __APPLE__
+    if(o->session&&!strcmp(name,"tool.start")&&
+       !dc_dispatch_admit(o->store,o->chat,o->session->run,o->session->original,text,n))
+        o->grant_error=1; /* interrupted() runs again before the actual call. */
+#endif
     dc_tool_records_event(o->session?o->session->tool_records:NULL,name,text,n);
     if(o->history&&!strcmp(name,"tool.pre_execute")){
         dc_file_history_run *history=o->history;history->call[0]=0;history->proposal=-1;history->grant=o->last_grant;history->authorized_arguments=o->approved_arguments;
@@ -2599,6 +3105,12 @@ static void event(void *ctx,const char *name,const char *text,size_t n){
     }
 }
 static void string_event(void *ctx,const char *name,const char *text){event(ctx,name,text,strlen(text));}
+#ifdef __APPLE__
+static void model_quota(void *ctx,const char *windows){
+    lease *l=ctx;
+    if(windows&&l->hooks&&l->hooks->event)l->hooks->event(l->hooks->user,"model.quota",windows);
+}
+#endif
 static void model_transport(void *ctx,const dunlin_http_observation_v2 *facts){
     lease *l=ctx;
     const dunlin_http_observation *d=&facts->base;
@@ -2615,6 +3127,21 @@ static void model_transport(void *ctx,const dunlin_http_observation_v2 *facts){
     json_object_object_add(observed,"receivedBytes",json_object_new_int64(d->response_bytes));
     json_object_object_add(observed,"elapsedMs",json_object_new_int64((int64_t)d->elapsed_ms));
     json_object_object_add(observed,"failure",json_object_new_string(dunlin_http_failure_name(facts->failure)));
+#ifdef __APPLE__
+    if(d->http_status==429){
+        if(facts->retry_after_ms&&l->hooks&&l->hooks->event){
+            char delay[32];
+            snprintf(delay,sizeof delay,"%llu",(unsigned long long)facts->retry_after_ms);
+            l->hooks->event(l->hooks->user,"model.retry_after_ms",delay);
+        }
+        const dl_provider_retry_policy *policy=&l->trace_retry;
+        json_object_object_add(observed,"retrySource",json_object_new_string(l->trace_retry_configured?"configured":"default"));
+        json_object_object_add(observed,"retryEnabled",json_object_new_boolean(
+            (policy->max_retries||policy->until_deadline)&&dl_provider_retry_allows(policy,DUNLIN_MODEL_RATE_LIMIT)));
+        json_object_object_add(observed,"maxRetries",json_object_new_int(policy->until_deadline?-1:(int)policy->max_retries));
+        json_object_object_add(observed,"rateLimitMaxMs",json_object_new_int64(policy->rate_limit_max_ms));
+    }
+#endif
     if(facts->retry_after_ms)
         json_object_object_add(observed,"retryAfterMs",json_object_new_uint64(facts->retry_after_ms));
     const char *safe=json_object_to_json_string_ext(observed,JSON_C_TO_STRING_PLAIN);
@@ -2679,10 +3206,21 @@ static int prepare_desktop_prompt(dc_store *s,J *cfg,J *project,J *enabled_skill
             "形如：cd /abs/project && node --check /abs/file 或直接 /abs/path/node --check /abs/file。禁止只给相对路径命令。"
             "优先使用上述当前工作目录；不得让用户 cd 到工具的私有输入快照 cwd。路径含空格时正确引用。";
 #ifdef __APPLE__
-        if(disclose_workspace&&!strcmp(effective_policy,"ask"))
-            write_note="\nFor output files, create any missing project-relative parent with mkdir_workspace before write_file. "
-                "Use .tmp/ inside the project for scratch files. Never write to /tmp, /private/tmp or other absolute paths. "
-                "If a required program is unavailable, report it and continue independent work. Ask the user before arranging installation.";
+        terminal_note="\n所有回复、排错记录、命令和工具参数中的文件系统路径必须使用目标环境中已核实的绝对路径。"
+            "路径含空格时正确引用。禁止用相对路径、~、变量或私有快照目录代替。远端、容器和本机目录分开核实。"
+            "未知根目录先查询，不得猜测。保留原始日志、源码、URL、匹配模式和分页游标的原文。";
+        if(unbound&&strcmp(effective_policy,"noTools")){
+            workspace_note="This chat has no project binding.";
+            read_note=" Use absolute paths under the default workspace specified by the file tools. External access needs explicit scope. Shell and subprocesses are unavailable. "
+                "Use the signed LOCAL broker for local software, not ssh_exec or shell. If host_exec is offered, first call capabilities with query program:NAME, then host_exec with the returned absolute program and literal argv. Read job_status and job_output. "
+                "Use docker_ps for all containers, docker_images for full local image IDs. For user-requested removal of one unused local image use host_exec with argv [image,rm,sha256:FULL_ID] after program:docker discovery. "
+                "If docker_remove_stopped is offered, request it only for user-requested cleanup of exited containers, one exact ID and name per review. Never request shell access for these operations.";
+        }else if(disclose_workspace){
+            read_note="\nUse absolute paths under the current working folder for all filesystem tools, including list_files at the root. "
+                "Resolve relative result names against that folder. Continue truncated listings with nextAfter as after.";
+            if(!strcmp(effective_policy,"ask"))
+                write_note="\nCreate missing parents in order with mkdir_workspace before write_file. Use the absolute path to the project's .tmp directory for scratch files. Never write outside the workspace.";
+        }
 #endif
         size_t n=strlen(base?base:"")+strlen(contract)+(host_contract?strlen(host_contract):0)+
             (structured?strlen(structured)+2:0)+strlen(workspace_note)+strlen(root_value)+strlen(read_note)+strlen(write_note)+strlen(terminal_note)+7;
@@ -2901,7 +3439,7 @@ struct dc_native_capture {
     dc_observer *observer;
     const ah_tool_service *tools,*leaf;
     ah_tool_service issued_tools;
-    struct { const ah_tool_service *table;ah_tool_service issued; } chain[12];
+    struct { const ah_tool_service *table;ah_tool_service issued; } chain[14];
     size_t chain_count;
     ah_approved_effects_v1 original_effects,effects;
     ah_tool_reservation_v1 reservation;
@@ -2917,6 +3455,7 @@ struct dc_native_capture {
     int opened,failed;
     const char *refusal;
     ah_tool_service *progress_cleanup,*extension_cleanup,*agent_cleanup,*file_cleanup;
+    dc_discovery_run *discovery_cleanup;dc_host_exec_run *host_exec_cleanup;
     dc_mcp_session **mcp_cleanup;
     dc_ptc_run *ptc_cleanup;
     dc_compactor **compactor_cleanup;
@@ -3194,6 +3733,8 @@ static void native_capture_session_close(lease *l){
         if(c->extension_cleanup)dc_extension_tools_close(c->extension_cleanup);
         if(c->ptc_cleanup){dc_ptc_close(c->ptc_cleanup);c->ptc_cleanup->definitions=NULL;}
         if(c->agent_cleanup)dc_agents_tools_close(c->agent_cleanup);
+        if(c->host_exec_cleanup)dc_host_exec_close(c->host_exec_cleanup);
+        if(c->discovery_cleanup)dc_discovery_tools_close(c->discovery_cleanup);
         if(c->file_cleanup)dc_project_tools_close(c->file_cleanup);
         if(c->compactor_cleanup){
             dc_compactor_close(*c->compactor_cleanup);*c->compactor_cleanup=NULL;l->compactor=NULL;
@@ -3522,7 +4063,7 @@ static dunlin_model_status cap_project(void *ctx,const dunlin_model_config *mode
     return DUNLIN_MODEL_OK;
 }
 #endif
-static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions,dc_live_permissions *inbox_permissions){
+static char *run_turn(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions,dc_live_permissions *inbox_permissions){
     if(!s||s->source_writer_failed||!valid(id)||!settings||strlen(settings)>262144)return NULL;
     if(dc_media_chat_busy(s,id))return strdup("{\"status\":\"failed\",\"text\":\"请先结束当前通话\"}");
     dc_observer host={.hooks=hooks,.store=s,.chat=id};
@@ -3551,13 +4092,22 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     json_object_object_del(cfg,"desktop_topic_title");
     J *retry_policy=get(cfg,"desktop_retry_policy");
     dl_provider_retry_policy resolved_retry={0};
+#ifdef __APPLE__
+    int retry_configured=retry_policy!=NULL;
+    if(host_secret&&!retry_policy)resolved_retry=dl_provider_rate_limit_default();
+    if(retry_policy&&(!host_secret||!dl_provider_retry_resolve(retry_policy,&resolved_retry))) {
+#else
     if(retry_policy&&(!host_secret||!dl_provider_retry_resolve(retry_policy,&resolved_retry)||
        (json_object_is_type(retry_policy,json_type_string)&&!resolved_retry.max_retries))) {
+#endif
         json_object_put(cfg);
         return strdup("{\"status\":\"failed\",\"text\":\"Invalid native model retry policy\"}");
     }
     host.require_interaction=schedule||(json_object_is_type(get(cfg,"desktop_terminal_review"),json_type_boolean)&&
         json_object_get_boolean(get(cfg,"desktop_terminal_review")));
+#ifdef __APPLE__
+    if(host.require_interaction)host.forced_review=schedule?"schedule":"terminal_review";
+#endif
     if(input&&followup_basis){
         J *basis=native_run_basis(s,id,get(cfg,"desktop_profile_id"));
         int matches=basis&&json_object_equal(followup_basis,basis);
@@ -3569,12 +4119,27 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
      * explicit limits and old frozen/legacy recovery contracts unchanged. */
     if(freeze_metadata&&!get(cfg,"timeout_ms")){
         J *prior_timeout=get(frozen,"timeout_ms");
+#ifdef __APPLE__
+        /* Fresh native requests use the transport's first-byte/idle policy.
+         * Explicit caps, including caps in an existing snapshot, still win. */
+        if(prior_timeout)json_object_object_add(cfg,"timeout_ms",json_object_get(prior_timeout));
+#else
         if(!frozen)json_object_object_add(cfg,"timeout_ms",json_object_new_int(120000));
         else if(prior_timeout)json_object_object_add(cfg,"timeout_ms",json_object_get(prior_timeout));
+#endif
     }
     if(!dc_permissions_mode(s,id,&host.permission_mode)){json_object_put(cfg);return strdup("{\"status\":\"failed\",\"text\":\"Invalid native permission mode\"}");}
     const char *permission_name=dunlin_permission_mode_name(host.permission_mode);
     J *frozen_permission=get(frozen,"_permission_mode");
+#ifdef __APPLE__
+    /* Keep the original snapshot fingerprint. Authorization itself uses the
+     * current chat setting loaded above, never this historical field. */
+    if(frozen_permission&&json_object_is_type(frozen_permission,json_type_string)){
+        dunlin_permission_mode original;
+        const char *saved=json_object_get_string(frozen_permission);
+        if(dunlin_permission_mode_parse(saved,&original))permission_name=dunlin_permission_mode_name(original);
+    }
+#endif
     if(frozen_permission&&(!json_object_is_type(frozen_permission,json_type_string)||strcmp(json_object_get_string(frozen_permission),permission_name))){json_object_put(cfg);return strdup("{\"status\":\"busy\",\"text\":\"Permission mode changed during frozen turn\"}");}
     if(!frozen||frozen_permission)json_object_object_add(cfg,"_permission_mode",json_object_new_string(permission_name));
     else json_object_object_del(cfg,"_permission_mode");
@@ -3604,6 +4169,10 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         free(prompt);
     }
     dc_secret_transport transport={0};
+#ifdef __APPLE__
+    host.review_transport=host_secret?&transport:NULL;
+    host.review_user=goal_human_input?(dc_agents_original_input(s)?dc_agents_original_input(s):input):NULL;
+#endif
     const char *authentication=json_object_get_string(get(cfg,"desktop_auth"));
     if(authentication&&!strcmp(authentication,"none"))json_object_object_del(cfg,"key_env");
     if(host_secret){
@@ -3659,7 +4228,14 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     int queued_input=input&&!s->chat_followup&&get(cfg,"desktop_attachment_queue")!=NULL;
     J *prior_checkpoint=state(s,id);int prior_active=json_object_get_boolean(get(prior_checkpoint,"active")),media=pending.id[0]!=0||queued_input||followup_scope||get(frozen,"_media_projection")!=NULL,history_images=0;
     int review_on_recovery=(prior_active||retry_run)&&get(prior_checkpoint,DC_LIVE_PERMISSION_CHECKPOINT);
+#ifdef __APPLE__
+    host.recovered=prior_active||retry_run;
+    /* The committed prefix can contain a batch interrupted after a live
+     * downgrade. New proposals have a later durable message index. */
+    if(review_on_recovery)host.saved_messages=message_count(prior_checkpoint);
+#else
     host.require_interaction|=review_on_recovery;
+#endif
     int binary_attachment=pending.content.format==DL_ATTACHMENT_FILE||(queued_input&&dc_attachment_queue_has_files(s,id))
         ||(followup_scope&&dc_attachment_queue_has_files(s,followup_scope));
     const char *prior_profile=json_object_get_string(get(prior_checkpoint,"_dunlin_profile"));
@@ -3709,7 +4285,7 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         desktop_output_explicit=json_object_object_get_ex(cfg,"max_output_bytes",NULL);
         desktop_messages_explicit=json_object_object_get_ex(cfg,"max_messages",NULL);
         if(!json_object_object_get_ex(cfg,"task_timeout_ms",NULL))
-            json_object_object_add(cfg,"task_timeout_ms",json_object_new_int(20*60*1000));
+            json_object_object_add(cfg,"task_timeout_ms",json_object_new_int(0));
         if(!desktop_output_explicit)
             json_object_object_add(cfg,"max_output_bytes",json_object_new_int(128*1024));
         if(!json_object_object_get_ex(cfg,"max_context_bytes",NULL))
@@ -3862,6 +4438,15 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_put(project);json_object_put(cfg);free(workspace);
         return prompt_ready==2?strdup("{\"status\":\"budget_exhausted\",\"text\":\"启用的 Skills 内容超过当前配置上限，请关闭部分项目或对话 Skills。\"}"):NULL;
     }
+#ifdef __APPLE__
+    if(!prior_active&&use_adapter&&disclose_workspace){
+        lease facts_source={.store=s,.id=id};J *programs=settled_inventory_programs(&facts_source);
+        J *facts=dc_discovery_facts(model_workspace,programs);json_object_put(programs);
+        if(facts){const char *raw=json_object_to_json_string_ext(facts,JSON_C_TO_STRING_PLAIN|JSON_C_TO_STRING_NOSLASHESCAPE);
+            const char *base=json_object_get_string(get(cfg,"system_prompt"));size_t size=strlen(base?base:"")+strlen(raw)+128;char *prompt=malloc(size);
+            if(prompt){snprintf(prompt,size,"%s\nDUNLIN_HOST_FACTS_L0 (metadata, no probe, never authorization): %s",base?base:"",raw);json_object_object_add(cfg,"system_prompt",json_object_new_string(prompt));free(prompt);}json_object_put(facts);}
+    }
+#endif
     /* The admitted effective prompt includes host guidance and frozen Skills.
      * Rebuilding from public settings on recovery omits the new-turn-only host
      * contract above and changes the profile hash. Restore the exact admitted
@@ -4080,6 +4665,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         0}
     ;
     J *trace_config=dunlin_json_parse(run_snapshot,strlen(run_snapshot));
+#ifdef __APPLE__
+    host.review_config=trace_config; /* Borrow the immutable run snapshot through execution. */
+#endif
     l.trace_model=json_object_get_string(get(trace_config,"model"));l.trace_protocol=json_object_get_string(get(trace_config,"protocol"));l.trace_secret=secret;host.session=&l;
     l.live_permission_recovery=review_on_recovery;
     dc_file_history_run file_history={.store=s,.chat=id,.run=l.run,.proposal=-1};host.history=&file_history;
@@ -4107,6 +4695,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             snprintf(transport.kimi_reference,sizeof transport.kimi_reference,"%s",ref);
         }
     }
+#ifdef __APPLE__
+    transport.quota=model_quota;
+    transport.allow_idle_retry=!retry_configured||resolved_retry.until_deadline||
+        dl_provider_retry_allows(&resolved_retry,DUNLIN_MODEL_TIMEOUT);
+    l.trace_retry=resolved_retry;
+    l.trace_retry_configured=retry_configured;
+#endif
     transport.observe=model_transport;
     transport.renewal=model_renewal;
     transport.observe_user=&l;
@@ -4180,6 +4775,44 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     };
     int background_ok=!background_enabled||!r||dc_background_tools(&background,&background_tools);
     if(background_tools.ctx)run_tools=&background_tools;
+#ifdef __APPLE__
+    /* The private runtime directory is only an audit anchor in ordinary
+     * chats. It never becomes a Compose workspace or a shell capability. */
+    char docker_anchor[PATH_MAX]="";
+    struct stat anchor;
+    ah_tool_service docker_tools={0};
+    dc_docker_tool_run docker={.base=run_tools,.turn=&file_history,.root=background.root,.device=background.device,.inode=background.inode,.effects=background.effects};
+    if(no_work_root){
+        docker.root=NULL;
+        if(unbound&&realpath(runtime_directory,docker_anchor)&&!lstat(docker_anchor,&anchor)&&S_ISDIR(anchor.st_mode)){
+            docker.root=docker_anchor;docker.device=anchor.st_dev;docker.inode=anchor.st_ino;docker.system_only=1;
+        }
+    }
+    if(r&&run_tools&&use_adapter&&docker.root&&strcmp(effective_policy,"noTools")&&dc_docker_tools(&docker,&docker_tools)){
+        run_tools=&docker_tools;host.authorization_docker=&docker;
+    }
+    /* Remote execution needs no local workspace. In an unbound chat only
+     * job inspection/cancel is composed over the existing restricted tools. */
+    char ssh_root[PATH_MAX]="";uint64_t ssh_device=0,ssh_inode=0;
+    int ssh_directory=open(no_work_root?s->directory:background.root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(ssh_directory>=0){struct stat identity;if(!fstat(ssh_directory,&identity)&&fcntl(ssh_directory,F_GETPATH,ssh_root)>=0){ssh_device=(uint64_t)identity.st_dev;ssh_inode=(uint64_t)identity.st_ino;}close(ssh_directory);}
+    ah_tool_service ssh_job_tools={0};
+    dc_background_tool_run ssh_jobs={.base=run_tools,.turn=&file_history,.root=ssh_root,.device=ssh_device,.inode=ssh_inode,.effects=background.effects};
+    if(r&&run_tools&&use_adapter&&no_work_root&&ssh_root[0]&&strcmp(effective_policy,"noTools")&&dc_background_inspection_tools(&ssh_jobs,&ssh_job_tools))run_tools=&ssh_job_tools;
+    ah_tool_service ssh_tools={0};
+    dc_ssh_tool_run ssh={.base=run_tools,.turn=&file_history,.root=ssh_root,.device=ssh_device,.inode=ssh_inode,.effects=background.effects};
+    if(r&&run_tools&&use_adapter&&ssh_root[0]&&(background_enabled||ssh_job_tools.ctx)&&strcmp(effective_policy,"noTools")&&dc_ssh_tools(&ssh,&ssh_tools))run_tools=&ssh_tools;
+    ah_tool_service discovery_tools={0};J *discovery_programs=settled_inventory_programs(&l);
+    dc_discovery_run discovery={.base=run_tools,.project=&file_tools,.turn=&file_history,
+        .ordinary=unbound,.root=unbound?docker.root:background.root,.catalog=s->discovery,.registered=discovery_programs};
+    if(r&&run_tools&&use_adapter&&discovery.root&&(!unbound||(ssh_job_tools.ctx&&dc_project_default_path(&file_tools)))&&
+       strcmp(effective_policy,"noTools")&&dc_discovery_tools(&discovery,&discovery_tools))run_tools=&discovery_tools;
+    json_object_put(discovery_programs);discovery.registered=NULL;
+    ah_tool_service host_exec_tools={0};
+    dc_host_exec_run host_exec={.base=run_tools,.discovery=&discovery,.turn=&file_history,.root=unbound?dc_project_default_path(&file_tools):background.root,
+        .device=background.device,.inode=background.inode,.effects=background.effects,.permission_mode=host.permission_mode};
+    if(r&&discovery_tools.ctx&&dc_host_exec_tools(&host_exec,&host_exec_tools)){run_tools=&host_exec_tools;host.authorization_host=&host_exec;}
+#endif
     ah_tool_service persistent_tools={0};
     dc_shell_tools_run shell_run={.base=run_tools,.turn=&file_history,.root=background.root,
         .device=background.device,.inode=background.inode};
@@ -4207,6 +4840,11 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     if(plan_available)run_tools=&goal_adapter;
     dc_ptc_run ptc={.base=run_tools,.host=hooks,.history=&file_history,.only=ptc_only,.pipeline=ptc_pipeline,
         .attachments=&l.ptc_batch};
+#ifdef __APPLE__
+    host.authorization_mcp=mcp_tools.ctx?mcp_session:NULL;
+    ptc.approval_context=&host;
+    ptc.assisted=nested_assisted;
+#endif
     ah_tool_service ptc_adapter={0};
     if(r&&use_adapter&&delegation_allowed&&run_tools&&!ak_get(dunlin_scope(r),"tool.pipeline",1))
         dc_ptc_tools(&ptc,&file_tools,&background_tools,&extension_tools,mcp_tools.ctx?mcp_session:NULL,&ptc_adapter);
@@ -4221,12 +4859,18 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
            !ptc_only&&!ptc_pipeline&&!native_followup&&!dc_agents_job_input(s))
             run_tools=&exec_batch_adapter;
         dc_workspace_guest_route guest_route={.guest=s->workspace_guest,.project=use_adapter?&file_tools:NULL,
-            .local_state=local_probe?s->directory:NULL};
+            .local_state=local_probe?s->directory:NULL,.turn=&file_history,.auto_node_grant=&host.auto_node_grant};
         ah_approved_effects_v1 guest_effects=dc_workspace_guest_effects(&guest_route);
-        if(guest_route.guest||local_command)dunlin_set_approved_effects(r,&guest_effects);
+        const ah_approved_effects_v1 *host_base_effects=(guest_route.guest||local_command)?&guest_effects:ak_get(dunlin_scope(r),"tools.approved_effects",1);
+        ah_approved_effects_v1 host_effects={0};
+        if(host_exec_tools.ctx&&host_base_effects)host_effects=dc_host_exec_effects(&host_exec,host_base_effects);
+        const ah_approved_effects_v1 *run_effects=host_effects.execute?&host_effects:&guest_effects;
+        if(host_effects.execute||guest_route.guest||local_command)dunlin_set_approved_effects(r,run_effects);
         if(use_adapter){
             J *programs=settled_inventory_programs(&l);
+            host.authorization_tools=&file_tools;
             dc_project_tools_probes(&file_tools,&guest_route,local_probe?dc_workspace_local_probe:NULL,programs);
+            dc_project_discovery_runner(&file_tools,local_probe?dc_workspace_local_discovery:NULL);
             json_object_put(programs);
         }
 #endif
@@ -4329,14 +4973,15 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
             get(trace_config,"_context_policy")&&dunlin_limits(r)->max_output_bytes>=255;
         if(capture_eligible){
             const ah_tool_service *chain[]={&file_tools,&extension_tools,&mcp_tools,&progress_tools,
-                &background_tools,&persistent_tools,&attachment_adapter,&plan_tools,&goal_adapter,
+                &background_tools,&docker_tools,&discovery_tools,&host_exec_tools,&persistent_tools,&attachment_adapter,&plan_tools,&goal_adapter,
                 &ptc_adapter,&exec_batch_adapter};
-            dc_native_capture *capture=capture_install(&l,&host,run_tools,&file_tools,&guest_effects,
+            dc_native_capture *capture=capture_install(&l,&host,run_tools,&file_tools,run_effects,
                 &tool_records,trace_config,dunlin_limits(r),workspace_device,workspace_inode,
                 chain,sizeof chain/sizeof *chain);
             if(capture){
                 capture->progress_cleanup=&progress_tools;capture->extension_cleanup=&extension_tools;
                 capture->agent_cleanup=&agent_tools;capture->file_cleanup=&file_tools;
+                capture->discovery_cleanup=&discovery;capture->host_exec_cleanup=&host_exec;
                 capture->mcp_cleanup=&mcp_session;capture->ptc_cleanup=&ptc;
                 capture->compactor_cleanup=&compactor;
             }
@@ -4440,6 +5085,9 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
         json_object_put(audit);
     }
     else if(r)dunlin_close(r);
+#ifdef __APPLE__
+    dc_ssh_tools_close(&ssh);
+#endif
     dl_agent_progress_close(&progress_tools);
     dc_mcp_session_close(mcp_session);
     dc_extension_tools_close(&extension_tools);
@@ -4524,7 +5172,13 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     free(l.tool_search_bytes);
     clear_extension_attachments(&l.extension_batch);
     clear_nested_extension_attachment(&l);
+#ifdef __APPLE__
+    dc_host_exec_close(&host_exec);dc_discovery_tools_close(&discovery);
+#endif
     dc_project_tools_close(&file_tools);
+#ifdef __APPLE__
+    json_object_put(host.review_cache);json_object_put(host.current_risk);json_object_put(host.current_review);
+#endif
     free(host.approved_arguments);host.approved_arguments=NULL;
     if(source_available)dc_file_history_cleanup(s,8);
     free(expanded);
@@ -4537,6 +5191,20 @@ static char *run_impl(dc_store *s,const char *id,const char *settings,const char
     retire_chat_source_writer(s);
     return answer;
 }
+static char *run_impl(dc_store *s,const char *id,const char *settings,const char *input,const dc_hooks *hooks,const char *secret,int host_secret,J *frozen,int freeze_metadata,const char *attachment_id,int *input_committed,const char *retry_run,const dc_goal_round *goal_round,const dc_schedule_batch *schedule,const dc_ptc_pipeline_v1 *ptc_pipeline,J *knowledge_query,dc_live_permissions *goal_permissions,dc_live_permissions *inbox_permissions){
+#ifdef __APPLE__
+    if(!s||!valid(id))return NULL;
+    dc_chat_operation operation;
+    if(!dc_chat_operation_begin(s,id,&operation))
+        return strdup("{\"status\":\"busy\",\"text\":\"聊天有正在执行的任务或正在删除。\"}");
+#endif
+    char *out=run_turn(s,id,settings,input,hooks,secret,host_secret,frozen,freeze_metadata,attachment_id,
+        input_committed,retry_run,goal_round,schedule,ptc_pipeline,knowledge_query,goal_permissions,inbox_permissions);
+#ifdef __APPLE__
+    dc_chat_operation_end(s,&operation);
+#endif
+    return out;
+}
 static int inbox_turn_completed(const char *result)
 {
     J *reply=result?dunlin_json_parse(result,strlen(result)):NULL;
@@ -4546,6 +5214,55 @@ static int inbox_turn_completed(const char *result)
     json_object_put(reply);
     return completed;
 }
+
+#ifdef __APPLE__
+/* A queued inbox item is a new turn. Keep its route and credential together,
+ * recycling the prior transport only while the committed binding agrees. */
+static J *inbox_turn_settings(dc_store *s,J *settings,char **replacement){
+    if(!s->ordinary_vault||!turn_credential_pinned(settings))return json_object_get(settings);
+    sqlite3_stmt *q=prepare(s,"SELECT revision FROM configuration_registry WHERE singleton=1");
+    int64_t revision=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0):-1;
+    sqlite3_finalize(q);
+    if(revision<0)return NULL;
+    J *request=json_object_new_object();
+    if(!request)return NULL;
+    json_object_object_add(request,"op",json_object_new_string("config.model"));
+    json_object_object_add(request,"id",json_object_get(get(settings,"desktop_profile_id")));
+    json_object_object_add(request,"revision",json_object_new_int64(revision));
+    J *reply=dc_config_request(s,request);
+    json_object_put(request);
+    J *current=get(reply,"data"),*next=NULL;
+    if(json_object_get_boolean(get(reply,"ok"))&&turn_credential_pinned(current)){
+        if(turn_route_matches(current,settings))next=json_object_get(settings);
+        else{
+            const char *binding[]={"base_url","model","protocol","desktop_profile_id","desktop_provider_id"};
+            int same=1;
+            for(size_t i=0;i<sizeof binding/sizeof *binding;i++)
+                same=same&&json_object_equal(get(current,binding[i]),get(settings,binding[i]));
+            if(same&&!json_object_deep_copy(settings,&next,NULL)&&next){
+                const char *credential[]={"desktop_auth","desktop_credential_id","desktop_credential_revision"};
+                for(size_t i=0;i<sizeof credential/sizeof *credential;i++){
+                    const char *key=credential[i];
+                    if(get(current,key))json_object_object_add(next,key,json_object_get(get(current,key)));
+                    else json_object_object_del(next,key);
+                }
+                const char *reference=turn_text(current,"desktop_credential_id");
+                if(!reference)reference=turn_text(current,"desktop_provider_id");
+                if(!reference)reference=turn_text(current,"desktop_profile_id");
+                const char *auth=turn_text(current,"desktop_auth");
+                *replacement=dc_account_model_credential_current(s->directory,auth,reference,s->ordinary_vault,NULL);
+                if(!*replacement||(!strcmp(auth,"auto")&&
+                    json_object_get_int64(get(current,"desktop_credential_revision"))>0&&!**replacement)){
+                    json_object_put(next);
+                    next=NULL;
+                }
+            }
+        }
+    }
+    json_object_put(reply);
+    return next;
+}
+#endif
 
 static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,const dc_hooks *hooks,
     const char *secret,int host_secret,const dc_model_vault *embedding_vault,
@@ -4558,22 +5275,34 @@ static char *drain_queued_inbox_turns(dc_store *s,const char *chat,J *settings,c
         void *delivery_context=NULL;
         ah_status prepared=dc_agents_chat_prepare_queued_turn(s,chat,&expanded,&delivery_context);
         if(prepared==AH_DONE&&!delivery_context)return result;
-        if(prepared==AH_DONE){
+        char *replacement=NULL;
+        J *next=prepared==AH_DONE?
+#ifdef __APPLE__
+            inbox_turn_settings(s,settings,&replacement):NULL;
+#else
+            json_object_get(settings):NULL;
+#endif
+        if(next){
             const char *prompt=dc_agents_inbox_prompt(s);
             J *knowledge=embedding_vault&&prompt?
-                dc_prepare_turn_knowledge(s,chat,prompt,settings,hooks,embedding_vault):NULL;
+                dc_prepare_turn_knowledge(s,chat,prompt,next,hooks,embedding_vault):NULL;
             if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))
                 followup=strdup("{\"status\":\"cancelled\",\"text\":\"自动协作回合在发送模型请求前已停止。\"}");
             else if(dc_agents_queued_turn_eligible(s)){
-                const char *encoded=json_object_to_json_string_ext(settings,JSON_C_TO_STRING_PLAIN);
+                const char *encoded=json_object_to_json_string_ext(next,JSON_C_TO_STRING_PLAIN);
                 if(encoded)
-                    followup=run_impl(s,chat,encoded,expanded,hooks,secret,host_secret,NULL,1,NULL,NULL,NULL,NULL,NULL,NULL,knowledge,NULL,permissions);
+                    followup=run_impl(s,chat,encoded,expanded,hooks,replacement?replacement:secret,host_secret,
+                        NULL,1,NULL,NULL,NULL,NULL,NULL,NULL,knowledge,NULL,permissions);
             }
             json_object_put(knowledge);
         }
         int clean=dc_agents_chat_finish(s,delivery_context);
         retire_chat_source_writer(s);
         free(expanded);
+        if(replacement){OPENSSL_cleanse(replacement,strlen(replacement));free(replacement);}
+        int replan=prepared==AH_DONE&&!next;
+        json_object_put(next);
+        if(replan&&clean)return result;
         free(result);
         if(!clean||prepared==AH_UNKNOWN){
             free(followup);
@@ -4628,6 +5357,9 @@ static char *run(dc_store *s,const char *id,const char *settings,const char *inp
   same=same&&json_object_get_int64(get(provided,"desktop_credential_revision"))==json_object_get_int64(get(saved,"desktop_credential_revision"));
   const char *route_keys[]={"desktop_provider_id","desktop_credential_id"};
   for(size_t i=0;i<sizeof route_keys/sizeof *route_keys;i++){J *a=get(provided,route_keys[i]),*b=get(saved,route_keys[i]);if((a||b)&&(!a||!b||!json_object_equal(a,b)))same=0;}
+#ifdef __APPLE__
+  if(turn_credential_pinned(saved))same=same&&json_object_equal(get(saved,"desktop_auth"),get(provided,"desktop_auth"));
+#endif
   if(!same){json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return strdup("{\"status\":\"busy\",\"text\":\"未完成回合绑定原模型与凭据版本，请先恢复原配置。\"}");}
   J *old_policy=get(saved,"desktop_knowledge"),*current_policy=get(provided,"desktop_knowledge");
   if((json_object_get_boolean(get(old_policy,"memory"))&&!json_object_get_boolean(get(current_policy,"memory")))||(json_object_get_boolean(get(old_policy,"rag"))&&!json_object_get_boolean(get(current_policy,"rag")))){json_object_put(checkpoint);json_object_put(frozen);json_object_put(provided);return strdup("{\"status\":\"failed\",\"text\":\"知识引用许可已关闭，未发送恢复请求。可先结束此回合，保留已知和未知的工具结果。\"}");}
@@ -4931,6 +5663,15 @@ char *dc_retry_chat_turn_with_vault(dc_store *s,const char *id,const char *setti
     json_object_put(checkpoint);
     if(!eligible)return strdup("{\"status\":\"busy\",\"text\":\"原回合已变化，请重新查看聊天。\"}");
     J *public=dunlin_json_parse(settings,strlen(settings));if(!json_object_is_type(public,json_type_object)){json_object_put(public);return NULL;}
+#ifdef __APPLE__
+    J *pinned=turn_public_settings(s,id,prior_run);
+    int credential_matches=!turn_credential_pinned(pinned)||turn_route_matches(pinned,public);
+    json_object_put(pinned);
+    if(!credential_matches){
+        json_object_put(public);
+        return strdup("{\"status\":\"busy\",\"text\":\"原回合需要原模型地址和凭据。\"}");
+    }
+#endif
     if(expand){
         sqlite3_stmt *q=prepare(s,"SELECT json_extract(snapshot,'$._public_settings') FROM run_records WHERE chat=? AND id=? AND status='budget'");
         if(q){bind(q,1,id);bind(q,2,prior_run);}

@@ -8,20 +8,46 @@ from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 lib=C.CDLL(str(pathlib.Path(sys.argv[1]).resolve()));P=C.c_void_p;S=C.c_char_p
 for name,args,result in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_workspace_request',[P,S],P),('dc_add_chat',[P,S,S,S],C.c_int),('dc_run_with_secret',[P,S,S,S,P,S],P),('dc_read_view',[S,S],P)]:
  fn=getattr(lib,name);fn.argtypes=args;fn.restype=result
+lib.dc_messages.argtypes=[P,S];lib.dc_messages.restype=P
 def encode(v):return json.dumps(v,ensure_ascii=False).encode()
 def value(p):
  assert p
  try:return json.loads(C.string_at(p))
  finally:lib.dc_free(p)
 seen=[];errors=[]
+long_answer="stream 完整回复\n"*4096+"END"
+stream_padding=(b":"+b"p"*1021+b"\n\n")*(17*1024)
 class Server(http.server.BaseHTTPRequestHandler):
  def log_message(self,*_):pass
  def do_POST(self):
   try:
    body=json.loads(self.rfile.read(int(self.headers['Content-Length'])));seen.append((self.path,body))
-   if self.path.endswith('/responses'):response=dict(id='owned',status='completed',output=[dict(id='message',type='message',role='assistant',status='completed',content=[dict(type='output_text',text='OK',annotations=[])])])
-   else:response=dict(choices=[dict(index=0,message=dict(role='assistant',content='OK'),finish_reason='stop')])
-   data=encode(response);self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+   long_reply=body['model'] in ('long-wire-fixture','large-payload-fixture')
+   final_text=long_answer if long_reply else 'OK'
+   responses=self.path.endswith('/responses')
+   if responses:
+    response=dict(id='owned',status='completed',output=[dict(id='message',type='message',role='assistant',content=[dict(type='output_text',text=final_text,annotations=[])])])
+   else:
+    response=dict(choices=[dict(index=0,message=dict(role='assistant',content=final_text),finish_reason='stop')])
+   if long_reply and body.get('stream'):
+    if responses:
+     frames=[dict(type='response.completed',response=response)]
+    else:
+     frames=[dict(choices=[dict(index=0,delta=dict(content=final_text[i:i+48]),finish_reason=None)])
+             for i in range(0,len(final_text),48)]
+     frames.append(dict(choices=[dict(index=0,delta={},finish_reason='stop')]))
+    if body['model']=='large-payload-fixture':
+     extra=dict(type='response.in_progress',response=dict(id='owned')) if responses else dict(choices=[],usage={})
+     data=(b'data: '+encode(dict(extra,padding='x'*(1024*1024)))+b'\n\n')*17
+    else:data=stream_padding
+    data+=b'data: '+b'\n\ndata: '.join(map(encode,frames))+b'\n\n'
+    if not responses:data+=b'data: [DONE]\n\n'
+    content_type='text/event-stream'
+   else:
+    if long_reply:response['padding']='x'*(1024*1024)
+    data=encode(response);content_type='application/json'
+   self.send_response(200);self.send_header('Content-Type',content_type);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+  except (BrokenPipeError,ConnectionResetError):pass
   except BaseException as e:errors.append(e)
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Server);threading.Thread(target=server.serve_forever,daemon=True).start()
 with tempfile.TemporaryDirectory(prefix='dunlin-model-options-') as tmp:
@@ -31,6 +57,48 @@ with tempfile.TemporaryDirectory(prefix='dunlin-model-options-') as tmp:
   r=req(op,**kw);assert r['ok'],r;return r['data']
  base=dict(id='model',name='Fixture model',endpoint=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',protocolName='chat',maxOutput=4096,authentication='none')
  registry=ok('config.save',revision=0,models=[base],providers=[])
+ if sys.platform == 'darwin':
+  for protocol, token_key in [('chat','max_tokens'),('responses','max_output_tokens')]:
+   for maximum in [0,131072]:
+    model=dict(base,protocolName=protocol,maxOutput=maximum,contextLimit=262144,outputLimit=131072)
+    registry=ok('config.save',revision=registry['revision'],models=[model],providers=[])
+    lib.dc_close(db);db=lib.dc_open(str(private).encode());assert db
+    assert ok('config.list')['models'][0]['maxOutput']==maximum
+    settings=ok('config.model',id='model',revision=registry['revision'])
+    settings.update(stream=False,desktop_context=dict(modelLimit=262144,deploymentLimit=0,
+        selectedLimit=262144,outputLimit=131072,requestedOutput=maximum,reserve=512,
+        summaryOutput=1024,strategy='recent',automatic=True,threshold=0.8,retainTurns=2))
+    chat=f'output-{protocol}-{maximum}'.encode()
+    assert lib.dc_add_chat(db,chat,b'Output limit test',b'')
+    result=value(lib.dc_run_with_secret(db,chat,encode(settings),b'Output limit test',None,b''))
+    assert result['status']=='completed',result
+    sent=seen[-1][1]
+    assert (sent[token_key]==maximum if maximum else token_key not in sent),sent
+   long_model=dict(base,model='long-wire-fixture',protocolName=protocol,maxOutput=0)
+   registry=ok('config.save',revision=registry['revision'],models=[long_model],providers=[])
+   settings=ok('config.model',id='model',revision=registry['revision'])
+   for label,stream,explicit in [('stream',True,{}),('plain',False,{}),('explicit-limit',True,{'max_response_bytes':1048576})]:
+    chat=f'{protocol}-{label}'.encode()
+    assert lib.dc_add_chat(db,chat,b'Owned long wire',b'')
+    configured=dict(settings,stream=stream,max_message_bytes=1048576,**explicit)
+    result=value(lib.dc_run_with_secret(db,chat,encode(configured),b'Long wire fixture',None,b''))
+    assert token_key not in seen[-1][1]
+    if explicit:
+     assert result['status']=='budget' and result['text']=='model response exceeds byte limit',result['status']
+    else:
+     assert result['status']=='completed',(protocol,label,result['status'],result['text'][:120])
+     assert result['text']==long_answer
+     assert value(lib.dc_messages(db,chat))[-1]['content']==long_answer
+   chat=f'{protocol}-large-payload'.encode()
+   assert lib.dc_add_chat(db,chat,b'Owned large parsed payload',b'')
+   result=value(lib.dc_run_with_secret(db,chat,encode(dict(settings,stream=True,model='large-payload-fixture')),b'Local payload guard',None,b''))
+   assert result['status']=='budget' and result['text']=='model response exceeds local payload limit',result
+   print('PASS zero output with over 17 MiB of framing, oversized plain body, explicit wire and local payload guards',protocol)
+  for model in [dict(base,maxOutput=-1),dict(base,maxOutput=0,protocolName='anthropic'),
+                dict(base,maxOutput=131072,outputLimit=65536)]:
+   assert not req('config.save',revision=registry['revision'],models=[model],providers=[])['ok']
+  registry=ok('config.save',revision=registry['revision'],models=[base],providers=[])
+  print('PASS macOS zero and 131072 survive restart and reach Chat/Responses wire with context enabled')
  # This pre-existing field combination was accepted but cannot be loaded by
  # the runtime's pinned protocol contract. Registry must reject it at save.
  result=req('config.save',revision=registry['revision'],models=[dict(base,protocolName='anthropic',enableThinking=False)],providers=[])

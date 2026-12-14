@@ -57,6 +57,10 @@ typedef struct {temporary_path_run *temporary;int root;int mode;int protect_cred
  dc_project_probe_runner probe_runner;
  void *saved_write_context;
  int (*saved_write_matches)(void *,const char *,const char *,const char *,const char *);
+#ifdef __APPLE__
+ dc_project_probe_runner discovery_runner;
+ int private_scope_configured; /* Host supplied data root, even if copying it fails. */
+#endif
 } files;
 static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
 static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
@@ -93,6 +97,16 @@ static const char *read_path(const files *source,const char *path){
   if(!path_ok(path,1))return NULL;
  }
  if(source->protect_credentials&&credential_path(path))return NULL;
+ return path;
+}
+/* Preserve the original JSON for exact grants. Only convert at the pinned
+ * descriptor boundary, including the preflight and journal paths. */
+static const char *mutation_path(const files *s,const char *path){
+#ifdef __APPLE__
+ if(s->protect_credentials&&!s->temporary&&path&&*path=='/')return read_path(s,path);
+#else
+ (void)s;
+#endif
  return path;
 }
 /* A leading current-directory marker on a named read does not change its root. */
@@ -392,9 +406,11 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
  if(!error&&(fstat(fd,&current)||!same(&original,&current))){status=AH_READ_FAILED;error="file changed while reading";}
  close(fd);
  if(!error&&!last_newline)record_line(&window);
+#ifndef __APPLE__
  if(!error&&window.offset>window.total&&(window.total||window.offset!=1)){
   status=AH_READ_FAILED;error="line offset exceeds file length";
  }
+#endif
  if(error){json_object_put(window.rows);return result(out,status,error);}
  J *page=json_object_new_object();
  json_object_object_add(page,"path",json_object_new_string(path));
@@ -404,10 +420,13 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
  for(;;){
   size_t rows=json_object_array_length(window.rows);
   int64_t consumed=window.offset-1+(int64_t)rows;
+#ifdef __APPLE__
+  json_object_object_add(page,"eof",json_object_new_boolean(consumed>=window.total));
+#endif
   json_object_object_add(page,"truncated",json_object_new_boolean(consumed<window.total));
   json_object_object_add(page,"nextOffset",consumed<window.total?json_object_new_int64(consumed+1):NULL);
   const char *wire=json_object_to_json_string_ext(page,JSON_C_TO_STRING_PLAIN);
-  if(strlen(wire)<=cap&&(rows||!window.total)){status=result(out,AH_DONE,wire);break;}
+  if(strlen(wire)<=cap&&(rows||window.offset>window.total)){status=result(out,AH_DONE,wire);break;}
   if(!rows){status=result(out,AH_BUDGET,"one file line and metadata exceed the result budget");break;}
   json_object_array_del_idx(window.rows,rows-1,1);
  }
@@ -505,7 +524,7 @@ enum {
   ALREADY_EXISTS, OPEN_DENIED, EXISTING_RESOURCE, CREATE_RESOURCE
 };
 static const char *const mkdir_receipts[]={
-  [PARENT_REQUIRED]="Use an existing project-relative parent. Symbolic links and other workspaces are excluded.",
+  [PARENT_REQUIRED]="Use an existing parent within the project. Symbolic links and other workspaces are excluded.",
   [OPERATION_WAIT]="workspace operation could not acquire its turn",
   [PARENT_RESOURCE]="Cannot open the parent directory due to a filesystem or resource failure.",
   [PEERS_UNAVAILABLE]="Cannot load the workspace registry (workspace_peers_load); no directory was created.",
@@ -527,7 +546,7 @@ static size_t mkdir_receipt_bytes(void){
  return bound;
 }
 static const char *mkdir_workspace_path(const files *s,const J *args){
- const char *path=str((J *)args,"path");
+ const char *path=mutation_path(s,str((J *)args,"path"));
  if(s->temporary||s->mode||s->root<0||!s->protect_credentials||
     !json_object_is_type(args,json_type_object)||json_object_object_length(args)!=1||
     !path_ok(path,0)||credential_path(path))return NULL;
@@ -662,7 +681,7 @@ static int receipt_no_effect(J *receipt){
 static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *hooks,unsigned timeout,char **out){
  workspace_operation op={0};workspace_peers peers={.gate=-1};
  int edit=!strcmp(name,"edit"),dsh_write=!strcmp(name,"write"),restore=!strcmp(name,"restore_file");
- const char *path=str(args,edit||dsh_write?"file_path":"path"),*expected=str(args,"expected_sha256");
+ const char *path=mutation_path(s,str(args,edit||dsh_write?"file_path":"path")),*expected=str(args,"expected_sha256");
  char base[NAME_MAX+1],temporary[96]={0},operation_id[65]={0},digest[65]={0};
  int dir=-1,fd=-1,staged=0,applied=0,prepared=0;
  char *before=NULL,*patched=NULL;const char *after=NULL,*failure=NULL;
@@ -840,7 +859,12 @@ cleanup:
   int valid=receipt_text(receipt,"error",workspace_error)&&receipt_text(receipt,"path",path)&&
       receipt_no_effect(receipt)&&receipt_text(receipt,"message",failure);
   if(valid&&!strcmp(workspace_error,"parent_missing")){
-   char fix[1200];const char *slash=strrchr(path,'/');
+   char fix[PATH_MAX+1200];const char *slash=strrchr(path,'/');
+#ifdef __APPLE__
+   if(s->bound_read_path&&slash)
+    snprintf(fix,sizeof fix,"先用 mkdir_workspace 创建 %s/%.*s，再只重试这次写入",s->bound_read_path,(int)(slash-path),path);
+   else
+#endif
    snprintf(fix,sizeof fix,"先用 mkdir_workspace 创建 %.*s，再只重试这次写入",slash?(int)(slash-path):1,slash?path:".");
    valid=receipt_text(receipt,"fix",fix);
   }
@@ -2930,6 +2954,15 @@ static int search_args(const files *source,J *args,int grep){
  }
  return 1;
 }
+#ifdef __APPLE__
+#define PROJECT_PATH_FORM "absolute"
+#define PROJECT_LIST_ROOT "the absolute folder path"
+#define PROJECT_APPROVAL_NOTE "The host applies the current approval policy."
+#else
+#define PROJECT_PATH_FORM "project-relative"
+#define PROJECT_LIST_ROOT "an empty path"
+#define PROJECT_APPROVAL_NOTE "Always requires approval."
+#endif
 static void add_search_schema(J *tools,int grep,int sample_glob){
  J *entry=json_object_new_object(),*fn=json_object_new_object();
  J *params=json_tokener_parse(grep?
@@ -2939,7 +2972,7 @@ static void add_search_schema(J *tools,int grep,int sample_glob){
  json_object_object_add(entry,"function",fn);
  json_object_object_add(fn,"name",json_object_new_string(grep?"grep":"glob"));
  const char *base=grep?
-     "Search project text by POSIX extended regex with Unicode \\d, \\s and their complements \\D, \\S. Complements may be combined with other bracket members. Control escapes are supported in line-oriented searches. Optional project-relative path and one positive include glob for directory scans. Returns up to 250 matching lines, subject to the response budget.":
+     "Search project text by POSIX extended regex with Unicode \\d, \\s and their complements \\D, \\S. Complements may be combined with other bracket members. Control escapes are supported in line-oriented searches. Optional " PROJECT_PATH_FORM " path and one positive include glob for directory scans. Returns up to 250 matching lines, subject to the response budget.":
      "Find project files by glob, including hidden files outside version-control metadata. Use ** for multiple directory levels, {a,b} for alternatives and a leading ! to exclude matches. Path patterns use the project root. Optional path limits the scanned directory.";
  char description[512];
  snprintf(description,sizeof description,"%s%s",base,!grep&&sample_glob?
@@ -2963,8 +2996,8 @@ static int add_dsh_mutation_schemas(J *tools){
  json_object_array_add(tools,edit);
  return 1;
 }
-static int dsh_mutation_args(J *args,int edit){
- if(!json_object_is_type(args,json_type_object)||!path_ok(str(args,"file_path"),0))return 0;
+static int dsh_mutation_args(const files *s,J *args,int edit){
+ if(!json_object_is_type(args,json_type_object)||!path_ok(mutation_path(s,str(args,"file_path")),0))return 0;
  const char *expected=str(args,"expected_sha256");
  if(!expected||((edit||strcmp(expected,"new"))&&
     (strlen(expected)!=64||strspn(expected,"0123456789abcdef")!=64)))return 0;
@@ -3188,7 +3221,7 @@ static J *schema(void *ctx){
  }
  if(s->temporary)return temporary_schema(s,a);
  if(s->root<0)return a;
- J *read=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a project-relative UTF-8 file as numbered lines. Defaults to the first line and at most 2000 lines. When truncated, copy the returned path to file_path and nextOffset to offset verbatim; do not add quotes to the path value. Long lines are marked when truncated. For write hashes and exact byte reads use read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}},\"required\":[\"file_path\"],\"additionalProperties\":false}}}");
+ J *read=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a UTF-8 file by " PROJECT_PATH_FORM " path as numbered lines. Defaults to the first line and at most 2000 lines. When truncated, copy the returned path to file_path and nextOffset to offset verbatim; do not add quotes to the path value. Long lines are marked when truncated. For write hashes and exact byte reads use read_file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"file_path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}},\"required\":[\"file_path\"],\"additionalProperties\":false}}}");
  if(!read){json_object_put(a);return NULL;}
  json_object_array_add(a,read);
  if(s->image_reader){
@@ -3196,21 +3229,40 @@ static J *schema(void *ctx){
   if(!image){json_object_put(a);return NULL;}json_object_array_add(a,image);
  }
  add_search_schema(a,0,s->sample_glob);add_search_schema(a,1,0);
- J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability on the project tool service's PATH, without shell scripts, program execution or approval. A separate command runner can have a different PATH. Use this first for installed developer-tool/input-framework inventory. programs contains unique executable basenames without spaces or slashes, such as node, python3 or google-chrome; omit programs to inspect the default list. Missing from PATH is not proof a package is uninstalled; versions are not queried by this tool. For node/npm/python version probes, first inspect_environment to get actual paths, then use <reported path> --version. Only paths from actual inventory receipts in this chat can qualify for a no-approval version probe. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"pattern\":\"^[A-Za-z0-9_+][A-Za-z0-9_+.-]*$\"}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
+ J *inventory=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"inspect_environment\",\"description\":\"Read OS identity and executable availability on the project tool service's PATH, without shell scripts, program execution or approval. A separate command runner can have a different PATH. "
+#ifdef __APPLE__
+ "Use inspect_environment first for OS and installed-program inventory; do not start with shell, export, ls, command -v or a pipeline for this purpose. Use file tools for project inspection. "
+#else
+ "Use this first for installed developer-tool/input-framework inventory. "
+#endif
+ "programs contains unique executable basenames without spaces or slashes, such as node, python3 or google-chrome; omit programs to inspect the default list. Missing from PATH is not proof a package is uninstalled; versions are not queried by this tool. For node/npm/python version probes, first inspect_environment to get actual paths, then use <reported path> --version. Only paths from actual inventory receipts in this chat can qualify for a no-approval version probe. This does not install software or provide administrator authorization.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"programs\":{\"type\":\"array\",\"maxItems\":64,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"pattern\":\"^[A-Za-z0-9_+][A-Za-z0-9_+.-]*$\"}}}}}}");if(!inventory){json_object_put(a);return NULL;}json_object_array_add(a,inventory);
  const char *names[]={"read_file","list_files","write_file","patch_file"};
- const char *desc[]={"Read project-relative UTF8 regular file up to 4 MiB as bounded pages, at most 1 MiB per page. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use an empty path for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write project-relative file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. Always requires approval.","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. Always requires approval."};
+ const char *desc[]={"Read " PROJECT_PATH_FORM " UTF8 regular file up to 4 MiB as bounded pages, at most 1 MiB per page. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use " PROJECT_LIST_ROOT " for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write " PROJECT_PATH_FORM " file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. " PROJECT_APPROVAL_NOTE "","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. " PROJECT_APPROVAL_NOTE ""};
  const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
  for(int i=0;i<(s->mode==1?2:4);i++){J *fn=json_object_new_object(),*o=json_object_new_object(),*par=json_object_new_object(),*required=json_object_new_array(),*p=json_tokener_parse(props[i]);json_object_object_foreach(p,k,v){(void)v;if(!strcmp(k,"path")||(i>=2&&strcmp(k,"expected_sha256")))json_object_array_add(required,json_object_new_string(k));}json_object_object_add(par,"type",json_object_new_string("object"));json_object_object_add(par,"properties",p);json_object_object_add(par,"required",required);json_object_object_add(par,"additionalProperties",json_object_new_boolean(0));json_object_object_add(fn,"name",json_object_new_string(names[i]));json_object_object_add(fn,"description",json_object_new_string(desc[i]));json_object_object_add(fn,"parameters",par);json_object_object_add(o,"type",json_object_new_string("function"));json_object_object_add(o,"function",fn);json_object_array_add(a,o);}
  if(!s->mode){
 #ifdef __APPLE__
   if(s->protect_credentials){
-   J *mkdir_tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"description\":\"Create one project-relative directory under an existing parent. When write_file reports parent_missing, create its parent first: mkdir_workspace({\\\"path\\\":\\\".tmp-share-check\\\"}), then retry only write_file for .tmp-share-check/harness.html. For nested missing parents, create each level in order. Existing directories are kept. No absolute paths, symlinks, or shell commands.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}");
+   J *mkdir_tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"mkdir_workspace\",\"description\":\"Create one directory by absolute path inside the workspace. Create missing parents in order. Existing directories are kept. No symlinks or shell commands.\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}");
    if(!mkdir_tool||json_object_array_add(a,mkdir_tool)){json_object_put(mkdir_tool);json_object_put(a);return NULL;}
   }
 #endif
   if(s->dsh_mutations&&!add_dsh_mutation_schemas(a)){json_object_put(a);return NULL;}
   J *base=s->commands.schema(s->commands.ctx);for(size_t i=0;i<json_object_array_length(base);i++)json_object_array_add(a,json_object_get(json_object_array_get_idx(base,i)));json_object_put(base);
  }
+#ifdef __APPLE__
+ if(s->bound_read_path){
+  for(size_t i=0;i<json_object_array_length(a);i++){
+   J *fn=get(json_object_array_get_idx(a,i),"function");
+   J *props=get(get(fn,"parameters"),"properties");
+   const char *name=str(fn,"name");
+   if(!name||!strcmp(name,"read_skill_resource"))continue;
+   J *field=get(props,"path");if(!field)field=get(props,"file_path");
+   if(!field)continue;
+   json_object_object_add(field,"description",json_object_new_string("Absolute filesystem path inside the current working folder. Use the folder itself for its root."));
+  }
+ }
+#endif
  return a;
 }
 static const char *alias_arg(J *argv,size_t index){
@@ -3367,6 +3419,15 @@ static J *workspace_read_alias(const files *source,const char *name,J *args,cons
 }
 
 #ifdef __APPLE__
+char *dc_local_command_class_target(const char *tool,const char *arguments,
+                                  const char *workspace,const char *home){
+ if(!arguments)return NULL;
+ J *args=dunlin_json_parse(arguments,strlen(arguments));
+ J *key=dc_macos_command_class(tool,args,workspace,home);
+ const char *encoded=key?json_object_to_json_string_ext(key,JSON_C_TO_STRING_PLAIN):NULL;
+ char *out=encoded?strdup(encoded):NULL;
+ json_object_put(key);json_object_put(args);return out;
+}
 typedef enum { probe_unknown,probe_lookup,probe_system_lookup,probe_app,probe_directory,probe_pwd,
                probe_macos_version,probe_listing,probe_python_version,probe_absolute_listing,
                probe_echo,probe_program_version,probe_node_syntax } inventory_probe;
@@ -3420,9 +3481,9 @@ static int inventory_not_caller_writable(int parent,const char *name){
  if(!faccessat(parent,name,W_OK,AT_EACCESS))return 0;
  return errno==EACCES||errno==EPERM||errno==EROFS;
 }
-static int inventory_apple_clt_python(char target[PATH_MAX],char *reason,size_t reason_size){
+static int inventory_apple_clt_executable(char target[PATH_MAX],char *reason,size_t reason_size,int git){
  static const char root[]="/Library/Developer/CommandLineTools/";
- if(!realpath("/Library/Developer/CommandLineTools/usr/bin/python3",target)||
+ if(!realpath(git?"/Library/Developer/CommandLineTools/usr/bin/git":"/Library/Developer/CommandLineTools/usr/bin/python3",target)||
     strncmp(target,root,sizeof root-1))
   return inventory_python_denial(reason,reason_size,"Installed Apple CLT Python unavailable or outside the fixed CLT root; Python was not executed.");
  int parent=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC);struct stat info;
@@ -3449,11 +3510,13 @@ static int inventory_apple_clt_python(char target[PATH_MAX],char *reason,size_t 
  CFURLRef url=CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8 *)target,(CFIndex)strlen(target),false);
  SecStaticCodeRef code=NULL;SecRequirementRef requirement=NULL;
  valid=url&&SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code)==errSecSuccess&&
-  SecRequirementCreateWithString(CFSTR("anchor apple and identifier \"com.apple.python3\""),kSecCSDefaultFlags,&requirement)==errSecSuccess&&
+  SecRequirementCreateWithString(git?CFSTR("anchor apple and identifier \"com.apple.git\""):CFSTR("anchor apple and identifier \"com.apple.python3\""),kSecCSDefaultFlags,&requirement)==errSecSuccess&&
   SecStaticCodeCheckValidity(code,kSecCSStrictValidate,requirement)==errSecSuccess;
  if(requirement)CFRelease(requirement);if(code)CFRelease(code);if(url)CFRelease(url);
  return valid?1:inventory_python_denial(reason,reason_size,"CLT Python Apple code identity is invalid; Python was not executed.");
 }
+
+static int inventory_apple_clt_python(char target[PATH_MAX],char *reason,size_t size){return inventory_apple_clt_executable(target,reason,size,0);}
 
 static int inventory_python_name(const char *program){
  const char *name=strrchr(program,'/');name=name?name+1:program;
@@ -3691,16 +3754,10 @@ static const char *command_policy_reason_depth(J *argv,unsigned depth){
   }
  }
  if(at==count||!program)return NULL;
- const char *subcommand=at+1<count?probe_arg(argv,at+1):"";
- int pip=!strcmp(program,"pip")||!strcmp(program,"pip3");
- int python=!strcmp(program,"python")||!strcmp(program,"python3");
- if(((!strcmp(program,"brew")||!strcmp(program,"apt")||!strcmp(program,"apt-get")||pip)&&
-      !strcmp(subcommand,"install"))||(python&&at+3<count&&!strcmp(subcommand,"-m")&&
-      !strcmp(probe_arg(argv,at+2),"pip")&&!strcmp(probe_arg(argv,at+3),"install")))
-  return "Automatic package installation is unavailable. Check availability with inspect_environment, report missing dependencies, and ask the user before arranging installation. Continue independent work.";
+ if(!strcasecmp(program,"docker"))return "Docker shell access is disabled. Use docker_compose_up/down/ps/logs or docker_ps/images/version through the signed host broker; never expose the Docker socket to the command sandbox.";
  if(!strcmp(program,"mkdir")){
   for(size_t i=at+1;i<count;i++)if(probe_arg(argv,i)[0]=='/')
-   return "Use the bound workspace only. Call mkdir_workspace with a project-relative path, such as .tmp or out. Do not retry /tmp, /private/tmp, or any absolute destination.";
+   return "Use the bound workspace only. Call mkdir_workspace with an absolute path inside the workspace. Do not retry /tmp or /private/tmp.";
  }
  return NULL;
 }
@@ -3721,6 +3778,26 @@ static const char *workspace_command_policy(const char *name,J *args){
   reason=command_policy_reason(get(json_object_array_get_idx(segments,i),"argv"));
  json_object_put(segments);json_object_put(argv);
  return reason;
+}
+
+int dc_local_command_requires_review(const char *name,const char *arguments){
+ if(!name||(strcmp(name,"shell")&&strcmp(name,"exec")))return 0;
+ J *args=arguments?dunlin_json_parse(arguments,strlen(arguments)):NULL;
+ if(!json_object_is_type(args,json_type_object)){json_object_put(args);return 1;}
+ J *plan=!strcmp(name,"shell")?dc_literal_shell_segments(str(args,"command")):NULL;
+ J *direct=!strcmp(name,"exec")?dc_literal_command_argv(name,args):NULL;
+ int individual=!plan&&!direct;
+ size_t count=direct?1:json_object_array_length(plan);
+ for(size_t i=0;i<count&&!individual;i++){
+  J *argv=direct?direct:get(json_object_array_get_idx(plan,i),"argv");
+  if(!literal_argv_valid(argv)){individual=1;break;}
+  const char *program=probe_arg(argv,0),*base=strrchr(program,'/');base=base?base+1:program;
+  const char *always[]={"rm","pip","pip3","brew","export","env","sudo","sh","bash","zsh","command","exec"};
+  for(size_t j=0;j<sizeof always/sizeof *always;j++)if(!strcasecmp(base,always[j]))individual=1;
+  if(strchr(program,'='))individual=1;
+  if(!strcasecmp(base,"docker"))for(size_t j=1;j<json_object_array_length(argv);j++)if(!strcasecmp(probe_arg(argv,j),"run"))individual=1;
+ }
+ json_object_put(direct);json_object_put(plan);json_object_put(args);return individual;
 }
 
 static int inventory_sysctl(const char *key,char *value,size_t capacity){
@@ -4035,6 +4112,7 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
  json_object_put(inventory);
  return status;
 }
+#include "readonly_pipeline.inc"
 #endif
 
 static int local_parallel_read(const char *name) {
@@ -4090,7 +4168,7 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
 #ifdef __APPLE__
  if(!strcmp(name,"mkdir_workspace")){
   if(!mkdir_workspace_path(s,args)){
-   snprintf(error,cap,"Use mkdir_workspace with one directory path relative to this project, without symlinks.");
+   snprintf(error,cap,"Use mkdir_workspace with an absolute directory path inside this project, without symlinks.");
    return AH_TOOL_UNAVAILABLE;
   }
   *approval=*effect=1;
@@ -4110,21 +4188,21 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  if(!strcmp(name,"read_image")){
   if(s->mode==2||!s->image_reader){snprintf(error,cap,"read_image is unavailable for this route or project policy");return AH_FAILED;}
   if(!json_object_is_type(args,json_type_object)||json_object_object_length(args)!=1||!path_ok(read_path(s,str(args,"file_path")),0)){
-   snprintf(error,cap,"expected a project-relative file_path");return AH_INVALID_ARGUMENTS;
+   snprintf(error,cap,"expected " PROJECT_PATH_FORM " file_path");return AH_INVALID_ARGUMENTS;
   }
   *approval=*effect=0;return AH_DONE;
  }
  if(!strcmp(name,"write")||!strcmp(name,"edit")){
   if(s->mode||!s->dsh_mutations){snprintf(error,cap,"tool disabled by project policy or file profile");return AH_FAILED;}
-  if(!dsh_mutation_args(args,!strcmp(name,"edit"))){
-   snprintf(error,cap,"expected project-relative file_path, UTF-8 mutation arguments and expected_sha256");return AH_INVALID_ARGUMENTS;
+  if(!dsh_mutation_args(s,args,!strcmp(name,"edit"))){
+   snprintf(error,cap,"expected " PROJECT_PATH_FORM " file_path, UTF-8 mutation arguments and expected_sha256");return AH_INVALID_ARGUMENTS;
   }
   *approval=*effect=1;return AH_DONE;
  }
  if(!strcmp(name,"glob")||!strcmp(name,"grep")){
   if(s->mode==2){snprintf(error,cap,"tool disabled by project policy");return AH_FAILED;}
   if(!search_args(s,args,!strcmp(name,"grep"))){
-   snprintf(error,cap,"expected a bounded search pattern and an optional project-relative path");return AH_INVALID_ARGUMENTS;
+   snprintf(error,cap,"expected a bounded search pattern and an optional " PROJECT_PATH_FORM " path");return AH_INVALID_ARGUMENTS;
   }
   *approval=*effect=0;return AH_DONE;
  }
@@ -4138,7 +4216,7 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
      (has_limit&&(!json_object_is_type(limit,json_type_int)||json_object_get_int64(limit)<1||json_object_get_int64(limit)>LINE_READ_LIMIT)))goto bad_line_args;
   *approval=*effect=0;return AH_DONE;
  bad_line_args:
-  snprintf(error,cap,"expected project-relative file_path, positive line offset and limit from 1 to 2000");return AH_INVALID_ARGUMENTS;
+  snprintf(error,cap,"expected " PROJECT_PATH_FORM " file_path, positive line offset and limit from 1 to 2000");return AH_INVALID_ARGUMENTS;
  }
  if(!strcmp(name,"inspect_environment")){
   if(s->mode==2){snprintf(error,cap,"inspect_environment is disabled by noTools policy; ask the user to enable project tools before retrying");return AH_INVALID_ARGUMENTS;}
@@ -4154,6 +4232,8 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
 #ifdef __APPLE__
   const char *reason=s->protect_credentials?workspace_command_policy(name,args):NULL;
   if(reason){snprintf(error,cap,"%s",reason);return AH_TOOL_UNAVAILABLE;}
+  J *bounded=workspace_readonly_plan(s,name,args);
+  if(bounded){json_object_put(bounded);*approval=*effect=0;return AH_DONE;}
 #endif
   const char *target;
   int file_only;
@@ -4187,14 +4267,15 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
   if(!path_ok(path,0))path=unquoted_read_path(s,str(args,"path"),normalized);
  }
  else if(list)path=listing_path(s,path,normalized);
+ else if(write||patch)path=mutation_path(s,path);
  if(!path_ok(path,list)){
 #ifdef __APPLE__
-  if(s->protect_credentials&&(write||patch)&&path&&path[0]=='/'){
-   snprintf(error,cap,"Writes require a project-relative path. Use .tmp/ inside the bound workspace for scratch files. Do not retry /tmp or other absolute destinations.");
+  if(s->protect_credentials&&(write||patch)&&str(args,"path")&&str(args,"path")[0]=='/'){
+   snprintf(error,cap,"Use an absolute path inside the bound workspace. Keep scratch files in its .tmp directory.");
    return AH_TOOL_UNAVAILABLE;
   }
 #endif
-  snprintf(error,cap,"path must stay within the bound working folder without dot components or symlinks; use a relative path (empty for list_files at the root)");
+  snprintf(error,cap,"path must stay within the bound working folder without dot components or symlinks; use " PROJECT_LIST_ROOT " for list_files at the root");
   return AH_INVALID_ARGUMENTS;
  }
  if(list){
@@ -4260,7 +4341,7 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   int approval,effect;
   ah_status checked=check_arguments(s,name,args,&approval,&effect,error,sizeof error);
   if(checked!=AH_DONE)return result(out,checked,error);
-  return workspace_mkdir(s,str(args,"path"),hooks,cap,timeout,out);
+  return workspace_mkdir(s,mkdir_workspace_path(s,args),hooks,cap,timeout,out);
  }
 #endif
  if(!strcmp(name,"inspect_environment")){
@@ -4291,6 +4372,24 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   workspace_operation_end(&op);
   return status;
  }
+#ifdef __APPLE__
+ J *bounded=workspace_readonly_plan(s,name,args);
+ if(bounded){
+  workspace_operation operation={0};uint64_t started=ah_os_now_ms(NULL);
+  ah_status status=workspace_operation_begin(s->root,hooks,timeout,&operation);
+  if(status==AH_DONE){
+   uint64_t elapsed=ah_os_now_ms(NULL)-started;
+   status=timeout&&elapsed>=timeout?result(out,AH_TIMEOUT,"Read observation timed out before dispatch"):
+    workspace_readonly_result(s,bounded,hooks,cap,timeout?timeout-(unsigned)elapsed:0,out);
+   workspace_operation_end(&operation);
+  }
+  if((status==AH_DONE||status==AH_EXEC_FAILED)&&hooks&&hooks->event){
+   static const char read_policy[]="{\"via\":\"host_policy\",\"riskClass\":\"readonly\"}";
+   hooks->event(hooks->user,"approval.readonly",read_policy,sizeof read_policy-1);
+  }
+  json_object_put(bounded);return status;
+ }
+#endif
  const char *target;
  int alias_file_only;
  J *mapped=workspace_read_alias(s,name,args,&target,&alias_file_only);
@@ -4442,6 +4541,10 @@ size_t dc_project_tools_mkdir_receipt_bound(const ah_tool_service *tools,const c
  return body>PROJECT_TOOL_ERROR_BYTES-1?body:PROJECT_TOOL_ERROR_BYTES-1;
 }
 #endif
+#ifdef __APPLE__
+static int git_control_path(const char *path);
+#include "macos_assist_command.inc"
+#endif
 ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const char *operation,
  const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,
  ah_workspace_command_executor executor,void *user,char **out){
@@ -4460,9 +4563,20 @@ ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const c
  if(fstat(s->root,&root)||!ah_linux_tools_root_identity(&s->commands,&device,&inode)||
     (uint64_t)root.st_dev!=device||(uint64_t)root.st_ino!=inode)
     return result(out,AH_DENIED,"project command workspace identity changed");
+#ifdef __APPLE__
+ J *mapped=snapshot_arguments(s,name,args);
+ if(mapped){
+  ah_status status=ah_posix_approved_process(&s->commands,operation,name,mapped,hooks,cap,timeout,executor,user,out);
+  json_object_put(mapped);return status;
+ }
+#endif
  return ah_posix_approved_process(&s->commands,operation,name,args,hooks,cap,timeout,executor,user,out);
 }
-void dc_project_tools_skills(ah_tool_service *tools,const char *directory,J *resolved){if(tools&&tools->ctx){files *s=tools->ctx;free(s->data_directory);json_object_put(s->skills);s->data_directory=strdup(directory);s->skills=json_object_get(resolved);}}
+void dc_project_tools_skills(ah_tool_service *tools,const char *directory,J *resolved){if(tools&&tools->ctx){files *s=tools->ctx;
+#ifdef __APPLE__
+ s->private_scope_configured=1;
+#endif
+ free(s->data_directory);json_object_put(s->skills);s->data_directory=strdup(directory);s->skills=json_object_get(resolved);}}
 void dc_project_tools_journal(ah_tool_service *tools,const dc_file_journal_v1 *journal){if(tools&&tools->ctx){files *s=tools->ctx;s->journal=journal&&journal->prepare&&journal->settle?*journal:(dc_file_journal_v1){0};}}
 void dc_project_tools_saved_writes(ah_tool_service *tools,void *context,
     int (*matches)(void *,const char *,const char *,const char *,const char *)){
@@ -4506,3 +4620,172 @@ J *dc_project_file_query(const char *root,J *request){return dc_project_file_que
 char *dc_preview_file(const char *root,const char *path){
  if(!root||!path)return NULL;J *q=json_object_new_object();json_object_object_add(q,"op",json_object_new_string("files.read"));json_object_object_add(q,"path",json_object_new_string(path));J *o=dc_project_file_query(root,q);json_object_put(q);char *out=o?strdup(json_object_to_json_string_ext(o,JSON_C_TO_STRING_PLAIN)):NULL;json_object_put(o);return out;
 }
+
+#ifdef __APPLE__
+#include "authorization_v2.h"
+#include "remote_ssh.h"
+#include "../dunlin-compact/platform/destructive_guard.h"
+/* Repository control files may affect subsequent trusted Git invocations. */
+static int git_control_path(const char *path){
+ for(const char *part=path;part&&*part;){
+  const char *slash=strchr(part,'/');
+  size_t length=slash?(size_t)(slash-part):strlen(part);
+  if((length==4&&!strncasecmp(part,".git",4))||
+     (length==11&&!strncasecmp(part,".gitmodules",11))||
+     (length==14&&!strncasecmp(part,".gitattributes",14)))return 1;
+  part=slash?slash+1:NULL;
+ }
+ return 0;
+}
+/* Automatic Node runs use the signed input-only probe. No worktree changes
+ * are published. The interpreter may only receive one relative script. */
+static J *node_snapshot_plan(const files *s,const char *name,J *args){
+ if(!s->protect_credentials||s->isolated_commands!=2||!s->probe_runner||!s->bound_read_path||s->temporary)return NULL;
+ J *argv=dc_literal_command_argv(name,args);
+ if(!literal_argv_valid(argv)||json_object_array_length(argv)!=2)goto fail;
+ const char *program=probe_arg(argv,0),*input=probe_arg(argv,1);
+ input=read_path(s,input);
+ if(!input)goto fail;
+ if(!strncmp(input,"./",2))input+=2;
+ if(*input=='-'||!path_ok(input,0)||credential_path(input)||git_control_path(input))goto fail;
+ const char *extension=strrchr(input,'.');
+ if(!extension||(strcmp(extension,".js")&&strcmp(extension,".mjs")&&strcmp(extension,".cjs")))goto fail;
+ int fd=dc_project_open_relative(s->root,input,0);
+ if(fd<0)goto fail;
+ close(fd);
+ const char *installed[]={"/opt/homebrew/bin/node","/usr/local/bin/node"};
+ for(size_t i=0;i<sizeof installed/sizeof *installed;i++){
+  if(strcmp(program,"node")&&strcmp(program,installed[i]))continue;
+  char absolute[PATH_MAX];struct stat st;
+  if(!realpath(installed[i],absolute)||stat(absolute,&st)||!S_ISREG(st.st_mode)||
+     (st.st_mode&022)||access(absolute,X_OK))continue;
+  J *resolved=json_object_new_string(absolute);
+  if(!resolved)goto fail;
+  if(json_object_array_put_idx(argv,1,json_object_new_string(input))){json_object_put(resolved);goto fail;}
+  if(json_object_array_put_idx(argv,0,resolved)){json_object_put(resolved);goto fail;}
+  return argv;
+ }
+fail:
+ json_object_put(argv);return NULL;
+}
+ah_status dc_project_node_snapshot(const ah_tool_service *tools,const char *name,J *args,
+ const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+ if(!tools||tools->call!=call)return result(out,AH_DENIED,"Node input snapshot route unavailable");
+ files *s=tools->ctx;
+ J *plan=node_snapshot_plan(s,name,args);
+ if(!plan)return result(out,AH_DENIED,"Node input snapshot approval no longer matches the workspace");
+ const char *argv[]={probe_arg(plan,0),probe_arg(plan,1),NULL};
+ ah_status status=s->probe_runner(s->probe_context,s->root,argv,argv[1],hooks,cap,timeout,out);
+ json_object_put(plan);return status;
+}
+J *dc_project_authorization_risk(const ah_tool_service *tools,const char *name,J *args){
+ if(!tools||tools->call!=call)return NULL;
+ files *s=tools->ctx;J *action=json_object_new_object();if(!action)return NULL;
+ json_object_object_add(action,"tool",json_object_new_string(name));
+ json_object_object_add(action,"workspace",json_object_new_string(s->bound_read_path?s->bound_read_path:""));
+ int checked=0,configured=0,blocked=0,readonly=0;
+ const char *path=str(args,"path");if(!path)path=str(args,"file_path");
+ if(path){
+  json_object_object_add(action,"path",json_object_new_string(path));
+  path=mutation_path(s,path);
+  char base[NAME_MAX+1];
+  int fd=s->protect_credentials&&!s->temporary&&s->bound_read_path&&path_ok(path,0)&&
+    !credential_path(path)&&!git_control_path(path)?parent(s->root,path,base):-1;
+  if(fd>=0){
+    struct stat st;
+    int rc=fstatat(fd,base,&st,AT_SYMLINK_NOFOLLOW);
+    int mkdir_call=!strcmp(name,"mkdir_workspace");
+    checked=(rc<0&&errno==ENOENT)||(rc==0&&
+      (mkdir_call?S_ISDIR(st.st_mode):(S_ISREG(st.st_mode)&&st.st_nlink==1)));
+    workspace_peers peers={.gate=-1};
+    if(checked)checked=!workspace_peers_load(s->root,&peers)&&writable_parent(s->root,fd,&peers,NULL);
+    if(checked&&mkdir_call&&rc==0){
+      int existing=openat(fd,base,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+      checked=existing>=0&&writable_parent(s->root,existing,&peers,NULL);
+      if(existing>=0)close(existing);
+    }
+    workspace_peers_free(&peers);close(fd);
+  }
+  if(path)json_object_object_add(action,"target",json_object_new_string(path));
+ }
+ if(!strcmp(name,"shell")||!strcmp(name,"exec")){
+  J *plan=dc_macos_readonly_plan(name,args,s->bound_read_path,getenv("HOME"));readonly=plan!=NULL;json_object_put(plan);
+  J *argv=dc_literal_command_argv(name,args);if(argv)json_object_object_add(action,"argv",argv);
+  blocked=destructive_workspace_request(!strcmp(name,"shell")?str(args,"command"):str(args,"executable"),!strcmp(name,"exec")?get(args,"argv"):NULL,s->bound_read_path);
+  J *node=!readonly&&!blocked?node_snapshot_plan(s,name,args):NULL;
+  if(node){
+   json_object_object_add(action,"argv",node);
+   J *out=dc_authorization_scoped(action,"workspace-command",DC_NODE_SNAPSHOT_RULE);
+   json_object_put(action);return out;
+  }
+  /* Only an explicit identity and known-hosts reference can enter the remote
+   * envelope. The remote executor independently checks these prerequisites. */
+  char *target=dc_ssh_class_target(name,json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN));
+  if(target){J *remote=dunlin_json_parse(target,strlen(target));const char *identity=str(remote,"identity"),*known=str(remote,"knownHosts");struct stat x,y;
+   configured=argv&&dc_remote_ssh_reviewable(name,args)&&identity&&known&&!lstat(identity,&x)&&S_ISREG(x.st_mode)&&!lstat(known,&y)&&S_ISREG(y.st_mode);
+   json_object_object_add(action,"target",json_object_new_string(target));json_object_put(remote);free(target);}
+ }
+ J *review=NULL;
+ int remote=!strcmp(name,"ssh_exec"),persistent=!strcmp(name,"shell_session_run");
+ int local=!strcmp(name,"shell")||!strcmp(name,"exec")||!strcmp(name,"job_start");
+ if(!blocked&&!configured&&!readonly&&args&&(
+     (remote&&str(args,"target")&&str(args,"command"))||
+     ((local||persistent)&&s->bound_read_path&&s->isolated_commands>0&&!s->temporary))&&
+     assisted_command(args,remote||persistent,s->bound_read_path,&review)){
+  if(remote)json_object_object_add(action,"target",json_object_new_string(str(args,"target")));
+  J *result=dc_authorization_scoped(action,remote?"host-effect":"workspace-command",
+      remote?"registered-ssh-inspection":persistent?"session-inspection":"isolated-project-command");
+  json_object_put(action);return result;
+ }
+ J *out=dc_authorization_risk(action,checked,configured,blocked,readonly);
+ /* The presentation is outside the normalized action. It must never
+  * change grant identity or turn a partial decision into execution. */
+ if(out&&review)json_object_object_add(out,"commandReview",review);
+ else json_object_put(review);
+ json_object_put(action);return out;
+}
+#endif
+#ifdef __APPLE__
+int dc_project_open_relative(int root,const char *path,int directory){
+ char base[NAME_MAX+1];int fd;
+ if(directory&&path&&!strcmp(path,".")){fd=dup(root);snprintf(base,sizeof base,".");}
+ else fd=parent(root,path,base);
+ if(fd<0)return -1;
+ workspace_peers peers={.gate=-1};int verify_error=0;
+ if(workspace_peers_load_at(root,workspace_registry_dir(),1,&peers)||!writable_parent(root,fd,&peers,&verify_error)){
+  workspace_peers_free(&peers);close(fd);return -1;
+ }
+ int out=openat(fd,base,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|(directory?O_DIRECTORY:0));close(fd);
+ struct stat st;if(out>=0&&(fstat(out,&st)||(directory?!S_ISDIR(st.st_mode):!S_ISREG(st.st_mode))||(!directory&&st.st_nlink!=1))){close(out);out=-1;}
+ /* A bind of an ancestor directory must not expose a separately registered
+  * workspace nested beneath it. Reuse the same ancestry guard in reverse. */
+ if(out>=0&&directory){workspace_peers none={.gate=-1};
+  for(size_t i=0;i<peers.count;i++)if(writable_parent(out,peers.descriptors[i],&none,&verify_error)){close(out);out=-1;break;}
+ }
+ workspace_peers_free(&peers);return out;
+}
+#endif
+#ifdef __APPLE__
+#include "macos_discovery.h"
+void dc_project_discovery_runner(ah_tool_service *tools,dc_project_probe_runner runner){if(tools&&tools->call==call)((files *)tools->ctx)->discovery_runner=runner;}
+ah_status dc_project_discovery_read(const ah_tool_service *tools,J *args,const ah_hooks *h,size_t cap,unsigned timeout,char **out){
+ if(!tools||tools->call!=call)return AH_INVALID_ARGUMENTS;files *s=tools->ctx;
+ /* Unlike ordinary shell HOME observations, discovery never imports HOME.
+  * The helper receives only the existing filtered private project snapshot. */
+ J *plan=s->protect_credentials?dc_macos_readonly_plan("exec",args,s->bound_read_path,NULL):NULL;
+ if(!plan)return result(out,AH_DENIED,"Readonly discovery admission refused (file-read/argv boundary). Use an ordinary action / 改用普通动作; no program absence was inferred.");
+ workspace_operation operation={0};uint64_t start=ah_os_now_ms(NULL);
+ ah_status status=workspace_operation_begin(s->root,h,timeout,&operation);
+ if(status==AH_DONE){uint64_t elapsed=ah_os_now_ms(NULL)-start;
+  status=timeout&&elapsed>=timeout?AH_TIMEOUT:workspace_readonly_result_mode(s,plan,h,cap,timeout?timeout-(unsigned)elapsed:0,out,1);workspace_operation_end(&operation);}
+ json_object_put(plan);if(!*out)return result(out,status,"Readonly discovery workspace lease did not settle; no host fallback");
+ if(status==AH_DENIED){free(*out);*out=NULL;return result(out,AH_DENIED,"Readonly discovery path refused by component/nofollow workspace validation; no program absence was inferred.");}
+ return status;
+}
+ah_status dc_project_discovery_fixed(const ah_tool_service *tools,const dc_discovery_probe *p,const ah_hooks *h,size_t cap,unsigned timeout,char **out){
+ if(!tools||tools->call!=call||!p||dc_discovery_probe_find(p->id)!=p||p->broker)return AH_INVALID_ARGUMENTS;
+ files *s=tools->ctx;if(!s->probe_runner)return result(out,AH_TOOL_UNAVAILABLE,"Signed command helper unavailable; no host fallback");
+ const char *argv[16]={p->program};size_t n=1;for(size_t i=0;p->argv[i]&&n<15;i++)argv[n++]=p->argv[i];
+ return s->probe_runner(s->probe_context,s->root,argv,NULL,h,cap,timeout,out);
+}
+#endif

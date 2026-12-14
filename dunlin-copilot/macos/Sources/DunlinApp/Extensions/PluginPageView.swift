@@ -26,6 +26,7 @@ extension WorkspaceStore {
 struct PluginPageView: View {
   @EnvironmentObject var store: WorkspaceStore
   let pageID:String
+  var showsTitle = true
   @State private var command:ExtensionCommandSelection?
   var body: some View {
     Group {
@@ -33,7 +34,7 @@ struct PluginPageView: View {
         PluginWorkbenchView(client:client)
       } else if let page=store.pluginPages.first(where:{$0.id==pageID}) {
         ScrollView {VStack(alignment:.leading,spacing:24) {
-          Text(page.contribution.title ?? page.package).font(.title2.bold())
+          if showsTitle { Text(page.contribution.title ?? page.package).font(.title2.bold()) }
           Text("\(page.package) · \(page.version)").font(.callout).foregroundStyle(.secondary)
           Divider()
           if let body=page.contribution.body {Text(body).textSelection(.enabled)}

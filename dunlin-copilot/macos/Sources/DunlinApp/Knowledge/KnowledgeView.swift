@@ -68,8 +68,8 @@ struct KnowledgeView: View {
 
   var body: some View {
     if store.knowledgePage == .overview {
-      VStack(alignment: .leading, spacing: 26) {
-        card(minHeight:163) {
+      VStack(alignment: .leading, spacing: 16) {
+        card {
           HStack(alignment: .firstTextBaseline) {
             Text("个性化记忆").font(.headline)
             Spacer()
@@ -79,19 +79,19 @@ struct KnowledgeView: View {
           Text("从已提交的聊天与明确反馈中提取候选，保留来源与有效期。")
           Text("当前指令优先；从他人转述得出的印象不会作为本人确认事实。")
         }
-        card(minHeight:155) {
+        card {
           Text("知识库").font(.headline)
           Text("项目文档、说明书和明确加入的资料可以被检索并引用。")
           HStack {
             Text("私人、家庭和项目资料分别设置可见范围。")
             Spacer()
             Button { store.knowledgePage = .documents } label: {
-              Text("管理知识库").frame(minWidth:140)
+              Text("管理知识库")
             }.buttonStyle(.bordered)
               .accessibilityIdentifier("knowledge.manage")
           }
         }
-        card(minHeight:142) {
+        card {
           Text("纠正与忘记").font(.headline)
           Text("查看来源、修改偏好、删除记忆或暂停使用。")
           Text("删除来源聊天会清理依赖它的记忆；独立保存的记忆可以单独删除。")
@@ -99,8 +99,8 @@ struct KnowledgeView: View {
         HStack(spacing: 24) {
           Button("查看我的记忆 →") { openMemory(shared:false) }.accessibilityIdentifier("memory.personal")
           Button("查看家庭共享记忆 →") { openMemory(shared:true) }.accessibilityIdentifier("memory.household")
-        }.buttonStyle(.link).foregroundStyle(store.themeTint).padding(.top,26)
-      }.padding(.top,18).sheet(isPresented: Binding(get:{choosingShared != nil},set:{if !$0 {choosingShared=nil}})) {
+        }.buttonStyle(.link).foregroundStyle(store.themeTint)
+      }.sheet(isPresented: Binding(get:{choosingShared != nil},set:{if !$0 {choosingShared=nil}})) {
         let shared = choosingShared == true
         let choices = eligible(shared:shared)
         VStack(alignment:.leading,spacing:18) {
@@ -114,16 +114,16 @@ struct KnowledgeView: View {
             }
           }
           HStack{Spacer();Button("取消"){choosingShared=nil}}
-        }.padding(24).frame(minWidth:360)
+        }.padding(24).frame(minWidth:360).settingsSheetSurface(store)
       }
     } else {
       KnowledgeLibrary(isMemory:store.knowledgePage == .memory).id(store.knowledgePage)
     }
   }
 
-  private func card<Content:View>(minHeight:CGFloat,@ViewBuilder content:()->Content)->some View {
+  private func card<Content:View>(@ViewBuilder content:()->Content)->some View {
     VStack(alignment:.leading,spacing:10,content:content)
-      .padding(22).frame(maxWidth:.infinity,minHeight:minHeight,alignment:.topLeading)
+      .padding(18).frame(maxWidth:.infinity,alignment:.topLeading)
       .background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
   }
 
@@ -164,6 +164,7 @@ private struct KnowledgeLibrary:View {
   var scopeID:String{scopeChoice=="global" ? "":String(scopeChoice.dropFirst(scopeChoice.hasPrefix("project:") ? 8:5))}
   var body:some View {
     VStack(alignment:.leading,spacing:22){
+      Button("返回记忆与知识库"){store.knowledgePage = .overview}.accessibilityIdentifier("knowledge.back")
       HStack {
         Text((store.currentIdentity?.name ?? "当前身份") + (isMemory ? "的记忆":"的资料")).font(.headline)
         Spacer()
@@ -184,7 +185,7 @@ private struct KnowledgeLibrary:View {
         Toggle("允许从「"+chat.title+"」学习",isOn:Binding(get:{learningEnabled == true},set:setSourcePolicy))
           .disabled(learningEnabled == nil || learningSaving).accessibilityIdentifier("memory.chat.learning")
       }
-      HStack {TextField("用自然语言查找已确认记忆和资料",text:$query).textFieldStyle(.roundedBorder).onSubmit(search);Button("查找",action:search)}
+      searchField("用自然语言查找已确认记忆和资料")
       if !query.isEmpty {ForEach(hits){hit in Button{details=hit}label:{VStack(alignment:.leading,spacing:5){Text(hit.name).font(.headline);Text(hit.body.text ?? "").lineLimit(3).font(.callout).foregroundStyle(.secondary)}.frame(maxWidth:.infinity,alignment:.leading)}.buttonStyle(.plain)}}
       searchNavigation
       }
@@ -215,13 +216,12 @@ private struct KnowledgeLibrary:View {
             Picker("检索范围",selection:$scopeChoice) {
               Text("当前身份").tag("global");ForEach(store.projects){Text($0.name).tag("project:"+$0.id)}
             }
-            HStack {TextField("查找资料",text:$query).onSubmit(search);Button("查找",action:search)}
+            searchField("查找资料")
             ForEach(hits){hit in Button(hit.relatedTo==nil ? hit.name : hit.name+" · 相邻片段"){details=hit}}
             searchNavigation
           }.padding(10)
         }
       }
-      Button("返回记忆与知识库"){store.knowledgePage = .overview}.accessibilityIdentifier("knowledge.back")
       if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red).textSelection(.enabled)}
     }.onAppear{load();loadSubjects();readSourcePolicy()}.onChange(of:store.selected){_,_ in readSourcePolicy()}
       .onChange(of:scopeChoice){_,_ in load();clearSearch()}
@@ -241,6 +241,13 @@ private struct KnowledgeLibrary:View {
       .sheet(item:$details){node in KnowledgeDetailView(node:node)}
       .sheet(item:$moving){node in KnowledgeScopeSheet(node:node){load();clearSearch()}}
   }
+  private func searchField(_ prompt: LocalizedStringKey) -> some View {
+    HStack {
+      TextField(prompt, text: $query).textFieldStyle(.roundedBorder).onSubmit(search)
+      Button("查找", action: search)
+    }
+  }
+
   @ViewBuilder private var searchNavigation:some View {
     if searchRequest != nil {ProgressView("正在检索…").controlSize(.small)}
     if showingSearch && hits.isEmpty {Text(isMemory ? "这页没有匹配的记忆。":"这页没有匹配的资料。").foregroundStyle(.secondary)}
@@ -367,7 +374,7 @@ struct MemoryEditor:View {
       if let selection {DisclosureGroup("查看来源原文（\(selection.role)）"){ScrollView{Text(selection.text).font(.callout).textSelection(.enabled)}.frame(maxHeight:120)};Toggle("独立保存，删除来源聊天后仍保留",isOn:$independent)}
       Text("候选不是已确认的人物结论。说话人和描述对象分开记录；确认、暂停和更正都在记忆列表中管理。").font(.caption).foregroundStyle(.secondary)
       if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)}
-      HStack{Spacer();Button("取消"){dismiss()}.disabled(busy);Button(node==nil ? "保存候选":"保存更正"){save()}.buttonStyle(.borderedProminent).disabled(text.isEmpty||subject.isEmpty||busy)}
+      HStack{Spacer();SheetDismissButton("取消", dismiss: dismiss).disabled(busy);Button(node==nil ? "保存候选":"保存更正"){save()}.buttonStyle(.borderedProminent).disabled(text.isEmpty||subject.isEmpty||busy)}
     }.padding(28).frame(width:700,height:660).onAppear{
       text=node?.body.text ?? ((selection?.text.utf8.count ?? 0)<=4096 ? selection?.text ?? "":"");subject=node?.body.subject ?? store.currentIdentity?.id ?? "local";kind=node?.body.kind ?? "preference"
       store.knowledgeRequest(["op":"memory.subjects"],as:[MemorySubject].self){r in subjects=r.data ?? [];error=r.error ?? ""}
@@ -385,7 +392,7 @@ struct KnowledgeImportView:View {
   var scope:String;var scopeID:String
   @State private var name="";@State private var text="";@State private var error="";@State private var busy=false;@State private var id=UUID().uuidString
   var body:some View {
-    VStack(alignment:.leading,spacing:18){Text("导入知识资料").font(.title2.weight(.semibold));TextField("资料名称",text:$name).textFieldStyle(.roundedBorder);HStack{Button("选择 UTF-8 文件…"){choose()};Spacer();Text("\(text.utf8.count) / 262144 bytes").font(.caption).foregroundStyle(.secondary)};TextEditor(text:$text).font(.system(.body, design: .monospaced)).border(.quaternary);Text("保存原始文本与片段位置，不改写来源文件。当前使用本地词项检索，不会生成向量或发送到云端。").font(.caption).foregroundStyle(.secondary);if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)};HStack{Spacer();Button("取消"){dismiss()};Button("保存资料"){save()}.buttonStyle(.borderedProminent).disabled(name.isEmpty||text.isEmpty||text.utf8.count>262144||busy)}}.padding(28).frame(width:760,height:620)
+    VStack(alignment:.leading,spacing:18){Text("导入知识资料").font(.title2.weight(.semibold));TextField("资料名称",text:$name).textFieldStyle(.roundedBorder);HStack{Button("选择 UTF-8 文件…"){choose()};Spacer();Text("\(text.utf8.count) / 262144 bytes").font(.caption).foregroundStyle(.secondary)};TextEditor(text:$text).font(.system(.body, design: .monospaced)).border(.quaternary);Text("保存原始文本与片段位置，不改写来源文件。当前使用本地词项检索，不会生成向量或发送到云端。").font(.caption).foregroundStyle(.secondary);if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)};HStack{Spacer();SheetDismissButton("取消", dismiss: dismiss);Button("保存资料"){save()}.buttonStyle(.borderedProminent).disabled(name.isEmpty||text.isEmpty||text.utf8.count>262144||busy)}}.padding(28).frame(width:760,height:620)
   }
   private func choose(){let p=NSOpenPanel();p.canChooseDirectories=false;p.allowsMultipleSelection=false;guard p.runModal() == .OK,let url=p.url else{return};do{let n=(try url.resourceValues(forKeys:[.fileSizeKey])).fileSize ?? Int.max;guard n<=262144 else{error="资料最多 256 KiB，请选择需要的文本片段。";return};text=try String(contentsOf:url,encoding:.utf8);name=url.lastPathComponent}catch{self.error=error.localizedDescription}}
   private func save(){busy=true;store.knowledgeRequest(["op":"knowledge.add","id":id,"name":name,"text":text,"scope":scope,"scopeID":scopeID],as:KnowledgeNode.self){r in busy=false;if r.ok{dismiss()}else{error=r.error ?? "保存失败"}}}
@@ -452,7 +459,7 @@ struct KnowledgeDetailView: View {
       HStack {
         Text(sourceError.isEmpty ? node.name : "资料来源已变化").font(.title2.weight(.semibold))
         Spacer()
-        Button("完成") { dismiss() }
+        SheetDismissButton("完成", dismiss: dismiss)
       }
       if !sourceError.isEmpty {
         Text(knowledgeReason(sourceError)).foregroundStyle(.red)
@@ -562,7 +569,7 @@ private struct KnowledgeScopeSheet: View {
       }
       if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)}
       HStack {
-        Button("取消"){dismiss()}
+        SheetDismissButton("取消", dismiss: dismiss)
         Spacer()
         Button("保存范围"){
           saving=true

@@ -23,6 +23,7 @@
 #include "project_files.h"
 #ifdef __APPLE__
 #include "workspace_guest.h"
+#include "remote_hosts.h"
 #endif
 #include "project_context.h"
 #include "model_identity.h"
@@ -266,6 +267,52 @@ static J *edit_latest_message(dc_store *s,J *r){
  return result;
 }
 static J *remove_project(dc_store *s,J *r){
+#ifdef __APPLE__
+ const char *remove_mode=str(r,"mode");
+ if(remove_mode&&!strcmp(remove_mode,"delete")){
+  const char *id=str(r,"id"),*error="storage_error";
+  if(!ident(id)||!json_object_is_type(get(r,"revision"),json_type_int)||!json_object_get_boolean(get(r,"confirmed"))||
+     !json_object_is_type(get(r,"confirmed"),json_type_boolean))return fail("invalid_remove_mode");
+  void *scope=dc_extensions_scope_enter(s);
+  if(!scope)return fail(error);
+  J *deleted=NULL,*data=NULL,*ids=NULL;int committed=0;
+  if(!dc_attachments_initialize(s,0)||!sql(s,"BEGIN IMMEDIATE"))goto cleanup;
+  J *current=project(s,id);
+  if(!current){error="project_not_found";goto rollback;}
+  int matches=json_object_get_int64(get(current,"revision"))==json_object_get_int64(get(r,"revision"));
+  json_object_put(current);
+  if(!matches){error="revision_conflict";goto rollback;}
+  if(active(s,id,NULL)){error="active_checkpoint";goto rollback;}
+  deleted=dc_project_delete_chat_rows(s,id);
+  if(!deleted)goto rollback;
+  data=json_object_new_object();ids=json_object_new_array();
+  if(!data||!ids)goto rollback;
+  json_object_object_foreach(deleted,chat,trace){
+   (void)trace;
+   J *value=json_object_new_string(chat);
+   if(!value||json_object_array_add(ids,value)){json_object_put(value);goto rollback;}
+  }
+  if(json_object_object_add(data,"deletedChats",ids))goto rollback;
+  ids=NULL;
+  const char *statements[]={"DELETE FROM skill_bindings WHERE scope='project' AND scope_id=?",
+   "DELETE FROM project_reference_baselines WHERE project=?","DELETE FROM projects WHERE id=? AND revision=?"};
+  for(size_t i=0;i<sizeof statements/sizeof *statements;i++){
+   sqlite3_stmt *q=prep(s,statements[i]);
+   if(q){bind(q,1,id);if(i==2)sqlite3_bind_int64(q,2,json_object_get_int64(get(r,"revision")));}
+   if(!step(q)||(i==2&&sqlite3_changes(s->db)!=1))goto rollback;
+  }
+  committed=dc_roots_commit(s);
+  if(committed)dc_project_finish_chat_deletion(s,deleted);
+  goto cleanup;
+rollback:
+  sql(s,"ROLLBACK");
+cleanup:
+  json_object_put(deleted);json_object_put(ids);
+  dc_extensions_scope_leave(scope);
+  if(committed)return reply(1,NULL,data);
+  json_object_put(data);return fail(error);
+ }
+#endif
  const char *id=str(r,"id"),*mode=str(r,"mode");if(!ident(id)||!mode||(strcmp(mode,"keep")&&strcmp(mode,"archive")))return fail("invalid_remove_mode");J *p=project(s,id);if(!p)return fail("project_not_found");
  if(json_object_get_int64(get(p,"revision"))!=json_object_get_int64(get(r,"revision"))){json_object_put(p);return fail("revision_conflict");}json_object_put(p);
  if(active(s,id,NULL))return fail("active_checkpoint");if(!sql(s,"BEGIN IMMEDIATE"))return fail("storage_error");
@@ -377,6 +424,11 @@ static J *request(dc_store *s,J *r){
  if(!strncmp(op,"agents.",7))return dc_agents_request(s,r);
  if(!strncmp(op,"recovery.",9))return dc_recovery_request(s,r);
  if(!strcmp(op,"helpers.pending"))return dc_helpers_pending(s);
+#ifdef __APPLE__
+ if(!strncmp(op,"remote_hosts.",13))return dc_remote_hosts_request(s,r);
+ if(!strcmp(op,"config.turnCredential"))return dc_turn_credential_request(s,r);
+ if(!strcmp(op,"config.credentialRetained"))return dc_turn_credential_retained(s,r);
+#endif
  if(!strncmp(op,"config.",7))return dc_config_request(s,r);
  if(!strncmp(op,"mcp.",4))return dc_mcp_settings(s,r);
  if(!strncmp(op,"tools.",6))return dc_tool_records_request(s,r);

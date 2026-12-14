@@ -39,7 +39,7 @@ struct ArchivedChatsView: View {
         }
         .disabled(selectedChats.isEmpty)
         .accessibilityIdentifier("archive.deleteSelected")
-      }.disabled(store.workspaceTransitioning || !store.chatCatalogLoaded)
+      }.disabled(store.busy || store.workspaceTransitioning || !store.chatCatalogLoaded)
       if !feedback.isEmpty {
         Text(feedback).font(.callout).textSelection(.enabled)
           .accessibilityIdentifier("archive.deleteResult")
@@ -59,7 +59,7 @@ struct ArchivedChatsView: View {
           Button("永久删除…", role: .destructive) { store.removeChat(chat) }
         }.padding(.vertical, 10)
       }
-      .disabled(store.workspaceTransitioning)
+      .disabled(store.busy || store.workspaceTransitioning)
       .overlay {
         if archivedChats.isEmpty {
           ContentUnavailableView("没有已归档聊天", systemImage: "archivebox")
@@ -116,10 +116,10 @@ private struct ArchivedChatDeletionView: View {
       Toggle("保留原作用域中的全局或项目记忆", isOn: $keepMemories)
         .toggleStyle(.checkbox)
         .accessibilityIdentifier("archive.delete.keepMemories")
-      Text("运行中或有未决操作的聊天会保留，删除后会显示实际结果。")
+      Text("仍在运行的聊天会保留，删除后会显示实际结果。")
         .font(.callout).foregroundStyle(.secondary)
       HStack {
-        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction)
           .accessibilityIdentifier("archive.delete.cancel")
         Spacer()
         if store.deletingChats { ProgressView().controlSize(.small) }
@@ -127,7 +127,7 @@ private struct ArchivedChatDeletionView: View {
           guard store.identityEpoch == ownerEpoch else { return }
           store.deleteReviewedChats(chats, preserveMemories: keepMemories, completion: completion)
         }
-        .disabled(store.identityEpoch != ownerEpoch || store.workspaceTransitioning
+        .disabled(store.busy || store.identityEpoch != ownerEpoch || store.workspaceTransitioning
           || store.creatingChat || store.attachmentInteraction || !store.chatCatalogLoaded)
         .accessibilityIdentifier("archive.delete.confirm")
       }.disabled(store.deletingChats)

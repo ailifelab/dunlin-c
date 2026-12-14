@@ -44,8 +44,12 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   var deploymentCapabilitiesRevision: String?
   var deploymentCapabilityIssue: String?
   var effectiveOutputLimit: Int {
-    min(65536, [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? 65536)
+    min(Int(DUNLIN_OUTPUT_TOKENS_MAX), [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? Int(DUNLIN_OUTPUT_TOKENS_MAX))
   }
+  var hasValidOutputLimit: Bool {
+    maxOutput >= (protocolName == "anthropic" ? 1 : 0) && maxOutput <= effectiveOutputLimit
+  }
+  var plannedOutput: Int { Int(contextValidation.1.output) }
   var contextBudget: Int?
   var contextPlanningInputLimit: Int?
   var contextAdviceReceipt: ModelAppliedContextAdvice?
@@ -165,7 +169,7 @@ struct ContextPreferences: Codable, Equatable {
       "automatic": self.automatic,
       "shortenToolOutput": shortenToolOutput == true, "omitHistoryImages": omitHistoryImages == true,
       "threshold": self.threshold, "retainTurns": self.retainTurns,
-      "summaryOutput": min(self.summaryOutput, budget.map { Int($0.output) } ?? min(p.maxOutput, p.effectiveOutputLimit)),
+      "summaryOutput": min(self.summaryOutput, budget.map { Int($0.output) } ?? p.plannedOutput),
     ]
     if let input = p.knownInputLimit { policy["inputLimit"] = input }
     if let record = p.capabilitiesRecord, let revision = p.capabilitiesRevision,
@@ -213,6 +217,8 @@ struct Chat: Codable, Identifiable, Hashable {
   let archived: Bool
   let pinned: Bool
   let active: Bool
+  let modelConfigurationLocked: Bool?
+  var locksModelConfiguration: Bool { modelConfigurationLocked ?? active }
   let unsupportedCheckpoint: Bool?
   let model: String
   let created: Int64?
@@ -220,7 +226,7 @@ struct Chat: Codable, Identifiable, Hashable {
   let lastStatus: String?
   var statusLabel: String {
     if unsupportedCheckpoint == true { return "不支持的存档格式" }
-    if active { return "未完成 · 等待恢复" }
+    if active { return locksModelConfiguration ? "未完成 · 等待恢复" : "结果未知 · 待核对" }
     switch lastStatus {
     case "completed": return "已完成"
     case "cancelled": return "已停止"
@@ -313,6 +319,7 @@ struct ChatMetadata: Decodable {
 }
 struct NoData: Decodable {}
 struct DesktopIdentity: Codable, Identifiable, Hashable {
+  var deletionPending: Bool? = nil
   let id: String
   let name: String
   let kind: String
@@ -388,6 +395,7 @@ struct GrantRecord: Identifiable {
   var ended: Int64 = 0
   var origin: ToolGrantOrigin?
   var execution: ToolGrantExecution?
+  var audit: ToolApprovalAudit?
 }
 struct ToolGrantOrigin: Decodable {
   let kind: String
@@ -431,6 +439,15 @@ struct ToolGrantExecution: Decodable {
     }
   }
 }
+struct ToolApprovalAudit: Codable, Equatable {
+  let via: String
+  let firstApprovedAt: Int64
+  let approvedBy: String
+  var model: String? = nil
+  var reason: String? = nil
+  var riskClass: String? = nil
+}
+
 struct StoredGrant: Decodable {
   let id: Int64
   let chat: String
@@ -445,6 +462,7 @@ struct StoredGrant: Decodable {
   let waitMs: Int
   let origin: ToolGrantOrigin?
   let execution: ToolGrantExecution?
+  var audit: ToolApprovalAudit? = nil
 }
 
 struct SkillResource: Codable, Hashable {

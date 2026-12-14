@@ -31,6 +31,32 @@ static int retry_delay(void *user,dunlin_model_status status,unsigned index,unsi
  const dc_secret_transport *transport=user;
  const dunlin_http_observation_v2 *facts=&transport->observation;
  const dl_provider_retry_policy *policy=&transport->retry_policy;
+#ifdef __APPLE__
+ /* The loop separately guards visible output, cancellation and task budget.
+  * Never use this exception for a one-shot route or a quota response. */
+ if(status==DUNLIN_MODEL_IDLE_TIMEOUT){
+  if(index!=1||!transport->allow_idle_retry||!transport->last_stream||
+     transport->single_post_instruction||transport->rejected||!facts->base.attempts||
+     facts->base.http_status<200||facts->base.http_status>=300||facts->base.response_bytes<=0||
+     facts->failure!=DUNLIN_HTTP_FAILURE_TIMEOUT||facts->retry_after_ms)return 0;
+  uint32_t sample=0;
+  if(policy->jitter_ratio>0)sqlite3_randomness(sizeof sample,&sample);
+  *delay=dl_provider_retry_delay(policy,index,sample);
+  return 1;
+ }
+ dl_provider_retry_policy rate;
+ if(status==DUNLIN_MODEL_RATE_LIMIT){
+  if(facts->failure!=DUNLIN_HTTP_FAILURE_RATE_LIMIT||!dl_provider_retry_allows(policy,status))return 0;
+  /* Plan 429s can mean a weekly cap even when the response omits
+   * usage headers. Let the owner check the plan before another POST. */
+  if(transport->plan||dc_plan_account_target("kimi-account",transport->endpoint,1)||
+     !strcmp(transport->endpoint,"https://api.kimi.ai/coding/v1"))return 0;
+  rate=*policy;
+  if(rate.rate_limit_max_ms)rate.max_delay_ms=rate.rate_limit_max_ms;
+  if(facts->retry_after_ms>rate.max_delay_ms)return 0;
+  policy=&rate;
+ }
+#endif
  int eligible=status==DUNLIN_MODEL_EMPTY_RESPONSE||
   (status==DUNLIN_MODEL_HTTP&&facts->failure==DUNLIN_HTTP_FAILURE_SERVER)||
   (status==DUNLIN_MODEL_RATE_LIMIT&&facts->failure==DUNLIN_HTTP_FAILURE_RATE_LIMIT)||
@@ -56,9 +82,57 @@ ah_model_retry_v1 dc_secret_transport_model_retry(dc_secret_transport *transport
  unsigned limit=policy.until_deadline?AH_MODEL_RETRY_TO_DEADLINE:policy.max_retries;
  return (ah_model_retry_v1){transport,before_retry_request,retry_delay,wait_ms,limit};
 }
+#ifdef __APPLE__
+/* Only the current request's own origin supplies quota information. Never
+ * send the account credential to another service for a usage lookup. */
+static dunlin_http_result metered_post(dc_secret_transport *t,const dunlin_http_request_v2 *r,long *status){
+ dunlin_http_decimal fields[]={
+  {.name="x-codex-primary-window-minutes"},{.name="x-codex-primary-used-percent"},{.name="x-codex-primary-reset-at"},
+  {.name="x-codex-secondary-window-minutes"},{.name="x-codex-secondary-used-percent"},{.name="x-codex-secondary-reset-at"}
+ };
+ dunlin_http_result result=dunlin_curl_post_decimals(r,status,&t->observation,fields,6);
+ struct json_object *rows=json_object_new_array();
+ if(!rows)return result;
+ for(int i=0;i<6;i+=3){
+  char *minutes=fields[i].value,*percent=fields[i+1].value,*reset=fields[i+2].value;
+  if(!*minutes||strchr(minutes,'.')||!*percent)continue;
+  long duration=strtol(minutes,NULL,10);
+  if(duration<1||duration>525600)continue;
+  char array[36];snprintf(array,sizeof array,"[%s]",percent);
+  struct json_object *numbers=dunlin_json_parse(array,strlen(array));
+  if(!numbers)continue;
+  double used=json_object_get_double(json_object_array_get_idx(numbers,0));json_object_put(numbers);
+  if(!(used>=0&&used<=100))continue;
+  /* Either window may bind. A short Retry-After cannot clear an empty
+   * weekly allowance. Still publish every valid window for the host. */
+  if(*status==429&&used==100){
+   t->observation.failure=DUNLIN_HTTP_FAILURE_PERMANENT;
+   result=DUNLIN_HTTP_QUOTA_EXHAUSTED;
+  }
+  struct json_object *row=json_object_new_object();
+  if(!row)continue;
+  json_object_object_add(row,"window",json_object_new_string("timed"));
+  json_object_object_add(row,"minutes",json_object_new_int64(duration));
+  json_object_object_add(row,"remainingPercent",json_object_new_double(100-used));
+  if(*reset&&!strchr(reset,'.')&&strlen(reset)<=11)
+   json_object_object_add(row,"resetEpoch",json_object_new_int64(strtoll(reset,NULL,10)));
+  json_object_array_add(rows,row);
+ }
+ if(json_object_array_length(rows))t->quota(t->observe_user,json_object_to_json_string_ext(rows,JSON_C_TO_STRING_PLAIN));
+ json_object_put(rows);
+ return result;
+}
+#endif
 static dunlin_http_result transport_post(dc_secret_transport *t,const dunlin_http_request_v2 *r,long *status){
+#ifdef __APPLE__
+ t->last_stream=r->request.stream;
+#endif
  dunlin_http_result result=dc_ofm_is_forward_key(t->secret)?
-  dunlin_curl_post_loopback_observed_v2(r,status,&t->observation):dunlin_curl_post_observed_v2(r,status,&t->observation);
+  dunlin_curl_post_loopback_observed_v2(r,status,&t->observation):
+#ifdef __APPLE__
+  t->observe&&t->quota?metered_post(t,r,status):
+#endif
+  dunlin_curl_post_observed_v2(r,status,&t->observation);
  if(t->observe&&t->observation.base.attempts)t->observe(t->observe_user,&t->observation);
  return result;
 }
@@ -103,28 +177,54 @@ static dunlin_http_result kimi_post(dc_secret_transport *t,dunlin_http_request_v
  if(t->renewed_secret)r->request.bearer=t->renewed_secret;
  dunlin_http_result result=transport_post(t,r,status);
  if(*status!=401)return result;
- if(result==DUNLIN_HTTP_ABORTED||result==DUNLIN_HTTP_EXPIRED){*status=0;return result;}
+ if(result==DUNLIN_HTTP_ABORTED||result==DUNLIN_HTTP_EXPIRED
+#ifdef __APPLE__
+    ||result==DUNLIN_HTTP_FIRST_BYTE_TIMEOUT||result==DUNLIN_HTTP_IDLE_TIMEOUT
+#endif
+    ){*status=0;return result;}
  if(r->request.cancelled&&r->request.cancelled(r->request.user)){*status=0;return DUNLIN_HTTP_ABORTED;}
  t->rejected=1;
  if(!t->kimi_account)return result;
  uint64_t elapsed=monotonic_ms()-start;
+#ifdef __APPLE__
+ /* An unbounded model request must not disable the existing rejected-token
+  * renewal. Credential renewal itself remains bounded to one minute. */
+ enum { ACCOUNT_RENEWAL_TIMEOUT_MS=60000 };
+ if(r->request.timeout_ms>0&&elapsed>=(uint64_t)r->request.timeout_ms)goto expired;
+ long renewal_timeout=r->request.timeout_ms>0?
+     r->request.timeout_ms-(long)elapsed:ACCOUNT_RENEWAL_TIMEOUT_MS;
+#else
  if(r->request.timeout_ms<=0||elapsed>=(uint64_t)r->request.timeout_ms)goto expired;
+ long renewal_timeout=r->request.timeout_ms-(long)elapsed;
+#endif
  char *fresh=dc_plan_account_renew_rejected(t->kimi_account,t->kimi_reference,r->request.bearer,
-     r->request.timeout_ms-(long)elapsed,r->request.cancelled,r->request.user);
+     renewal_timeout,r->request.cancelled,r->request.user);
  if(t->renewal)t->renewal(t->observe_user,fresh!=NULL);
  if(fresh){drop_renewed(t);t->renewed_secret=fresh;}
  if(r->request.cancelled&&r->request.cancelled(r->request.user)){
   t->rejected=0;*status=0;return DUNLIN_HTTP_ABORTED;
  }
  elapsed=monotonic_ms()-start;
+#ifdef __APPLE__
+ if(r->request.timeout_ms>0&&elapsed>=(uint64_t)r->request.timeout_ms)goto expired;
+#else
  if(elapsed>=(uint64_t)r->request.timeout_ms)goto expired;
+#endif
  if(!fresh)return result;
+#ifdef __APPLE__
+ if(r->request.timeout_ms>0)r->request.timeout_ms-=(long)elapsed;
+#else
  r->request.timeout_ms-=(long)elapsed;
+#endif
  r->request.bearer=fresh;
  *status=0;
  reset_observation(t);
  result=transport_post(t,r,status);
- t->rejected=*status==401&&result!=DUNLIN_HTTP_ABORTED&&result!=DUNLIN_HTTP_EXPIRED;
+ t->rejected=*status==401&&result!=DUNLIN_HTTP_ABORTED&&result!=DUNLIN_HTTP_EXPIRED
+#ifdef __APPLE__
+     &&result!=DUNLIN_HTTP_FIRST_BYTE_TIMEOUT&&result!=DUNLIN_HTTP_IDLE_TIMEOUT
+#endif
+     ;
  if(*status==401&&!t->rejected)*status=0;
  return result;
 expired:

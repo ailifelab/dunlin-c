@@ -303,6 +303,8 @@ def run_case(binary, server, protocol, stream):
                                       "workspace": "work", "session_dir": "sessions", "max_rounds": 5,
                                       "max_context_bytes": 32768, "max_message_bytes": 8192,
                                       "task_timeout_ms": 10000, "timeout_ms": 5000,
+                                      # macOS reserves an effect's full tool window before dispatch.
+                                      **({"tool_timeout_ms": 5000} if sys.platform == "darwin" else {}),
                                       "enabled_tools": ["write_file", "read_file"]}))
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(root / "home"),
                "NO_PROXY": "*", "no_proxy": "*", "LC_ALL": "C.UTF-8", "DUNLIN_PROTOCOL_TEST_KEY": KEY}

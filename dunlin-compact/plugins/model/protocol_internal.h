@@ -5,6 +5,16 @@
 /* Fixed local Chat finish_reason=length diagnostic, never remote error text. */
 #define AHP_OUTPUT_TOKEN_LIMIT "model stopped at its token limit"
 #define AHP_MESSAGES_OUTPUT_TOKEN_LIMIT "Messages response was truncated"
+#define AHP_RESPONSE_PAYLOAD_MAX (16u * 1024u * 1024u)
+static inline size_t ahp_response_buffer_limit(const dunlin_model_config *cfg) {
+    return cfg->max_response_bytes ? cfg->max_response_bytes : AHP_RESPONSE_PAYLOAD_MAX;
+}
+static inline int ahp_admit_stream_payload(const dunlin_model_config *cfg, size_t *used, size_t n) {
+    if (cfg->max_response_bytes) return 1; /* Already checked as part of the full wire body. */
+    if (n > AHP_RESPONSE_PAYLOAD_MAX - *used) return 0;
+    *used += n;
+    return 1;
+}
 typedef struct json_object ahp_json;
 typedef struct { char *s; size_t n, capacity; } ahp_buffer;
 typedef struct {

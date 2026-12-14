@@ -18,7 +18,12 @@ struct ApplicationGrantBatchHost {
   var platforms: (Int64, String?, @escaping (Result<PlatformGrantPage, GrantBatchError>) -> Void) -> Void
   var cancel: (StoredGrant) -> Bool
   var revoke: (PlatformGrant, @escaping (Bool) -> Void) -> Void
-  var schedule: (@escaping () -> Void) -> Void
+  typealias ScheduledAction = @MainActor @Sendable () -> Void
+  var schedule: (@escaping ScheduledAction) -> Void
+
+  static func scheduleOnMain(_ callback: @escaping ScheduledAction) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: callback)
+  }
 }
 
 enum ApplicationGrantTarget: Identifiable {

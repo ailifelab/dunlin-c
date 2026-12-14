@@ -5,7 +5,7 @@
 #include "dunlin/desktop.h"
 #include "dunlin/deepseek_account.h"
 #include "dunlin/plan_account.h"
-#include "dunlin/compact/model.h"
+#include "dunlin/compact/protocol.h"
 #include "dunlin/compact/json.h"
 #include <curl/curl.h>
 #include <json-c/json.h>
@@ -76,7 +76,7 @@ static char *probe(const char *raw,const char *secret,const dc_hooks *hooks,int 
    J *item=json_object_new_object();json_object_object_add(item,"id",json_object_new_string(id));
    const char *name=str(row,"display_name");if(!name)name=str(row,"displayName");if(!name)name=str(row,"name");
    json_object_object_add(item,"name",json_object_new_string(name&&*name&&strlen(name)<=256&&!(secret&&*secret&&strstr(name,secret))?name:id));
-   int64_t w=number(row,windows),in=number(row,inputs),o=number(row,outputs);if(in>0&&in<=4194304)json_object_object_add(item,"inputLimit",json_object_new_int64(in));if(w>0&&w<=4194304)json_object_object_add(item,"contextLimit",json_object_new_int64(w));if(o>0&&o<=65536)json_object_object_add(item,"outputLimit",json_object_new_int64(o));
+   int64_t w=number(row,windows),in=number(row,inputs),o=number(row,outputs);if(in>0&&in<=4194304)json_object_object_add(item,"inputLimit",json_object_new_int64(in));if(w>0&&w<=4194304)json_object_object_add(item,"contextLimit",json_object_new_int64(w));if(o>0&&o<=DUNLIN_OUTPUT_TOKENS_MAX)json_object_object_add(item,"outputLimit",json_object_new_int64(o));
    if(str(row,"owned_by")&&!strcmp(str(row,"owned_by"),"omlx"))omlx=1;
    dc_catalog_reasoning(item,row);
    dc_catalog_inputs(item,row,str(row,"owned_by")&&!strcmp(str(row,"owned_by"),"omlx"));

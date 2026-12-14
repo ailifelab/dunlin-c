@@ -415,6 +415,7 @@ struct ContextStrategiesView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
+      Button("返回上下文压缩", action: goBack)
       ForEach(["semantic", "recent"], id: \.self) { id in
         HStack(spacing: 18) {
           VStack(alignment: .leading, spacing: 6) {
@@ -479,7 +480,6 @@ struct ContextStrategiesView: View {
       }
       if !issue.isEmpty {Text(issue).foregroundStyle(.secondary)}
       Text("策略变更在后续请求中生效。已保存的摘要保留来源。").font(.callout).foregroundStyle(.secondary)
-      HStack { Spacer(); Button("返回上下文压缩", action: goBack) }
     }.onAppear(perform: reloadExtensions)
       .onChange(of: store.identityEpoch) { _, _ in reloadExtensions() }
       .onDisappear { strategyInventory = ContextStrategyInventory() }

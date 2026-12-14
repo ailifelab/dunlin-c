@@ -10,6 +10,16 @@ private final class ChatInputTextView: NSTextView {
   var pastePNG: (Data) -> Void = { _ in }
   var unsupportedImage: () -> Void = {}
   var dropFiles: ([NSItemProvider]) -> Bool = { _ in false }
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    guard string.isEmpty, !hasMarkedText(), let font else { return }
+    let origin = textContainerOrigin
+    let padding = textContainer?.lineFragmentPadding ?? 0
+    ("输入消息…" as NSString).draw(
+      at: NSPoint(x: origin.x + padding, y: origin.y),
+      withAttributes: [.font: font, .foregroundColor: NSColor.placeholderTextColor])
+  }
+
   private func hasFileDrop(_ sender: NSDraggingInfo) -> Bool {
     sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
   }
@@ -38,6 +48,7 @@ private final class ChatInputTextView: NSTextView {
     return super.performDragOperation(sender)
   }
   override func paste(_ sender: Any?) {
+    guard isEditable else { return }
     let board = NSPasteboard.general
     if let bytes = board.data(forType: .png) { pastePNG(bytes); return }
     if board.availableType(from: [.tiff]) != nil, board.string(forType: .string) == nil {
@@ -89,6 +100,7 @@ struct ComposerTextView: NSViewRepresentable {
     init(_ parent: ComposerTextView) { self.parent = parent }
     func textDidChange(_ notification: Notification) {
       guard let editor = notification.object as? NSTextView else { return }
+      editor.needsDisplay = true
       parent.text = editor.string
     }
   }
@@ -124,6 +136,22 @@ struct ComposerTextView: NSViewRepresentable {
     update(editor, context: context)
     return scroll
   }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+    guard let width = proposal.width, width.isFinite, width > 0,
+          let editor = nsView.documentView as? NSTextView, let font = editor.font else { return nil }
+    let inset = editor.textContainerInset
+    let padding = editor.textContainer?.lineFragmentPadding ?? 0
+    let lineHeight = ceil(font.ascender - font.descender + font.leading)
+    let maxHeight = 6 * lineHeight
+    let available = max(1, width - 2 * (inset.width + padding))
+    // Include the insertion line after a trailing newline.
+    let draft = text.isEmpty || text.hasSuffix("\n") ? text + " " : text
+    let measured = (draft as NSString).boundingRect(
+      with: NSSize(width: available, height: maxHeight),
+      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+    return CGSize(width: width, height: 2 * inset.height + min(maxHeight, max(2 * lineHeight, ceil(measured.height))))
+  }
+
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     guard let editor = scroll.documentView as? ChatInputTextView else { return }
     update(editor, context: context)
@@ -143,6 +171,7 @@ struct ComposerTextView: NSViewRepresentable {
     if editor.string != text && !editor.hasMarkedText() {
       let selection = editor.selectedRange()
       editor.string = text
+      editor.needsDisplay = true
       let length = (text as NSString).length
       let location = min(selection.location, length)
       editor.setSelectedRange(

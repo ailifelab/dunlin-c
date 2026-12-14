@@ -9,8 +9,8 @@ struct ModelParameterPatch {
   func applying(to model: ModelProfile) throws -> ModelProfile {
     var next = model
     if let value = maxOutput {
-      guard value > 0, value <= next.effectiveOutputLimit else { throw PatchError.invalid(model.name + "：最大输出超出模型限制。") }
       next.maxOutput = value
+      guard next.hasValidOutputLimit else { throw PatchError.invalid(model.name + "：最大输出超出模型或协议允许的范围。") }
     }
     if let value = contextBudget {
       guard let range = next.editorContextRange(choice: value), Int(range.selected) == value else {
@@ -65,7 +65,7 @@ struct ProviderConfigurationView: View {
             .accessibilityIdentifier("model.list.edit." + model.id)
           Button("删除…", role: .destructive) {
             store.deleteConfiguration(model: model) { _, message in deletionIssue = message }
-          }.accessibilityIdentifier("model.list.delete." + model.id)
+          }.disabled(store.modelInUse(model.id)).accessibilityIdentifier("model.list.delete." + model.id)
         }.padding(14).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
       }
       if store.profiles.isEmpty { Text("尚未配置模型，请选择服务商添加。").foregroundStyle(.secondary) }
@@ -140,13 +140,13 @@ struct ModelBatchEditor: View {
       if let invalid { Text(invalid).foregroundStyle(.orange) }
       if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
       HStack {
-        Button("取消") { dismiss() }; Spacer()
+        SheetDismissButton("取消", dismiss: dismiss); Spacer()
         Button("保存所选模型") {
           do {
             let models = try store.profiles.map { model in model.providerID == provider.id && selected.contains(model.id) ? try patch.applying(to: model) : model }
             store.saveConfiguration(models: models, providers: store.providers) { ok, message in if ok { dismiss() } else { issue = message } }
           } catch { issue = error.localizedDescription }
-        }.disabled(targets.count != selected.count || targets.isEmpty || invalid != nil || !(outputEnabled || budgetEnabled || effortEnabled) || store.busy || store.configSaving)
+        }.disabled(targets.count != selected.count || targets.isEmpty || invalid != nil || !(outputEnabled || budgetEnabled || effortEnabled) || !store.managingConfigurationAvailable || store.configurationWaitingForAdmission)
           .accessibilityIdentifier("batch.save")
       }
     }.padding(24).frame(width: 540)

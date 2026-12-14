@@ -47,7 +47,15 @@ extension WorkspaceStore {
           self.identities = result.data ?? []
           completion(true)
         } else {
-          self.error = "身份操作未完成：" + (result?.error ?? "存储错误")
+          if let rows = result?.data { self.identities = rows }
+          switch result?.error {
+          case "identity_in_use": self.error = "该身份仍在使用中，请关闭相关窗口或等待任务结束后重试。"
+          case "identity_unsafe_directory": self.error = "身份目录缺失、已被替换或无法安全访问，已停止删除。"
+          case "identity_purge_pending": self.error = "部分数据尚未清理，请检查目录权限并继续删除。"
+          case "identity_protected", "identity_selected_or_shared_member":
+            self.error = "无法操作该身份，请先切换到其他身份并移除引用它的家庭共享空间。"
+          default: self.error = "身份操作未完成：" + (result?.error ?? "存储错误")
+          }
           completion(false)
         }
       }
@@ -164,6 +172,7 @@ extension WorkspaceStore {
         }
         return
       }
+      let configurationWorker = dc_open_agent_worker(next.raw).map { NativeStoreReference(raw: $0) }
       let request = "{\"op\":\"select\",\"id\":\"\(identity.id)\",\"epoch\":\(epoch)}"
       let result = self.decode(
         dc_identity_request(catalog.raw, request), as: WorkspaceReply<[DesktopIdentity]>.self)
@@ -177,6 +186,7 @@ extension WorkspaceStore {
       DispatchQueue.main.async {
         self.stopInboundMCP()
         self.handle = next
+        self.configurationWorker = configurationWorker
         self.commandEnvironmentLoaded = templateOpened
         self.localIndexSettings = nil
         self.localIndexQueue = nil
@@ -317,6 +327,26 @@ struct IdentitiesSettings: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var adding = false
   @State private var cleaningSessions = false
+  @State private var deleting: DesktopIdentity?
+  @State private var expanded = false
+  @State private var updating = false
+
+  private func update(_ identity: DesktopIdentity, remove: Bool) {
+    guard !updating, !store.busy, !store.workspaceTransitioning else { return }
+    updating = true
+    store.error = ""
+    store.identityRequest(["op": remove ? "remove" : "restore", "id": identity.id]) { success in
+      updating = false
+      if success && remove { expanded = true }
+    }
+  }
+
+  private func restriction(_ identity: DesktopIdentity) -> String? {
+    if identity.id == "local" { return "本机身份不可删除" }
+    if identity.selected { return "切换到其他身份后可移除" }
+    let groups = store.identities.filter { !$0.hidden && $0.members.contains(identity.id) }
+    return groups.isEmpty ? nil : "请先移除共享空间“" + groups.map { $0.name }.joined(separator: "”、“") + "”"
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
@@ -326,6 +356,7 @@ struct IdentitiesSettings: View {
           if lhs.kind != rhs.kind { return lhs.kind == "person" }
           return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }) { identity in
+          let reason = restriction(identity)
           HStack(spacing: 14) {
             Text(String(identity.name.prefix(1)))
               .font(.headline).foregroundStyle(.white)
@@ -335,7 +366,7 @@ struct IdentitiesSettings: View {
             VStack(alignment: .leading, spacing: 4) {
               Text(identity.name).fontWeight(.semibold)
               Text((identity.kind == "shared" ? "家庭共享空间（路由功能未启用）" : "个人空间")
-                   + (identity.selected ? " · 正在使用" : ""))
+                   + (reason.map { " · " + $0 } ?? ""))
                 .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
@@ -345,38 +376,95 @@ struct IdentitiesSettings: View {
               Button("切换…") { store.switchIdentity(identity) }
                 .accessibilityIdentifier("identity.switch.\(identity.id)").disabled(!store.canRequestIdentitySwitch)
             }
-          }.frame(minHeight: 66)
-            .contextMenu {
-              if !identity.selected && identity.id != "local" {
-                Button("移除身份") { store.identityRequest(["op": "remove", "id": identity.id]) }
-                  .disabled(store.busy)
-              }
+            if reason == nil {
+              Button("移除") { update(identity, remove: true) }
+                .accessibilityIdentifier("identity.remove.\(identity.id)")
+                .help("移至已移除的身份，保留数据，可恢复或永久删除")
+                .disabled(store.busy || store.workspaceTransitioning)
             }
+          }.frame(minHeight: 66)
           Divider()
         }
         Button("添加身份…") { adding = true }.accessibilityIdentifier("identity.add")
           .disabled(store.busy).padding(.vertical, 14)
       }.padding(.horizontal, 20).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
-      Text("各身份的聊天、知识和凭据分别保存。家庭成员字段仅为机器人平台预留，路由功能未启用。")
+      Text("移除会保留数据，可在“已移除的身份”中恢复或永久删除。家庭成员字段仅为机器人平台预留，路由功能未启用。")
         .font(.callout).foregroundStyle(.secondary)
       Button("清理当前身份的会话…") { cleaningSessions = true }
         .accessibilityIdentifier("identity.sessions.cleanup")
         .disabled(store.busy || store.workspaceTransitioning || store.attachmentInteraction || store.chats.isEmpty)
       if store.identities.contains(where: { $0.hidden }) {
-        DisclosureGroup("已移除的身份") {
+        DisclosureGroup("已移除的身份", isExpanded: $expanded) {
           ForEach(store.identities.filter { $0.hidden }) { identity in
             HStack {
               Text(identity.name)
               Spacer()
-              Button("恢复") { store.identityRequest(["op": "restore", "id": identity.id]) }.disabled(store.busy)
-            }
+              if identity.deletionPending == true {
+                Text("删除未完成").foregroundStyle(.secondary)
+              } else if let member = store.identities.first(where: { $0.hidden && identity.members.contains($0.id) }) {
+                Text("请先恢复或永久删除成员“" + member.name + "”").foregroundStyle(.secondary)
+              } else {
+                Button("恢复") { update(identity, remove: false) }
+                  .accessibilityIdentifier("identity.restore.\(identity.id)")
+              }
+              Button(identity.deletionPending == true ? "继续删除…" : "永久删除…", role: .destructive) {
+                deleting = identity
+              }.accessibilityIdentifier("identity.purge.\(identity.id)")
+            }.padding(.vertical, 6).disabled(store.busy || store.workspaceTransitioning)
           }
         }
       }
       if !store.error.isEmpty { Text(store.error).foregroundStyle(.red) }
-    }.sheet(isPresented: $adding) { IdentityEditor() }
-      .sheet(isPresented: $cleaningSessions) { IdentitySessionCleanup() }
-      .onChange(of: store.identityEpoch) { _, _ in adding = false; cleaningSessions = false }
+    }.disabled(updating)
+      .sheet(item: $deleting) { identity in
+        IdentityDeletionSheet(identity: identity).settingsSheetSurface(store)
+      }
+      .sheet(isPresented: $adding) { IdentityEditor().settingsSheetSurface(store) }
+      .sheet(isPresented: $cleaningSessions) { IdentitySessionCleanup().settingsSheetSurface(store) }
+      .onChange(of: store.identityEpoch) { _, _ in adding = false; cleaningSessions = false; deleting = nil }
+  }
+}
+
+private struct IdentityDeletionSheet: View {
+  @EnvironmentObject var store: WorkspaceStore
+  @Environment(\.dismiss) private var dismiss
+  let identity: DesktopIdentity
+  @State private var confirmation = ""
+  @State private var working = false
+  @State private var issue = ""
+
+  private var ready: Bool {
+    !working && !store.busy && !store.workspaceTransitioning && identity.epoch == store.identityEpoch
+      && confirmation == identity.name && identity.id != "local"
+      && store.identities.contains { $0.id == identity.id && $0.hidden && !$0.selected && $0.name == identity.name }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text("永久删除“" + identity.name + "”？").font(.title2.weight(.semibold))
+      Text("此身份的聊天、附件、记忆、设置和授权记录将从本机删除，无法恢复。")
+      Text("保留其他身份、外部项目文件和系统钥匙串中的凭据。不会注销服务商账号。")
+        .foregroundStyle(.secondary)
+      TextField("输入身份名称以确认", text: $confirmation)
+        .textFieldStyle(.roundedBorder).accessibilityIdentifier("identity.delete.name")
+        .disabled(working)
+      if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
+      HStack {
+        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
+          .accessibilityIdentifier("identity.delete.cancel")
+        Spacer()
+        if working { ProgressView().controlSize(.small) }
+        Button("永久删除", role: .destructive) {
+          guard ready else { return }
+          working = true
+          store.error = ""
+          store.identityRequest(["op": "purge", "id": identity.id, "confirmName": identity.name]) { ok in
+            working = false
+            if ok { dismiss() } else { issue = store.error.isEmpty ? "身份状态已变化，请重新确认。" : store.error }
+          }
+        }.disabled(!ready).accessibilityIdentifier("identity.delete.confirm")
+      }
+    }.padding(24).frame(width: 460).interactiveDismissDisabled(working)
   }
 }
 
@@ -403,7 +491,7 @@ private struct IdentitySessionCleanup: View {
         .foregroundStyle(.secondary)
       if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
       HStack {
-        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction)
         Spacer()
         Button("删除预览中的会话", role: .destructive) { apply() }
           .accessibilityIdentifier("identity.sessions.cleanup.confirm")
@@ -417,8 +505,8 @@ private struct IdentitySessionCleanup: View {
   private func preview() {
     epoch = store.identityEpoch
     reviewed = store.chats
-    guard !reviewed.contains(where: { $0.active || store.isChatRunning($0.id) }) else {
-      issue = "当前身份仍有运行或未决会话，请先处理后再清理。"; return
+    guard !reviewed.contains(where: { store.isChatRunning($0.id) }) else {
+      issue = "当前身份仍有正在执行的会话，请等待任务停止后再清理。"; return
     }
     func next(_ index: Int) {
       guard epoch == store.identityEpoch else { return }
@@ -439,7 +527,7 @@ private struct IdentitySessionCleanup: View {
     store.deleteReviewedChats(reviewed) { count in
       working = false
       if count == reviewed.count { dismiss() }
-      else { loaded = false; issue = "已清理 \(count) 个会话，其余会话状态已变化或仍有未决操作。请重新预览。" }
+      else { loaded = false; issue = "已清理 \(count) 个会话，其余会话可能仍在运行或存储状态已变化。请重新预览。" }
     }
   }
 }
@@ -472,7 +560,7 @@ private struct IdentityEditor: View {
       }
       if !error.isEmpty { Text(error).foregroundStyle(.red) }
       HStack {
-        Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction)
         Spacer()
         Button("添加身份") {
           guard !saving else { return }

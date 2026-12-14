@@ -6,6 +6,12 @@
 
 /* Early admission for explicit destructive commands. This classifier does
  * not replace OS isolation for arbitrary interpreters or compiled programs. */
+#ifdef __APPLE__
+#include "macos/destructive_guard.inc"
+static inline int destructive_request(const char *command,struct json_object *argv) {
+    return destructive_workspace_request(command,argv,NULL);
+}
+#else
 typedef struct { int destructive, protected_path, prohibited; } destruction_scan;
 
 static void destruction_word(destruction_scan *scan,char *word) {
@@ -50,4 +56,5 @@ static int destructive_request(const char *command,struct json_object *argv) {
         destruction_text(&scan,json_object_get_string(json_object_array_get_idx(argv,i)));
     return scan.prohibited || (scan.destructive && scan.protected_path);
 }
+#endif
 #endif

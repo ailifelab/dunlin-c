@@ -26,6 +26,16 @@ struct PermissionModePicker: View {
           if selectedMode == value { Label(title, systemImage: "checkmark") } else { Text(title) }
         }.accessibilityIdentifier("permissions.mode.\(value)")
       }
+      if let current = store.selectedChat, current.workspace.isEmpty, current.project.isEmpty {
+        Divider()
+        Button("撤销本聊天的临时路径授权") {
+          guard store.selected == current.id, store.identityEpoch == epoch,
+                let selected = store.selectedChat, selected.id == current.id,
+                selected.workspace.isEmpty, selected.project.isEmpty else { return }
+          store.revokeTemporaryPaths()
+        }
+        .accessibilityIdentifier("permissions.paths.revoke")
+      }
       Divider()
       if live != nil {
         Text("生效范围：本次运行")
@@ -34,13 +44,13 @@ struct PermissionModePicker: View {
         Text("生效范围：下一次新回合")
         Text("从下一条新消息起生效。当前回合及恢复审批仍按原规则处理。")
       }
-      Text("只读操作直接执行。帮我批准会自动允许工作区文件修改；其他操作仍需确认。完全访问跳过普通审批，保留系统保护。")
+      Text("符合只读规则的操作直接执行。帮我批准会自动处理已核验的项目文件、命令和代理工具。系统级高危或无法核实范围的操作需要确认。完全访问跳过普通审批，保留系统保护。")
     } label: {
       Label {
         let title = permissionModeChoices.first(where: { $0.0 == selectedMode })?.1 ?? "读取权限…"
-        Text(title).font(.system(size: 16)).fixedSize()
+        Text(title).font(.body).fixedSize()
       } icon: {
-        NavigationSymbol(name: "lock.shield", slot: 16)
+        Image(systemName: "lock.shield").font(.body)
       }
     }
     .disabled(chat == nil || store.handle == nil || store.creatingChat || store.pendingIdentitySwitch != nil
@@ -71,7 +81,13 @@ struct PermissionModePicker: View {
     store.queue.async {
       let reply = store.decode(dc_workspace_request(handle.raw, raw), as: WorkspaceReply<PermissionSelection>.self)
       DispatchQueue.main.async {
-        guard store.selected == chat, store.identityEpoch == epoch, requestID == token else { return }
+        guard store.identityEpoch == epoch else { return }
+        // A successful user selection still becomes the identity default when
+        // the user navigates to another chat before its reply reaches the UI.
+        if target != nil, reply?.ok == true, let value = reply?.data?.mode {
+          store.rememberDefaultPermission(value)
+        }
+        guard store.selected == chat, requestID == token else { return }
         loading = false
         if reply?.ok == true, let value = reply?.data?.mode { mode = value }
         else { store.error = "无法读取或保存聊天的默认工具权限。"; if target == nil { loading = true } }
@@ -103,7 +119,7 @@ struct PlanModeButton: View {
         }
       }
       .disabled(selection == nil || store.selected == nil || store.creatingChat
-        || (store.busy && store.livePlanCheckpoint == nil))
+        || (store.selectedChatBusy && store.livePlanCheckpoint == nil))
       .accessibilityIdentifier("plan.mode")
       .accessibilityValue(selection?.wanted == true ? "开启" : "关闭")
       .help("回合进行时从下一模型步骤生效。工具操作继续遵循当前权限设置。")
@@ -117,7 +133,7 @@ struct PlanModeButton: View {
       }
     }
     .task(id: "\(store.identityEpoch):\(store.selected ?? ""):\(store.livePlanCheckpoint ?? "")") { update(nil) }
-    .onChange(of: store.busy) { _, busy in if !busy { update(nil) } }
+    .onChange(of: store.selectedChatBusy) { _, busy in if !busy { update(nil) } }
     .onChange(of: toggleRequest) { _, request in
       if request != nil { update(selection.map { !$0.wanted }) }
     }
@@ -131,7 +147,7 @@ struct PlanModeButton: View {
     guard let handle = store.handle, let chat = store.selected,
           store.pendingIdentitySwitch == nil, !store.terminating else { return }
     let checkpoint = store.livePlanCheckpoint
-    guard !store.busy || checkpoint != nil else { selection = nil; return }
+    guard !store.selectedChatBusy || checkpoint != nil else { selection = nil; return }
     let epoch = store.identityEpoch, token = UUID()
     var request: [String: Any] = ["op": "plan.status", "chat": chat]
     if let target, let selection {
@@ -208,11 +224,11 @@ private struct PlanDraftPanel: View {
   private var dirty: Bool { text != saved?.plan }
   private var planWritesPending: Bool { store.pendingChatChanges(for: chat)?.plans.isEmpty == false }
   private var canSave: Bool {
-    !loading && saved != nil && dirty && !planWritesPending && (!store.busy || store.isChatRunning(chat))
+    !loading && saved != nil && dirty && !planWritesPending && (!store.selectedChatBusy || store.isChatRunning(chat))
   }
   private var canSubmit: Bool {
     guard !loading, let saved, saved.pendingReview == nil else { return false }
-    if store.busy {
+    if store.selectedChatBusy {
       return store.canDeferPlanDraftSubmit(chat: chat, revision: saved.draftRevision, text: text, dirty: dirty)
     }
     return !planWritesPending && !dirty && saved.draftRevision > 0
@@ -228,7 +244,7 @@ private struct PlanDraftPanel: View {
           Button(store.selectedChatStopping ? "正在停止…" : "停止当前回合") { store.stopChatRun(chat) }
             .disabled(store.selectedChatStopping).accessibilityIdentifier("plan.draft.stop")
         }
-        Button("关闭") { dismiss() }.disabled(loading)
+        SheetDismissButton("关闭", dismiss: dismiss).disabled(loading)
       }
       TextEditor(text: $text).font(.body.monospaced())
         .disabled(saved == nil || loading)
@@ -253,7 +269,7 @@ private struct PlanDraftPanel: View {
               Button("批准计划") { decide(review, "approved") }
               Button("退回修改") { decide(review, "returned") }
               Button("关闭审核") { decide(review, "dismissed") }
-            }.disabled(store.busy || loading || dirty)
+            }.disabled(store.selectedChatBusy || loading || dirty)
           }.padding(5)
         }
       }
@@ -283,7 +299,7 @@ private struct PlanDraftPanel: View {
   private func request<T: Decodable>(_ op: String, _ values: [String: Any], as type: T.Type,
         success: @escaping (T) -> Void) {
     let reading = op == "plan.draft.get"
-    guard store.selected == chat, reading || !store.busy else { return }
+    guard store.selected == chat, reading || !store.selectedChatBusy else { return }
     var body = values
     body["op"] = op
     body["chat"] = chat

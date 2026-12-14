@@ -162,36 +162,68 @@ extension WorkspaceStore {
     }
   }
   func removeProject(_ project: ProjectRecord) {
-    guard !busy else { return }
-    let alert = NSAlert()
-    alert.messageText = "移除项目“\(project.name)”？"
-    alert.informativeText = "项目文件始终保留。可以把聊天保留在最近聊天中，或一并归档。聊天可单独永久删除。"
-    alert.addButton(withTitle: "保留聊天并移除")
-    alert.addButton(withTitle: "归档聊天并移除")
-    alert.addButton(withTitle: "取消")
-    alert.buttons[0].keyEquivalent = ""
-    alert.window.defaultButtonCell = nil
-    let answer = alert.runModal()
-    guard answer != .alertThirdButtonReturn else { return }
-    workspaceRequest(
-      [
-        "op": "projects.remove", "id": project.id, "revision": project.revision,
-        "mode": answer == .alertFirstButtonReturn ? "keep" : "archive",
-      ], as: NoData.self
-    ) { result in
-      if result.ok {
+    let epoch = identityEpoch
+    // AppKit must finish tracking the context menu before presenting the alert.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.identityEpoch == epoch else { return }
+      guard !self.workspaceTransitioning else {
+        self.error = "正在处理工作区变更，请稍后再移除项目。"
+        return
+      }
+      guard let current = self.projects.first(where: { $0.id == project.id }) else {
+        self.reloadProjects()
+        return
+      }
+      let alert = NSAlert()
+      alert.alertStyle = .warning
+      alert.messageText = "移除项目“\(current.name)”？"
+      alert.informativeText = "这会永久移除 Dunlin Copilot 中的项目聊天及相关缓存。磁盘上的原目录和文件内容会保留。"
+      let path = NSTextField(wrappingLabelWithString: current.path)
+      path.isSelectable = true
+      path.frame = NSRect(x: 0, y: 0, width: 420, height: 44)
+      path.setAccessibilityIdentifier("project.remove.path")
+      alert.accessoryView = path
+      alert.addButton(withTitle: "移除项目和聊天")
+      alert.addButton(withTitle: "取消")
+      alert.buttons[0].hasDestructiveAction = true
+      alert.buttons[0].keyEquivalent = ""
+      alert.buttons[0].setAccessibilityIdentifier("project.remove.confirm")
+      alert.buttons[1].keyEquivalent = "\u{1b}"
+      alert.buttons[1].setAccessibilityIdentifier("project.remove.cancel")
+      alert.window.defaultButtonCell = nil
+      guard alert.runModal() == .alertFirstButtonReturn, self.identityEpoch == epoch else { return }
+      guard !self.projectHasRunningChats(current.id) else {
+        self.error = "项目内仍有正在运行的聊天，请停止后再移除项目。"
+        return
+      }
+      struct Removal: Decodable { let deletedChats: [String] }
+      self.deletingChats = true
+      self.workspaceRequest(
+        ["op": "projects.remove", "id": current.id, "revision": current.revision,
+         "mode": "delete", "confirmed": true], as: Removal.self
+      ) { reply in
+        self.deletingChats = false
+        guard reply.ok, let removed = reply.data else {
+          self.error = self.workspaceError(reply.error)
+          self.projectEditorError = self.error
+          return
+        }
         self.editingProject = nil
+        self.projectEditorError = ""
         self.selectedProject = nil
-        self.knowledgeProjectRemoved.send(project.id)
+        self.invalidateProjectContent()
+        self.forgetRemovedProjectChats(removed.deletedChats)
+        self.knowledgeProjectRemoved.send(current.id)
         self.route = "projects"
-        if self.searchProject == project.id {
+        if self.searchProject == current.id {
           self.invalidateHistorySearch()
           self.searchProject = ""
+        } else {
+          self.refreshHistorySearchAfterMove()
         }
         self.reloadProjects()
         self.reload()
-      } else {
-        self.error = self.workspaceError(result.error)
+        self.reloadGrants()
       }
     }
   }

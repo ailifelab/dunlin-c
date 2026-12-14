@@ -12,6 +12,11 @@ int dc_mcp_session_adapter(dc_mcp_session *,const ah_tool_service *,ah_tool_serv
 typedef ah_status (*dc_mcp_resource_sink)(void *,const char *call,struct json_object *result,size_t limit,char **out);
 /* Borrowed records and context live through the session. Only direct serial
  * resource calls can stage bytes against a canonical tool result. */
+#ifdef __APPLE__
+/* Borrow the live session and args. Return owned risk or NULL. Only parameterless host-generated metadata routes
+ * qualify, never a server tool with a similar display name. */
+struct json_object *dc_mcp_metadata_risk(dc_mcp_session *,const char *,struct json_object *);
+#endif
 int dc_mcp_session_has_resource_reads(const dc_mcp_session *);
 void dc_mcp_session_resource_sink(dc_mcp_session *,const dc_tool_record_run *,void *,dc_mcp_resource_sink);
 /* Owned model schemas for this frozen MCP session, excluding its base adapter. */

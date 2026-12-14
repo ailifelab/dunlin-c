@@ -99,11 +99,20 @@ static int pending_owned(dc_store *s,J *r,J *active){
  int ok=q&&sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);return ok;
 }
 static int chat_busy_unlocked(dc_store *s,const char *chat){
- if(dc_helpers_chat_busy(s,chat))return 1;
  extension_state *e=s->extensions;if(e&&dl_terminal_chat_busy(e->terminals,chat))return 1;
  sqlite3_stmt *q=prep(s,e?"SELECT 1 FROM extension_requests WHERE chat=?1 AND state='running' LIMIT 1":"SELECT 1 FROM extension_requests WHERE chat=?1 AND state='running' UNION ALL SELECT 1 FROM extension_terminal_owners WHERE chat=?1 AND state='running' LIMIT 1");if(q)bind(q,1,chat);int rc=q?sqlite3_step(q):SQLITE_ERROR;sqlite3_finalize(q);return rc!=SQLITE_DONE;
 }
 
-int dc_extensions_chat_busy(dc_store *s,const char *chat){if(s&&s->lock<0)return chat_busy_unlocked(s,chat);void *scope=dc_extensions_scope_enter(s);if(!scope)return 1;int out=chat_busy_unlocked(s,chat);dc_extensions_scope_leave(scope);return out;}
+static int chat_busy_with_helpers(dc_store *s,const char *chat){
+ return dc_helpers_chat_busy(s,chat)||chat_busy_unlocked(s,chat);
+}
+
+int dc_extensions_chat_busy(dc_store *s,const char *chat){if(s&&s->lock<0)return chat_busy_with_helpers(s,chat);void *scope=dc_extensions_scope_enter(s);if(!scope)return 1;int out=chat_busy_with_helpers(s,chat);dc_extensions_scope_leave(scope);return out;}
+#ifdef __APPLE__
+/* Called only under the deletion transaction and extension scope. */
+int dc_extensions_chat_executing(dc_store *s,const char *chat){
+ return dc_helpers_chat_executing(s,chat)||chat_busy_unlocked(s,chat);
+}
+#endif
 
 int dc_extensions_forget_chat(dc_store *s,const char *chat){void *scope=dc_extensions_scope_enter(s);if(!scope)return 0;extension_state *e=scope;int ok=dl_terminal_forget_chat(e->terminals,chat);dc_extensions_scope_leave(scope);return ok;}

@@ -11,6 +11,42 @@ typedef struct json_object J;
 static J *get(J *o,const char *key){J *v=NULL;if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,key,&v);return v;}
 static const char *str(J *o,const char *key){J *v=get(o,key);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static int same(const char *a,const char *b){return a&&!strcmp(a,b);}
+#ifdef __APPLE__
+/* Projection only: never grants a retry or changes the canonical checkpoint. */
+static int timeout_text(const char *s){return s&&(strstr(s,"timeout")||strstr(s,"timed out")||strstr(s,"deadline")||strstr(s,"Timeout"));}
+static const char *timeout_reason(int status,const char *detail,const char *tool,const char *result){
+ if(status==AH_DONE||status==AH_CANCELLED)return NULL;
+ if(detail&&!strncmp(detail,"model_first_byte_timeout:",25))return "model_first_byte_timeout";
+ if(detail&&!strncmp(detail,"model_idle_timeout:",19))return "model_idle_timeout";
+ if(same(detail,"model request timed out"))return "model_request_timeout";
+ if(detail&&!strncmp(detail,"turn_budget_reserved:",21))return "turn_budget_reserved";
+ if(status==AH_TIMEOUT&&(same(detail,"timeout")||same(detail,"task timed out")))return "turn_timeout";
+ if(timeout_text(detail)||timeout_text(result)){
+  if((tool&&!strncmp(tool,"mcp",3))||(detail&&strstr(detail,"MCP"))||(result&&strstr(result,"MCP")))return "mcp_timeout";
+  return "tool_timeout";
+ }
+ return NULL;
+}
+static char *timeout_summary(const char *body,const char *reason,int uncertain){
+ const char *text=same(reason,"model_first_byte_timeout")?
+  "模型尚未开始回应，已达到首字节等待时限。可稍候继续、缩小输入或检查模型服务。":
+  same(reason,"model_idle_timeout")?
+  "模型响应中途停止，已达到空闲时限。检查模型服务与网络后再继续。":
+  same(reason,"model_request_timeout")?
+  "模型请求达到显式总时限。可在模型配置放宽请求上限，并检查服务与网络。":
+  same(reason,"turn_budget_reserved")?
+  "整轮剩余时间不足，工具未派发。请把回合时限调到不小于工具时限，或改用 job_start。":
+  same(reason,"turn_timeout")?
+  "已达到用户设置的整轮时限。可在通用设置放宽时限，保留已完成结果。":
+  same(reason,"mcp_timeout")?
+  "MCP 工具响应超时。先核对实际效果，再检查 MCP 服务和响应时限设置。":
+  "工具执行达到自身时限。先核对工具记录；长命令应在开始前使用 job_start 或显式放宽工具时限。";
+ const char *tail=uncertain?body:strchr(body,'\n');if(!tail)tail="";
+ size_t n=strlen(text)+strlen(tail)+2;char *out=malloc(n);
+ if(out)snprintf(out,n,"%s%s%s",text,uncertain?"\n":"",tail);
+ return out;
+}
+#endif
 static int active_resume_candidate(dc_store *s,const char *chat,J *state){
  return json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
      !get(state,AH_PENDING_OPERATION_KEY)&&!get(state,"parallel_reads")&&dc_chat_foreground_turn(s,chat,state);
@@ -162,7 +198,11 @@ int dc_turn_feedback_cold_model_receipts_missing(dc_store *s,const char *chat,J 
 static int stream_interruption(int status,const char *detail){
  return (status==AH_FAILED&&(same(detail,"model connection or TLS transfer failed")||
      same(detail,"incomplete SSE stream: connection closed before the model finished")))||
-     (status==AH_TIMEOUT&&same(detail,"model request timed out"));
+     (status==AH_TIMEOUT&&(same(detail,"model request timed out")
+#ifdef __APPLE__
+       ||(detail&&(!strncmp(detail,"model_first_byte_timeout:",25)||!strncmp(detail,"model_idle_timeout:",19)))
+#endif
+       ));
 }
 void dc_turn_feedback_note_interruption(dc_store *s,const char *chat,const char *run,
  J *checkpoint,int status,const char *detail){
@@ -347,10 +387,17 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  sqlite3_bind_int64(q,3,through);
  J *messages=get(state,"messages");
  dc_agent_run_observations observed={0};char *last=NULL,*failure=NULL,*admission=NULL,fix[513]="";
+#ifdef __APPLE__
+ const char *timeout=timeout_reason(status,str(row,"detail"),NULL,NULL);
+#endif
  unsigned admissions=0;admission_key keys[3]={{0,NULL}};int64_t admission_after=-1;int failure_repeated=0;
  int rc,last_file_conflict=0,command_permission=0;int64_t failed_after=-1;
  while((rc=sqlite3_step(q))==SQLITE_ROW){
   const char *name=(const char*)sqlite3_column_text(q,0),*args=(const char*)sqlite3_column_text(q,1),*result=(const char*)sqlite3_column_text(q,2),*stage=(const char*)sqlite3_column_text(q,3),*outcome=(const char*)sqlite3_column_text(q,4);
+#ifdef __APPLE__
+  if((!timeout||same(timeout,"tool_timeout"))&&(same(stage,"unknown")||same(outcome,"timeout")))
+   timeout=timeout_reason(status,str(row,"detail"),name,result);
+#endif
   if(same(stage,"committed")){
    observed.executed++;if(!same(outcome,"completed"))observed.failed++;
    if(dc_agent_command_permission_reported(name,result,outcome))command_permission=1;
@@ -434,7 +481,16 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   free(body);body=explained;
  }
  free(failure);if(!body)return NULL;
+#ifdef __APPLE__
+ if(timeout){
+  char *specific=timeout_summary(body,timeout,status==AH_UNKNOWN||observed.unknown);
+  free(body);body=specific;if(!body)return NULL;
+ }
+#endif
  J *out=json_object_new_object();if(!out){free(body);return NULL;}
+#ifdef __APPLE__
+ if(timeout)json_object_object_add(out,"timeoutReason",json_object_new_string(timeout));
+#endif
  char id[144];snprintf(id,sizeof id,"%s:%lld:%lld",run?run:"legacy",(long long)first,(long long)through);
  json_object_object_add(out,"id",json_object_new_string(id));json_object_object_add(out,"message",json_object_new_int64(first));json_object_object_add(out,"through",json_object_new_int64(through));
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
@@ -463,6 +519,17 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  }
  if(continue_ok&&run&&same(run,str(state,"_dunlin_run"))&&dc_chat_retryable_input(s,chat,state)){
   json_object_object_add(out,"retryRun",json_object_new_string(run));
+#ifdef __APPLE__
+  sqlite3_stmt *route=NULL;
+  if(sqlite3_prepare_v2(s->db,"SELECT json_extract(snapshot,'$._public_settings.desktop_profile_id') "
+     "FROM run_records WHERE chat=? AND id=?",-1,&route,NULL)==SQLITE_OK){
+   sqlite3_bind_text(route,1,chat,-1,SQLITE_TRANSIENT);
+   sqlite3_bind_text(route,2,run,-1,SQLITE_TRANSIENT);
+   if(sqlite3_step(route)==SQLITE_ROW&&sqlite3_column_type(route,0)==SQLITE_TEXT)
+    json_object_object_add(out,"originalProfileID",json_object_new_string((const char*)sqlite3_column_text(route,0)));
+  }
+  sqlite3_finalize(route);
+#endif
   json_object_object_add(out,"expandContext",json_object_new_boolean(json_object_get_boolean(get(state,"_dunlin_context_retry"))));
  }
  json_object_object_add(out,"canContinue",json_object_new_boolean(continue_ok));return out;
@@ -526,6 +593,12 @@ static J *request_in_snapshot(dc_store *s,J *request){
 #ifdef __APPLE__
   if(!unknown&&!interrupted){
    cold=cold_model_request(s,chat,run,state,&budget);
+   /* A scheduled transport retry has its own committed checkpoint,
+    * between model requests. Never infer interruption from active alone. */
+   if(!cold&&same(run_status,"running")&&active_resume_candidate(s,chat,state)&&
+      same(str(get(state,"model_retry"),"phase"),"scheduled")&&!get(state,"repair")&&
+      !get(state,"proposal_retry")&&!get(state,"required_retry")&&cold_tool_checkpoint(s,run,state))
+    cold=1;
    if(!cold&&same(run_status,"running")&&cold_tool_checkpoint(s,run,state)){
     unknown=json_object_get_boolean(get(state,"active"))&&get(state,"pending");
     tool_batch=!unknown&&ordinary_model_request(s,chat,state)&&dc_chat_open_batch_receipts(s,chat,state);

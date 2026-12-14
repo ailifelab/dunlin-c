@@ -11,6 +11,10 @@ typedef struct {
     struct dc_workspace_guest *guest;
     const ah_tool_service *project;
     const char *local_state;
+#ifdef __APPLE__
+    const struct dc_file_history_run *turn;
+    const long long *auto_node_grant;
+#endif
 } dc_workspace_guest_route;
 
 ah_approved_effects_v1 dc_workspace_guest_effects(dc_workspace_guest_route *);
@@ -31,6 +35,8 @@ int dc_workspace_local_command_available(void);
  * A configured guest does not suppress this independently injected local route.
  * Missing/unauthenticated helper is AH_TOOL_UNAVAILABLE, not execution failure. */
 ah_status dc_workspace_local_probe(void *,int,const char *const [],const char *,
+    const ah_hooks *,size_t,unsigned,char **);
+ah_status dc_workspace_local_discovery(void *,int,const char *const [],const char *,
     const ah_hooks *,size_t,unsigned,char **);
 #define DC_MANAGED_PYTHON_EXECUTABLE "/usr/local/libexec/dunlin-python-runtime/bin/python3"
 /* The trusted caller must verify the managed interpreter/dependency closure

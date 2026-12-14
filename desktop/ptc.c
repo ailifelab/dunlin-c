@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ptc.h"
+#ifdef __APPLE__
+#include "authorization_v2.h"
+#endif
 #include "attachments.h"
 #include "project_files.h"
 #include "../dunlin-compact/platform/tool_workers.h"
@@ -415,7 +418,32 @@ static ah_status authorize(dispatch *d,const char *name,const char *raw,long lon
     }
     const dc_hooks *host=d->run->host;
     uint64_t started=clock_ms();
-    int allowed=host&&host->approve&&host->approve(host->user,name,raw);
+    int allowed=0;
+#ifdef __APPLE__
+    /* Recheck the final rewritten arguments. The outer run_code grant never
+     * authorizes an effect, and a child still needs its own durable receipt. */
+    if(d->run->assisted&&d->run->assisted(d->run->approval_context)){
+        J *args=dunlin_json_parse(raw,strlen(raw)),*risk=NULL;
+        if(project_tool(name)){
+            risk=dc_project_authorization_risk(d->run->project,name,args);
+            const char *kind=risk?str(risk,"riskClass"):NULL;
+            allowed=kind&&!strcmp(kind,"workspace-write");
+        }else{
+            risk=dc_mcp_metadata_risk(d->run->mcp,name,args);
+            allowed=risk!=NULL;
+        }
+        json_object_put(args);
+        if(stopped(d)){
+            json_object_put(risk);
+            return dc_grant_interrupt(store,*grant,clock_ms()-started)?AH_CANCELLED:AH_FAILED;
+        }
+        if(allowed&&!dc_authorization_audit(store,*grant,risk,NULL,NULL,1)){
+            json_object_put(risk);dc_grant_interrupt(store,*grant,clock_ms()-started);return AH_FAILED;
+        }
+        json_object_put(risk);
+    }
+#endif
+    if(!allowed)allowed=host&&host->approve&&host->approve(host->user,name,raw);
     uint64_t elapsed=clock_ms()-started;
     if(stopped(d))return dc_grant_interrupt(store,*grant,elapsed)?AH_CANCELLED:AH_FAILED;
     if(!dc_grant_decide(store,*grant,allowed,elapsed))return AH_FAILED;
@@ -784,6 +812,9 @@ int dc_ptc_tools(dc_ptc_run *run,const ah_tool_service *project,const ah_tool_se
     *out=(ah_tool_service){0};
     if(!run->base||!project)return 1;
     run->project=project;
+#ifdef __APPLE__
+    run->mcp=mcp;
+#endif
     run->extensions=extensions;
     run->generation=dc_extensions_ptc_generation(run->history->store);
     if(!run->generation)return 1;

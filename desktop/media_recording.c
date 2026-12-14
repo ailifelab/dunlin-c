@@ -23,6 +23,9 @@ static int path_for(dc_store *s,const char *call,char out[PATH_MAX],int create){
 int dc_recording_schema(dc_store *s){return sqlite3_exec(s->db,
  "CREATE TABLE IF NOT EXISTS media_recording_policy(call TEXT PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 0);"
  "CREATE TABLE IF NOT EXISTS media_recordings(call TEXT PRIMARY KEY,state TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0);"
+#ifdef __APPLE__
+ "CREATE TABLE IF NOT EXISTS media_recording_deletions(call TEXT PRIMARY KEY);"
+#endif
  "UPDATE media_recordings SET state='interrupted' WHERE state='writing';",NULL,NULL,NULL)==SQLITE_OK;}
 static size_t write_file(void *p,const void *b,size_t n){return fwrite(b,1,n,p);}
 static size_t read_file(void *p,void *b,size_t n){return fread(b,1,n,p);}
@@ -67,8 +70,50 @@ static int remove_batch(dc_store *s,const char *query,const char *argument,int *
  json_object_put(calls);return ok;
 }
 int dc_recording_drop_chat(dc_store *s,const char *chat){
+#ifdef __APPLE__
+ if(sqlite3_get_autocommit(s->db))return 0;
+ sqlite3_stmt *queue=prep(s,"INSERT OR IGNORE INTO media_recording_deletions(call) SELECT r.call FROM media_recordings r JOIN media_calls c ON c.id=r.call WHERE c.chat=?");
+ if(queue)bind(queue,1,chat);
+ if(!done(queue))return 0;
+ sqlite3_stmt *drop=prep(s,"DELETE FROM media_recordings WHERE call IN(SELECT id FROM media_calls WHERE chat=?)");
+ if(drop)bind(drop,1,chat);
+ if(!done(drop))return 0;
+#else
  int count;do{if(!remove_batch(s,"SELECT r.call FROM media_recordings r JOIN media_calls c ON c.id=r.call WHERE c.chat=? LIMIT 128",chat,&count))return 0;}while(count);
+#endif
  sqlite3_stmt *q=prep(s,"DELETE FROM media_recording_policy WHERE call IN(SELECT id FROM media_calls WHERE chat=?)");if(q)bind(q,1,chat);return done(q);
 }
-int dc_recording_collect(dc_store *s){int count;return remove_batch(s,"SELECT r.call FROM media_recordings r JOIN media_calls c ON c.id=r.call JOIN media_policies p ON p.call=c.id WHERE c.ended IS NOT NULL AND c.ended+p.retention_days*86400<=unixepoch() LIMIT 128",NULL,&count);}
+#ifdef __APPLE__
+/* Unlink only after the chat transaction commits. A crash after unlink can
+ * retry the queue entry, and a reused call ID never loses its new recording. */
+int dc_recording_drain_deletions(dc_store *s){
+ if(!sqlite3_get_autocommit(s->db)||sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)return 0;
+ sqlite3_stmt *read=prep(s,"SELECT d.call, EXISTS(SELECT 1 FROM media_recordings r WHERE r.call=d.call) FROM media_recording_deletions d");
+ sqlite3_stmt *drop=prep(s,"DELETE FROM media_recording_deletions WHERE call=?");
+ int ok=read&&drop,rc=SQLITE_ERROR;
+ /* Read a stable snapshot before deleting from the same table. */
+ J *ids=json_object_new_array();ok=ok&&ids;
+ while(ok&&(rc=sqlite3_step(read))==SQLITE_ROW){
+  const char *call=(const char *)sqlite3_column_text(read,0);
+  char path[PATH_MAX];
+  if(!sqlite3_column_int(read,1)&&!(path_for(s,call,path,0)?(!unlink(path)||errno==ENOENT):errno==ENOENT))continue;
+  J *id=json_object_new_string(call);
+  if(!id||json_object_array_add(ids,id)){json_object_put(id);ok=0;}
+ }
+ sqlite3_finalize(read);ok=ok&&rc==SQLITE_DONE;
+ for(size_t i=0;ok&&i<json_object_array_length(ids);i++){
+  bind(drop,1,json_object_get_string(json_object_array_get_idx(ids,i)));
+  ok=sqlite3_step(drop)==SQLITE_DONE;sqlite3_reset(drop);
+ }
+ json_object_put(ids);sqlite3_finalize(drop);
+ if(ok&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return 1;
+ sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);return 0;
+}
+#endif
+int dc_recording_collect(dc_store *s){
+#ifdef __APPLE__
+ (void)dc_recording_drain_deletions(s);
+#endif
+ int count;return remove_batch(s,"SELECT r.call FROM media_recordings r JOIN media_calls c ON c.id=r.call JOIN media_policies p ON p.call=c.id WHERE c.ended IS NOT NULL AND c.ended+p.retention_days*86400<=unixepoch() LIMIT 128",NULL,&count);
+}
 J *dc_recording_request(dc_store *s,J *r){J *id=NULL;json_object_object_get_ex(r,"id",&id);const char *call=json_object_get_string(id);J *out=json_object_new_object(),*data=json_object_new_object();sqlite3_stmt *q=prep(s,"SELECT r.state,r.bytes FROM media_recordings r JOIN media_calls c ON c.id=r.call JOIN media_policies p ON p.call=c.id WHERE r.call=? AND (c.ended IS NULL OR c.ended+p.retention_days*86400>unixepoch())");if(q)bind(q,1,call?call:"");int rc=q?sqlite3_step(q):SQLITE_ERROR;if(rc==SQLITE_ROW){json_object_object_add(data,"state",json_object_new_string((const char*)sqlite3_column_text(q,0)));json_object_object_add(data,"bytes",json_object_new_int64(sqlite3_column_int64(q,1)));}else json_object_object_add(data,"state",json_object_new_string("unavailable"));sqlite3_finalize(q);json_object_object_add(out,"ok",json_object_new_boolean(rc==SQLITE_ROW||rc==SQLITE_DONE));json_object_object_add(out,"data",data);return out;}

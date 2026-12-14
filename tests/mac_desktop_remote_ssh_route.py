@@ -159,11 +159,18 @@ def main():
             check("unsupported no SSH" + suffix, value["ssh"], 0)
             check("unsupported no fallback" + suffix, value["local"], 0)
             check("unsupported denied by route" + suffix, value["dispatchStatus"], 3)
-            for command in [shlex.join(["/usr/bin/ssh", *base, "true"]) + "; printf local-tail",
-                            shlex.join(["/usr/bin/ssh", *base, "true"]) + " >/tmp/never-created-by-route"]:
-                value = route("unsupported SSH segment", command, suffix=suffix, form="literal")
-                check("unsupported segment denied" + suffix, value["dispatchStatus"], 3)
-                check("unsupported segment no fallback" + suffix, value["local"], 0)
+            check("option diagnostic" + suffix, "ProxyCommand" in value["denialText"], True)
+            for tail in ["; printf REMOTE_TAIL", " >" + shlex.quote(str(fixture / ("remote-redirection" + suffix)))]:
+                command = shlex.join(["/usr/bin/ssh", *base, "printf REMOTE_HEAD"]) + tail
+                value = route("remote literal operators", command, suffix=suffix, form="literal")
+                check("remote operators dispatched" + suffix, value["dispatchStatus"], 0)
+                check("remote operators SSH" + suffix, value["ssh"], 1)
+                check("remote operators no fallback" + suffix, value["local"], 0)
+            check("remote redirection actual effect" + suffix, (fixture / ("remote-redirection" + suffix)).read_text(), "REMOTE_HEAD")
+            value = route("local prefix operator rejected", "ssh ; " + shlex.join(base + ["true"]), suffix=suffix, form="literal")
+            check("local prefix denied" + suffix, value["dispatchStatus"], 3)
+            check("local prefix diagnostic" + suffix, "byte 4 (0x3b)" in value["denialText"], True)
+            check("local prefix no fallback" + suffix, value["local"], 0)
             for option in ["identity", "known", "both"]:
                 missing = base.copy()
                 if option in ["identity", "both"]:

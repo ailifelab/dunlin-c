@@ -2,12 +2,12 @@
   "project": "Dunlin C",
   "status": "current working tree",
   "compact": "0.2.12-dev",
-  "desktop": "0.3.1",
-  "app": "0.3.1",
+  "desktop": "0.4.0",
+  "app": "0.4.0",
   "architecture": "docs/desktop.md",
   "design": "dunlin-copilot/macos/design/2026-11-07-v5.1",
   "source": {
-    "branch": "main",
+    "branch": "dev",
     "history": "git",
     "instructions": "AGENTS.md"
   },

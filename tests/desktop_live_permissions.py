@@ -255,23 +255,45 @@ def validate(root, config):
     print("PASS agent → request downgrade, denial and Stop while pending after switch to full-access")
 
     shell = ("shell", dict(command="printf owned > never.txt"))
-    for mode, expect_review in [("agent", True), ("full-access", False)]:
-        work, _, review, answer, _, finish = live(f"shell-{mode}", "request", [shell], mode)
-        if expect_review:
-            assert review.get(timeout=12) == shell
-            answer.put(0)
-        outcome = finish("denied")
-        if not expect_review:
-            assert "macOS workspace execution requires a configured Dunlin guest" in outcome["text"], outcome
+    # This independent Python SDK host has no configured command executor.
+    # Preflight must report not_executed without issuing an approval/grant.
+    # The fixture's final text completes the turn, not the unavailable command.
+    for mode in ["agent", "full-access"]:
+        first_message = len(model_requests)
+        work, _, review, _, _, finish = live(f"shell-{mode}", "request", [shell], mode)
+        outcome = finish("completed")
+        assert outcome["text"] == "fixture settled", outcome
+        observations = [row for row in model_requests[first_message:] if row["role"] == "tool"]
+        assert len(observations) == 1, observations
+        observation, = observations
+        assert observation["tool_call_id"] == "owned-0", observation
+        assert observation.get("_dunlin_observation") == "not_executed", observation
+        assert observation["content"].startswith("Tool not executed. Command executor unavailable. "), observation
+        assert "启用本机执行器" in observation["content"], observation
+        assert review.empty() and grant_rows(db, f"shell-{mode}") == []
         assert not list(work.iterdir())
+    print("PASS both unavailable-executor modes: paired not_executed receipt, zero review/grants/effects")
     for policy in ["readOnly", "noTools"]:
         work, _, _, _, _, finish = live(policy, "request", [write("blocked.txt")], "full-access",
                                          project_policy=policy)
         finish("failed")
         assert not list(work.iterdir()) and not grant_rows(db, policy)
-    work, _, _, _, _, finish = live("escape", "request", [write("../blocked.txt")], "full-access")
-    finish("failed")
+    first_message = len(model_requests)
+    work, _, review, _, _, finish = live("escape", "request", [write("../blocked.txt")], "full-access")
+    # Invalid workspace arguments produce a correction receipt, not a terminal
+    # failure. The original invalid proposal must remain completely unexecuted.
+    outcome = finish("completed")
+    assert outcome["text"] == "fixture settled", outcome
+    observations = [row for row in model_requests[first_message:] if row["role"] == "tool"]
+    assert len(observations) == 1, observations
+    observation, = observations
+    assert observation["tool_call_id"] == "owned-0", observation
+    assert observation["content"].startswith("Invalid arguments. path must stay within the bound working folder"), observation
+    assert "This tool did not run." in observation["content"], observation
+    assert review.empty() and grant_rows(db, "escape") == []
+    assert not list(work.iterdir())
     assert not (root / "blocked.txt").exists() and not grant_rows(db, "escape")
+    print("PASS path escape: paired correction receipt, zero review/grants/workspace or escaped writes")
     external = root / "external.txt"
     external.write_text("owned reserved path secret")
     _, _, review, answer, _, finish = live(

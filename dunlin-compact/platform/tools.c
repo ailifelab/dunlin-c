@@ -33,7 +33,7 @@ typedef struct json_object J;
 typedef enum { ECHO, CALC, READ_FILE, WRITE_FILE, EXEC, HTTP_GET, SHELL, COUNT } tool_id;
 typedef struct { int dir; unsigned enabled; char *child_path, *child_home; int registration; const workspace_peers *peers; const char *temporary; const ah_process_output_v1 *process_output; } tool_state;
 #ifdef __APPLE__
-#define COMMAND_REMOTE_GUIDANCE " Local workspace path and installation restrictions apply independently to local command segments. An SSH remote command, including remote mkdir or installation, is reviewed as a remote operation; it is not a local package installation. Remote operations still require approval. Adding ssh elsewhere does not bypass checks on local segments."
+#define COMMAND_REMOTE_GUIDANCE " For a short wait use standalone sleep 0–120 (integer seconds). For a TCP listener use standalone lsof -nP -iTCP:PORT -sTCP:LISTEN. Read the tool receipt for the exit code instead of appending shell commands. Local workspace path and installation restrictions apply independently to local command segments. An SSH remote command, including remote mkdir or installation, is reviewed as a remote operation; it is not a local package installation. Remote operations still require approval. Adding ssh elsewhere does not bypass checks on local segments."
 #else
 #define COMMAND_REMOTE_GUIDANCE ""
 #endif
@@ -80,6 +80,11 @@ static J *schemas(void *p) {
             (void)value;
             json_object_array_add(req,json_object_new_string(key));
         }
+#ifdef __APPLE__
+        if(i==EXEC||i==SHELL)
+            json_object_object_add(props,"timeout_ms",json_tokener_parse(
+                "{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600000,\"description\":\"Optional execution window, no greater than the configured tool_timeout_ms. Use job_start for longer work.\"}"));
+#endif
         json_object_object_add(par,"type",json_object_new_string("object"));
         json_object_object_add(par,"properties",props);
         json_object_object_add(par,"required",req);
@@ -162,7 +167,16 @@ static const char *argument_error(int id,J *a) {
     }
     default: return "unknown tool";
     }
-    return (unsigned)json_object_object_length(a)==catalog[id].count?NULL:"remove fields not listed in the tool schema";
+    unsigned fields=catalog[id].count;
+#ifdef __APPLE__
+    J *timeout=get(a,"timeout_ms");
+    if((id==EXEC||id==SHELL)&&timeout){
+        if(!json_object_is_type(timeout,json_type_int)||json_object_get_int64(timeout)<1||
+           json_object_get_int64(timeout)>3600000)return "timeout_ms must be an integer within 1..3600000 and no greater than tool_timeout_ms";
+        fields++;
+    }
+#endif
+    return (unsigned)json_object_object_length(a)==fields?NULL:"remove fields not listed in the tool schema";
 }
 static ah_status check(void *ctx,const char *name,J *a,int *approval,int *effect,char *err,size_t len) {
     int id=find_tool(name);
@@ -197,12 +211,25 @@ static ah_status check(void *ctx,const char *name,J *a,int *approval,int *effect
         for(size_t i=0;i<count;i++)argv[i+1]=string(json_object_array_get_idx(values,i));
         install=installation_argv(argv,count+1,0);
     }
+#ifndef __APPLE__
     if(install){
         snprintf(err,len,"%s",install>0?
             "Automatic package installation is unavailable. Report missing dependencies and ask the user before arranging installation. Continue independent work.":
             "Cannot inspect package-installation arguments; simplify the command and ask the user before arranging installation.");
         return install>0?AH_DENIED:AH_INVALID_ARGUMENTS;
     }
+#endif
+#ifdef __APPLE__
+    (void)install;
+    char protected_workspace[PATH_MAX];
+    const char *protected_root=fcntl(s->dir,F_GETPATH,protected_workspace)<0?NULL:protected_workspace;
+    if((id==SHELL&&destructive_workspace_request(field(a,"command"),NULL,protected_root))||
+       (id==EXEC&&destructive_workspace_request(field(a,"executable"),get(a,"argv"),protected_root))){
+        /* This guard also reserves Docker CLI for the signed host broker;
+         * do not report every refusal as an attempted destructive effect. */
+        snprintf(err,len,"Forbidden: direct Docker CLI or destructive op. Use signed host broker: capabilities docker.version then host_exec /usr/local/bin/docker [compose,-f,ABS_PATH,stop,SERVICE]. docker_compose_down removes. dunlin-project rm/rmi by full ID.");return AH_DENIED;
+    }
+#endif
     if((id==SHELL && destructive_request(field(a,"command"),NULL)) ||
        (id==EXEC && destructive_request(field(a,"executable"),get(a,"argv")))) {
         snprintf(err,len,"Forbidden: destructive system operation. General execution approval cannot override this policy.");
@@ -210,7 +237,16 @@ static ah_status check(void *ctx,const char *name,J *a,int *approval,int *effect
     }
     if(id==HTTP_GET && !ah_https_url_check(field(a,"url"),err,len)) return AH_INVALID_ARGUMENTS;
     *approval = *effect = id==WRITE_FILE || id==EXEC || id==SHELL;
+#ifdef __APPLE__
+    if(id==EXEC||id==SHELL){
+        char workspace[PATH_MAX];
+        J *plan=fcntl(s->dir,F_GETPATH,workspace)<0?NULL:dc_macos_readonly_plan(name,a,workspace,getenv("HOME"));
+        if(plan)*approval=0;
+        json_object_put(plan);
+    }
+#else
     if(id==EXEC||id==SHELL){J *normalized=dc_readonly_command(name,a);if(normalized)*approval=0;json_object_put(normalized);}
+#endif
     return AH_DONE;
 }
 static ah_status result(char **out,ah_status st,const char *message) {

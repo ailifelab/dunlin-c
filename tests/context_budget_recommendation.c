@@ -36,7 +36,12 @@ int main(void) {
     assert(range.minimum == 0 && range.maximum == 0);
     assert(dc_context_budget_recommend(&caps, 0, 0, 2048, NULL) == DC_CONTEXT_INVALID);
     caps.requested_output = 0;
+#if defined(__APPLE__)
+    assert(dc_context_budget_recommend(&caps, 0, 0, 2048, &range) == DC_CONTEXT_VALID);
+    assert(range.output == 512 && range.selected == 2560 && range.input_budget == 1536);
+#else
     assert(dc_context_budget_recommend(&caps, 0, 0, 2048, &range) == DC_CONTEXT_INVALID);
+#endif
     caps.requested_output = 128;
     caps.model_limit = caps.deployment_limit = UINT64_MAX;
     caps.client_limit = 0;

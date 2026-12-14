@@ -5,6 +5,17 @@
  * Paths and coverage are observations, never authority to execute a tool. */
 static int whole_read(const char *text)
 {
+#ifdef __APPLE__
+    /* The user need not know the byte reader's API. This only makes a
+     * matching receipt auditable, it never authorizes a new tool call. */
+    if(text&&!strstr(text,"read_file")&&!strstr(text,"不需要")&&!strstr(text,"无需")&&
+       !strstr(text,"不用")&&!strstr(text,"不要")&&!strstr(text,"只看")&&
+       !strstr(text,"do not")&&!strstr(text,"don't")&&!strstr(text,"only the first")&&
+       (strstr(text,"完整读取")||strstr(text,"完整读完")||strstr(text,"全部读完")||
+        strstr(text,"逐个读完")||strstr(text,"读取清单中的全部文件")||
+        strstr(text,"read all files")||strstr(text,"read the entire file")||
+        strstr(text,"Read all files")||strstr(text,"Read the entire file")))return 1;
+#endif
     return text&&strstr(text,"read_file")&&
         (strstr(text,"全部")||strstr(text,"完整")||strstr(text,"读完")||
          strstr(text,"truncated=false")||strstr(text,"completely")||
@@ -105,6 +116,13 @@ static J *read_progress(J *journal,int *manifest)
         }
         if(!strcmp(name,"read_file")&&is_byte_page(page)){
             const char *path=str(page,"path"),*hash=str(page,"sha256");
+#ifdef __APPLE__
+            /* Never turn an incidental preview into a requirement when the
+             * user named a different file. A parsed roster defines its own scope. */
+            if(!*manifest&&!strstr(input,"read_file")&&!strstr(input,path)){
+                json_object_put(page);continue;
+            }
+#endif
             J *prior=get(paths,path);
             const char *prior_hash=str(prior,"sha256");
             int64_t offset=json_object_get_int64(get(page,"offset"));

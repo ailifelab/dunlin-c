@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "background_jobs.h"
 #include "agents.h"
@@ -6,6 +9,10 @@
 #include "dunlin/process_jobs_workspace.h"
 #ifdef __APPLE__
 #include "workspace_guest.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <stdatomic.h>
 #include <stdio.h>
@@ -15,6 +22,17 @@
 
 typedef struct json_object J;
 #ifdef __APPLE__
+typedef dl_job_info_v2 background_job_info;
+#define background_job_status dl_process_job_status_v2
+#define background_job_cancel dl_process_job_cancel_v2
+#define background_job_output dl_process_job_output_v2
+#else
+typedef dl_job_info background_job_info;
+#define background_job_status dl_process_job_status
+#define background_job_cancel dl_process_job_cancel
+#define background_job_output dl_process_job_output
+#endif
+#ifdef __APPLE__
 static const char workspace_backend_unavailable[]=
     "macOS background commands require a configured Dunlin workspace guest";
 #endif
@@ -23,6 +41,35 @@ struct dc_background_jobs {
     dl_process_jobs *jobs;
     atomic_uint refs;
 };
+
+#ifdef __APPLE__
+/* Product directory selection belongs in the host, never the component. */
+static int output_directory(const char *database_path)
+{
+    char *parent=strdup(database_path);
+    if(!parent)return -1;
+    char *slash=strrchr(parent,'/');
+    if(slash){if(slash==parent)slash[1]=0;else *slash=0;}
+    else {free(parent);parent=strdup(".");if(!parent)return -1;}
+    int root=open(parent,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    free(parent);
+    if(root<0)return -1;
+    int dir=-1;
+    if(!mkdirat(root,"Job Output",0700)||errno==EEXIST)
+        dir=openat(root,"Job Output",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    close(root);
+    return dir;
+}
+
+void dc_background_jobs_collect(struct dc_background_jobs *p)
+{
+    if(!p)return;
+    unsigned removed=0;
+    dl_job_status status=dl_process_jobs_collect(p->jobs,&removed);
+    if(removed||status!=DL_JOB_OK)
+        fprintf(stderr,"Dunlin job log cleanup: removed=%u status=%d\n",removed,status);
+}
+#endif
 
 struct dc_background_jobs *dc_background_jobs_open(const char *path)
 {
@@ -34,7 +81,16 @@ struct dc_background_jobs *dc_background_jobs_open(const char *path)
     sqlite3_busy_timeout(p->db,3000);
     if(sqlite3_exec(p->db,"PRAGMA synchronous=FULL",NULL,NULL,NULL)!=SQLITE_OK)
         goto failure;
+#ifdef __APPLE__
+    int directory=output_directory(path);
+    unsigned removed=0;
+    if(directory<0)goto failure;
+    p->jobs=dl_process_jobs_open_spooled(p->db,8,512,directory,DL_JOB_SPOOL_LIMIT_BYTES,&removed);
+    close(directory);
+    if(removed)fprintf(stderr,"Dunlin job log startup cleanup: removed=%u\n",removed);
+#else
     p->jobs=dl_process_jobs_open(p->db,8,512,65536);
+#endif
     if(!p->jobs||dl_process_jobs_recover(p->jobs)!=DL_JOB_OK||
        sqlite3_exec(p->db,
            "CREATE TRIGGER IF NOT EXISTS process_jobs_chat_admission "
@@ -264,7 +320,7 @@ invalid:
     return AH_INVALID_ARGUMENTS;
 }
 
-int dc_exact_tool_approval(dc_file_history_run *turn,const char *tool,J *args)
+int dc_exact_tool_approval(const dc_file_history_run *turn,const char *tool,J *args)
 {
     if(turn->grant<=0||turn->proposal<0||!*turn->run||!*turn->call||!turn->authorized_arguments)
         return 0;
@@ -288,14 +344,24 @@ int dc_exact_tool_approval(dc_file_history_run *turn,const char *tool,J *args)
     return ok;
 }
 
-static J *receipt(const char *id,dl_job_info info)
+static J *receipt(const char *id,background_job_info details)
 {
+#ifdef __APPLE__
+    dl_job_info info=details.base;
+#else
+    dl_job_info info=details;
+#endif
     static const char *const states[]={"running","cancelling","completed","failed","cancelled","unknown"};
     J *value=json_object_new_object();
     if(put(value,"job_id",json_object_new_string(id))&&
        put(value,"state",json_object_new_string(states[info.state]))&&
        put(value,"first_offset",json_object_new_uint64(info.first_offset))&&
        put(value,"next_offset",json_object_new_uint64(info.next_offset))&&
+#ifdef __APPLE__
+       (details.dropped_end==details.dropped_start||
+        (put(value,"dropped_start",json_object_new_uint64(details.dropped_start))&&
+         put(value,"dropped_end",json_object_new_uint64(details.dropped_end))))&&
+#endif
        (info.state!=DL_JOB_COMPLETED||put(value,"exit_code",json_object_new_int(info.exit_code))))
         return value;
     json_object_put(value);
@@ -329,8 +395,8 @@ static J *list(dc_background_tool_run *run,dl_process_jobs *jobs,J *args)
         J *workflow=NULL;
         int owned=dc_agents_workflow_job(run->turn->store,chat,ids[i],0,&workflow,NULL);
         if(owned>0){if(!push(rows,workflow))goto failure;continue;}
-        dl_job_info info;
-        dl_job_status status=owned<0?DL_JOB_STORAGE:dl_process_job_status(jobs,chat,ids[i],&info);
+        background_job_info info;
+        dl_job_status status=owned<0?DL_JOB_STORAGE:background_job_status(jobs,chat,ids[i],&info);
         J *row=NULL;
         if(status==DL_JOB_OK)row=receipt(ids[i],info);
         else if(status==DL_JOB_STORAGE){
@@ -352,6 +418,15 @@ failure:
     json_object_put(rows);
     json_object_put(value);
     return NULL;
+}
+
+static dl_job_state job_state(background_job_info info)
+{
+#ifdef __APPLE__
+    return info.base.state;
+#else
+    return info.state;
+#endif
 }
 
 static int active(dl_job_state state)
@@ -390,12 +465,12 @@ static J *page(dl_process_jobs *jobs,const char *chat,const char *id,
     if(count>bounded_bytes)count=bounded_bytes;
     size_t length=0;
     int lost=0;
-    dl_job_info info;
-    *status=dl_process_job_output(jobs,chat,id,cursor,bytes,count,&length,&next,&lost,&info);
+    background_job_info info;
+    *status=background_job_output(jobs,chat,id,cursor,bytes,count,&length,&next,&lost,&info);
     if(*status!=DL_JOB_OK)return NULL;
     J *value=receipt(id,info);
     if(value&&append_page(value,bytes,length,next,lost)&&
-       (!waited||put(value,"kind",json_object_new_string(active(info.state)?"promoted":"foreground"))))
+       (!waited||put(value,"kind",json_object_new_string(active(job_state(info))?"promoted":"foreground"))))
         return value;
     json_object_put(value);
     return NULL;
@@ -428,18 +503,18 @@ static ah_status wait_for_job(dl_process_jobs *jobs,const char *chat,const char 
     const ah_hooks *hooks,uint64_t deadline,size_t cap,J **result)
 {
     for(;;){
-        dl_job_info info;
+        background_job_info info;
         if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){
-            dl_job_status stopped=dl_process_job_cancel(jobs,chat,id,&info);
-            return stopped==DL_JOB_OK&&!active(info.state)&&info.state!=DL_JOB_UNKNOWN?
+            dl_job_status stopped=background_job_cancel(jobs,chat,id,&info);
+            return stopped==DL_JOB_OK&&!active(job_state(info))&&job_state(info)!=DL_JOB_UNKNOWN?
                 AH_CANCELLED:AH_UNKNOWN;
         }
         uint64_t now=0;
-        if(!monotonic_ms(&now)||dl_process_job_status(jobs,chat,id,&info)!=DL_JOB_OK){
-            dl_process_job_cancel(jobs,chat,id,&info);
+        if(!monotonic_ms(&now)||background_job_status(jobs,chat,id,&info)!=DL_JOB_OK){
+            background_job_cancel(jobs,chat,id,&info);
             return AH_UNKNOWN;
         }
-        if(!active(info.state)||now>=deadline){
+        if(!active(job_state(info))||now>=deadline){
             dl_job_status status=DL_JOB_OK;
             *result=page(jobs,chat,id,NULL,1,cap,&status);
             if(!*result)return AH_UNKNOWN;
@@ -476,7 +551,7 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
     dl_process_jobs *jobs=turn->store->background_jobs->jobs;
     const char *id=json_object_get_string(get(args,"job_id"));
     dl_job_status status=DL_JOB_OK;
-    dl_job_info info={0};
+    background_job_info info={0};
     J *value=NULL;
     if(tool==START){
         unsigned wait=(unsigned)json_object_get_int(get(args,"foreground_wait_ms"));
@@ -537,8 +612,8 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
         else if(!owned){
             if(tool==OUTPUT)value=page(jobs,turn->chat,id,args,0,cap,&status);
             else{
-                status=tool==CANCEL?dl_process_job_cancel(jobs,turn->chat,id,&info):
-                    dl_process_job_status(jobs,turn->chat,id,&info);
+                status=tool==CANCEL?background_job_cancel(jobs,turn->chat,id,&info):
+                    background_job_status(jobs,turn->chat,id,&info);
                 if(status==DL_JOB_OK)value=receipt(id,info);
             }
         }
@@ -577,3 +652,30 @@ int dc_background_tools(dc_background_tool_run *run,ah_tool_service *out)
     *out=(ah_tool_service){run,schema,check,call};
     return 1;
 }
+#ifdef __APPLE__
+dl_process_jobs *dc_background_job_registry(struct dc_background_jobs *p){return p?p->jobs:NULL;}
+#endif
+#ifdef __APPLE__
+/* SSH needs existing job inspection in a chat without a local workspace.
+ * The injected directory is bookkeeping/cwd only; never expose job_start here. */
+static J *inspection_schema(void *p){
+ J *array=schema(p);if(!array)return NULL;
+ for(size_t i=json_object_array_length(array);i>0;i--){
+  J *entry=json_object_array_get_idx(array,i-1),*function=get(entry,"function");
+  const char *name=json_object_get_string(get(function,"name"));
+  if(name&&!strcmp(name,"job_start"))json_object_array_del_idx(array,i-1,1);
+ }return array;
+}
+static ah_status inspection_check(void *p,const char *name,J *args,int *approval,int *effect,char *error,size_t cap){
+ if(!strcmp(name,"job_start")){*approval=*effect=0;snprintf(error,cap,"Local job_start requires a bound workspace; this chat exposes only existing job inspection/cancellation");return AH_DENIED;}
+ return check(p,name,args,approval,effect,error,cap);
+}
+static ah_status inspection_call(void *p,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+ if(!strcmp(name,"job_start")){*out=strdup("Local job_start requires a bound workspace; no process dispatched");return *out?AH_DENIED:AH_FAILED;}
+ return call(p,name,args,hooks,cap,timeout,out);
+}
+int dc_background_inspection_tools(dc_background_tool_run *run,ah_tool_service *out){
+ if(!dc_background_tools(run,out))return 0;
+ *out=(ah_tool_service){run,inspection_schema,inspection_check,inspection_call};return 1;
+}
+#endif

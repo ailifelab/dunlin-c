@@ -3,16 +3,21 @@ import Foundation
  static func main() throws {
   let decoder = JSONDecoder(), encoder = JSONEncoder()
   let defaults = try decoder.decode(GeneralPreferences.self, from: Data("{}".utf8))
+  assert(defaults.defaultPermissionMode == "request")
+  let invalidPermission = try decoder.decode(GeneralPreferences.self, from: Data(#"{"defaultPermissionMode":"invalid"}"#.utf8))
+  assert(invalidPermission.defaultPermissionMode == "request")
   assert(defaults == GeneralPreferences() && defaults.sendKey == .returnKey && defaults.textSize == .standard && !defaults.notifyOnCompletion)
   let repaired = try decoder.decode(GeneralPreferences.self, from: Data(#"{"sendKey":"unsupported","textSize":false,"notifyOnCompletion":"yes"}"#.utf8))
   assert(repaired == defaults)
   var personal = defaults
+  personal.defaultPermissionMode = "agent"
   personal.textSize = .large; personal.sendKey = .commandReturn; personal.notifyOnCompletion = true
   let saved = try encoder.encode(personal), loaded = try decoder.decode(GeneralPreferences.self, from: saved)
   assert(loaded == personal && loaded != defaults)
   // Separate preference values do not share mutation or carry another identity's settings.
   var other = try decoder.decode(GeneralPreferences.self, from: Data("{}".utf8))
   other.textSize = .small
+  assert(loaded.defaultPermissionMode == "agent" && other.defaultPermissionMode == "request")
   assert(personal.textSize == .large && other.sendKey == .returnKey && !other.notifyOnCompletion)
   assert(Set(ChatTextSize.allCases.map(\.points)) == Set([14.0,16.0,20.0]))
   for policy in ChatSendKey.allCases {

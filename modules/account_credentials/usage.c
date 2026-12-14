@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum usage_provider { USAGE_UNSUPPORTED, DEEPSEEK_API, DEEPSEEK_ACCOUNT, KIMI_CODE };
+enum usage_provider { USAGE_UNSUPPORTED, DEEPSEEK_API, DEEPSEEK_ACCOUNT, KIMI_CODE, MOONSHOT_CN, MOONSHOT_AI, CODEX_PLAN };
 typedef struct json_object json;
 
 static int equals(const char *first, const char *second)
@@ -24,6 +24,16 @@ static enum usage_provider provider_for(const char *auth, const char *endpoint)
     if (!endpoint) return USAGE_UNSUPPORTED;
     if (equals(auth, "kimi-account"))
         return dc_plan_account_target(auth, endpoint, 1) ? KIMI_CODE : USAGE_UNSUPPORTED;
+#ifdef __APPLE__
+    if (equals(auth,"chatgpt-account") && dc_plan_account_target(auth,endpoint,1)) return CODEX_PLAN;
+    if (!auth || !*auth || equals(auth,"auto") || equals(auth,"bearer")) {
+        if (equals(endpoint,"https://api.moonshot.cn/v1") || equals(endpoint,"https://api.moonshot.cn/v1/")) return MOONSHOT_CN;
+        if (equals(endpoint,"https://api.moonshot.ai/v1") || equals(endpoint,"https://api.moonshot.ai/v1/")) return MOONSHOT_AI;
+        if (dc_plan_account_target("kimi-account", endpoint, 1) ||
+            equals(endpoint,"https://api.kimi.ai/coding/v1") ||
+            equals(endpoint,"https://api.kimi.ai/coding/v1/")) return KIMI_CODE;
+    }
+#endif
     if (!dc_deepseek_account_target(endpoint)) return USAGE_UNSUPPORTED;
     if (equals(auth, "deepseek-account")) return DEEPSEEK_ACCOUNT;
     if (!auth || !*auth || equals(auth, "auto") || equals(auth, "bearer")) return DEEPSEEK_API;
@@ -207,6 +217,56 @@ static int remaining_percent(json *value, double *remaining)
     return 1;
 }
 
+#ifdef __APPLE__
+static int count_value(json *v, double *n)
+{
+    return read_number(v,n) && *n >= 0 && *n <= 9007199254740991.0 && floor(*n)==*n;
+}
+
+static const char *window_label(json *window)
+{
+    double duration;
+    if (!count_value(member(window,"duration"),&duration) || duration<1) return NULL;
+    const char *unit=string(member(window,"timeUnit"),32);
+    if (!unit) unit=string(member(window,"time_unit"),32);
+    if (equals(unit,"TIME_UNIT_MONTH") && duration==1) return "month";
+    if (equals(unit,"TIME_UNIT_WEEK") && duration==1) return "7d";
+    if (equals(unit,"TIME_UNIT_HOUR")) duration*=60;
+    else if (equals(unit,"TIME_UNIT_DAY")) duration*=1440;
+    else if (equals(unit,"TIME_UNIT_SECOND")) duration/=60;
+    else if (!equals(unit,"TIME_UNIT_MINUTE")) return NULL;
+    return duration==300?"5h":duration==10080?"7d":duration==1440?"1d":
+        duration==60?"1h":duration==43200?"30d":NULL;
+}
+
+static void count_window(json *windows, const char *label, json *entry)
+{
+    if (!label || !entry) return;
+    for (size_t i=0;i<json_object_array_length(windows);i++)
+        if (equals(string(member(json_object_array_get_idx(windows,i),"window"),32),label)) return;
+    double limit, left, used;
+    if (!count_value(member(entry,"limit"),&limit) || limit<=0) return;
+    if (member(entry,"remaining")) {
+        if (!count_value(member(entry,"remaining"),&left) || left>limit) return;
+        if (member(entry,"used") && (!count_value(member(entry,"used"),&used) || used!=limit-left)) return;
+    } else {
+        if (!count_value(member(entry,"used"),&used) || used>limit) return;
+        left=limit-used;
+    }
+    json *row=json_object_new_object();
+    if (!row) return;
+    json_object_object_add(row,"window",json_object_new_string(label));
+    json_object_object_add(row,"remainingPercent",json_object_new_double(left/limit*100));
+    json_object_object_add(row,"remaining",json_object_new_int64((int64_t)left));
+    json_object_object_add(row,"limit",json_object_new_int64((int64_t)limit));
+    const char *reset=string(member(entry,"resetTime"),40);
+    if (!reset) reset=string(member(entry,"reset_time"),40);
+    if (reset && strlen(reset)>=19 && strspn(reset,"1234567890TZ:-+.")==strlen(reset))
+        json_object_object_add(row,"resetAt",json_object_new_string(reset));
+    json_object_array_add(windows,row);
+}
+#endif
+
 static void project_kimi(json *payload, json *balances, json *windows)
 {
     static const struct { const char *wire; const char *label; } quota[] = {
@@ -227,6 +287,26 @@ static void project_kimi(json *payload, json *balances, json *windows)
             json_object_object_add(row, "resetAt", json_object_new_string(reset));
         json_object_array_add(windows, row);
     }
+#ifdef __APPLE__
+    /* Prefer precise ratios. Older plans return counts, sometimes alongside
+     * a rounded copy of one of the ratio windows. */
+    json *limits=member(payload,"limits");
+    if (json_object_is_type(limits,json_type_array) && json_object_array_length(limits)<=32) {
+        for (size_t i=0;i<json_object_array_length(limits);i++) {
+            json *item=json_object_array_get_idx(limits,i);
+            count_window(windows,window_label(member(item,"window")),member(item,"detail"));
+        }
+    }
+    json *total=member(payload,"usage");
+    const char *label=window_label(member(total,"window"));
+    int have_plan=0;
+    for (size_t i=0;i<json_object_array_length(windows);i++) {
+        const char *name=string(member(json_object_array_get_idx(windows,i),"window"),32);
+        if (equals(name,"monthCode") || equals(name,"monthTotal") || equals(name,"month") ||
+            equals(name,"7d") || equals(name,"30d")) have_plan=1;
+    }
+    if (label || !have_plan) count_window(windows,label?label:"plan",total);
+#endif
     json *wallet = member(payload, "boosterWallet");
     json *balance = member(wallet, "balance");
     if (!equals(string(member(balance, "type"), 16), "BOOSTER")) return;
@@ -257,6 +337,64 @@ static char *envelope(json *data, const char *error)
     return result;
 }
 
+#ifdef __APPLE__
+/* Only the final response may supply quota fields. Never expose raw headers. */
+static const char *quota_field(CURL *curl, const char *name, char out[21])
+{
+    struct curl_header *h = NULL;
+    if (curl_easy_header(curl, name, 0, CURLH_HEADER, -1, &h) != CURLHE_OK ||
+        !h || h->amount != 1 || !h->value || strlen(h->value) > 20 || !decimal_amount(h->value)) return NULL;
+    strcpy(out,h->value);
+    return out;
+}
+
+static void codex_window(json *windows, const char *minutes, const char *used, const char *reset)
+{
+    if (!minutes || !used || !*minutes || strspn(minutes,"0123456789") != strlen(minutes)) return;
+    long duration = strtol(minutes,NULL,10);
+    json *raw = json_object_new_string(used);
+    double percent;
+    int valid = read_number(raw,&percent);
+    json_object_put(raw);
+    if (!valid || percent < 0 || percent > 100 || duration < 1 || duration > 525600) return;
+    json *row = json_object_new_object();
+    json_object_object_add(row,"window",json_object_new_string("timed"));
+    json_object_object_add(row,"minutes",json_object_new_int((int)duration));
+    json_object_object_add(row,"remainingPercent",json_object_new_double(100-percent));
+    if (reset && strlen(reset)==10 && strspn(reset,"0123456789")==10)
+        json_object_object_add(row,"resetEpoch",json_object_new_int64(strtoll(reset,NULL,10)));
+    json_object_array_add(windows,row);
+}
+
+static json *codex_windows(CURL *curl)
+{
+    json *windows = json_object_new_array();
+    codex_window(windows,quota_field(curl,"x-codex-primary-window-minutes",(char[21]){0}),
+                 quota_field(curl,"x-codex-primary-used-percent",(char[21]){0}),quota_field(curl,"x-codex-primary-reset-at",(char[21]){0}));
+    codex_window(windows,quota_field(curl,"x-codex-secondary-window-minutes",(char[21]){0}),
+                 quota_field(curl,"x-codex-secondary-used-percent",(char[21]){0}),quota_field(curl,"x-codex-secondary-reset-at",(char[21]){0}));
+    return windows;
+}
+
+static void moonshot_balance(json *balances, json *payload, enum usage_provider provider)
+{
+    json *status = member(payload,"status");
+    if (!zero_code(member(payload,"code")) ||
+        (status && (!json_object_is_type(status,json_type_boolean) || !json_object_get_boolean(status)))) return;
+    json *data = member(payload,"data");
+    const char *currency = string(member(data,"currency"),3);
+    if (!member(data,"currency")) currency = provider == MOONSHOT_CN ? "CNY" : "USD";
+    const char *fields[] = {"available_balance","cash_balance","voucher_balance","topped_up_balance","granted_balance"};
+    const char *kinds[] = {"available","cash","voucher","recharge","bonus"};
+    for (size_t i=0;i<sizeof fields / sizeof fields[0];i++) {
+        json *value = member(data,fields[i]);
+        double number;
+        if (read_number(value,&number))
+            add_balance(balances,currency,json_object_get_string(value),kinds[i]);
+    }
+}
+#endif
+
 static char *project_usage(enum usage_provider provider, json *payload)
 {
     json *data = json_object_new_object(), *balances = json_object_new_array(), *windows = json_object_new_array();
@@ -273,6 +411,15 @@ static char *project_usage(enum usage_provider provider, json *payload)
             project_wallets(balances, member(wallets, "normal_wallets"), "balance", "recharge");
             project_wallets(balances, member(wallets, "bonus_wallets"), "balance", "bonus");
         }
+#ifdef __APPLE__
+    } else if (provider == MOONSHOT_CN || provider == MOONSHOT_AI) {
+        moonshot_balance(balances,payload,provider);
+    } else if (provider == CODEX_PLAN) {
+        if (payload) {
+            json_object_put(windows);
+            windows = json_object_get(payload);
+        }
+#endif
     } else {
         project_kimi(payload, balances, windows);
     }
@@ -290,6 +437,9 @@ struct response { char bytes[USAGE_RESPONSE_LIMIT + 1]; size_t used; };
 
 static size_t receive(char *content, size_t size, size_t count, void *opaque)
 {
+#ifdef __APPLE__
+    if (!opaque) return size * count;
+#endif
     struct response *response = opaque;
     if (size && count > (USAGE_RESPONSE_LIMIT - response->used) / size) return 0;
     size_t bytes = size * count;
@@ -309,6 +459,13 @@ char *dc_provider_usage_query(const char *authentication, const char *endpoint, 
 
     const char *url = provider == DEEPSEEK_API ? "https://api.deepseek.com/user/balance" :
         provider == DEEPSEEK_ACCOUNT ? "https://platform.deepseek.com/api/v0/users/get_user_summary" :
+#ifdef __APPLE__
+        provider == MOONSHOT_CN ? "https://api.moonshot.cn/v1/users/me/balance" :
+        provider == MOONSHOT_AI ? "https://api.moonshot.ai/v1/users/me/balance" :
+        provider == CODEX_PLAN ? "https://api.openai.com/v1/models" :
+        (equals(endpoint,"https://api.kimi.ai/coding/v1") || equals(endpoint,"https://api.kimi.ai/coding/v1/")) ?
+            "https://api.kimi.ai/coding/v1/usages" :
+#endif
         "https://api.kimi.com/coding/v1/usages";
     char auth_header[16420];
     snprintf(auth_header, sizeof auth_header, "%s%s",
@@ -325,7 +482,11 @@ char *dc_provider_usage_query(const char *authentication, const char *endpoint, 
 #define SET(option, value) do { if (ok && curl_easy_setopt(curl, option, value) != CURLE_OK) ok = 0; } while (0)
         SET(CURLOPT_URL, url);
         SET(CURLOPT_HTTPHEADER, with_auth);
+#ifdef __APPLE__
+        SET(CURLOPT_USERAGENT, (provider != DEEPSEEK_ACCOUNT && provider != DEEPSEEK_API) ? "Dunlin-Copilot/1.0" : DUNLIN_DEEPSEEK_USER_AGENT);
+#else
         SET(CURLOPT_USERAGENT, DUNLIN_DEEPSEEK_USER_AGENT);
+#endif
         SET(CURLOPT_FOLLOWLOCATION, 0L);
         SET(CURLOPT_SSL_VERIFYPEER, 1L);
         SET(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -334,14 +495,23 @@ char *dc_provider_usage_query(const char *authentication, const char *endpoint, 
         SET(CURLOPT_NOSIGNAL, 1L);
         SET(CURLOPT_WRITEFUNCTION, receive);
         SET(CURLOPT_WRITEDATA, response);
+#ifdef __APPLE__
+        /* Model lists may exceed the wallet buffer. Only inspect response headers. */
+        if (provider == CODEX_PLAN) SET(CURLOPT_WRITEDATA, NULL);
+#endif
 #if LIBCURL_VERSION_NUM >= 0x075500
         SET(CURLOPT_PROTOCOLS_STR, "https");
 #else
         SET(CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
 #endif
         if (ok && curl_easy_perform(curl) == CURLE_OK &&
-            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200)
-            payload = dunlin_json_parse(response->bytes, response->used);
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status == 200) {
+#ifdef __APPLE__
+            if (provider == CODEX_PLAN) payload = codex_windows(curl);
+            else
+#endif
+                payload = dunlin_json_parse(response->bytes, response->used);
+        }
 #undef SET
     }
     if (curl) curl_easy_cleanup(curl);
@@ -350,6 +520,15 @@ char *dc_provider_usage_query(const char *authentication, const char *endpoint, 
     curl_slist_free_all(headers);
     if (response) OPENSSL_cleanse(response, sizeof *response);
     free(response);
+#ifdef __APPLE__
+    if (provider == CODEX_PLAN && payload && !json_object_array_length(payload)) {
+        json_object_put(payload);
+        return envelope(NULL,"provider_usage_no_windows");
+    }
+    if (!status) return envelope(NULL,"provider_usage_transport");
+    if (status==401 || status==403) return envelope(NULL,"provider_usage_unauthorized");
+    if (status==429) return envelope(NULL,"provider_usage_limited");
+#endif
     char *result = project_usage(provider, payload);
     json_object_put(payload);
     return result;

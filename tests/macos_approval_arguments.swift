@@ -104,6 +104,30 @@ private struct CheckFailure: Error, CustomStringConvertible {
     try fullRowPixels(text)
   }
 
+  @MainActor static func multiline() throws {
+    let first = "echo '海🌊;&&'\nls\n"
+    let a = "reboot", gap = "\npwd\n", b = "unknown --token veryPrivate"
+    let source = first + a + gap + b
+    let body = try json(["command": source, "target": "owned"])
+    let items = [["line":3,"start":first.utf8.count,"end":(first+a).utf8.count,"reason":"remote"],
+                 ["line":5,"start":(first+a+gap).utf8.count,"end":source.utf8.count,"reason":"remote"]]
+    let review = try json(["total":5,"items":items])
+    let view = ApprovalArgumentsView(tool:"ssh_exec", arguments:body, width:535, review:review)
+    let text = try textView(view)
+    try require(text.string.contains("第 3 行") && text.string.contains("第 5 行") &&
+      text.string.contains(a) && text.string.contains("unknown") && text.string.contains("owned") &&
+      !text.string.contains("veryPrivate") && !text.string.contains("pwd") && !text.string.contains("🌊"), "focus or redaction")
+    let button = descendants(view).compactMap { $0 as? NSButton }.first { !$0.isHidden }
+    try require(button != nil, "missing complete command")
+    button?.performClick(nil)
+    try require(text.string.contains("🌊") && text.string.contains("pwd") && !text.string.contains("veryPrivate"), "expand")
+    button?.performClick(nil)
+    try require(!text.string.contains("pwd"), "collapse")
+    let spoof = try make("shell", ["command":source,"commandReview":review])
+    let full = try textView(spoof)
+    try require(full.string.contains("pwd"), "model must not supply a projection")
+  }
+
   @MainActor static func writePreview() throws {
     let lines = (1...25).map { String(format: "row-%02d", $0) + " 海🌊" }
     let body = lines.joined(separator: "\n") + "\n"
@@ -288,8 +312,18 @@ private struct CheckFailure: Error, CustomStringConvertible {
       case "patch": try diff(false)
       case "edit-alias": try diff(true)
       case "write": try writePreview()
+      case "broker":
+        let host = try make("host_exec", ["program": "/usr/local/bin/docker", "argv":["image","rm","sha256:abc"]])
+        try require(display(host).contains("/usr/local/bin/docker image rm sha256:abc") && !display(host).contains("\"argv\""), "raw broker JSON")
+        let hidden = try make("host_exec", ["program": "/usr/bin/owned", "argv":["a b","--token","SECRET_TAIL"]])
+        try require(display(hidden).contains("'a b'") && !display(hidden).contains("SECRET_TAIL"), "host argv quoting or secret")
+        let ssh = try make("ssh_exec", ["target":"host1","command":"uname -a","timeout_ms":900])
+        try require(display(ssh).contains("host1") && display(ssh).contains("uname -a") && !display(ssh).contains("{"), "raw ssh JSON")
+        let stopped = try make("docker_remove_stopped", ["name":"owned","container_id":"abc"])
+        try require(display(stopped).contains("owned") && display(stopped).contains("abc") && !display(stopped).contains("{"), "raw container JSON")
       case "exec": try execArguments()
       case "shell": try shellCommand()
+      case "multiline": try multiline()
       case "generic": try genericJSON()
       case "secrets": try redaction()
       case "malformed": try malformed()

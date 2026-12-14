@@ -169,7 +169,7 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(!cfg){snprintf(detail,sizeof detail,"模型配置已变化，请重新打开预算页。");goto done;}
  int64_t requested=json_object_get_int64(get(policy,"requestedOutput"));
  int64_t output_limit=json_object_get_int64(get(policy,"outputLimit"));
- if(requested<=0){snprintf(detail,sizeof detail,"请先填写有效的输出预算。");goto done;}
+ if(requested<DUNLIN_OUTPUT_TOKENS_MIN||(!requested&&!json_object_is_type(get(policy,"requestedOutput"),json_type_int))){snprintf(detail,sizeof detail,"请先填写有效的输出预算。");goto done;}
  if(output_limit>0&&requested>output_limit)requested=output_limit;
  json_object_object_add(cfg,"max_tokens",json_object_new_int64(requested));
  json_object_object_add(cfg,"desktop_context",json_object_get(policy));

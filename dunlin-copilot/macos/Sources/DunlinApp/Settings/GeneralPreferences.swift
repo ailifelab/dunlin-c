@@ -20,6 +20,7 @@ enum ChatTurnTimeout: Int, Codable, CaseIterable {
   var title: String { self == .standard ? "不限制整轮时长（默认）" : "\(rawValue / 60) 分钟" }
 }
 struct GeneralPreferences: Codable, Equatable {
+  var defaultPermissionMode = "request"
   var textSize: ChatTextSize = .standard
   var sendKey: ChatSendKey = .returnKey
   var notifyOnCompletion = false
@@ -30,10 +31,12 @@ struct GeneralPreferences: Codable, Equatable {
   var turnTimeoutSeconds: Int? { turnTimeout == .standard ? nil : turnTimeout.rawValue }
   init() {}
   enum CodingKeys: String, CodingKey {
-    case textSize, sendKey, notifyOnCompletion, projectPTCOnly, projectInboxAutoTurn, suggestSkillDrafts, turnTimeout
+    case defaultPermissionMode, textSize, sendKey, notifyOnCompletion, projectPTCOnly, projectInboxAutoTurn, suggestSkillDrafts, turnTimeout
   }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    let mode = (try? c.decode(String.self, forKey: .defaultPermissionMode)) ?? "request"
+    defaultPermissionMode = ["request", "agent", "full-access"].contains(mode) ? mode : "request"
     textSize = (try? c.decode(ChatTextSize.self, forKey: .textSize)) ?? .standard
     sendKey = (try? c.decode(ChatSendKey.self, forKey: .sendKey)) ?? .returnKey
     notifyOnCompletion = (try? c.decode(Bool.self, forKey: .notifyOnCompletion)) ?? false

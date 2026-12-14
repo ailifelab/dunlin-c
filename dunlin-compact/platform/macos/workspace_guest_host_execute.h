@@ -83,4 +83,8 @@ ah_status workspace_guest_host_execute(void *, int workspace_fd, const char *ope
     const char *const argv[], int include_status, const ah_hooks *, size_t cap,
     unsigned timeout_ms, char **result);
 
+/* Same signed helper and existing snapshot limits; always retain a filtered
+ * project snapshot for readonly discovery, never grant HOME or publish writes. */
+ah_status workspace_local_host_discovery(const workspace_guest_host_store *,int,
+ const char *const [],const char *,const ah_hooks *,size_t,unsigned,char **);
 #endif

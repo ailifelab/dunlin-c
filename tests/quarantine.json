@@ -1,0 +1,11 @@
+{
+  "tests": [
+    {
+      "path": "tests/desktop_process_jobs.py",
+      "owner": "DUNLIN macOS runtime maintainer",
+      "expires": "2026-12-16",
+      "reason": "macOS only, when the owned fixture has no Workspace Guest and job_start is not advertised: full background/foreground command integration requires an approved native Guest fixture and live Guest. Error-observation, zero-dispatch and actual permission-denial controls still run; full execution assertions remain in the script. Linux is not quarantined or revalidated.",
+      "tracking": "MACOS-W2-LONG-RED-TESTS-20261208; MACOS-SUPPORTED-SUBPROCESS-ISOLATION"
+    }
+  ]
+}

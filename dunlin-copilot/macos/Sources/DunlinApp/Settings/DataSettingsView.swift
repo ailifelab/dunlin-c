@@ -88,13 +88,13 @@ struct DataSettingsView: View {
       VStack(alignment: .leading) {
         HStack { Text("数据维护").font(.title2.bold()); Spacer(); Button("完成") { maintenance = false } }
         DataMaintenanceView()
-      }.padding(24).frame(width: 660, height: 560)
+      }.padding(24).frame(width: 660, height: 560).settingsSheetSurface(store)
     }
     .sheet(item: $deletion) { plan in
       VStack(alignment: .leading, spacing: 16) {
         Text("删除全部本机聊天？").font(.title2.bold())
         Text("将从「\(plan.identity)」清理已列出的 \(plan.chats.count) 个聊天，包括已归档的聊天。")
-        Text("聊天原文、草稿及其派生记录将被清理。项目文件保留。进行中或有未决操作的聊天会保留并列入结果。")
+        Text("聊天原文、草稿及其派生记录将被清理。项目文件保留。仍在运行的聊天会保留并列入结果。")
         HStack {
           Button("取消") { deletion = nil }.keyboardShortcut(.cancelAction)
           Spacer()
@@ -173,7 +173,7 @@ struct DataSettingsView: View {
     HStack(spacing: 18) {
       VStack(alignment: .leading, spacing: 7) {
         Text(title).font(.title3.weight(.semibold)).padding(.bottom, 4)
-        ForEach(lines, id: \.self) { Text($0).font(.system(size: 14)).foregroundStyle(.secondary) }
+        ForEach(lines, id: \.self) { Text($0).font(.body).foregroundStyle(.secondary) }
       }.frame(maxWidth: .infinity, alignment: .leading)
       actions()
     }.padding(.horizontal, 22).padding(.vertical, 16).frame(minHeight: height, alignment: .topLeading)
@@ -284,7 +284,7 @@ private struct DataMaintenanceView: View {
         Text("数据副本包含聊天和配置引用；恢复副本不会撤销文件修改或已执行命令。").font(.caption).foregroundStyle(.secondary)
       }
       if !error.isEmpty { Section { Text(error).foregroundStyle(.orange) } }
-    }.formStyle(.grouped).onAppear { reload() }
+    }.formStyle(.grouped).scrollContentBackground(.hidden).onAppear { reload() }
   }
   private func reload() {
     store.readLocalView(["op": "chats.workspace.migration"], as: WorkspaceMigration.self) { r in

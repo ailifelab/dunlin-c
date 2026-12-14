@@ -58,8 +58,26 @@ struct TrajectoryEvent: Decodable, Identifiable {
     case "model.proposal_retry", "tool.required_retry": return "提议未通过，准备重试"
     case "model.progress": return "等待模型响应"
     case "agent.workflow.progress": return workflowActivity.last ?? "工作流进度"
-    case "approval.request": return "等待工具授权"
-    case "approval.decision": return "授权决定已记录"
+    case "approval.request": return "检查工具权限"
+    case "approval.model": return "模型评审中"
+    case "approval.model.end": return "模型评审结束"
+    case "approval.manual": return "等待你确认"
+    case "approval.readonly": return "自动放行 · 已核验只读"
+    case "approval.envelope": return "授权依据"
+    case "approval.decision":
+      let outcome = fields["committed"]?.formatted == "false" ? "未提交" :
+        fields["interrupted"]?.formatted == "true" ? "已中断" :
+        fields["allowed"]?.formatted == "true" ? "已放行" : "已拒绝"
+      let via: String?
+      if case .string(let value)? = fields["via"] { via = value } else { via = nil }
+      switch via {
+      case "host_policy": return "自动放行 · 工作区规则 · " + outcome
+      case "full_access": return "自动放行 · 完全访问 · " + outcome
+      case "model_review": return "模型评审 · " + outcome
+      case "manual": return "人工确认 · " + outcome
+      case "turn_class": return "复用本回合同类批准 · " + outcome
+      default: return "授权决定 · " + outcome
+      }
     case "tool.pre_execute": return "工具执行前检查通过"
     case "tool.start": return "开始调用工具"
     case "tool.post_execute": return "工具已返回，待提交"
@@ -72,6 +90,10 @@ struct TrajectoryEvent: Decodable, Identifiable {
     case "context.model.response": return "摘要模型响应 · 输出"
     case "context.model.metrics": return "摘要模型用量与耗时"
     case "context.model.end": return "摘要请求结束"
+    case "context.summary.grounding":
+      let kept = fields["kept"]?.formatted ?? "0"
+      let dropped = fields["dropped"]?.formatted ?? "0"
+      return "摘要原文核对 · kept=\(kept), dropped=\(dropped)"
     case "context.compacted": return "派生上下文已应用"
     case "knowledge.context": return "知识引用已选取"
     case "admission.result": return "回合准入结果"
@@ -277,17 +299,18 @@ struct TrajectoryView: View {
     var active: [String: Int] = [:]
     for e in events.sorted(by: { $0.id < $1.id }) {
       let isModel = e.kind == "model.request" || e.kind == "context.model.request"
-      let isApproval = e.kind == "approval.request"
+      let isApproval = e.kind == "approval.manual" || e.kind == "approval.model"
       let isTool = e.kind == "tool.start"
       let isEnd =
         e.kind == "model.request.end" || e.kind == "context.model.end"
-        || e.kind == "approval.decision" || e.kind == "tool.finalized"
+        || e.kind == "approval.decision" || e.kind == "approval.model.end" || e.kind == "tool.finalized"
         || e.kind == "tool.outcome_unknown"
       var key = ""
       if isModel || e.kind == "model.request.end" || e.kind == "context.model.end" {
         key = "model:\(e.attempt)"
-      } else if isApproval || e.kind == "approval.decision" {
-        key = "approval:" + (e.fields["grant"]?.formatted ?? "")
+      } else if isApproval || e.kind == "approval.decision" || e.kind == "approval.model.end" {
+        key = (e.kind == "approval.model" || e.kind == "approval.model.end" ? "review:" : "approval:")
+          + (e.fields["grant"]?.formatted ?? "")
       } else if isTool || e.kind == "tool.finalized" || e.kind == "tool.outcome_unknown" {
         key = "tool:" + e.body.formatted
       }
@@ -295,7 +318,7 @@ struct TrajectoryView: View {
         active[key] = result.count
         result.append(
           TraceInterval(
-            id: e.id, title: isModel ? "模型 \(e.attempt)" : isApproval ? "授权等待" : "工具提交",
+            id: e.id, title: isModel ? "模型 \(e.attempt)" : isApproval ? e.title : "工具提交",
             start: e.ms, end: nil, color: e.color))
       } else if isEnd, let i = active.removeValue(forKey: key) {
         result[i].end = e.ms
@@ -335,8 +358,8 @@ struct TrajectoryView: View {
           Button("清理此聊天轨迹…", role: .destructive) { clear() }.disabled(store.busy)
         } label: {
           Image(systemName: "ellipsis")
-        }.menuIndicator(.hidden).help("轨迹管理")
-        if !embedded { Button("完成") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }.accessibilityLabel("轨迹操作").menuIndicator(.hidden).help("轨迹操作")
+        if !embedded { SheetDismissButton("完成", dismiss: dismiss).keyboardShortcut(.cancelAction) }
       }.padding(24)
       Divider()
       HSplitView {
@@ -711,7 +734,7 @@ struct TraceExportView: View {
       HStack {
         Text(error).foregroundStyle(.red)
         Spacer()
-        Button("取消") { dismiss() }
+        SheetDismissButton("取消", dismiss: dismiss)
         Button("保存 JSON…") { save() }.buttonStyle(.borderedProminent)
       }
     }.padding(28).frame(width: 820, height: 650)
@@ -732,39 +755,44 @@ struct TrajectorySettingsView: View {
   @State private var quota = 64
   @State private var error = ""
   var body: some View {
-    Form {
-      Section("本地运行轨迹") {
-        if let status, status.available {
+    SettingsPanel("本地运行轨迹") {
+      if let status, status.available {
+        LabeledContent("记录模型与工具运行轨迹") {
           Toggle(
             "记录模型与工具运行轨迹",
             isOn: Binding(get: { status.enabled ?? false }, set: { update(["enabled": $0]) })
-          ).accessibilityIdentifier("trajectory.enabled")
+          ).labelsHidden().accessibilityIdentifier("trajectory.enabled")
+        }
+        LabeledContent("保留脱敏后的输入与输出详情") {
           Toggle(
             "保留脱敏后的输入与输出详情",
             isOn: Binding(get: { status.capture ?? false }, set: { update(["capture": $0]) })
-          ).accessibilityIdentifier("trajectory.capture")
-          LabeledContent("记录方式", value: "本地 · 不自动上传")
-          LabeledContent("轨迹片段", value: "\(status.segments ?? 0)")
-          LabeledContent(
-            "缓存内容与记录开销",
-            value: ByteCountFormatter.string(
-              fromByteCount: status.payloadBytes ?? 0, countStyle: .file))
-          HStack {
-            TextField("内容配额（MiB）", value: $quota, format: .number)
-            Button("应用") { update(["quota": Int64(quota) * 1_048_576]) }.disabled(
-              quota < 1 || quota > 4096)
-          }
-          Text("仅清理已结束的较早轨迹，保留聊天原文；活动轨迹达到限额会标记部分覆盖。此配额计算记录内容与行开销，SQLite 页面、日志和临时空间另计。").font(
-            .caption
-          ).foregroundStyle(.secondary)
-          Text("关闭记录或详情后只影响后续运行，已有记录保留。模型返回不表示任务完成；中断和未知外部效果会分别保留。").font(.caption).foregroundStyle(
-            .secondary)
-        } else {
-          Text("轨迹缓存暂不可用，聊天原文与执行授权仍由各自模块保存。").foregroundStyle(.secondary)
+          ).labelsHidden().accessibilityIdentifier("trajectory.capture")
         }
-        if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+        LabeledContent("记录方式", value: "本地 · 不自动上传")
+        LabeledContent("轨迹片段", value: "\(status.segments ?? 0)")
+        LabeledContent(
+          "缓存内容与记录开销",
+          value: ByteCountFormatter.string(
+            fromByteCount: status.payloadBytes ?? 0, countStyle: .file))
+        HStack {
+          Text("内容配额（MiB）")
+          Spacer()
+          TextField("内容配额（MiB）", value: $quota, format: .number)
+            .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 96)
+          Button("应用") { update(["quota": Int64(quota) * 1_048_576]) }.disabled(
+            quota < 1 || quota > 4096)
+        }
+        Text("仅清理已结束的较早轨迹，保留聊天原文；活动轨迹达到限额会标记部分覆盖。此配额计算记录内容与行开销，SQLite 页面、日志和临时空间另计。").font(
+          .caption
+        ).foregroundStyle(.secondary)
+        Text("关闭记录或详情后只影响后续运行，已有记录保留。模型返回不表示任务完成；中断和未知外部效果会分别保留。").font(.caption).foregroundStyle(
+          .secondary)
+      } else {
+        Text("轨迹缓存暂不可用，聊天原文与执行授权仍由各自模块保存。").foregroundStyle(.secondary)
       }
-    }.formStyle(.grouped).onAppear {
+      if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+    }.labeledContentStyle(SettingsValueStyle()).toggleStyle(.switch).onAppear {
       store.readTrajectory(["op": "trace.status"], as: TrajectoryStatus.self) { r in
         status = r.data
         if let bytes = r.data?.quota { quota = Int(bytes / 1_048_576) }

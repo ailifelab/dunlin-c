@@ -134,9 +134,18 @@ native client coverage.
 - In the maintainer checkout, read `.agents/AI-MEMORY.md` when starting or resuming work. Update it at each
   verified milestone and before pausing, with exact candidate identities,
   evidence paths, pending checks and the next file or command.
-- Record verified milestones as Git commits on `main`. Use Git refs for
-  explicitly requested milestones. Build and run new changes directly from the
-  current working tree. Historical verification records remain dated evidence.
+- Record verified milestones as Git commits on `dev`. `dev` is the always-current
+  working line and keeps its full history. Use Git refs for explicitly requested
+  milestones. Build and run new changes directly from the current working tree.
+  Historical verification records remain dated evidence.
+- `main` is the release line, not a working branch. It advances only after `dev`
+  is confirmed good, and only by squashing the diff since the previous release
+  point: `git checkout main && git merge --squash dev && git commit`, recording
+  the squashed range (`dev: <first>..<last>`) in the commit message so the
+  release stays traceable even though `main` keeps no intermediate history.
+  Never resolve a release by merging `dev` in a way that carries its intermediate
+  commits into `main`, and never merge `main` back into `dev` — a hotfix made on
+  the release line is cherry-picked or rebased back into `dev`.
 - Read the affected source, existing tests, `docs/baseline.md`, and relevant reports.
   Check for another writer before editing. Own a distinct file set; do not overwrite
   another task's changes or interrupt its processes, containers, networks, or models.
@@ -197,6 +206,8 @@ maintainer's local evidence set.
   service, container/VM, GPU and host. Missing components remain unmeasured; child peak
   RSS or binary size is not whole-system memory. See the skill's resource guidance.
 - `python3 -B scripts/check_validation.py` checks ledger structure and evidence hashes.
+- 旧 `pass` 条目的 `inputs[]`/`evidence[]` 会因后续源码改动而失配。这不是历史错误，也不该改写记录：用 `python3 -B scripts/snapshot-ledger-inputs.py --apply` 把被引用的字节从 git 原样还原到 `reports/ledger-inputs/` 并改指向，**记录的 SHA-256 保持不变**。字节已不在 git 历史里的条目按历史分卷规则处理（见 `reports/ledger-split-20261207/`），不要为了变绿改哈希、改状态或删检查。
+
   This development tool requires Python 3.7+; it is not a production runtime dependency
   and is not intended for the stock Python 3.6 inside the Bionic test image.
   Before claiming selected requirements verified, use `--ready --only REQUIREMENT-ID`

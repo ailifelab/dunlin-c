@@ -20,9 +20,16 @@ extern "C" {
  * recognized but unsupported SSH (or allocation failure): DO NOT fall back.
  * Supports shell.command or exec.executable/argv; exact /bin/sh -c wrapping is
  * parsed, never executed. Only ssh and /usr/bin/ssh are recognized as SSH.
- * Local shell expansions, chaining, redirection and other wrappers are excluded.
+ * The local prelude keeps strict literal quoting/escaping. Operators following
+ * the completed destination are remote command text, never a local shell.
+ * An exact -- immediately after the destination is supported as by OpenSSH;
+ * all following text is remote command data, never arbitrary local options.
  * Options BEFORE host: -p, -l, -i, -oUserKnownHostsFile=/absolute/path,
- * -oIdentitiesOnly=yes (also separated forms). No repeated/conflicting options.
+ * -o key=value supports UserKnownHostsFile, IdentitiesOnly/BatchMode/PubkeyAuthentication
+ * yes|no, ConnectTimeout 1..300, ServerAliveInterval 1..3600,
+ * ServerAliveCountMax 1..10, StrictHostKeyChecking yes|accept-new,
+ * PreferredAuthentications publickey and PasswordAuthentication no. Both -o
+ * spellings work. Keys match exactly; no repeated/conflicting options.
  * Explicit identity/known-hosts paths must be absolute literal paths without
  * whitespace, quote, backslash, ~, $, %, or control bytes. Login-only SSH is not
  * supported: a nonempty remote command is required. Remote command arguments
@@ -32,6 +39,13 @@ extern "C" {
  * disabled. Only explicit identity/known-hosts references are read by SSH.
  */
 int dc_remote_ssh_request(const char *tool, struct json_object *arguments);
+#ifdef __APPLE__
+/* Envelope only: explicit references, strict known-host checking and a fixed
+ * connection probe. Arbitrary remote payloads require manual host review. */
+int dc_remote_ssh_reviewable(const char *tool,struct json_object *arguments);
+#endif
+int dc_remote_ssh_request_detail(const char *tool, struct json_object *arguments,
+                               char *error, size_t error_size);
 
 /* Exact ah_workspace_command_executor signature. Revalidates argv independently.
  * Finite timeout_ms and raw output_limit (1..16MiB) required. Uses own monotonic clock,
@@ -56,6 +70,18 @@ int dc_remote_ssh_request(const char *tool, struct json_object *arguments);
 ah_status dc_remote_ssh_execute(void *user, int workspace_fd,
     const char *operation_id, const char *const argv[], int include_exit_status,
     const ah_hooks *hooks, size_t output_limit, unsigned timeout_ms, char **result);
+
+
+#ifdef __APPLE__
+/* Additive host/broker observation seam. spawned is zero until actual successful
+ * posix_spawn; emit receives borrowed raw bytes synchronously and returns1 to
+ * continue. All other contracts above hold. Neither hook authorizes execution. */
+ah_status dc_remote_ssh_execute_observed(void *,int,const char *,const char *const [],int,
+ const ah_hooks *,size_t,unsigned,char **,int *spawned,
+ int (*emit)(void *,const char *,size_t),void *emit_context);
+/* Borrow registered fields, reuse exact existing literal/destination validation. */
+int dc_remote_ssh_target_valid(struct json_object *);
+#endif
 
 #ifdef __cplusplus
 }

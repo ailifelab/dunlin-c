@@ -1,5 +1,8 @@
 #include "session_outcomes.h"
 #include "goal.h"
+#ifdef __APPLE__
+#include "permissions.h"
+#endif
 static int active_fork_prefix(J *state,J *messages,size_t *cut){
  if(!json_object_get_boolean(get(state,"active")))return 0;
  /* The C source appends one turn-opening user message. Inbox step
@@ -82,6 +85,17 @@ J *dc_chat_fork(dc_store *s,const char *parent,const char *requested,const char 
   sqlite3_finalize(q);
  }
  if(ok)ok=dc_insert_chat(s,child,label,reservation?canonical:path);
+#ifdef __APPLE__
+ if(ok){
+  dunlin_permission_mode inherited;
+  ok=dc_permissions_mode(s,parent,&inherited);
+  if(ok){
+   q=prep(s,"INSERT INTO chat_permission_modes(chat,mode) VALUES(?,?)");
+   if(q){bind(q,1,child);bind(q,2,dunlin_permission_mode_name(inherited));}
+   ok=step(q);
+  }
+ }
+#endif
  free(path);
  if(ok){q=prep(s,"UPDATE chats SET state=? WHERE id=?");if(q){bind(q,1,json_object_to_json_string_ext(next,JSON_C_TO_STRING_PLAIN));bind(q,2,child);}ok=step(q);}
  if(ok){q=prep(s,"INSERT INTO extension_forks(chat,parent,through,source_hash) VALUES(?,?,?,?)");if(q){bind(q,1,child);bind(q,2,parent);sqlite3_bind_int64(q,3,(sqlite3_int64)cut-1);bind(q,4,hash);}ok=step(q);}

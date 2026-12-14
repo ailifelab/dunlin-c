@@ -152,6 +152,19 @@ extension WorkspaceStore {
     terminating=true;extensionHealthTimer?.invalidate();extensionHealthTimer=nil
     extensionHealthRequest = nil
     guard handle != nil else{queue.async{DispatchQueue.main.async{completion(nil)}};return}
+    // Configuration keeps a shared agent worker even when there are no chats.
+    // Drain its serial queue before asking the owner for exclusive shutdown.
+    let epoch = identityEpoch
+    configurationQueue.async { [worker = configurationWorker] in withExtendedLifetime(worker) {} }
+    configurationWorker = nil
+    configurationQueue.async {
+      DispatchQueue.main.async {
+        guard self.identityEpoch == epoch else { completion("身份已切换，请重新退出。"); return }
+        self.quiesceForTermination(completion)
+      }
+    }
+  }
+  private func quiesceForTermination(_ completion:@escaping(String?)->Void) {
     extensionRequest(["op":"extensions.quiesce"],as:JSONValue.self){result in
       if result.ok {completion(nil);return}
       let message = extensionReason(result.error ?? "extension_shutdown_not_confirmed")
@@ -163,7 +176,16 @@ extension WorkspaceStore {
             self.extensionHealthEpoch = self.identityEpoch
             self.extensionLastFault = max(self.extensionLastFault ?? 0, faultID)
           }
-          completion(message)
+          // A refused quit leaves the current identity usable.
+          guard let owner = self.handle else { completion(message); return }
+          let epoch = self.identityEpoch
+          self.queue.async {
+            let worker = dc_open_agent_worker(owner.raw).map { NativeStoreReference(raw: $0) }
+            DispatchQueue.main.async {
+              if self.identityEpoch == epoch { self.configurationWorker = worker }
+              completion(message)
+            }
+          }
         }
       }
     }
@@ -429,7 +451,7 @@ struct CompatibilityView:View {
     }.onDisappear{cancel?.cancel()}
       .onChange(of:store.pluginFaultNotice){_,_ in reload()}
       .onChange(of:store.identityEpoch){_,_ in cancel?.cancel();cancel=nil;status=nil;plugins=[];node="";busy=false;phase="";error="";upgradeFailure=nil;detected=nil;showUpgrade=false;preparingUpgrade=false;shop=false;engineReview=nil;engineHistory=nil;reload()}
-      .sheet(item: $engineHistory) { history in engineHistoryView(history.receipts) }
+      .sheet(item: $engineHistory) { history in engineHistoryView(history.receipts).settingsSheetSurface(store) }
       .sheet(isPresented:$shop,onDismiss:reload) {
         VStack {HStack {Text("插件商城").font(.title2);Spacer();Button("完成"){shop=false}};ScrollView {CatalogView(initialKind:"plugin",closeMarketplace:{shop=false})}}.padding(26).frame(width:950,height:680)
       }
@@ -624,8 +646,9 @@ struct ExtensionsView:View {
         Text("已下载插件").font(.headline)
         Spacer()
         Button("故障策略…") { faultPolicyVisible = true }
+          .help("查看或调整插件故障策略")
           .accessibilityIdentifier("plugin.fault-policy.open")
-        Button("错误日志",action:onLogs)
+        Button("错误日志",action:onLogs).help("查看插件错误日志")
         Menu("添加插件") {
           Button("打开插件商城"){shop=true}
           Button("从本地目录导入…",action:importLocal)
@@ -706,7 +729,7 @@ struct ExtensionsView:View {
     }.onAppear(perform:reload).onChange(of:store.pluginFaultNotice){_,_ in reload()}.onChange(of:store.identityEpoch){_,_ in rows=[];contributions=[];command=nil;requestedBinding=nil;configurationRow=nil;detailRow=nil;faultRow=nil;faultPolicyVisible=false;versionRow=nil;switchRow=nil;python=nil;pythonPath="";reload()}
       .sheet(isPresented:$shop,onDismiss:reload){VStack {HStack{Text("插件商城").font(.title2);Spacer();Button("完成"){shop=false}};ScrollView{CatalogView(initialKind:"plugin",closeMarketplace:{shop=false})}}.padding(26).frame(width:950,height:680)}
       .sheet(isPresented:$faultPolicyVisible) {
-        PluginFaultPolicySheet().id(store.identityEpoch)
+        PluginFaultPolicySheet().id(store.identityEpoch).settingsSheetSurface(store)
       }
       .sheet(item:$command,onDismiss:reload){selection in ExtensionCommandSheet(selection:selection)}
       .sheet(item:$faultRow,onDismiss:reload) { row in
@@ -837,7 +860,7 @@ private struct PluginFaultPolicySheet: View {
           .accessibilityIdentifier("plugin.fault-policy.reload")
         if busy { ProgressView().controlSize(.small) }
         Spacer()
-        Button("完成") { dismiss() }
+        SheetDismissButton("完成", dismiss: dismiss)
           .disabled(busy)
           .accessibilityIdentifier("plugin.fault-policy.close")
         Button("保存", action: save)
@@ -1028,7 +1051,9 @@ func extensionReason(_ code:String)->String {
   case "extension_recovery_trial_failed":return "插件在隔离环境中未能启动或确认停用，继续保持隔离。"
   case "extension_recovery_review_changed","extension_recovery_generation_changed":return "隔离试启动后，宿主、插件或配置已变化，请重新检查。"
   case "extension_recovery_review_required":return "请先在当前兼容环境重新检查此插件版本。"
-  case "extension_shutdown_not_confirmed","extension_shutdown_admission_failed","extension_workers_still_open":return "插件尚未确认停止，请稍后再退出。"
+  case "extension_workers_still_open":return "仍有后台任务正在使用插件服务，请等任务结束后再退出。"
+  case "extension_shutdown_admission_failed":return "无法启动插件停止流程，请检查插件状态和故障记录。"
+  case "extension_shutdown_not_confirmed":return "未能确认插件已安全停止，请检查插件故障记录后重试。"
   case "engine_upgrade_confirmation_required":return "需要确认独立环境版本变更"
   case "compatibility_prepare_failed":return "准备未完成，请检查兼容环境后重试"
   case "compatibility_switch_review_required":return "请先审核当前引擎、目标引擎和受影响插件"
@@ -1094,7 +1119,7 @@ private struct PluginConfigurationSheet:View {
       Text("配置按版本保存在当前身份的本地数据目录。保存不会启用插件；启用时由插件校验具体设置。").font(.callout).foregroundStyle(.secondary)
       TextEditor(text:$text).font(.system(.body, design: .monospaced)).frame(minHeight:300).border(.quaternary).disabled(busy)
       if !error.isEmpty {Text(error).foregroundStyle(.red).textSelection(.enabled)}
-      HStack{Button("重新读取",action:load).disabled(busy);Spacer();Button("取消"){dismiss()}.disabled(busy);Button("保存",action:save).buttonStyle(.borderedProminent).disabled(busy || hash.isEmpty)}
+      HStack{Button("重新读取",action:load).disabled(busy);Spacer();SheetDismissButton("取消", dismiss: dismiss).disabled(busy);Button("保存",action:save).buttonStyle(.borderedProminent).disabled(busy || hash.isEmpty)}
     }.padding(26).frame(width:720,height:520).onAppear(perform:load).onChange(of:store.identityEpoch){_,_ in dismiss()}
   }
   private func reference(_ op:String)->[String:Any]{["op":op,"source":row.source,"package":row.package,"version":row.version]}

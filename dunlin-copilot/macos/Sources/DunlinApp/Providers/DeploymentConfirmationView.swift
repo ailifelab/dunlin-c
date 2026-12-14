@@ -10,7 +10,6 @@ struct DeploymentConfirmationView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("确认已保存的部署声明").font(.title2.bold())
-      ScrollView {
         VStack(alignment: .leading, spacing: 12) {
           LabeledContent("模型配置", value: review.profile.name)
           LabeledContent("配置 ID", value: review.profile.id)
@@ -43,7 +42,6 @@ struct DeploymentConfirmationView: View {
           Text("用户确认不是服务报告、部署实测、资源推荐或精确 token 计量。实际预算仍取模型、部署与客户端限制的交集。连接、声明、凭据或已知版本变化后需要重新审核。")
             .font(.callout).foregroundStyle(.secondary)
         }.textSelection(.enabled)
-      }
       if let issue { Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
       HStack {
         Button("取消", action: cancel).keyboardShortcut(.cancelAction)
@@ -55,8 +53,7 @@ struct DeploymentConfirmationView: View {
           .disabled(working || issue != nil)
       }
     }
-    .padding(24).frame(width: 640, height: 650)
-    .interactiveDismissDisabled(working)
+    .padding(.vertical, 12)
   }
 
   private func tokens(_ value: Int?) -> String {

@@ -9,6 +9,16 @@
  * Empty root publishes only workspace-independent tools. Policy is
  * ask/readOnly/noTools; every write/command is still Loop-approved. */
 int dc_project_tools_open(ah_tool_service *,const char *root,const char *policy);
+#ifdef __APPLE__
+int dc_project_open_relative(int,const char *,int);
+/* Owned metadata only, no contents. Reuses this service's no-follow parent walker. */
+struct json_object *dc_project_authorization_risk(const ah_tool_service *,const char *,struct json_object *);
+#define DC_NODE_SNAPSHOT_RULE "signed-node-input-snapshot"
+ah_status dc_project_node_snapshot(const ah_tool_service *,const char *,struct json_object *,const ah_hooks *,size_t,unsigned,char **);
+/* Host safety policy, independent of the general permission mode. Dangerous
+ * commands and uninspectable shell text require individual human review. */
+int dc_local_command_requires_review(const char *tool,const char *arguments);
+#endif
 /* Enable first-page compatibility on a desktop model route. The borrowed,
  * thread-safe lookup returns 0 only for a known unissued byte-one cursor. */
 void dc_project_tools_page_cursor(ah_tool_service *,void *,
@@ -25,6 +35,12 @@ int dc_temporary_paths_revoke(dc_temporary_paths *,const char *chat);
  * are borrowed until close. A NULL review permits only the default workspace. */
 int dc_project_tools_temporary(ah_tool_service *,dc_temporary_paths *,const char *chat,
     const char *data_directory,int (*review)(void *,const char *,const char *),void *user);
+#ifdef __APPLE__
+/* Borrowed until tools close. Opening creates only the chat's private default
+ * workspace using the temporary-path walker. The caller closes a returned fd. */
+const char *dc_project_default_path(const ah_tool_service *);
+int dc_project_default_open(const ah_tool_service *);
+#endif
 /* Enable the canonical spelling of the pinned root for read-only paths. */
 int dc_project_tools_bound_reads(ah_tool_service *,const char *canonical_root);
 /* Before publishing: 1 uses the approved VM process route, 0 the approved local

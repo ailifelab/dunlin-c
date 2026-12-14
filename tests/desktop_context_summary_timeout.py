@@ -4,6 +4,7 @@ import ctypes as C
 import http.server
 import json
 import os
+import sys
 from pathlib import Path
 import re
 import tempfile
@@ -85,7 +86,10 @@ class TimeoutPeer(Peer):
             assert self.headers["Authorization"] == "Bearer " + SECRET.decode()
             body = self.rfile.read(int(self.headers["Content-Length"]))
             request = json.loads(body)
-            assert request["stream"] is True
+            # Native no-tool auxiliary requests have required completed JSON
+            # text since the existing summarize() policy. Main turns still stream.
+            native_summary = sys.platform == "darwin" and str(request["messages"][-1].get("content", "")).startswith("DUNLIN_CONTEXT_CHECKPOINT_V1:")
+            assert request["stream"] is (not native_summary)
             peer.requests.append({})
             # Reuse the same read and projection assertions; response framing
             # is streamed independently in this fixture.
@@ -100,11 +104,12 @@ class TimeoutPeer(Peer):
             self.send_error(500)
             return
         response = (
-            chunk(dict(index=0, delta=dict(role="assistant", content=PARTIAL), finish_reason=None))
-            if stalled else completion_stream(payload) if status == 200 else wire(payload)
+            (b'{"choices":[{"message":{"content":"' + PARTIAL.encode()) if stalled and native_summary
+            else chunk(dict(index=0, delta=dict(role="assistant", content=PARTIAL), finish_reason=None)) if stalled
+            else wire(payload) if native_summary or status != 200 else completion_stream(payload)
         )
         self.send_response(status)
-        self.send_header("Content-Type", "text/event-stream" if status == 200 else "application/json")
+        self.send_header("Content-Type", "text/event-stream" if status == 200 and not native_summary else "application/json")
         if not stalled:
             self.send_header("Content-Length", str(len(response)))
         self.end_headers()
@@ -164,7 +169,7 @@ def run(sdk, base, case, before):
                 assert phases[-1] == "final" and phases[6:-1] and all(p == "summary" for p in phases[6:-1]), phases
                 assert all(row["bytes"] <= SMALLER_LIMIT for row in peer.requests[6:-1])
             assert elapsed_ms >= min(model_ms, task_ms) * .8
-            receipt = receipt_state(state, peer.full_receipts)
+            receipt = receipt_state(state, peer.full_receipts, "recover") if sys.platform == "darwin" else receipt_state(state, peer.full_receipts)
             assert PARTIAL not in receipt[0] and PARTIAL not in json.dumps(result)
             verify_trace(sdk, state, peer.requests, result["status"])
             assert {item.name: item.read_text() for item in work.iterdir()} == FILES

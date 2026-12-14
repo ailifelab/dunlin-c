@@ -29,6 +29,17 @@ struct NativeMCPTool: Decodable, Identifiable {
   var alias: String
   var serverName: String
 }
+private extension TextEditor {
+  func settingsCodeField() -> some View {
+    self.font(.body.monospaced())
+      .scrollContentBackground(.hidden)
+      .padding(8)
+      .frame(minHeight: 80)
+      .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+      .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.14)).allowsHitTesting(false))
+  }
+}
+
 struct MCPSettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var settings: NativeMCPSettings?
@@ -94,50 +105,67 @@ struct MCPSettingsView: View {
         Text(probeIssue).textSelection(.enabled).accessibilityIdentifier("mcp.probe-status")
       }
       ForEach(tools) { tool in Text(tool.alias).font(.system(.body, design: .monospaced)) }
-      Divider()
-      Text("添加服务器").font(.headline)
-      TextField("服务器名称", text: $name).accessibilityIdentifier("mcp.name")
-      Picker("连接方式", selection: $transport) {
-        Text("本机进程（stdio）").tag("stdio")
-        Text("Streamable HTTP").tag("streamable-http")
-      }
-      if transport == "stdio" {
-        TextField("可执行文件的完整路径", text: $command).accessibilityIdentifier("mcp.command")
-        TextField("工作目录的完整路径", text: $cwd)
-        Text("启动参数，每行一个；不会经过 shell 展开。")
-        TextEditor(text: $arguments).frame(minHeight: 90).border(.secondary.opacity(0.3))
-          .accessibilityIdentifier("mcp.args")
-      } else {
-        TextField("服务器 URL", text: $endpoint)
-        Toggle("使用 HTTPS Bearer 凭据", isOn: $bearer)
-        if bearer { Text("保存服务器后，通过该服务器的“凭据…”按钮存入钥匙串。").foregroundStyle(.secondary) }
-      }
-      Toggle("启用此服务器", isOn: $enabled)
-      Toggle("允许大型工具目录", isOn: $largeCatalog)
-      Text(largeCatalog ? "单条消息最多 4 MiB，完整目录最多 8 MiB。" : "单条消息最多 1 MiB，完整目录最多 2 MiB。")
-        .font(.caption).foregroundStyle(.secondary)
-      Text("允许的工具原名，每行一个；留空时仅接收小型目录。大型目录请只选择本次需要的工具。")
-      TextEditor(text: $allowedTools).frame(minHeight: 70).border(.secondary.opacity(0.3))
-        .accessibilityIdentifier("mcp.allowed-tools")
-      if explicitEmptyAllowlist && selectedNames?.isEmpty == true {
-        Text("当前允许列表为空，不向模型暴露工具。填写工具原名后保存才会启用。")
-          .font(.caption).foregroundStyle(.secondary)
-      }
-      TextField("工具响应等待上限（毫秒）", value: $toolTimeoutMs, format: .number)
-        .accessibilityIdentifier("mcp.timeout-ms")
-      Text("100–300000 毫秒。用于等待单次工具响应，不是工具的执行完成保证。超时后效果可能未知，不会自动重试；较长的浏览器任务可适当增加。")
-        .font(.caption).foregroundStyle(.secondary)
-      Picker("单次工具结果额度", selection: $resultLimit) {
-        Text("16 KiB（默认）").tag(16384)
-        Text("64 KiB").tag(65536)
-        Text("128 KiB").tag(131072)
-        Text("256 KiB").tag(262144)
-        if ![16384,65536,131072,262144].contains(resultLimit) {
-          Text("自定义 \(resultLimit) 字节").tag(resultLimit)
+      SettingsPanel("服务器连接") {
+        HStack {
+          Text("服务器名称").frame(width: 90, alignment: .leading)
+          TextField("服务器名称", text: $name).labelsHidden().accessibilityIdentifier("mcp.name")
         }
-      }.accessibilityIdentifier("mcp.result-limit")
-      Text("增大结果额度会同步调整本轮消息与上下文的字节上限，仍受模型窗口和最多 4 MiB 的回合额度约束。超限结果不会自动重放。")
-        .font(.caption).foregroundStyle(.secondary)
+        Picker("连接方式", selection: $transport) {
+          Text("本机进程（stdio）").tag("stdio")
+          Text("Streamable HTTP").tag("streamable-http")
+        }
+        if transport == "stdio" {
+          HStack {
+            Text("可执行文件").frame(width: 90, alignment: .leading)
+            TextField("可执行文件的完整路径", text: $command).labelsHidden().accessibilityIdentifier("mcp.command")
+          }
+          HStack {
+            Text("工作目录").frame(width: 90, alignment: .leading)
+            TextField("工作目录的完整路径", text: $cwd)
+          }
+          Text("启动参数，每行一个；不会经过 shell 展开。")
+          TextEditor(text: $arguments).settingsCodeField()
+            .accessibilityIdentifier("mcp.args")
+        } else {
+          HStack {
+            Text("服务器 URL").frame(width: 90, alignment: .leading)
+            TextField("服务器 URL", text: $endpoint)
+          }
+          Toggle("使用 HTTPS Bearer 凭据", isOn: $bearer)
+          if bearer { Text("保存服务器后，通过该服务器的“凭据…”按钮存入钥匙串。").foregroundStyle(.secondary) }
+        }
+        Toggle("启用此服务器", isOn: $enabled)
+      }.textFieldStyle(.roundedBorder)
+      SettingsPanel("工具与用量限制") {
+        Toggle("允许大型工具目录", isOn: $largeCatalog)
+        Text(largeCatalog ? "单条消息最多 4 MiB，完整目录最多 8 MiB。" : "单条消息最多 1 MiB，完整目录最多 2 MiB。")
+          .font(.caption).foregroundStyle(.secondary)
+        Text("允许的工具原名，每行一个；留空时仅接收小型目录。大型目录请只选择本次需要的工具。")
+        TextEditor(text: $allowedTools).settingsCodeField()
+          .accessibilityIdentifier("mcp.allowed-tools")
+        if explicitEmptyAllowlist && selectedNames?.isEmpty == true {
+          Text("当前允许列表为空，不向模型暴露工具。填写工具原名后保存才会启用。")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        HStack {
+          Text("工具响应等待上限（毫秒）").frame(width: 172, alignment: .leading)
+          TextField("工具响应等待上限（毫秒）", value: $toolTimeoutMs, format: .number)
+            .accessibilityIdentifier("mcp.timeout-ms")
+        }
+        Text("100–300000 毫秒。用于等待单次工具响应，不是工具的执行完成保证。超时后效果可能未知，不会自动重试；较长的浏览器任务可适当增加。")
+          .font(.caption).foregroundStyle(.secondary)
+        Picker("单次工具结果额度", selection: $resultLimit) {
+          Text("16 KiB（默认）").tag(16384)
+          Text("64 KiB").tag(65536)
+          Text("128 KiB").tag(131072)
+          Text("256 KiB").tag(262144)
+          if ![16384,65536,131072,262144].contains(resultLimit) {
+            Text("自定义 \(resultLimit) 字节").tag(resultLimit)
+          }
+        }.accessibilityIdentifier("mcp.result-limit")
+        Text("增大结果额度会同步调整本轮消息与上下文的字节上限，仍受模型窗口和最多 4 MiB 的回合额度约束。超限结果不会自动重放。")
+          .font(.caption).foregroundStyle(.secondary)
+      }.textFieldStyle(.roundedBorder)
       Button("保存服务器") { add() }.accessibilityIdentifier("mcp.save")
         .disabled(!(100...300000).contains(toolTimeoutMs) || (transport != "stdio" && bearer && !endpoint.hasPrefix("https://")))
       if !issue.isEmpty { Text(issue).textSelection(.enabled) }

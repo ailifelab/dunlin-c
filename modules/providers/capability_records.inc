@@ -163,7 +163,7 @@ static int capability_stage_limits(J *model,const dc_model_capabilities_facts *f
  uint64_t output=(uint64_t)json_object_get_int64(get(model,"maxOutput"));
  uint64_t manual=(uint64_t)json_object_get_int64(get(model,"outputLimit"));
  if(facts->output_limit&&output>facts->output_limit)output=facts->output_limit;
- if(manual&&output>manual)output=manual;if(output>65536)output=65536;
+ if(manual&&output>manual)output=manual;if(output>DUNLIN_OUTPUT_TOKENS_MAX)output=DUNLIN_OUTPUT_TOKENS_MAX;
  if(!capability_value(model,"maxOutput",json_object_new_int64((int64_t)output)))return 0;
  uint64_t window=facts->context_limit,deployment=(uint64_t)json_object_get_int64(get(model,"deploymentLimit"));
  if(!window||(deployment&&deployment<window))window=deployment;if(window>4194304)window=4194304;

@@ -3,8 +3,20 @@
 static uint64_t min(uint64_t a,uint64_t b){return a<b?a:b;}
 dc_context_status dc_context_budget_with_input_limit(const dc_context_capabilities *c,uint64_t input,dc_context_range *r){
  if(!c||!r)return DC_CONTEXT_INVALID;*r=(dc_context_range){0};
- if(!c->requested_output||c->overhead_reserve==UINT64_MAX||c->requested_output>UINT64_MAX-c->overhead_reserve-1)return DC_CONTEXT_INVALID;
- r->output=c->output_limit?min(c->requested_output,c->output_limit):c->requested_output;
+ uint64_t requested=c->requested_output;
+#if defined(__APPLE__)
+ if(!requested){
+  /* A zero wire limit still needs room for generation in the input planner. */
+  uint64_t window=c->model_limit;
+  if(c->deployment_limit&&(!window||c->deployment_limit<window))window=c->deployment_limit;
+  if(c->client_limit&&(!window||c->client_limit<window))window=c->client_limit;
+  requested=1024;
+  if(window>c->overhead_reserve&&window-c->overhead_reserve>1)
+   requested=min(requested,1+(window-c->overhead_reserve-2)/4);
+ }
+#endif
+ if(!requested||c->overhead_reserve==UINT64_MAX||requested>UINT64_MAX-c->overhead_reserve-1)return DC_CONTEXT_INVALID;
+ r->output=c->output_limit?min(requested,c->output_limit):requested;
  if(c->model_limit&&c->deployment_limit)r->maximum=min(c->model_limit,c->deployment_limit);
  else r->maximum=c->model_limit?c->model_limit:c->deployment_limit;
  if(!r->maximum){

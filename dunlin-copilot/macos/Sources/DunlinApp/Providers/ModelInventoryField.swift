@@ -41,6 +41,36 @@ func fetchNativeModelInventory(profile: ModelProfile, directory: URL, secret: St
   return try? JSONDecoder().decode(ProviderModelInventory.self, from: Data(String(cString: raw).utf8))
 }
 
+extension ModelProfile {
+  // Both inventory entry points use this projection. A bound service receipt
+  // remains authoritative; catalog hints cannot overwrite its observed fields.
+  mutating func applyInventoryChoice(_ choice: ProviderModelChoice) {
+    guard capabilitiesRecord == nil else { return }
+    if let limit = choice.contextLimit, limit > 0 {
+      self.contextLimit = limit
+      self.contextSource = "provider-model-inventory"
+    }
+    if let limit = choice.inputLimit, limit > 0 {
+      self.inputLimit = limit
+      if self.contextSource == nil { self.contextSource = "provider-model-inventory" }
+    }
+    if let output = choice.outputLimit {
+      self.advertisedOutputLimit = output
+      self.maxOutput = min(self.maxOutput, output)
+    }
+    if let caps = choice.reasoningCapabilities {
+      self.reasoningCapabilities = caps
+      if !availableEfforts.contains(selectedThinkingControl) { reasoningEffort = nil }
+    }
+    if let toggle = choice.thinkingToggleSupported { thinkingToggleSupported = toggle }
+    if let inputs = choice.inputModalities { inputModalities = inputs }
+    if let limit = contextLimit, limit > (contextReserve ?? 512) {
+      maxOutput = min(maxOutput, limit - (contextReserve ?? 512))
+    }
+    maxOutput = min(maxOutput, effectiveOutputLimit)
+  }
+}
+
 struct ModelInventoryField: View {
   @EnvironmentObject var store: WorkspaceStore
   @Binding var profile: ModelProfile
@@ -74,21 +104,7 @@ struct ModelInventoryField: View {
       next.model = id
       next.resetConnectionCapabilities()
     }
-    if let limit = choice.contextLimit, limit > 0 {
-      next.contextLimit = limit
-      next.contextSource = "provider-model-inventory"
-    }
-    if let limit = choice.inputLimit, limit > 0 {
-      next.inputLimit = limit
-      if next.contextSource == nil { next.contextSource = "provider-model-inventory" }
-    }
-    if let output = choice.outputLimit {
-      next.outputLimit = output
-      next.maxOutput = min(next.maxOutput, output)
-    }
-    next.reasoningCapabilities = choice.reasoningCapabilities
-    next.thinkingToggleSupported = choice.thinkingToggleSupported
-    next.inputModalities = choice.inputModalities
+    next.applyInventoryChoice(choice)
     profile = next
   }
   private func load() {

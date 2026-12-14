@@ -142,6 +142,16 @@ static int temporary_default(temporary_path_run *run,int create){
  }
  return fd;
 }
+#ifdef __APPLE__
+const char *dc_project_default_path(const ah_tool_service *tools){
+ files *s=tools?tools->ctx:NULL;
+ return s&&s->temporary&&*s->temporary->output?s->temporary->output:NULL;
+}
+int dc_project_default_open(const ah_tool_service *tools){
+ files *s=tools?tools->ctx:NULL;
+ return s&&s->temporary?temporary_default(s->temporary,1):-1;
+}
+#endif
 static J *temporary_schema(files *s,J *a){
  static const char *const definitions[]={
   "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read UTF-8 text. Use a relative path for this chat’s default workspace or the exact absolute file requested by the user for external reading. External access requires trusted approval. Use nextOffset with the same path to continue a truncated page.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"path\"],\"additionalProperties\":false}}}",
@@ -153,6 +163,16 @@ static J *temporary_schema(files *s,J *a){
  for(size_t i=0;i<count;i++){
   if(s->mode==1&&(i==1||i==3))continue;
   J *entry=json_tokener_parse(definitions[i]);
+#ifdef __APPLE__
+  if(entry&&*s->temporary->output&&i<3){
+   const char *purpose[]={"Read UTF-8 text. Continue with nextOffset and the same path.",
+       "Write UTF-8 text with expected_sha256 from read_file or new for creation.",
+       "List a directory. Continue with nextAfter as after."};
+   char desc[PATH_MAX+300];
+   snprintf(desc,sizeof desc,"%s Use absolute paths. Default workspace: %s. External paths need explicit user scope and approval.",purpose[i],s->temporary->output);
+   json_object_object_add(get(entry,"function"),"description",json_object_new_string(desc));
+  }
+#endif
   if(!entry||json_object_array_add(a,entry)){json_object_put(entry);json_object_put(a);return NULL;}
  }
  return a;

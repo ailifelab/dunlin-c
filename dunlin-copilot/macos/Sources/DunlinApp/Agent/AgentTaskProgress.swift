@@ -8,6 +8,12 @@ struct AgentTaskProgress: Decodable {
   let active: Bool
   let runStatus: String?
   let hasHistory: Bool?
+
+  // A completed provider turn does not close outstanding commitments.
+  var unfinishedAfterReply: Int {
+    guard !active, runStatus == "completed" else { return 0 }
+    return todos.filter { $0.status != "completed" }.count
+  }
 }
 extension WorkspaceStore {
   func loadTaskProgress(chat: String, through: Int? = nil) {
@@ -54,7 +60,12 @@ struct AgentTaskProgressView: View {
           .accessibilityIdentifier("chat.taskProgress.history")
       }
     } label: {
-      Text("任务进度 · \(progress.counts.completed)/\(progress.todos.count)\(stopped ? " · 已停止，未完成项保留" : "")")
+      if !running, progress.unfinishedAfterReply > 0 {
+        Label("回复已结束，清单仍有 \(progress.unfinishedAfterReply) 项未完成", systemImage: "exclamationmark.circle")
+          .accessibilityIdentifier("chat.taskProgress.unfinished")
+      } else {
+        Text("任务进度 · \(progress.counts.completed)/\(progress.todos.count)\(stopped ? " · 已停止，未完成项保留" : "")")
+      }
     }.font(.callout).padding(10).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
       .accessibilityIdentifier("chat.taskProgress")
       .sheet(isPresented: $showingHistory) { TodoHistorySheet(chat: chat) }
@@ -93,7 +104,7 @@ struct TodoHistorySheet: View {
       HStack {
         Text("进度历史").font(.title3.weight(.semibold))
         Spacer()
-        Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("关闭", dismiss: dismiss).keyboardShortcut(.cancelAction)
       }
       if failed { Text("无法读取进度历史。").foregroundStyle(.secondary) }
       else if rows.isEmpty && !loading { Text("暂无进度更新。").foregroundStyle(.secondary) }
@@ -178,7 +189,7 @@ struct ProjectAgentProgressSheet: View {
         Text("项目任务进度").font(.title3.weight(.semibold))
         Spacer()
         Button("刷新") { load(nil) }.disabled(loading)
-        Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+        SheetDismissButton("关闭", dismiss: dismiss).keyboardShortcut(.cancelAction)
       }
       if failed { Text("无法读取项目进度。").foregroundStyle(.secondary) }
       else if rows.isEmpty && !loading { Text("暂无项目任务。").foregroundStyle(.secondary) }

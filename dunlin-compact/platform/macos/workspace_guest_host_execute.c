@@ -521,8 +521,8 @@ static int probe_add(struct json_object *object,const char *key,struct json_obje
     json_object_put(value);return 0;
 }
 
-ah_status workspace_local_host_probe(const workspace_guest_host_store *store,int workspace,
-    const char *const argv[],const char *input,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+static ah_status local_host_probe(const workspace_guest_host_store *store,int workspace,
+    const char *const argv[],const char *input,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out,int discovery){
     if(!out)return AH_INVALID_ARGUMENTS;
     *out=NULL;
     if(!store||!argv||!argv[0]||argv[0][0]!='/'||!hooks||!hooks->now_ms||!timeout||
@@ -543,6 +543,16 @@ ah_status workspace_local_host_probe(const workspace_guest_host_store *store,int
     char cwd[PATH_MAX];size_t remaining=4*1024*1024;
     local_job job={.hooks=hooks,.deadline=start+timeout};
     if(snapshot<0||!private_directory(snapshot)||fcntl(snapshot,F_GETPATH,cwd)<0)goto finish;
+    if(discovery||!strcmp(argv[0],"/Library/Developer/CommandLineTools/usr/bin/git")||!strcmp(argv[0],"/usr/bin/find")||!strcmp(argv[0],"/usr/bin/du")||!strcmp(argv[0],"/usr/bin/grep")){
+        workspace_snapshot_limits limits={.bytes=UINT64_C(1073741824),.entries=100000,.depth=64,.cancelled=local_cancelled,.context=&job};
+        reason="Could not retain a bounded private read input snapshot; source was not executed or modified";
+        workspace_peers peers={.gate=-1};
+        int gate=openat(store->registry,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        if(workspace_peers_load_at(workspace,gate,1,&peers))goto finish;
+        int copied=workspace_snapshot_copy(workspace,snapshot,peers.descriptors,peers.count,&limits);
+        workspace_peers_free(&peers);
+        if(copied)goto finish;
+    }
     if(input){
         if(!strncmp(input,"./",2))input+=2;
         if(!probe_copy_input(workspace,snapshot,input,1,&remaining))goto finish;
@@ -592,3 +602,6 @@ finish:
     }
     return *out?status:message(out,cap,status,reason);
 }
+
+ah_status workspace_local_host_probe(const workspace_guest_host_store *s,int root,const char *const a[],const char *input,const ah_hooks *h,size_t cap,unsigned timeout,char **out){return local_host_probe(s,root,a,input,h,cap,timeout,out,0);}
+ah_status workspace_local_host_discovery(const workspace_guest_host_store *s,int root,const char *const a[],const char *input,const ah_hooks *h,size_t cap,unsigned timeout,char **out){return local_host_probe(s,root,a,input,h,cap,timeout,out,1);}

@@ -148,7 +148,7 @@ CLI 的 `--image` 接受一个带文字提示的本地 PNG，适用于 `run` 和
 - 模型插件发送 `model`、`messages`、`stream` 及启用的函数工具定义。输入支持纯文本或一图一文，当前只处理单个 choice 的文本和 `type=function` 输出。按 `tool_calls[].index` 重组交错的 ID、名称和 JSON 参数片段，使用工具消息的 `tool_call_id` 回填。一次最多解析 64 个索引，Agent 的配置可以进一步收紧。
 - `finish_reason=stop` 与文本回复配对，`tool_calls` 与函数批次配对。长度耗尽映射为预算状态。旧式 `function_call`、响应本身的重复键或异常 JSON、批内重复调用 ID、流截断和不支持的结束原因会明确失败。对已配对的调用，函数参数字符串中的歧义 JSON、非对象或字段校验错误会进入一次纠错。若服务器直接拒绝 tools，错误包含 HTTP 状态。服务器若悄悄忽略 tools 并生成普通文本，线上协议本身无法可靠探知，需通过第 4 步验收。
 - SSE 支持 UTF-8 跨块、LF/CRLF/CR、注释心跳、同一事件的多行 data 和结束后的 usage 统计（在 `[DONE]` 前）。delta 事件仅用于展示，完整回复校验成功后才能进入会话。已展示的半句文本可能随后跟着失败或取消终态。
-- 超时包括连接与传输。流式和非流式均限制响应体总字节数，流式计入 SSE 帧。HTTPS 证书默认验证，HTTP 重定向不跟随。错误信息汇报本地原因、HTTP 状态或已知 SSE 错误类别，不抄录远端正文。工作区内的模型输出、会话数据仍可能包含用户主动传给模型的敏感内容。
+- macOS 模型传输默认采用连接 10 秒、首个响应字节 60 秒、响应字节间空闲 120 秒的独立时限；响应头与 SSE 心跳也计为活动。默认不设请求总墙钟，慢但持续响应可继续。显式正值 `requestTimeoutMs`（运行时 `model.timeout_ms`）仍是从连接开始计算的硬上限，优先于空闲缺省；取消始终有效。首字节与空闲失败分别返回 `model_first_byte_timeout` / `model_idle_timeout`，显式硬上限保留 `model request timed out`。其他平台契约本轮不变。正值 `max_response_bytes` 限制响应体总字节数，包含流式协议帧。macOS 模型的最大输出为 0 时，请求省略输出 token 上限，客户端单独累计流式 JSON 事件的内容，帧标记和心跳不占该额度。流式 JSON 事件正文合计及非流式 JSON 缓冲使用 16 MiB 本地处理边界，单条聊天消息及上下文仍按各自容量校验。HTTPS 证书默认验证，HTTP 重定向不跟随。错误信息汇报本地原因、HTTP 状态或已知 SSE 错误类别，不抄录远端正文。工作区内的模型输出、会话数据仍可能包含用户主动传给模型的敏感内容。
 - 新增原生协议的具体范围见本文首表；音视频、JPEG、多图同轮、服务端持久线程和统一的跨厂商 reasoning 表示仍未实现。模型/HTTP 可分别替换。v1 边界见 `include/dunlin/compact/model.h`、`include/dunlin/compact/http.h`，新增边界见 `include/dunlin/compact/protocol.h`、`include/dunlin/compact/http2.h`。参照 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat) 与 [libcurl 流式接收接口](https://curl.se/libcurl/c/CURLOPT_WRITEFUNCTION.html)。
 
 ## 原生流、工具与计量契约

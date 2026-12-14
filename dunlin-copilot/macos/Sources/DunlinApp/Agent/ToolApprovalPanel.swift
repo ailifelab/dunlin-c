@@ -1,5 +1,84 @@
 import AppKit
 import QuartzCore
+import CDesktop
+
+struct TurnToolClass: Hashable {
+  let tool: String
+  let executable: String
+  let target: String
+  let explanation: String
+  private struct SSH: Decodable {
+    let host: String
+    let user: String
+    let port: Int
+    let identity: String
+    let knownHosts: String
+  }
+  private struct LocalCommand: Decodable {
+    let executable: String
+    let target: String
+    let readonly: Bool
+  }
+  static func classify(_ tool: String, _ arguments: String, workspace: String) -> TurnToolClass? {
+    if ["docker_compose_up", "docker_compose_down"].contains(tool), workspace.hasPrefix("/") {
+      return TurnToolClass(tool: tool, executable: "dunlin-docker-broker", target: workspace,
+        explanation: "本回合内对绑定工作区派生的 Docker 项目执行 \(tool) 不再询问。每次仍校验 compose、挂载与容器权限；停止或回合结束后失效。")
+    }
+    if let raw = dc_ssh_class_target(tool, arguments) {
+      defer { dc_free(raw) }
+      let target = String(cString: raw)
+      guard let ssh = try? JSONDecoder().decode(SSH.self, from: Data(target.utf8)) else { return nil }
+      let host = (ssh.user.isEmpty ? "" : ssh.user + "@") + ssh.host + ":" + String(ssh.port)
+      return TurnToolClass(tool: tool, executable: "/usr/bin/ssh", target: target,
+        explanation: "本回合内对 \(host) 的 ssh 操作不再询问；仅限同一身份文件和 known_hosts 引用。停止或本回合结束后失效。")
+    }
+    if ["shell", "exec"].contains(tool) {
+      guard let raw = dc_local_command_class_target(tool, arguments, workspace, NSHomeDirectory()) else { return nil }
+      defer { dc_free(raw) }
+      guard let command = try? JSONDecoder().decode(LocalCommand.self,
+        from: Data(String(cString: raw).utf8)) else { return nil }
+      return TurnToolClass(tool: tool, executable: command.executable, target: command.target,
+        explanation: command.readonly
+          ? "本回合内对同一目标的 \(command.executable) 只读操作不再询问。停止或本回合结束后失效。"
+          : "本回合内仅完全相同的命令不再询问；参数变化仍需批准。停止或本回合结束后失效。")
+    }
+    guard ["write_file", "patch_file", "mkdir_workspace"].contains(tool), workspace.hasPrefix("/"),
+      let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
+      let path = args["path"] as? String, !path.isEmpty, !path.hasPrefix("/"),
+      !path.utf8.contains(0), !path.split(separator: "/").contains("..") else { return nil }
+    let root = URL(fileURLWithPath: workspace, isDirectory: true).standardizedFileURL
+    let parent = root.appendingPathComponent(path).standardizedFileURL.deletingLastPathComponent()
+    guard parent.path == root.path || parent.path.hasPrefix(root.path + "/") else { return nil }
+    return TurnToolClass(tool: tool, executable: "workspace-file", target: parent.path,
+      explanation: "本回合内对 \(parent.path) 的 \(tool) 操作不再询问；其他工具和目录仍需批准。停止或本回合结束后失效。")
+  }
+}
+
+// One object per Callbacks/ChatRun. No persistence, no captured Store or task.
+// Cancellation may invalidate from a worker; every access uses this lock.
+final class TurnClassAuthorizations: @unchecked Sendable {
+  private let lock = NSLock()
+  private var active = true
+  private struct Key: Hashable {
+    let kind: TurnToolClass
+    let risk: String
+  }
+  private var rules: [Key: ToolApprovalAudit] = [:]
+  func source(for kind: TurnToolClass, risk: String) -> ToolApprovalAudit? {
+    lock.lock(); defer { lock.unlock() }
+    guard active, let source = rules[Key(kind: kind, risk: risk)] else { return nil }
+    return ToolApprovalAudit(via: "turn_class", firstApprovedAt: source.firstApprovedAt, approvedBy: source.approvedBy)
+  }
+  func remember(_ source: ToolApprovalAudit, for kind: TurnToolClass, risk: String) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard active else { return false }
+    rules[Key(kind: kind, risk: risk)] = source
+    return true
+  }
+  func invalidate() {
+    lock.lock(); active = false; rules.removeAll(); lock.unlock()
+  }
+}
 
 // AppKit can synthesize a default Return action when showing a sheet even if
 // defaultButtonCell was cleared. Approval requires an explicit button action.
@@ -46,6 +125,8 @@ import QuartzCore
       button.heightAnchor.constraint(greaterThanOrEqualToConstant:34).isActive=true
       actions.addArrangedSubview(button)
     }
+    let fit = actions.fittingSize
+    actions.frame = NSRect(x: 0, y: 0, width: max(120, fit.width), height: max(44, fit.height))
     addSubview(actions)
   }
   required init?(coder:NSCoder) {nil}

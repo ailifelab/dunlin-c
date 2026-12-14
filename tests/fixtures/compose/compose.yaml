@@ -1,0 +1,25 @@
+name: ignored-fixture-project
+services:
+  owned:
+    build:
+      context: .
+      dockerfile: ${DOCKERFILE:-Dockerfile}
+      args:
+        FIXTURE_ARG: ${ARG_VALUE:-literal-default}
+    environment:
+      FIXTURE_VALUE: ${FIXTURE_VALUE}
+      REQUIRED_VALUE: ${REQUIRED_VALUE:?fixture required value missing}
+      DEFAULT_VALUE: ${MISSING_VALUE:-literal-default}
+    volumes:
+      - type: bind
+        source: ${MOUNT_DIR:?fixture mount missing}
+        target: /fixture-data
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NEW_DIR:-./created}
+        target: /fixture-created
+        bind:
+          create_host_path: true
+    command: ["/bin/sh", "-c", "cat /fixture-note; printenv FIXTURE_VALUE DEFAULT_VALUE REQUIRED_VALUE; exec sleep 300"]

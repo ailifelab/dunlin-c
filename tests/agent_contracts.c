@@ -392,6 +392,11 @@ static void begin_fixture(fixture *f,const char *name) {
     snprintf(f->sessions_path,sizeof(f->sessions_path),"%s/sessions",f->directory);
     CHECK(!ah_linux_sessions(&f->disk,f->sessions_path));
     f->allow=1; f->limits=ah_default_limits(); f->limits.task_timeout_ms=1000;
+#ifdef __APPLE__
+    /* These immediate scripted tools fit the fixture's one-second turn.
+     * Effect dispatch now reserves its full window instead of clipping it. */
+    f->limits.tool_timeout_ms=100;
+#endif
     mount_app(f);
 }
 static void unmount_app(fixture *f) {
