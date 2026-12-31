@@ -450,7 +450,34 @@ J *dc_knowledge_request(dc_store *s,J *r){
  else if(eq(op,"knowledge.source"))out=resolve_source(s,r,principal);
  else if(eq(op,"memory.subjects")){sqlite3_stmt *q=prep(s,"SELECT id,name,kind FROM memory_subjects ORDER BY name,id");J *a=json_object_new_array();int rc=SQLITE_ERROR;while(q&&(rc=sqlite3_step(q))==SQLITE_ROW){J *o=json_object_new_object();json_object_object_add(o,"id",json_object_new_string((const char*)sqlite3_column_text(q,0)));json_object_object_add(o,"name",json_object_new_string((const char*)sqlite3_column_text(q,1)));json_object_object_add(o,"kind",json_object_new_string((const char*)sqlite3_column_text(q,2)));json_object_array_add(a,o);}sqlite3_finalize(q);if(rc==SQLITE_DONE)out=reply(1,NULL,a);else{json_object_put(a);out=fail("storage_error");}}
  else if(eq(op,"memory.subject.add")){const char *id=str(r,"id"),*name=str(r,"name"),*kind=str(r,"kind");if(!kind)kind="person";if(!ident(id)||!text(name,128,0)||(!eq(kind,"person")&&!eq(kind,"shared")))out=fail("invalid_subject");else{sqlite3_stmt *q=prep(s,"INSERT INTO memory_subjects(id,name,kind) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind");if(q){bind(q,1,id);bind(q,2,name);bind(q,3,kind);}out=step(q)?reply(1,NULL,json_object_new_object()):fail("storage_error");}}
- else if(eq(op,"graph.neighbors")){const char *id=str(r,"id"),*type=str(r,"type");J *root=ident(id)?visible_node(s,principal,id):NULL;if(!root||!ident(type))out=fail("invalid_graph_root");else{sqlite3_stmt *q=prep(s,"SELECT target FROM graph_edges WHERE owner=? AND source=? AND type=? AND target IN(SELECT id FROM graph_nodes WHERE owner=? AND state='active') ORDER BY target LIMIT 100");if(q){bind(q,1,principal);bind(q,2,id);bind(q,3,type);bind(q,4,principal);}J *a=json_object_new_array();int rc=SQLITE_ERROR;while(q&&(rc=sqlite3_step(q))==SQLITE_ROW){J *target=visible_node(s,principal,(const char*)sqlite3_column_text(q,0));if(target)json_object_array_add(a,target);}sqlite3_finalize(q);if(rc==SQLITE_DONE)out=reply(1,NULL,a);else{json_object_put(a);out=fail("storage_error");}}json_object_put(root);}
+ else if(eq(op,"graph.neighbors")||eq(op,"graph.incoming")){
+  const char *id=str(r,"id"),*type=str(r,"type");
+  J *root=ident(id)?visible_node(s,principal,id):NULL;
+  if(!root||!ident(type))out=fail("invalid_graph_root");
+  else{
+   /* 独立操作名让旧服务明确拒绝入边查询。反向查找也要同时约束边与来源的持有者。 */
+   const int incoming=eq(op,"graph.incoming");
+   const char *query=incoming?
+    "SELECT source FROM graph_edges WHERE owner=? AND target=? AND type=? AND source IN"
+    "(SELECT id FROM graph_nodes WHERE owner=? AND state='active' AND scope=? AND scope_id=?) ORDER BY source LIMIT 100":
+    "SELECT target FROM graph_edges WHERE owner=? AND source=? AND type=? AND target IN"
+    "(SELECT id FROM graph_nodes WHERE owner=? AND state='active') ORDER BY target LIMIT 100";
+   sqlite3_stmt *q=prep(s,query);
+   if(q){
+    bind(q,1,principal);bind(q,2,id);bind(q,3,type);bind(q,4,principal);
+    if(incoming){bind(q,5,str(root,"scope"));bind(q,6,str(root,"scopeID"));}
+   }
+   J *a=json_object_new_array();int rc=SQLITE_ERROR;
+   while(q&&(rc=sqlite3_step(q))==SQLITE_ROW){
+    J *neighbor=visible_node(s,principal,(const char*)sqlite3_column_text(q,0));
+    if(neighbor)json_object_array_add(a,neighbor);
+   }
+   sqlite3_finalize(q);
+   if(rc==SQLITE_DONE)out=reply(1,NULL,a);
+   else{json_object_put(a);out=fail("storage_error");}
+  }
+  json_object_put(root);
+ }
  else out=fail("unsupported_knowledge_operation");free(principal);return out;
 }
 char *dc_knowledge_call(dc_store *s,const char *raw){if(!s||!raw||strlen(raw)>1048576)return NULL;J *r=dunlin_json_parse(raw,strlen(raw)),*out=json_object_is_type(r,json_type_object)?dc_knowledge_request(s,r):fail("invalid_knowledge_json");char *result=out?strdup(json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN)):NULL;json_object_put(out);json_object_put(r);return result;}

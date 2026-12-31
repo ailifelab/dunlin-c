@@ -1,13 +1,14 @@
 import CDesktop
 import CryptoKit
 import Foundation
+import Darwin
 
-struct ChatFollowup: Decodable, Sendable {
+struct ChatFollowup: Equatable, Decodable, Sendable {
   let id: String
   let text: String
 }
 
-struct QueuedMessage: Decodable, Identifiable {
+struct QueuedMessage: Equatable, Decodable, Identifiable {
   let id: String
   let receipt: String
   let preview: String
@@ -16,7 +17,7 @@ struct QueuedMessage: Decodable, Identifiable {
   let attachmentCount: Int
 }
 
-struct ChatFollowupQueue: Decodable {
+struct ChatFollowupQueue: Equatable, Decodable {
   let count: Int
   let head: ChatFollowup?
   let items: [QueuedMessage]
@@ -30,6 +31,8 @@ struct FollowupAttachmentSnapshot: Equatable {
 struct ChatFollowupTarget: Sendable {
   let chat: String
   let item: ChatFollowup
+  // 仅手动继续时允许使用此刻选中的资料，不把选择传给后续自动排队的回合。
+  let includeSelections: Bool
 }
 
 struct ChatFollowupSubmission {
@@ -81,15 +84,21 @@ extension WorkspaceStore {
   func readFollowups(_ chat: String, completion: ((ChatFollowupQueue?) -> Void)? = nil) {
     followupRequest(["op": "chat.followups.list", "chat": chat]) { reply in
       if let queue = reply?.data, reply?.ok == true {
-        self.followupQueues[chat] = (self.identityEpoch, queue)
+        if self.followupQueue(for: chat) != queue {
+          self.followupQueues[chat] = (self.identityEpoch, queue)
+        }
         completion?(queue)
       } else {
+        // 读取失败时旧的空队列不能继续充当允许发送的依据。
+        if self.followupQueues[chat] != nil { self.followupQueues.removeValue(forKey: chat) }
         completion?(nil)
       }
     }
   }
 
   func enqueueFollowup(_ chat: String, steerRun: String? = nil) {
+    guard selected == chat, !guestLocked, !terminating, pendingIdentitySwitch == nil,
+          followupSubmission(for: chat) == nil else { return }
     let attachments = steerRun == nil ? attachmentQueueRevision.map {
       FollowupAttachmentSnapshot(revision: $0, ids: [pendingAttachment?.id].compactMap { $0 } + queuedAttachments.map(\.id))
     } : nil
@@ -142,7 +151,7 @@ extension WorkspaceStore {
         let ambiguous = reply == nil || reply?.ok == true
         self.followupRetrySubmissions[chat] = ambiguous ? submission : nil
         if self.selected == chat {
-          self.error = ambiguous ? "未收到排队回执。请核对上次排队。" : "后续消息未保存，草稿已保留。请重试。"
+          self.error = ambiguous ? appText("chat_followups.check_last_queue_aca0ac75c") : appText("chat_followups.follow_up_message_523ee7665")
           if reply?.error == "attachment_selection_changed" { self.reloadPendingAttachment() }
           if !ambiguous || self.draftRevisions[chat] != submission.draftRevision {
             self.persistDraft(chat)
@@ -166,7 +175,7 @@ extension WorkspaceStore {
           let version = item.version, version.utf8.count == 64,
           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           text.utf8.count <= 65536, !text.utf8.contains(0) else {
-      completion("无法编辑这条待发消息，请重新读取队列。编辑内容未丢弃。")
+      completion(appText("chat_followups.couldnt_edit_queued_message_reload_45b416fe1"))
       return
     }
     let token = UUID()
@@ -191,27 +200,48 @@ extension WorkspaceStore {
              current.version == digest, current.text == text {
             finish(nil)
           } else {
-            finish("未能确认编辑回执，消息可能已送达或发生变化。请核对会话和队列；当前编辑内容已保留。")
+            finish(appText("chat_followups.unable_confirm_editing_b2edcf184"))
           }
         }
       } else {
         self.readFollowups(chat)
         finish(reply?.error == "followup_changed"
-          ? "这条消息已变化、已送达或已撤回，未覆盖原内容。请核对队列；当前编辑内容已保留。"
-          : "编辑未保存，请重试。当前编辑内容已保留。")
+          ? appText("chat_followups.message_changed_d2dac8d2b")
+          : appText("chat_followups.edit_saved_e6071cdc1"))
       }
     }
   }
 
+  private struct Withdrawal: Decodable {
+    let chat, id, receipt, version, state: String
+  }
+
   func withdrawFollowup(_ item: QueuedMessage, chat: String) {
-    guard selected == chat, !terminating, pendingIdentitySwitch == nil, !isEditingFollowup(in: chat) else { return }
-    followupRequest(["op": "chat.followups.withdraw", "chat": chat, "id": item.id,
-                     "receipt": item.receipt]) { reply in
-      if let queue = reply?.data, reply?.ok == true {
-        self.followupQueues[chat] = (self.identityEpoch, queue)
-      } else {
-        self.readFollowups(chat)
-        if self.selected == chat { self.error = "消息已变化，请核对发送队列。" }
+    guard selected == chat, !guestLocked, !terminating, pendingIdentitySwitch == nil,
+          !isEditingFollowup(in: chat), let handle, let version = item.version,
+          let data = try? JSONEncoder().encode(["op": "queue.withdraw", "chat": chat,
+            "id": item.id, "receipt": item.receipt, "version": version]) else { return }
+    let epoch = identityEpoch, token = UUID(), path = directory.path
+    followupEdits[chat] = (epoch, token)
+    draftQueue.async {
+      // 回执在编辑后不变。由原写者在撤回事务中比较版本，不能先读取再无条件删除。
+      let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      defer { if fd >= 0 { close(fd) } }
+      let raw = fd < 0 ? nil : dc_desktop_command_inbox(handle.raw, fd, String(decoding: data, as: UTF8.self))
+      let reply = self.decode(raw, as: WorkspaceReply<Withdrawal>.self)
+      let row = reply?.data
+      let ok = reply?.ok == true && row?.state == "withdrawn" && row?.chat == chat
+        && row?.id == item.id && row?.receipt == item.receipt && row?.version == version
+      DispatchQueue.main.async {
+        guard self.identityEpoch == epoch, self.handle === handle,
+              self.followupEdits[chat]?.token == token else { return }
+        self.readFollowups(chat) { queue in
+          guard self.followupEdits[chat]?.token == token else { return }
+          self.followupEdits.removeValue(forKey: chat)
+          if self.selected == chat && (!ok || queue == nil) {
+            self.error = appText("chat_followups.withdrawal_19705b9a9")
+          }
+        }
       }
     }
   }

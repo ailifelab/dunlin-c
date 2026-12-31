@@ -570,10 +570,10 @@ int main(int argc,char **argv){
     sql(store.db,"COMMIT");
     assert(sqlite3_open(database,&h.observer)==SQLITE_OK);
 
-    dc_workspace_guest_route approved_route={.project=&tools};
+    dc_workspace_local_route approved_route={.project=&tools};
     dc_result_capture_bridge_options options={
         .db=store.db,.chat="chat-B",.run="run-B",.tools=&tools,
-        .effects=dc_workspace_guest_effects(&approved_route),.max_source_bytes=65536,
+        .effects=dc_workspace_local_effects(&approved_route),.max_source_bytes=65536,
         .route_user=&h,.route_valid=saver_route,
         .capture={.rootfd=spool,.quota_bytes=1024*1024,.quota_files=32,.host={
             .user=&h,.is_coordinator=coordinator,.stop=stop,.route_acquire=saver_receipt_route,

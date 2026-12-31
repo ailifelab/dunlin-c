@@ -1,3 +1,4 @@
+import CDesktop
 import CryptoKit
 import Foundation
 
@@ -15,29 +16,31 @@ struct QuotaRecovery: Equatable, Codable {
   var retryAfter: Date?
   var resetDates: [String: Date]?
   var automatic: Bool?
+  // 只用于关联本机暂停回执，不携带重试授权。
+  var pauseReceipt: String?
   var needsPlanEvidence: Bool?
 
   static func label(_ key: String) -> String {
     switch key {
-    case "5h", "timed-300": return "5 小时"
-    case "7d", "timed-10080": return "7 天"
-    case "1d", "timed-1440": return "24 小时"
-    case "1h", "timed-60": return "1 小时"
-    case "30d", "timed-43200": return "30 天"
-    case "month": return "月度"
-    case "monthTotal": return "本月会员"
-    case "monthCode": return "本月 Kimi Code"
-    case "balance": return "可用余额"
+    case "5h", "timed-300": return appText("quota_recovery.hours_78d5c1060")
+    case "7d", "timed-10080": return appText("quota_recovery.days_38eefacbb")
+    case "1d", "timed-1440": return appText("quota_recovery.hours_924835674")
+    case "1h", "timed-60": return appText("quota_recovery.hour_5482d1abc")
+    case "30d", "timed-43200": return appText("quota_recovery.days_84ad2952a")
+    case "month": return appText("quota_recovery.month_2127bf0d1")
+    case "monthTotal": return appText("quota_recovery.membership_month_3ef5057bb")
+    case "monthCode": return appText("quota_recovery.month_ad37fcea7")
+    case "balance": return appText("quota_recovery.available_balance_ffcbda29a")
     case "tokens": return "Token"
     default:
-      if key.hasPrefix("timed-"), let minutes = Int(key.dropFirst(6)) { return "\(minutes) 分钟" }
-      return "套餐"
+      if key.hasPrefix("timed-"), let minutes = Int(key.dropFirst(6)) { return appText("quota_recovery.minutes_c65627ead", "\(minutes)") }
+      return appText("quota_recovery.packages_c1cfa1340")
     }
   }
 
   var limitTitle: String {
-    guard !blocked.isEmpty else { return "服务商限流，任务已暂停" }
-    return blocked.sorted().map(Self.label).joined(separator: "、") + "额度已用尽"
+    guard !blocked.isEmpty else { return appText("quota_limit_banner.services_restricted_tasks_susp_bebbc2a2c") }
+    return appText("quota.exhausted", blocked.sorted().map(Self.label).joined(separator: appText("common.list_separator")))
   }
 
   var resumeAfter: Date? {
@@ -60,21 +63,29 @@ struct QuotaRecovery: Equatable, Codable {
 
   // Missing or partial data must not turn a previously empty window into credit.
   mutating func observe(_ snapshot: ProviderUsageSnapshot?, now: Date) -> Bool {
-    let initial = attempts == 0
-    attempts = min(6, attempts + 1)
-    let exponent = min(5, max(0, attempts - 1 + retryDepth))
-    checkAt = now.addingTimeInterval(min(900, 30 * pow(2, Double(exponent))))
-    lookupUnavailable = true
-    defer {
-      if let retryAfter { checkAt = max(checkAt, retryAfter) }
-    }
-    guard let snapshot else { return false }
+    let time = now.timeIntervalSinceReferenceDate
+    var sample = dc_agent_quota_sample(now: time, earliest_reset: time,
+      retry_after: retryAfter?.timeIntervalSinceReferenceDate ?? time,
+      attempts: attempts, retry_depth: retryDepth, complete: false, blocked: true,
+      needs_plan: needsPlanEvidence == true, long_window: false)
+    if let snapshot { collect(snapshot, now: now, into: &sample) }
+    let decision = dc_agent_quota_recheck(sample)
+    attempts = decision.attempts
+    checkAt = Date(timeIntervalSinceReferenceDate: decision.check_at)
+    lookupUnavailable = decision.unavailable
+    return decision.ready
+  }
+
+  private mutating func collect(_ snapshot: ProviderUsageSnapshot, now: Date,
+                                into sample: inout dc_agent_quota_sample) {
     var seen = Set<String>(), empty = Set<String>(), dates = resetDates ?? [:]
     for window in snapshot.windows ?? [] {
-      guard window.displayText != nil else { return false }
+      let assessment = window.assessment
+      guard assessment.valid else { return }
+      if assessment.long_window { sample.long_window = true }
       let key = window.window == "timed" ? "timed-\(window.minutes ?? 0)" : window.window
       seen.insert(key)
-      if window.remainingPercent <= 0 || window.remaining == 0 {
+      if assessment.empty {
         empty.insert(key)
         if let date = window.resetDate, date > now { dates[key] = max(date, dates[key] ?? date) }
       }
@@ -84,37 +95,62 @@ struct QuotaRecovery: Equatable, Codable {
       if tokens == 0 { empty.insert("tokens") }
     }
     // A Kimi booster wallet is optional and cannot override a plan window.
-    let balances = snapshot.balances ?? []
-    var available = balances.filter { $0.kind == "available" }
-    if available.isEmpty && balances.allSatisfy({ $0.kind == "recharge" || $0.kind == "bonus" }) {
-      available = balances  // DeepSeek account wallets
-    }
-    if !seen.isEmpty { available = [] }
-    if !available.isEmpty {
-      seen.insert("balance")
-      guard available.allSatisfy({ $0.displayText != nil }) else { return false }
-      if !available.contains(where: { (Decimal(string: $0.amount, locale: Locale(identifier: "en_US_POSIX")) ?? 0) > 0 }) {
-        empty.insert("balance")
+    if seen.isEmpty, let balances = snapshot.balances, !balances.isEmpty {
+      let explicit = balances.contains { $0.kind == "available" }
+      if explicit || balances.allSatisfy({ $0.kind == "recharge" || $0.kind == "bonus" }) {
+        var positive = false
+        for balance in balances where !explicit || balance.kind == "available" {
+          let credit = balance.credit()
+          guard credit >= 0 else { return }
+          if credit > 0 { positive = true }
+        }
+        seen.insert("balance")
+        if !positive { empty.insert("balance") }
       }
     }
     // A stale positive reading cannot lift a limit before its published reset.
     for (key, date) in dates where date > now { empty.insert(key) }
     resetDates = dates.filter { empty.contains($0.key) || !seen.contains($0.key) }
     known.formUnion(seen)
-    lookupUnavailable = seen.isEmpty || !known.isSubset(of: seen)
     blocked.subtract(seen)
     blocked.formUnion(empty)
-    if let next = resetDates?.values.filter({ $0 > now }).min() { checkAt = next }
-    // An isolated positive 5h reading does not establish weekly availability.
-    if needsPlanEvidence == true && blocked.isEmpty {
-      let longWindow = seen.contains { key in
-        ["7d","month","monthCode","monthTotal","30d","plan"].contains(key) ||
-          (key.hasPrefix("timed-") && (Int(key.dropFirst(6)) ?? 0) >= 10080)
-      }
-      if !longWindow { lookupUnavailable = true }
+    sample.complete = !seen.isEmpty && known.isSubset(of: seen)
+    sample.blocked = !blocked.isEmpty
+    if let next = resetDates?.values.lazy.filter({ $0 > now }).min() {
+      sample.earliest_reset = next.timeIntervalSinceReferenceDate
     }
-    // HTTP 429 may coexist with a positive cached balance. Require another
-    // check after a delay even when the first response reports spare credit.
-    return !initial && !lookupUnavailable && blocked.isEmpty && (retryAfter ?? .distantPast) <= now
+  }
+}
+
+// 主线程处理同用户控制请求。票据被刷新或已进入执行时拒绝旧请求。
+struct QuotaPauseRequest: Decodable {
+  let id, identity, chat, run, action, snapshot: String
+  let epoch: Int64
+
+  @MainActor func apply(to tickets: inout [ChatRestart], in directory: URL) throws {
+    guard action == "quotaPause", let index = tickets.firstIndex(where: { $0.chat == chat }) else { return }
+    let ticket = tickets[index]
+    guard ticket.identity == identity, ticket.run == run,
+          let paused = try ticket.pausingQuota(in: directory, receipt: id, snapshot: snapshot) else { return }
+    tickets[index] = paused
+  }
+}
+
+extension ChatRestart {
+  // 两个入口都须核对磁盘上的完整票据。跨进程确认还绑定 Command 显示时的原始字节。
+  @MainActor func pausingQuota(in directory: URL, receipt: String, snapshot: String? = nil) throws -> Self? {
+    guard !exiting, quota?.automatic == true else { return nil }
+    let url = Self.url(directory, chat: chat)
+    let data = try Data(contentsOf: url)
+    if let snapshot, SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() != snapshot {
+      return nil
+    }
+    guard try JSONDecoder().decode(Self.self, from: data) == self else { return nil }
+    var ticket = self
+    ticket.quota?.automatic = false
+    ticket.quota?.pauseReceipt = receipt
+    // 先原子替换磁盘票据。原票据失效使在途额度回调无法继续。
+    try ticket.save(in: directory)
+    return ticket
   }
 }

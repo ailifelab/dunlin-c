@@ -111,11 +111,27 @@ extension WorkspaceStore {
         if reply?.ok == true && (operation == "catalog.refresh" || operation == "catalog.verify") {
           self.refreshThemes()
         }
-        completion(reply?.typedReply ?? WorkspaceReply(ok:false,error:"商店服务未返回有效结果",data:nil))
+        completion(reply?.typedReply ?? WorkspaceReply(ok:false,error:appText("catalog.shop_service_did_return_e55ba4201"),data:nil))
       }
     }
   }
 }
+// 第三方包名可能与内置页面同名。用页面类型选择副标题，包名始终按原文显示。
+enum CatalogHeading: Equatable {
+  case store, plugins, sources, themes, assets, detail(String)
+
+  var title: String {
+    switch self {
+    case .store: appText("catalog.shop_61f96c6aa")
+    case .plugins: appText("catalog.plugin_store_d4296f50f")
+    case .sources: appText("catalog.source_shop_7d12a6e6b")
+    case .themes: appText("catalog.skin_fc0d7cf23")
+    case .assets: appText("catalog.compatible_assets_ff097a44d")
+    case .detail(let name): name
+    }
+  }
+}
+
 struct CatalogView:View {
   @EnvironmentObject var store:WorkspaceStore
   @Environment(\.openSettings) private var openSettings
@@ -127,7 +143,7 @@ struct CatalogView:View {
   @State private var renaming:CatalogSource?
   @State private var renamedTitle=""
   @State private var kind="skill"
-  init(scope:String="global",scopeID:String="",initialKind:String="skill",closeMarketplace:(()->Void)?=nil,onTitleChange:((String?)->Void)?=nil){self.onTitleChange=onTitleChange;self.scope=scope;self.scopeID=scopeID;self.closeMarketplace=closeMarketplace;_kind=State(initialValue:initialKind)}
+  init(scope:String="global",scopeID:String="",initialKind:String="skill",initialQuery:String="",closeMarketplace:(()->Void)?=nil,onTitleChange:((CatalogHeading?)->Void)?=nil){self.onTitleChange=onTitleChange;self.scope=scope;self.scopeID=scopeID;self.closeMarketplace=closeMarketplace;_kind=State(initialValue:initialKind);_query=State(initialValue:initialQuery)}
   @State private var query=""
   @State private var title="";@State private var url="";@State private var key=""
   @State private var adding=false;@State private var error="";@State private var status=""
@@ -135,12 +151,12 @@ struct CatalogView:View {
   @State private var managingSources=false
   @State private var detail:CatalogSelection?
   @State private var assetReview:CatalogAssetReview?
-  var onTitleChange:((String?) -> Void)?
+  var onTitleChange:((CatalogHeading?) -> Void)?
   private var environmentTitle:String {
-    guard let compatibility else{return "正在检查兼容环境"}
-    if compatibility.healthy{return "DSH 兼容环境已就绪"}
-    if compatibility.state=="outdated"{return "DSH 兼容环境版本过低"}
-    return compatibility.state=="off" ? "DSH 兼容尚未开启":"DSH 兼容环境未就绪"
+    guard let compatibility else{return appText("catalog.checking_compatibility_environ_093056332")}
+    if compatibility.healthy{return appText("catalog.dsh_compatible_environment_rea_f41cb98be")}
+    if compatibility.state=="outdated"{return appText("catalog.dsh_imperative_environment_ver_ed364a065")}
+    return compatibility.state=="off" ? appText("catalog.dsh_compatibility_yet_open_fc4a0a7cf"):appText("catalog.dsh_compatible_environment_843b2aa90")
   }
   var body:some View {
     VStack(alignment:.leading,spacing:20) {
@@ -152,38 +168,42 @@ struct CatalogView:View {
       } else {
       if managingSources {
         HStack {
-          Button("返回商城"){managingSources=false}.accessibilityIdentifier("catalog.back")
-          if onTitleChange == nil {Text("商店来源").font(.title2.weight(.semibold))}
+          Button(appText("catalog.back_mall_528bc4574")){managingSources=false}.accessibilityIdentifier("catalog.back")
+          if onTitleChange == nil {Text(appText("catalog.source_shop_7d12a6e6b")).font(.title2.weight(.semibold))}
           Spacer()
-          Button("添加来源…"){adding=true}.accessibilityIdentifier("catalog.add")
+          Button(appText("catalog.add_source_db8adbfb5")){adding=true}.accessibilityIdentifier("catalog.add")
         }
       } else {
       HStack {
-        Picker("内容",selection:$kind){Text("Skills 商店").tag("skill");Text("插件商城").tag("plugin");Text("主题").tag("theme");Text("兼容资产").tag("engine-assets")}.pickerStyle(.segmented).frame(maxWidth:500)
-        Spacer();Button("管理来源"){managingSources=true}.accessibilityIdentifier("catalog.sources")
+        Picker(appText("catalog.contents_7a6883064"),selection:$kind){Text(appText("catalog.skills_shop_222491d06")).tag("skill");Text(appText("catalog.plugin_store_d4296f50f")).tag("plugin");Text(appText("catalog.theme_788db1cfe")).tag("theme");Text(appText("catalog.compatible_assets_ff097a44d")).tag("engine-assets")}.pickerStyle(.segmented).frame(maxWidth:500)
+        Spacer();Button(appText("catalog.management_sources_a0b36fdd6")){managingSources=true}.accessibilityIdentifier("catalog.sources")
       }
-      TextField("搜索名称、说明或发布者",text:$query).textFieldStyle(.roundedBorder)
+      TextField(appText("catalog.search_name_description_1359b3434"), text: $query).textFieldStyle(.roundedBorder)
+        .accessibilityIdentifier("catalog.search")
       if kind == "plugin" {
         HStack(spacing:20) {
           VStack(alignment:.leading,spacing:6) {
             Label(environmentTitle,systemImage:"puzzlepiece.extension").font(.headline)
-            Text(compatibility?.healthy == true ? "支持的插件可安装，未验证的版本请谨慎安装。" : compatibility?.state == "outdated" ? "升级前可查看兼容性风险。完成升级并验证后可安装支持的插件。" : "开启并验证兼容环境后可安装 DSH 插件。Python 插件单独检查解释器。").font(.caption).foregroundStyle(.secondary)
+            Text(compatibility?.healthy == true ? appText("catalog.supported_plugins_installed_b624f6923") : compatibility?.state == "outdated" ? appText("catalog.view_compatibility_1f9fb37ae") : appText("catalog.python_plugin_checks_7696a53a5")).font(.caption).foregroundStyle(.secondary)
           }
           Spacer()
-          Button("查看兼容环境") {closeMarketplace?();store.showSettings("DSH 兼容环境", using: openSettings)}
+          Button(compatibility?.healthy == true ? appText("catalog.view_compatible_environment_aca7e1fef") : appText("catalog.check_environment_a7d685405")) {
+            closeMarketplace?()
+            store.showSettings("DSH 兼容环境", using: openSettings)
+          }.accessibilityIdentifier("catalog.environment")
         }.padding(18).background((compatibility?.state=="outdated" ? Color.orange : store.themeTint).opacity(0.09),in:RoundedRectangle(cornerRadius:12))
       }
 
       }
       if managingSources {
-      GroupBox("本地商店来源") {
+      GroupBox(appText("catalog.source_local_stores_fa0f2cc73")) {
         VStack(alignment:.leading,spacing:10) {
-          Text("自行添加采用统一 Dunlin Catalog v1 协议的可信目录。来源保存在当前身份的本地配置文件中；修改来源不会自动下载或启用插件。").font(.callout).foregroundStyle(.secondary)
+          Text(appText("catalog.self_adds_trusted_directory_us_2b996b8e2")).font(.callout).foregroundStyle(.secondary)
           HStack {
             Text("catalog-sources.json").font(.system(.caption,design:.monospaced))
             Spacer()
-            Button("在 Finder 中显示") {NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:configurationPath)])}.disabled(configurationPath.isEmpty)
-            Button("重新读取配置",action:reload).disabled(busy)
+            Button(appText("catalog.show_finder_1280364b7")) {NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:configurationPath)])}.disabled(configurationPath.isEmpty)
+            Button(appText("catalog.reread_configuration_5d3bf702b"),action:reload).disabled(busy)
           }
         }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
       }
@@ -195,14 +215,14 @@ struct CatalogView:View {
             HStack {
               VStack(alignment:.leading,spacing:5){Text(source.title).font(.headline);Text(source.url).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)}
               Spacer()
-              Button("重命名…") {renamedTitle=source.title;renaming=source}
+              Button(appText("catalog.rename_ec4cd05f5")) {renamedTitle=source.title;renaming=source}
               if source.enabled {
-                Button("刷新"){refresh(source)};Button("导入目录…"){importCatalog(source)};Button("停用来源"){changeSource(source,false)}
-              } else {Button("恢复来源"){changeSource(source,true)}}
+                Button(appText("common.refresh")){refresh(source)};Button(appText("catalog.import_directory_dc3728fef")){importCatalog(source)};Button(appText("catalog.disable_source_620153275")){changeSource(source,false)}
+              } else {Button(appText("catalog.recovery_source_fd589aea1")){changeSource(source,true)}}
             }
             HStack {
-              Text(source.revision<0 ? "尚未下载目录":"已验签 · 修订 \(source.revision)")
-              if source.expiresAt>0 {Text("有效期至 \(Date(timeIntervalSince1970:Double(source.expiresAt)).formatted(date:.abbreviated,time:.shortened))")}
+              Text(source.revision<0 ? appText("catalog.directory_yet_downloaded_0f7038d61"):appText("catalog.approved_amended_83f73c403", "\(source.revision)"))
+              if source.expiresAt>0 {Text(appText("catalog.valid_until_f064aca68", "\(Date(timeIntervalSince1970:Double(source.expiresAt)).formatted(date:.abbreviated,time:.shortened))"))}
             }.font(.caption).foregroundStyle(.secondary)
             if !source.error.isEmpty {Label(reason(source.error),systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(.orange)}
           }.padding(12)
@@ -211,7 +231,7 @@ struct CatalogView:View {
       } else {
         let packages = sources.filter(\.enabled).flatMap { source in
           source.entries.compactMap { entry in
-            entry.kind == kind && (query.isEmpty || (entry.displayName + (entry.description ?? "") + entry.publisher).localizedCaseInsensitiveContains(query))
+            entry.kind == kind && (query.isEmpty || [entry.packageId, entry.displayName, entry.description ?? "", entry.publisher].contains { $0.localizedCaseInsensitiveContains(query) })
               ? CatalogListing(source:source, entry:entry) : nil
           }
         }
@@ -223,51 +243,53 @@ struct CatalogView:View {
           }
         }
         if packages.isEmpty && !sources.isEmpty && kind != "plugin" {
-          ContentUnavailableView(query.isEmpty ? "当前来源尚无此类内容" : "没有找到相关条目",systemImage:"magnifyingglass")
+          ContentUnavailableView(query.isEmpty ? appText("catalog.such_content_available_dd3fdfbc2") : appText("catalog.relevant_entry_found_8876ddf9c"),systemImage:"magnifyingglass")
         }
       }
-      if sources.isEmpty && (kind != "plugin" || managingSources) {ContentUnavailableView("尚未添加来源",systemImage:"storefront",description:Text("使用来源地址和发布者公钥添加目录，或导入同协议的签名目录文件。"))}
-      if !managingSources && kind == "plugin" {DiscoveryView(canInstall:compatibility?.healthy == true)}
+      if sources.isEmpty && (kind != "plugin" || managingSources) {ContentUnavailableView(appText("catalog.source_added_88ef597a7"),systemImage:"storefront",description:Text(appText("catalog.adds_directory_using_source_55a2a0495")))}
+      if !managingSources && kind == "plugin" {
+        DiscoveryView(canInstall: compatibility?.healthy == true, query: query)
       }
-      if busy {HStack {ProgressView().controlSize(.small);Text("正在下载并验证…");Spacer();Button("取消"){cancel?.cancel()}}}
+      }
+      if busy {HStack {ProgressView().controlSize(.small);Text(appText("catalog.downloading_authenticating_97ab6e988"));Spacer();Button(appText("common.cancel")){cancel?.cancel()}}}
       if !status.isEmpty {Text(status).font(.callout).foregroundStyle(.secondary)}
       if !error.isEmpty {Text(error).foregroundStyle(.red).textSelection(.enabled)}
     }.onAppear(perform:reload)
       .onChange(of:pageTitle,initial:true){_,title in onTitleChange?(title)}
       .onChange(of:store.identityEpoch){_,_ in detail=nil;assetReview=nil;managingSources=false;sources=[];configurationPath="";renaming=nil;compatibility=nil;error="";status="";busy=false;cancel?.cancel();reload()}
-      .onChange(of:kind){_,_ in reload()}
+      .onChange(of:kind){_,_ in query = ""; reload()}
       .onChange(of:store.pluginFaultNotice){_,_ in reload()}
       .onDisappear {cancel?.cancel();onTitleChange?(nil)}
       .sheet(item:$assetReview) { selection in
         VStack(alignment:.leading) {
-          HStack {Text("DSH 兼容环境").font(.title2);Spacer();Button("完成"){assetReview=nil}}
+          HStack {Text(appText("settings.dsh")).font(.title2);Spacer();Button(appText("common.done")){assetReview=nil}}
           ScrollView {CompatibilityView(catalogAssetDigest:selection.id)}
         }.padding(24).frame(width:720,height:570)
       }
       .sheet(item:$renaming){source in
         VStack(alignment:.leading,spacing:18) {
-          Text("重命名来源").font(.title2.weight(.semibold))
-          TextField("来源名称",text:$renamedTitle)
-          Text("目录地址和公钥保持不变。如需更换发布者，请添加新的来源。").font(.caption).foregroundStyle(.secondary)
-          HStack {Spacer();Button("取消"){renaming=nil};Button("保存") {
+          Text(appText("catalog.rename_source_8067b6e8d")).font(.title2.weight(.semibold))
+          TextField(appText("catalog.source_name_f5a07dbcf"),text:$renamedTitle)
+          Text(appText("catalog.directory_address_public_b8646e616")).font(.caption).foregroundStyle(.secondary)
+          HStack {Spacer();Button(appText("common.cancel")){renaming=nil};Button(appText("common.save")) {
             store.catalogRequest(["op":"catalog.rename","id":source.id,"title":renamedTitle],as:[CatalogSource].self){r in if r.ok {sources=r.data ?? [];renaming=nil;error=""}else{error=reason(r.error ?? "")}}
           }.disabled(renamedTitle.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)}
         }.padding(24).frame(width:500)
       }
       .sheet(isPresented:$adding){
         VStack(alignment:.leading,spacing:20){
-          Text("添加商店来源").font(.title2.weight(.semibold))
-          Form {TextField("名称",text:$title);TextField("HTTPS 目录地址",text:$url);TextField("Ed25519 公钥（64 位十六进制）",text:$key)}
-          Text("请从发布者的可信渠道核对公钥。信任来源只允许验证和浏览目录，插件运行权限仍需单独准入。").font(.callout).foregroundStyle(.secondary)
-          HStack {Spacer();Button("取消"){adding=false};Button("信任并添加"){add()}.buttonStyle(.borderedProminent).disabled(title.isEmpty||url.isEmpty||key.count != 64)}
+          Text(appText("catalog.add_shop_source_104e725ca")).font(.title2.weight(.semibold))
+          Form {TextField(appText("chat_schedule.name_d44e9b3d3"),text:$title);TextField(appText("catalog.https_directory_address_088dce50f"),text:$url);TextField(appText("catalog.ed_public_key_bit_hexadecimal_e000569e4"),text:$key)}
+          Text(appText("catalog.check_public_key_cfd6c333b")).font(.callout).foregroundStyle(.secondary)
+          HStack {Spacer();Button(appText("common.cancel")){adding=false};Button(appText("catalog.trust_add_35cdc7f9a")){add()}.buttonStyle(.borderedProminent).disabled(title.isEmpty||url.isEmpty||key.count != 64)}
         }.padding(28).frame(width:650)
       }
   }
-  private var pageTitle:String {
+  private var pageTitle: CatalogHeading {
     if let detail,let source=sources.first(where:{$0.id==detail.source}),
-       let entry=source.entries.first(where:{$0.id==detail.package}) {return entry.displayName}
-    if managingSources {return "商店来源"}
-    return kind=="plugin" ? "插件商城" : kind=="theme" ? "皮肤" : kind=="engine-assets" ? "兼容资产" : "商店"
+       let entry=source.entries.first(where:{$0.id==detail.package}) {return .detail(entry.displayName)}
+    if managingSources {return .sources}
+    return kind=="plugin" ? .plugins : kind=="theme" ? .themes : kind=="engine-assets" ? .assets : .store
   }
   private func reload(){store.catalogRequest(["op":"catalog.config"],as:CatalogConfiguration.self){r in configurationPath=r.data?.path ?? ""};store.extensionRequest(["op":"compat.status"],as:CompatibilityStatus.self){r in compatibility=r.data};store.catalogRequest(["op":"catalog.list"],as:[CatalogSource].self){r in if r.ok {sources=r.data ?? [];error=""} else {sources=[];error=reason(r.error ?? "")}}}
   private func add(){store.catalogRequest(["op":"catalog.add","id":UUID().uuidString,"title":title,"url":url,"publicKey":key.lowercased()],as:[CatalogSource].self){r in if r.ok {sources=r.data ?? [];adding=false;title="";url="";key="";error=""}else{error=reason(r.error ?? "")}}}
@@ -275,7 +297,7 @@ struct CatalogView:View {
     busy=true;error="";status="";let box=Callbacks();cancel=box
     store.catalogRequest(["op":"catalog.refresh","id":source.id],as:[CatalogSource].self,cancel:box){r in
       busy=false;cancel=nil
-      if r.ok {sources=r.data ?? [];status="目录已验证"}
+      if r.ok {sources=r.data ?? [];status=appText("catalog.directory_validated_78fe63bec")}
       else {
         error=reason(r.error ?? "")
         store.catalogRequest(["op":"catalog.list"],as:[CatalogSource].self) { cached in
@@ -288,7 +310,7 @@ struct CatalogView:View {
   private func readJSON(max:Int)->String? {
     let panel=NSOpenPanel();panel.canChooseDirectories=false;panel.canChooseFiles=true;panel.allowsMultipleSelection=false
     guard panel.runModal() == .OK,let url=panel.url else{return nil}
-    do {let size=(try url.resourceValues(forKeys:[.fileSizeKey])).fileSize ?? Int.max;guard size<=max else{error="文件超过允许大小";return nil};return try String(contentsOf:url,encoding:.utf8)}catch{self.error=error.localizedDescription;return nil}
+    do {let size=(try url.resourceValues(forKeys:[.fileSizeKey])).fileSize ?? Int.max;guard size<=max else{error=appText("catalog.file_excess_allowed_3ca062d6b");return nil};return try String(contentsOf:url,encoding:.utf8)}catch{self.error=error.localizedDescription;return nil}
   }
   private func importCatalog(_ source:CatalogSource){guard let raw=readJSON(max:4194304) else{return};store.catalogRequest(["op":"catalog.verify","id":source.id,"envelope":raw],as:[CatalogSource].self){r in if r.ok {sources=r.data ?? [];error=""}else{error=reason(r.error ?? "")}}}
   private func reviewAsset(_ digest:String){assetReview=CatalogAssetReview(id:digest)}
@@ -297,9 +319,9 @@ struct CatalogView:View {
     if offline {guard let raw=readJSON(max:12582912) else{return};request["archive"]=raw}
     busy=true;error="";let box=Callbacks();cancel=box
     store.catalogRequest(request,as:NoData.self,cancel:box){r in busy=false;cancel=nil;if r.ok {
-      status=entry.kind=="engine-assets" ? "已下载并验证 \(entry.displayName) \(version.version)，可审核切换。" :
-        "已安装 \(entry.displayName) \(version.version)，内容保存在本地库。"
-      if let destination,entry.kind=="skill" {store.workspaceRequest(["op":"skills.bind","scope":destination.scope,"scopeID":destination.id,"source":"catalog:"+source.id,"package":entry.packageId,"version":version.version,"mode":"enable"],as:NoData.self){r in if !r.ok{error=reason(r.error ?? "")}else{status="已安装并启用 "+entry.displayName+" · "+destination.name}}}
+      status=entry.kind=="engine-assets" ? appText("catalog.downloaded_validated_approval_3ec926512", "\(entry.displayName)", "\(version.version)") :
+        appText("catalog.installed_contents_stored_loca_0f34d9d08", "\(entry.displayName)", "\(version.version)")
+      if let destination,entry.kind=="skill" {store.workspaceRequest(["op":"skills.bind","scope":destination.scope,"scopeID":destination.id,"source":"catalog:"+source.id,"package":entry.packageId,"version":version.version,"mode":"enable"],as:NoData.self){r in if !r.ok{error=reason(r.error ?? "")}else{status=appText("catalog.installed_enabled_535211f83")+entry.displayName+" · "+destination.name}}}
       reload()
     }else{error=reason(r.error ?? "")}}
   }
@@ -307,50 +329,50 @@ struct CatalogView:View {
 }
 func catalogReason(_ code:String)->String {
   switch code {
-  case "source_config_invalid":return "来源配置文件格式无效或超过大小限制，请修正后重新读取；文件未被覆盖"
-  case "source_config_unreadable":return "来源配置文件无法读取，请检查权限或文件类型"
-  case "source_identity_changed":return "已有来源的地址或公钥已改变，请恢复原值，或使用新标识添加来源"
-  case "engine_asset_download_failed":return "兼容资产下载失败，请重试"
-  case "engine_asset_digest_mismatch","invalid_engine_asset_archive","engine_asset_integrity_failed":return "兼容资产未通过完整性验证"
-  case "catalog_changed_during_asset_download":return "下载期间目录已变化，请重新选择版本"
-  case "compatibility_asset_provider_unsupported":return "当前客户端不支持此兼容资产的引擎版本"
-  case "source_config_conflict":return "来源标识或地址存在冲突，请检查配置文件"
-  case "source_config_write_failed":return "来源配置未能写入，修改未保存"
-  case "source_config_commit_pending","source_config_durability_unknown":return "配置写入结果需要核对，请重新读取配置后确认"
-  case "dsh_environment_not_ready":return "DSH 兼容环境尚未就绪，请先在设置中开启"
-  case "dsh_version_unsupported":return "插件要求的 DSH 版本不受当前兼容环境支持"
-  case "python_environment_not_ready":return "请先配置并验证此插件需要的 Python 环境"
-  case "extension_service_unsupported":return "此插件需要的服务接口尚不兼容"
-  case "extension_host_unsupported":return "此插件需要的运行环境尚不受支持"
-  case "extension_host_not_ready":return "需要兼容环境，当前不能安装"
-  case "theme_host_not_ready":return "此主题需要的宿主尚未就绪"
-  case "source_disabled":return "来源已停用"
-  case "version_withdrawn":return "发布者已撤回此版本，禁止启用"
-  case "cached_catalog_expired":return "已验签的缓存目录已过期，来源尚未提供新版本。请在来源更新后刷新"
-  case "catalog_expired","catalog_missing_or_expired","invalid_or_expired_catalog":return "目录无效或已过期，请刷新签名目录"
-  case "invalid_signature_or_envelope":return "目录签名未通过，请核对来源公钥"
-  case "catalog_revision_rollback_or_conflict","immutable_catalog_version_changed":return "来源版本发生回退或相同版本内容被修改，已拒绝更新"
+  case "source_config_invalid":return appText("catalog.source_profile_format_invalid_2c070eb67")
+  case "source_config_unreadable":return appText("catalog.source_profile_readable_8b21a5c6c")
+  case "source_identity_changed":return appText("catalog.address_public_key_e4adf8721")
+  case "engine_asset_download_failed":return appText("catalog.compatible_asset_download_fail_7e601a155")
+  case "engine_asset_digest_mismatch","invalid_engine_asset_archive","engine_asset_integrity_failed":return appText("catalog.compatible_assets_were_validat_3ca0ef7fe")
+  case "catalog_changed_during_asset_download":return appText("catalog.directory_changed_while_downlo_1cda12f53")
+  case "compatibility_asset_provider_unsupported":return appText("catalog.client_does_fafee7948")
+  case "source_config_conflict":return appText("catalog.there_conflict_over_source_e6db161b6")
+  case "source_config_write_failed":return appText("catalog.source_configuration_failed_wr_d7087057e")
+  case "source_config_commit_pending","source_config_durability_unknown":return appText("catalog.profile_writing_results_need_8856a071b")
+  case "dsh_environment_not_ready":return appText("catalog.dsh_compatible_environments_0b091f1ae")
+  case "dsh_version_unsupported":return appText("catalog.dsh_version_requested_6ef92722c")
+  case "python_environment_not_ready":return appText("catalog.configure_verify_a4e2b9f48")
+  case "extension_service_unsupported":return appText("catalog.service_interface_required_2eaf6f34c")
+  case "extension_host_unsupported":return appText("catalog.operating_environment_required_5e3a08a44")
+  case "extension_host_not_ready":return appText("catalog.need_compatible_environment_cu_a3c7f0f9f")
+  case "theme_host_not_ready":return appText("catalog.host_needed_684ccbd5a")
+  case "source_disabled":return appText("catalog.source_disabled_54501b16b")
+  case "version_withdrawn":return appText("catalog.publisher_withdrawn_ed5768cd4")
+  case "cached_catalog_expired":return appText("catalog.verified_cache_directory_aefca15bf")
+  case "catalog_expired","catalog_missing_or_expired","invalid_or_expired_catalog":return appText("catalog.directory_invalid_44a0d2d99")
+  case "invalid_signature_or_envelope":return appText("catalog.catalog_signature_verification_failed_c_0e936324b")
+  case "catalog_revision_rollback_or_conflict","immutable_catalog_version_changed":return appText("catalog.source_version_retreated_9a3fcaa00")
   case "catalog_page_mismatch","catalog_cursor_cycle","invalid_catalog_cursor_url":
-    return "目录分页信息不一致，已保留上次验签的目录"
-  case "catalog_page_limit":return "目录页数超过限制，已保留上次验签的目录"
-  case "catalog_source_changed":return "目录来源已变化，请刷新后重试"
-  case "package_digest_mismatch","manifest_contract_mismatch":return "包内容与已签署清单不一致，已拒绝安装"
-  case "unsafe_or_incomplete_archive":return "包中有不安全路径、超限文件或不完整内容"
-  case "platform_or_architecture_unsupported":return "不支持当前系统或处理器"
-  case "dependencies_not_resolved":return "依赖尚未满足"
-  case "catalog_dependency_cycle":return "依赖形成循环"
-  case "catalog_dependency_version_conflict":return "同一软件包要求不同版本"
-  case "catalog_dependency_limit":return "所需依赖超过目录容量"
-  case "invalid_catalog_dependency":return "存在无效或跨来源依赖"
-  case "version_missing":return "签名目录中没有所需版本"
+    return appText("catalog.directory_breakout_information_21b0c8ef4")
+  case "catalog_page_limit":return appText("catalog.table_contents_exceeded_de5a2cb0f")
+  case "catalog_source_changed":return appText("catalog.source_directory_ee10e9c64")
+  case "package_digest_mismatch","manifest_contract_mismatch":return appText("catalog.contents_package_0e4c71a7b")
+  case "unsafe_or_incomplete_archive":return appText("catalog.unsafe_path_excess_file_bf858d844")
+  case "platform_or_architecture_unsupported":return appText("catalog.system_processor_1a8a1cdb2")
+  case "dependencies_not_resolved":return appText("catalog.reliance_satisfied_114c5744b")
+  case "catalog_dependency_cycle":return appText("catalog.reliance_formation_cycles_4e906e61d")
+  case "catalog_dependency_version_conflict":return appText("catalog.same_package_requires_differen_29a5784bc")
+  case "catalog_dependency_limit":return appText("catalog.need_rely_more_f7c9e478a")
+  case "invalid_catalog_dependency":return appText("catalog.existence_invalid_cross_7cab58950")
+  case "version_missing":return appText("catalog.there_required_version_b28beaebe")
   case "catalog_plan_changed","catalog_install_state_changed","invalid_catalog_plan_digest":
-    return "目录或本地版本已变化，请重新查看依赖方案"
-  case "catalog_dependency_unavailable":return "缺少可用的精确依赖版本"
-  case "catalog_install_state_unknown":return "安装结果待核对，请重新读取本地库"
-  case "unknown_dunlin_abi":return "未声明受支持的 Dunlin C 接口版本"
-  case "catalog_download_failed":return "目录下载未完成，已保留上次验签的目录"
-  case "package_download_failed":return "下载未完成，已安装版本保留"
-  case "cancelled":return "已取消"
+    return appText("catalog.directory_local_version_20b25ca96")
+  case "catalog_dependency_unavailable":return appText("catalog.accurate_versions_missing_20de5d656")
+  case "catalog_install_state_unknown":return appText("catalog.install_results_checked_db67617ab")
+  case "unknown_dunlin_abi":return appText("catalog.undeclared_dunlin_interface_ve_16581ac02")
+  case "catalog_download_failed":return appText("catalog.directory_download_7efb88374")
+  case "package_download_failed":return appText("catalog.download_completed_version_ins_bdb05c340")
+  case "cancelled":return appText("agent_collaboration.canceled_a37778f17")
   default:return code
   }
 }
@@ -396,20 +418,25 @@ private struct CatalogPackageRow:View {
         if !selected.reason.isEmpty {
           Label(catalogReason(selected.reason),systemImage:"exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
         } else if entry.kind != "skill" && entry.kind != "engine-assets" {
-          Label("未验证的版本请谨慎安装。",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
+          Label(appText("catalog.unverified_versions_should_car_ab37f90ed"),systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
         }
         HStack {
           if entry.versions.count>1 {
-            Picker("版本",selection:Binding(get:{self.selected?.version ?? ""},set:{version=$0})) {
+            Picker(appText("catalog.version_5f76b2bf8"),selection:Binding(get:{self.selected?.version ?? ""},set:{version=$0})) {
               ForEach(entry.versions){Text($0.version).tag($0.version)}
             }.labelsHidden().fixedSize()
           } else {Text(selected.version).font(.caption.monospacedDigit()).foregroundStyle(.secondary)}
           Spacer()
-          Button(entry.kind=="skill" ? "查看并安装":"详情…"){showDetail(selected.version)}.accessibilityIdentifier("catalog.detail."+entry.packageId)
+          if entry.kind == "skill" && selected.installed {
+            Label(appText("catalog.already_local_library_e250e88b4"), systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary)
+          }
+          Button(entry.kind == "skill" && !selected.installed ? appText("catalog.view_install_6a65264fa") : appText("catalog.details_2872b73ac")) {
+            showDetail(selected.version)
+          }.accessibilityIdentifier("catalog.detail." + entry.packageId)
           if entry.kind == "engine-assets" {
             assetAction(selected,busy:busy,review:reviewAsset,download:{install(selected,false)})
           } else if entry.kind != "skill" {
-            Menu(selected.installed ? "已安装":"安装") {Button("下载并安装"){install(selected,false)};Button("从文件验证安装…"){install(selected,true)}}.disabled(busy || !selected.installable)
+            Menu(selected.installed ? appText("catalog.installed_a8b6c39dc"):appText("catalog.install_e8f88f51c")) {Button(appText("catalog.download_install_ac69f68b7")){install(selected,false)};Button(appText("catalog.install_file_validation_1941f6262")){install(selected,true)}}.disabled(busy || !selected.installable)
           }
         }
       }
@@ -420,9 +447,9 @@ private struct CatalogPackageRow:View {
 
 @ViewBuilder private func assetAction(_ version:CatalogVersion,busy:Bool,review:@escaping(String)->Void,download:@escaping()->Void) -> some View {
   if let digest=version.reviewableAssetDigest {
-    Button("审核切换…"){review(digest)}.disabled(busy).accessibilityIdentifier("catalog.engine.review")
+    Button(appText("catalog.verify_switch_da8f208a7")){review(digest)}.disabled(busy).accessibilityIdentifier("catalog.engine.review")
   } else {
-    Button("下载并验证",action:download).disabled(busy || !version.installable).accessibilityIdentifier("catalog.engine.download")
+    Button(appText("catalog.download_verify_9ffe17fac"),action:download).disabled(busy || !version.installable).accessibilityIdentifier("catalog.engine.download")
   }
 }
 
@@ -445,9 +472,9 @@ private struct CatalogPackageDetail:View {
   @State private var dependencyReviewLoading = false
   @State private var dependencyReviewError = ""
   private var destinations:[CatalogDestination] {
-    var choices=[CatalogDestination(scope:"global",id:"",name:"全局启用")]
-    choices += store.projects.map{CatalogDestination(scope:"project",id:$0.id,name:"项目 · "+$0.name)}
-    if let chat=store.selectedChat {choices.append(CatalogDestination(scope:"chat",id:chat.id,name:"聊天 · "+chat.title))}
+    var choices=[CatalogDestination(scope:"global",id:"",name:appText("catalog.global_enabled_301f47327"))]
+    choices += store.projects.map{CatalogDestination(scope:"project",id:$0.id,name:appText("catalog.item_3502bf77e")+$0.name)}
+    if let chat=store.selectedChat {choices.append(CatalogDestination(scope:"chat",id:chat.id,name:appText("catalog.chat_96dabf24d")+chat.title))}
     return choices
   }
   private var selected:CatalogVersion? {entry.versions.first{$0.version==(version.isEmpty ? initialVersion:version)}}
@@ -462,61 +489,64 @@ private struct CatalogPackageDetail:View {
           }.frame(maxWidth:.infinity,alignment:.leading).padding(22).background(store.themeSurface,in:RoundedRectangle(cornerRadius:12))
           HStack(spacing:24) {
             VStack(alignment:.leading) {
-              Text("安装到").font(.callout)
-              Picker("安装到",selection:$destination){
-                Text("仅下载到本地库").tag(nil as CatalogDestination?)
+              Text(appText("catalog.installed_cf919c105")).font(.callout)
+              Picker(appText("catalog.installed_cf919c105"),selection:$destination){
+                Text(appText("catalog.download_local_library_only_d1e2b224f")).tag(nil as CatalogDestination?)
                 ForEach(destinations,id:\.self){Text($0.name).tag(Optional($0))}
               }.labelsHidden()
             }
             VStack(alignment:.leading) {
-              Text("版本").font(.callout)
-              Picker("版本",selection:Binding(get:{selected.version},set:{version=$0})){
+              Text(appText("catalog.version_5f76b2bf8")).font(.callout)
+              Picker(appText("catalog.version_5f76b2bf8"),selection:Binding(get:{selected.version},set:{version=$0})){
                 ForEach(entry.versions){Text($0.version).tag($0.version)}
               }.labelsHidden()
             }
           }
           VStack(alignment:.leading,spacing:12) {
-            Text("使用要求").font(.headline)
-            if let platforms=selected.platforms {Text("适用平台 · "+platforms.joined(separator:" / "))}
-            if let capabilities=selected.capabilities,!capabilities.isEmpty {Text("声明的能力 · "+capabilities.joined(separator:"、"))}
-            Text("启用 Skill 后，文件、命令和账号授权仍由权限设置管理。")
-            Text(selected.installable ? "来源签名、包摘要和兼容条件会在安装时校验。" : catalogReason(selected.reason))
+            Text(appText("catalog.use_requirements_450b2b1b9")).font(.headline)
+            if let platforms=selected.platforms {Text(appText("catalog.application_platform_779e2829a")+platforms.joined(separator:" / "))}
+            if let capabilities=selected.capabilities,!capabilities.isEmpty {Text(appText("catalog.capacity_make_declaration_f67f5af30")+capabilities.joined(separator: appText("common.list_separator")))}
+            Text(appText("catalog.authorization_files_orders_97dd32dd2"))
+            Text(selected.installable ? appText("catalog.source_signatures_bag_summarie_30c59b05a") : catalogReason(selected.reason))
             Text("SHA-256 · "+selected.digest).font(.caption.monospaced()).textSelection(.enabled)
           }.font(.callout).frame(maxWidth:.infinity,alignment:.leading).padding(22).background(store.themeSurface,in:RoundedRectangle(cornerRadius:12))
         } else {
           let gate=selected.reason
           let blocked = ["dsh_version_unsupported","extension_service_unsupported","extension_host_unsupported","platform_or_architecture_unsupported","unknown_dunlin_abi"].contains(gate)
           VStack(alignment:.leading,spacing:10) {
-            Text(blocked ? "当前不兼容" : (selected.installable || gate == "dsh_environment_not_ready") ? "支持的适配档位" : "安装条件尚未满足").font(.headline)
+            Text(blocked ? appText("catalog.incompatibility_eeb30270c") : (selected.installable || gate == "dsh_environment_not_ready") ? appText("catalog.supported_fit_slots_51085091d") : appText("catalog.installation_conditions_yet_me_d05cd41ac")).font(.headline)
             Text(entry.description ?? entry.displayName)
           }.padding(20).frame(maxWidth:.infinity,alignment:.leading)
             .background((blocked ? Color.orange:store.themeTint).opacity(0.10),in:RoundedRectangle(cornerRadius:12))
           VStack(spacing:0){
-            detailRow(entry.kind=="engine-assets" ? "兼容引擎" : "插件类型",selected.engines?.host=="node-dsh" ? "DSH / TypeScript":selected.engines?.host ?? "未声明")
+            detailRow(entry.kind=="engine-assets" ? appText("catalog.compatible_engine_862166935") : appText("catalog.plugin_type_93603925b"),selected.engines?.host=="node-dsh" ? "DSH / TypeScript":selected.engines?.host ?? appText("catalog.stated_524a0bd8b"))
             Divider()
-            detailRow("兼容基线",selected.engines?.dsh ?? selected.engines?.dunlin ?? "未声明")
+            detailRow(appText("catalog.compatible_baselines_c5694d560"),selected.engines?.dsh ?? selected.engines?.dunlin ?? appText("catalog.stated_524a0bd8b"))
             Divider()
-            detailRow("能力检查",selected.installable ? "符合当前安装条件":catalogReason(gate))
+            detailRow(appText("catalog.competency_check_5a474bc40"),selected.installable ? appText("catalog.match_installation_conditions_3e995c921"):catalogReason(gate))
           }.padding(.horizontal,20).background(store.themeSurface)
           VStack(alignment:.leading,spacing:12) {
             Text(source.title+" · "+entry.publisher+" · "+entry.license)
-            Text(entry.kind=="engine-assets" ? "下载并验证后，可审核切换兼容环境。" : "安装在商城中进行，实际启用时检查运行环境与依赖。")
+            Text(entry.kind=="engine-assets" ? appText("catalog.after_downloading_validation_7d58cd280") : appText("catalog.installed_mall_b3511fde4"))
             Text("SHA-256 · "+selected.digest).font(.caption.monospaced()).textSelection(.enabled)
           }.foregroundStyle(.secondary)
         }
         Spacer(minLength:20)
         HStack {
-          Button("返回商城", action: back).accessibilityIdentifier("catalog.detail.back")
+          Button(appText("catalog.back_mall_528bc4574"), action: back).accessibilityIdentifier("catalog.detail.back")
           Spacer()
           if selected.reason == "dependencies_not_resolved" {
-            Button("查看依赖方案…") { loadDependencyReview(selected.version) }
+            Button(appText("catalog.view_dependency_scheme_dcf095180")) { loadDependencyReview(selected.version) }
               .disabled(busy || dependencyReviewLoading)
               .accessibilityIdentifier("catalog.review-dependencies")
           }
           if entry.kind=="skill" {
-            Button("从文件安装…"){install(selected,true,destination)}.disabled(busy || !selected.installable)
-            Button(destination==nil ? "下载到本地库" : "下载并启用"){install(selected,false,destination)}
-              .buttonStyle(.borderedProminent).disabled(busy || !selected.installable)
+            Button(appText("catalog.install_file_ba20b64ff")){install(selected,true,destination)}.disabled(busy || !selected.installable)
+            Button(selected.installed ? (destination == nil ? appText("catalog.already_local_library_e250e88b4") : appText("catalog.enable_downloaded_version_0fefc4894"))
+                                      : (destination == nil ? appText("catalog.download_local_library_425df8926") : appText("catalog.download_enable_74096cb27"))) {
+              install(selected,false,destination)
+            }.buttonStyle(.borderedProminent)
+              .disabled(busy || !selected.installable || (selected.installed && destination == nil))
           } else if entry.kind=="engine-assets" {
             assetAction(selected,busy:busy,review:reviewAsset,download:{install(selected,false,nil)})
           }
@@ -545,7 +575,7 @@ private struct CatalogPackageDetail:View {
       dependencyReviewLoading = false
       guard selected?.version == requestedVersion else { return }
       if reply.ok, case .review(let plan)? = reply.data { dependencyReview = plan; return }
-      dependencyReviewError = catalogReason(reply.error ?? "无法读取依赖方案")
+      dependencyReviewError = catalogReason(reply.error ?? appText("catalog.could_read_dependency_scheme_6b4f2e16c"))
       if case .problem(let problem)? = reply.data, let package = problem.package {
         dependencyReviewError += " · " + package + (problem.version.map { " " + $0 } ?? "")
       }
@@ -568,31 +598,31 @@ private struct CatalogDependencyReviewSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("依赖方案").font(.title2.weight(.semibold))
-      Text("目录修订 \(review.revision) · \(review.keyID)").foregroundStyle(.secondary)
+      Text(appText("catalog.reliance_programmes_f955faa8f")).font(.title2.weight(.semibold))
+      Text(appText("catalog.revision_catalogue_f7a0611ae", "\(review.revision)", "\(review.keyID)")).foregroundStyle(.secondary)
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
           ForEach(review.items) { item in
             VStack(alignment: .leading, spacing: 5) {
               Text(item.displayName + " · " + item.version).font(.headline)
-              if review.installed.contains(item.package) { Text("已在本地库").foregroundStyle(.secondary) }
-              Text("包 SHA-256 " + item.digest).font(.caption.monospaced()).textSelection(.enabled)
-              Text("清单 SHA-256 " + item.manifestDigest).font(.caption.monospaced()).textSelection(.enabled)
+              if review.installed.contains(item.package) { Text(appText("catalog.already_local_library_e250e88b4")).foregroundStyle(.secondary) }
+              Text(appText("catalog.package_sha_eb161ceab") + item.digest).font(.caption.monospaced()).textSelection(.enabled)
+              Text(appText("catalog.list_sha_8dc152753") + item.manifestDigest).font(.caption.monospaced()).textSelection(.enabled)
             }.frame(maxWidth: .infinity, alignment: .leading)
           }
         }
       }
-      Text("方案摘要 \(review.planDigest)").font(.caption.monospaced()).textSelection(.enabled)
+      Text(appText("catalog.programme_summary_7a61c6fc2", "\(review.planDigest)")).font(.caption.monospaced()).textSelection(.enabled)
       if !status.isEmpty { Text(status).font(.callout) }
       HStack {
         Spacer()
         if let request {
           ProgressView().controlSize(.small)
-          Button("取消下载") { request.cancel() }
+          Button(appText("catalog.cancel_download_14d1e349b")) { request.cancel() }
         } else {
-          SheetDismissButton("关闭", dismiss: dismiss)
+          SheetDismissButton(appText("common.close"), dismiss: dismiss)
           if !installed {
-            Button("安装所列版本", action: install).buttonStyle(.borderedProminent)
+            Button(appText("catalog.install_list_version_d7a5098fa"), action: install).buttonStyle(.borderedProminent)
           }
         }
       }
@@ -611,10 +641,10 @@ private struct CatalogDependencyReviewSheet: View {
       request = nil
       if response.ok, let completed = response.data?.installed, let reused = response.data?.reused {
         installed = true
-        status = "已安装 \(completed.count) 个版本，复用 \(reused.count) 个本地版本。"
+        status = appText("catalog.versions_installed_local_versi_98c2dbf37", "\(completed.count)", "\(reused.count)")
         onInstalled()
       } else {
-        status = catalogReason(response.error ?? "安装失败")
+        status = catalogReason(response.error ?? appText("catalog.installing_failed_a8581cc00"))
         if let package = response.data?.package { status += " · " + package }
       }
     }

@@ -61,6 +61,11 @@ char *dc_test_connection(dc_store *s,const char *raw,const char *secret,const dc
  if(!admitted){sql(s,"ROLLBACK");json_object_put(p);return reply(0,"test_storage_error",NULL);}
  dunlin_http_v1 v1={post,&t};dunlin_http_v2 v2={post2,&t};dunlin_model_metrics metrics={0};
  dunlin_model_config config={.base_url=text(p,"endpoint"),.model=text(p,"testModel"),.timeout_ms=120000,.max_response_bytes=65536,.http=&v1};
+#ifdef __APPLE__
+ /* 与已保存的账号模型一致。套餐传输要求流式且禁止服务端留存，协议层仍须收到完整终态。 */
+ const char *auth=text(p,"authentication");
+ config.stream=auth&&!strcmp(auth,"chatgpt-account");
+#endif
  const char *wire=text(p,"protocolName");dunlin_protocol kind=!strcmp(wire,"responses")?DUNLIN_PROTOCOL_RESPONSES:!strcmp(wire,"anthropic")?DUNLIN_PROTOCOL_ANTHROPIC:!strcmp(wire,"ollama")?DUNLIN_PROTOCOL_OLLAMA:!strcmp(wire,"gemini")?DUNLIN_PROTOCOL_GEMINI:DUNLIN_PROTOCOL_CHAT;
  dunlin_protocol_options options={.protocol=kind,.max_tokens=1024,.metrics=&metrics,.http=&v2};dunlin_model_events events={.user=hooks?hooks->user:NULL,.cancelled=hooks?hooks->cancelled:NULL};
  J *messages=json_object_new_array(),*message=json_object_new_object(),*tools=json_object_new_array(),*assistant=NULL;add(message,"role","user");add(message,"content","Reply with OK.");json_object_array_add(messages,message);

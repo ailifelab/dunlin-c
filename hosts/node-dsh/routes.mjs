@@ -1,3 +1,5 @@
+import {gzip} from 'node:zlib';
+import {promisify} from 'node:util';
 import {Service} from '@deepseek-ai/cordis';
 import {Readable,Writable} from 'node:stream';
 import {StringDecoder} from 'node:string_decoder';
@@ -6,15 +8,33 @@ import {registerUpgrade} from './websockets.mjs';
 import {httpJobs,httpSurface} from './http_jobs.mjs';
 // Transport only: requests come from the C-owned plugin invocation, never an
 // open HTTP port. No caller-supplied Host/Origin/authorization headers are used.
-export function installRoutes(root,{owned,commands,contributions,observe}){
- const admission=Symbol('native route'),jobs=httpJobs();
+const mac=process.platform==='darwin';
+const compress=promisify(gzip);
+const maxWireBytes=16*1024*1024;
+const maxJsonBytes=64*1024*1024;
+
+function matches(route,path){
+ if(route.kind==='exact')return route.path===path;
+ return mac ? path===route.path||path.startsWith(route.path+'/') : path.startsWith(route.path);
+}
+
+export function installRoutes(root,{owned,ownerOf,commands,contributions,observe,drainLookup}){
+ const admission=Symbol('native route'),jobs=httpJobs(drainLookup);
  const routes=new Map(),bodies=new Map(),uploads=new Map(),streams=new Map();let bodyBytes=0,uploadBytes=0;
  const prune=()=>{for(const [id,row]of streams)if(row.expires<Date.now()){row.close();streams.delete(id)}for(const [id,row]of uploads)if(row.expires<Date.now()){uploadBytes-=row.size;uploads.delete(id)}for(const [id,row]of bodies)if(row.expires<Date.now()){bodyBytes-=row.bytes.length;bodies.delete(id)}};
- function response(owner,status,headers,bytes){
-  if(bytes.length>262144){
+ async function response(owner,status,headers,bytes){
+  // 大目录只在客户端支持解压时压缩，保留单次传输和缓存总预算。
+  let decodedBytes;
+  if(bytes.length>maxWireBytes){
+   decodedBytes=bytes.length;
+   bytes=await compress(bytes,{maxOutputLength:maxWireBytes});
+  }
+  if(decodedBytes||bytes.length>262144){
    prune();if(bodyBytes+bytes.length>67108864)return {status:503,headers:{},body:{error:'native_response_cache_full'}};
    const bodyHandle=randomUUID();bodies.set(bodyHandle,{owner,bytes,expires:Date.now()+60000});bodyBytes+=bytes.length;
-   return {status,headers,bodyHandle,bytes:bytes.length};
+   const result={status,headers,bodyHandle,bytes:bytes.length};
+   if(decodedBytes)result.gzipBytesDecoded=decodedBytes;
+   return result;
   }
   let body;try{body=bytes.length?JSON.parse(bytes.toString('utf8')):null}catch{body=undefined}
   return {status,headers,...(body===undefined?{bodyBase64:bytes.toString('base64')}:{body})};
@@ -25,11 +45,21 @@ export function installRoutes(root,{owned,commands,contributions,observe}){
   registerUpgrade(route){return registerUpgrade(this.ctx,route,{owned,commands,contributions,admission,observe})}
   register(route){
    if(!['exact','prefix'].includes(route?.kind)||typeof route.path!=='string'||!/^\/[a-zA-Z0-9_./-]{1,256}$/.test(route.path)||typeof route.handler!=='function')throw Error('unsupported route');
-   const command='route:'+route.path;
+   let command='route:'+route.path;
+   if(mac){
+    // 同一路径可各注册一个精确和前缀路由。保留首个路由的旧命令入口。
+    const plugin=ownerOf(this.ctx);
+    const primary=plugin+':'+command;
+    const alternate='route-overlap:'+route.path;
+    const secondary=plugin+':'+alternate;
+    if([routes.get(primary),routes.get(secondary)].some(row=>row?.kind===route.kind))
+     throw Error('duplicate route');
+    if(routes.has(primary))command=alternate;
+   }
    const key=owned(this.ctx,command,args=>{
     const method=args.method ?? 'GET';if(!['GET','HEAD','POST','PUT','PATCH','DELETE'].includes(method))throw Error('unsupported method');
     const url=new URL(args.url ?? route.path,'http://127.0.0.1');
-    if(url.origin!=='http://127.0.0.1'||(route.kind==='exact'?url.pathname!==route.path:!url.pathname.startsWith(route.path)))throw Error('route ownership mismatch');
+    if(url.origin!=='http://127.0.0.1'||!matches(route,url.pathname))throw Error('route ownership mismatch');
     const body=Buffer.isBuffer(args.bodyBuffer)?args.bodyBuffer:args.bodyBase64===undefined?Buffer.from(JSON.stringify(args.body ?? {})):Buffer.from(args.bodyBase64,'base64');if(body.length>(Buffer.isBuffer(args.bodyBuffer)?16777216:131072))throw Error('route body exceeds limit');
     const applicationHeaders={};const profile=args.headers?.['x-dsh-vault-profile'];if(typeof profile==='string'&&/^[A-Za-z0-9_-]{8,128}$/.test(profile))applicationHeaders['x-dsh-vault-profile']=profile;
     const req=Readable.from(['GET','HEAD'].includes(method)?[]:[body]);Object.assign(req,{method,url:url.pathname+url.search,headers:{...applicationHeaders,'content-type':typeof args.contentType==='string'&&/^(?:application\/(?:json|octet-stream|x-www-form-urlencoded)|image\/(?:png|jpeg|webp|gif)|multipart\/form-data; boundary=[A-Za-z0-9_.-]{1,120})$/.test(args.contentType)?args.contentType:'application/json',host:'127.0.0.1',origin:'http://127.0.0.1'},socket:{remoteAddress:'127.0.0.1'}});req[admission]=true;
@@ -38,7 +68,10 @@ export function installRoutes(root,{owned,commands,contributions,observe}){
      // The private asynchronous owner retains the C running intent.
      const timeout=Number.isSafeInteger(args._timeoutMs)?Math.max(1000,Math.min(3600000,args._timeoutMs)):150000;
      const timer=setTimeout(()=>stop(Object.assign(Error('Plugin HTTP operation timed out'),{code:'ETIMEDOUT'})),timeout);
-     const res=new Writable({write(chunk,encoding,next){if(stream){if(stream.bytes+chunk.length>262144){stream.close();return next()}stream.chunks.push(stream.decoder.write(chunk));stream.bytes+=chunk.length;return next()}size+=chunk.length;if(size>16777216)return next(Error('route response exceeds limit'));chunks.push(Buffer.from(chunk));next()}});
+     const res=new Writable({write(chunk,encoding,next){if(stream){if(stream.bytes+chunk.length>262144){stream.close();return next()}stream.chunks.push(stream.decoder.write(chunk));stream.bytes+=chunk.length;return next()}size+=chunk.length;
+      const largeJson=mac&&args.acceptGzip===true&&/^application\/json(?:;|$)/i.test(headers['content-type']);
+      if(size>(largeJson?maxJsonBytes:maxWireBytes))return next(Error('route response exceeds limit'));
+      chunks.push(Buffer.from(chunk));next()}});
      let abortSent=false;
      const stop=error=>{
       if(abortSent)return;
@@ -82,7 +115,7 @@ export function installRoutes(root,{owned,commands,contributions,observe}){
   if(operation==='begin'){
    if(!Number.isSafeInteger(args.bytes)||args.bytes<1||args.bytes>16777216||uploadBytes+args.bytes>33554432||[...uploads.values()].filter(r=>r.owner===plugin).length>=4||typeof args.url!=='string'||args.url.length>4096||typeof args.sha256!=='string'||!/^[a-f0-9]{64}$/.test(args.sha256))throw Object.assign(Error('Invalid or excessive upload'),{code:-32602});
    const url=new URL(args.url,'http://127.0.0.1');if(url.origin!=='http://127.0.0.1'||!['POST','PUT','PATCH'].includes(args.method))throw Object.assign(Error('Invalid upload route'),{code:-32602});
-   const id=randomUUID();uploads.set(id,{owner:plugin,surface:httpSurface(args._surface),size:args.bytes,offset:0,bytes:Buffer.alloc(args.bytes),args:{url:url.pathname+url.search,method:args.method,contentType:args.contentType,headers:args.headers},sha256:args.sha256,expires:Date.now()+60000});uploadBytes+=args.bytes;return {id};
+   const id=randomUUID();uploads.set(id,{owner:plugin,surface:httpSurface(args._surface),size:args.bytes,offset:0,bytes:Buffer.alloc(args.bytes),args:{url:url.pathname+url.search,method:args.method,contentType:args.contentType,headers:args.headers,acceptGzip:mac&&args.acceptGzip===true},sha256:args.sha256,expires:Date.now()+60000});uploadBytes+=args.bytes;return {id};
   }
   const row=uploads.get(args.id);if(!row||row.owner!==plugin||row.surface!==httpSurface(args._surface))throw Object.assign(Error('Upload unavailable'),{code:-32602});
   if(operation==='release'){uploadBytes-=row.size;uploads.delete(args.id);return {released:true}}
@@ -102,7 +135,8 @@ export function installRoutes(root,{owned,commands,contributions,observe}){
   return {base64:row.bytes.subarray(args.offset,args.offset+98304).toString('base64'),total:row.bytes.length};
  },async request(plugin,args){
   const url=new URL(args.url ?? '/','http://127.0.0.1');if(url.origin!=='http://127.0.0.1')throw Error('External route refused');
-  const found=[...routes].filter(([key,r])=>key.startsWith(plugin+':')&&(r.kind==='exact'?r.path===url.pathname:url.pathname.startsWith(r.path))).sort((a,b)=>b[1].path.length-a[1].path.length)[0];
+  const found=[...routes].filter(([key,r])=>key.startsWith(plugin+':')&&matches(r,url.pathname))
+   .sort((a,b)=>b[1].path.length-a[1].path.length||Number(b[1].kind==='exact')-Number(a[1].kind==='exact'))[0];
   return found?jobs.start(plugin,args,()=>found[1].invoke(args)):{status:404,body:{error:'route_not_found'}};
  }};return api;
 }

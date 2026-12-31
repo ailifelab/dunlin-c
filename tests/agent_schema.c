@@ -37,6 +37,17 @@ int main(void)
     assert(accepts("{\"type\":\"object\",\"properties\":{\"x\":{\"description\":\"any JSON\"}}}", "{\"x\":{}}"));
     assert(!accepts("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\","
         "\"enum\":[\"a\"],\"const\":\"b\"}}}", "{\"x\":\"b\"}"));
+    assert(!accepts("{\"type\":\"object\\u0000other\"}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"properties\":{\"x\":{}},"
+                    "\"required\":[\"x\\u0000extra\"]}", "{\"x\":1}"));
+    assert(accepts("{\"type\":\"object\"}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"properties\":null}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"required\":null}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"additionalProperties\":null}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"oneOf\":null}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"array\",\"items\":null}}}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":null}}}", "{}"));
+    assert(!accepts("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"const\":null}}}", "{}"));
     puts("PASS independent object-rooted Agent schema validation and exact-one matching");
     return 0;
 }

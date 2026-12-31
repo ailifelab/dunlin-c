@@ -13,6 +13,14 @@ from desktop_fixture_sqlite import isolated_sqlite
 
 lib = ctypes.CDLL(sys.argv[1])
 mode = sys.argv[2]
+# ced7388 uses checked JSON quotations on macOS. Keep the original ceiling
+# and also exercise a separate window with room for the evidence envelope.
+grounded = sys.platform == "darwin" and "--legacy" not in sys.argv
+room = "--evidence-window" in sys.argv
+assert not room or grounded
+overflow = "--overflow" in sys.argv
+assert not overflow or (grounded and not room and mode != "disabled")
+fragments = {}
 pointer, string = ctypes.c_void_p, ctypes.c_char_p
 for name, args, result in (
     ("dc_open", [string], pointer),
@@ -26,6 +34,11 @@ for name, args, result in (
 
 prompt = "Read the project files and report their exact labels."
 names = ["state-a.txt"] if mode == "single" else ["state-a.txt", "state-b.txt"]
+if overflow:
+    if mode == "history":
+        prompt += " Mandatory input." * 1200
+    else:
+        names += ["state-c.txt", "state-d.txt"]
 receipts = {name: f"{name}: OWNED-{i}\n" + "0123456789" * 2800 + "\n" for i, name in enumerate(names)}
 calls = [
     {"id": f"read-{i}", "type": "function", "function": {
@@ -33,6 +46,16 @@ calls = [
     for i, name in enumerate(names)
 ]
 requests, summaries, historical = [], [], []
+catalogs = []
+def constraints(tools):
+    result = json.loads(json.dumps(tools))
+    for entry in result:
+        f = entry["function"]
+        f.pop("description", None)
+        for schema in f["parameters"].get("properties", {}).values():
+            if isinstance(schema, dict):
+                schema.pop("description", None)
+    return result
 
 
 class Model(BaseHTTPRequestHandler):
@@ -46,7 +69,26 @@ class Model(BaseHTTPRequestHandler):
         last = rows[-1].get("content") or ""
         if last.startswith("DUNLIN_CONTEXT_CHECKPOINT_V1:"):
             assert not request.get("tools")
-            if "supplied tool receipts" in last:
+            if grounded:
+                assert "Return ONLY JSON" in last
+                tools = [row for row in rows if row["role"] == "tool"]
+                if tools:
+                    summaries.append(rows)
+                    result, = tools
+                    call_id = result["tool_call_id"]
+                    index = int(call_id.split("-")[-1])
+                    assistant, = [row for row in rows if row.get("tool_calls")]
+                    assert assistant["tool_calls"] == [calls[index]]
+                    raw = result["content"].encode()
+                    fragments[sha256(raw).hexdigest()] = raw
+                else:
+                    historical.append(rows)
+                # Unverifiable model text must never displace source bytes.
+                facts = [{"label": "INVENTED", "value": "49117"}]
+                if tools and f"OWNED-{index}".encode() in raw:
+                    facts.append({"label": names[index], "value": f"OWNED-{index}"})
+                message = {"content": json.dumps({"facts": facts})}
+            elif "supplied tool receipts" in last:
                 summaries.append(rows)
                 results = [row for row in rows if row["role"] == "tool"]
                 assert len(results) == 1
@@ -61,6 +103,7 @@ class Model(BaseHTTPRequestHandler):
                 historical.append(rows)
                 message = {"content": "Earlier conversation facts retained."}
         elif any(row["role"] == "user" and row["content"] == prompt for row in rows):
+            catalogs.append(request["tools"])
             requests.append(rows)
             if len(requests) == 1:
                 message, finish = {"content": None, "tool_calls": calls}, "tool_calls"
@@ -69,7 +112,25 @@ class Model(BaseHTTPRequestHandler):
                 assert rows[-len(calls)-1]["tool_calls"] == calls
                 for i, row in enumerate(rows[-len(calls):]):
                     assert row["role"] == "tool" and row["tool_call_id"] == calls[i]["id"]
-                    assert f"Verified OWNED-{i}" in row["content"]
+                    if grounded:
+                        content = row["content"]
+                        assert "INVENTED" not in content
+                        records = json.loads(content.split("\n")[-1])
+                        quotes = []
+                        for record in records:
+                            fact = json.loads(record)
+                            assert fact["navigationOnly"] and fact["dropped"] == 1
+                            assert fact["kept"] == len(fact["navigation"])
+                            assert all(item["label"] == names[i] for item in fact["navigation"])
+                            for q in fact["originalSourceQuotations"]:
+                                assert q["toolCallId"] == calls[i]["id"]
+                                raw = fragments[q["sha256"]]
+                                assert 0 <= q["start"] < q["end"] <= len(raw)
+                                assert raw[q["start"]:q["end"]] == q["text"].encode()
+                                quotes.append(q["text"])
+                        assert any(f"{names[i]}: OWNED-{i}" in q for q in quotes)
+                    else:
+                        assert f"Verified OWNED-{i}" in row["content"]
                     assert len(row["content"]) < len(receipts[names[i]])
                 message = {"content": "All labels verified."}
         body = json.dumps({"choices": [{"index": 0, "message": dict(message, role="assistant"),
@@ -111,7 +172,7 @@ with TemporaryDirectory(prefix="dunlin-large-batch-") as scratch, \
                     padding = "Earlier details. " * 75 if mode == "history" else ""
                     assert run(store, seed, f"Earlier question {i}. {padding}")["status"] == "completed"
             config = dict(seed, desktop_context={
-                "modelLimit": 32768, "deploymentLimit": 0, "selectedLimit": 5200,
+                "modelLimit": 32768, "deploymentLimit": 0, "selectedLimit": 8192 if room else 5200,
                 "outputLimit": 4096, "requestedOutput": 256, "reserve": 128,
                 "strategy": "semantic", "automatic": mode != "disabled",
                 "threshold": .8, "retainTurns": 2, "summaryOutput": 256})
@@ -124,7 +185,16 @@ with TemporaryDirectory(prefix="dunlin-large-batch-") as scratch, \
                           "requests": len(requests), "summaries": len(summaries),
                           "history_summaries": len(historical), "receipts": len(tools)},
                          ensure_ascii=False), flush=True)
-        assert len(tools) == len(names)
+        tight = overflow
+        if tight:
+            assert outcome["status"] == "budget" and "All labels verified." not in outcome["text"]
+            if mode == "history":
+                assert not requests and not summaries and len(historical) == 1 and not tools
+            else:
+                assert len(requests) == 1 and summaries
+                assert bool(historical) == (mode == "history-small")
+        if not (tight and mode == "history"):
+            assert len(tools) == len(names)
         for (stage, status, result), name in zip(tools, names):
             saved = json.loads(result)
             assert (stage, status, saved["path"], saved["text"], saved["sha256"]) == (
@@ -132,12 +202,22 @@ with TemporaryDirectory(prefix="dunlin-large-batch-") as scratch, \
             )
         if mode == "disabled":
             assert outcome["status"] == "budget" and len(requests) == 1 and not summaries
-        else:
+        elif not tight:
+            if grounded:
+                assert len(catalogs) == 2
+                assert constraints(catalogs[0]) == constraints(catalogs[1])
+                if room:
+                    assert catalogs[0] == catalogs[1]
+                else:
+                    assert all("description" not in t["function"] for t in catalogs[1])
             assert outcome["status"] == "completed" and outcome["text"] == "All labels verified."
             assert len(requests) == 2 and summaries
             assert bool(historical) == (mode in ("history", "history-small"))
-            assert any("Earlier conversation facts retained." in (row["content"] or "")
-                       for row in requests[-1]) == (mode == "history")
+            if grounded:
+                assert "INVENTED" not in json.dumps(requests[-1])
+            else:
+                assert any("Earlier conversation facts retained." in (row["content"] or "")
+                           for row in requests[-1]) == (mode == "history")
     finally:
         server.shutdown()
         thread.join()

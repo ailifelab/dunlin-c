@@ -1,0 +1,266 @@
+# 同一行共享主要调用。列举触达的关键服务或操作，不声称每个分支都调用全行。
+identity-current identity-list|dc_identity_snapshot
+identity-init|dc_identity_open dc_bind_identity
+identity-add identity-switch identity-remove identity-restore identity-purge|dc_identity_request
+identity-guest-add identity-guest-rename identity-guest-promote|dc_guest_manage
+sessions|chats.list
+session|chats.summary
+messages|chat.messages
+session-search|chats.search
+session-add|dc_add_chat_with_request_mode
+session-rename|dc_rename_chat
+session-archive session-unarchive session-pin session-unpin|chats.update
+draft|chats.draft
+draft-save draft-clear|dc_chat_draft_request chats.update
+session-edit|chat.editLatest
+session-delete|dc_delete_chat_preserving_memories
+session-delete-batch|chats.cleanup.preview dc_delete_chat_preserving_memories
+session-migration|chats.workspace.migration
+transcript-preview|dc_transcript_preview
+transcript-export transcript-export-markdown|dc_transcript_export
+transcript-restore|dc_transcript_restore
+projects project project-show project-search|projects.list
+project-rename project-set project-rebind|projects.update
+project-add|projects.create
+project-expanded|projects.expanded
+project-preview|files.list files.read
+project-references|files.references
+project-delete project-remove|projects.remove
+session-workspace|chats.workspace.get
+session-bind session-clear session-project|chats.workspace.preview chats.workspace.apply
+remote-host-show remote-host-list|dc_remote_hosts_snapshot
+remote-host-save remote-host-remove|dc_remote_hosts_request
+command-environment-status|dc_workspace_command_environment_status
+owner|dc_native_service_open_modes dc_native_service_take dc_native_service_finish_with_diagnostic
+catalog|dc_native_service_catalog
+request status cancel continue wait start followup|dunlin-command/src/desktop_providers.c@command_exchange modules/native_task_service/service.c@journal_request
+chat|dunlin-command/src/desktop_dialog.inc@cli_desktop_chat dc_run_native_message_with_knowledge
+review|dc_native_service_review_begin dunlin-command/src/desktop_providers.c@review.decide
+permissions|permissions.get permissions.set
+permission-path-audit grants grant-list grant-show|grants.list
+permission-paths|permissions.paths.get
+permission-revoke-paths|permissions.paths.revoke
+shell-status|permissions.shell.get
+grant-revoke|grant.revoke
+grant-platform grant-platform-show|grants.platform.page
+grant-attempts|grants.platform.attempts
+grant-stop-local|dc_remote_account_stop_local_generation
+grant-revoke-account|dc_remote_account_revoke_generation
+grant-revoke-batch|grant.revoke dc_remote_account_stop_local_generation dc_remote_account_revoke_generation
+attachment-list|attachments.pendingList
+attachment-add|dc_attachment_stage attachments.queueFile
+attachment-preview|attachments.read
+attachment-remove|attachments.remove attachments.removeQueued
+queue-list|chat.followups.list
+queue-add|chat.followups.enqueue
+queue-edit|chat.followups.edit
+queue-cancel|chat.followups.withdraw
+queue-live|queue.live
+queue-post|queue.post
+queue-insert|queue.insert
+queue-revise|queue.edit
+queue-withdraw|queue.withdraw
+attachment-send queue-send|dc_delivery_token dc_run_native_message_with_knowledge
+plan-status|plan.status
+plan-mode|plan.set
+plan-draft|plan.draft.get
+plan-save plan-clear|plan.draft.save
+plan-review plan-history|plan.reviews
+plan-submit|plan.draft.submit
+plan-approve plan-dismiss plan-restore plan-return|plan.draft.decide
+goal goal-detail|goal.get
+goal-create|goal.create
+goal-edit goal-limit|goal.edit
+goal-pause|goal.pause
+goal-resume|goal.resume
+goal-history|goal.rounds
+goal-block|goal.blocked
+goal-clear|goal.clear
+goal-complete|goal.complete
+goal-run|dc_goal_next dc_goal_continue_with_secret
+schedules schedule-due|schedule.listPage
+schedule-detail|schedule.get
+schedule-paused|schedule.pausedPage
+schedule-history|schedule.history
+schedule-create|schedule.create
+schedule-edit|schedule.update
+schedule-pause|schedule.pause
+schedule-enable|schedule.enable
+schedule-cancel schedule-delete|schedule.delete
+agent-show agent-list|agents.list
+agent-tree|agents.tree
+agent-pending|agents.pending
+agent-next|agents.next
+agent-native|agents.nativePending
+agent-history|chat.progress.history
+team-members|agents.members
+team-progress|agents.progress
+team-messages team-message|agents.messages
+agent-create team-assign agent-fork|agents.create
+agent-fork-live|collab.fork agents.forkActive
+agent-continue|agents.continue
+agent-run team-run|dc_agent_execute_manual_with_live_permissions dc_agent_execute_with_vault
+agent-cancel|agents.cancel
+agent-interrupt|collab.interrupt agents.interruptRun
+team-join|agents.join
+team-flush|agents.flushReports
+team-send|agents.sendParticipant
+team-edit|agents.editMessage
+team-withdraw|agents.cancelMessage
+helper-list|helpers.pending
+helper-show|dc_helpers_status
+helper-run|dc_helper_execute
+helper-cancel|dc_helper_cancel
+providers models profile-provider profile-capabilities|config.list
+model|config.list config.resolve
+provider-add provider-rename provider-update provider-remove model-add model-add-batch model-edit model-update model-remove profile-batch|config.save
+profile-add-batch|dc_list_models config.save
+profile-import|config.preview config.apply
+profile-import-preview|config.preview
+profile-default profile-default-set profile-default-clear|dunlin-command/src/desktop_models.inc@defaultProfileID
+switch-model|chats.model.preview chats.model.apply
+discover|dc_list_models
+profile-probe|dc_probe_model_capabilities
+profile-confirm|dc_confirm_model_deployment
+profile-budget|dc_context_budget_with_input_limit dc_context_budget_with_protected_input
+profile-advice profile-advice-apply|context.preview dc_context_budget_recommend
+history-budget|context.preview
+profile-pricing|dc_read_model_reference_price
+profile-pricing-refresh|dc_observe_model_reference_price
+provider-connect provider-key model-key provider-key-delete model-key-delete provider-key-migrate model-key-migrate|config.save dc_identity_credential_check
+provider-import-ofm|dc_ofm_read_settings
+provider-check|config.list dc_account_model_credential_current
+provider-test|dc_test_connection
+provider-usage|dc_provider_usage_query
+account-status account-available account-login account-logout account-models|dc_deepseek_account_request dc_plan_account_request
+account-cancel|dc_deepseek_account_cancel dc_plan_account_cancel
+account-migrate|dc_deepseek_account_request
+account-connect account-add-batch|dc_plan_account_request config.save
+settings-show settings-set preferences-show preferences-set|dunlin-command/src/desktop_prefs.inc@cli_prefs_snapshot(
+settings-explain preferences-explain|dunlin-command/src/desktop_prefs.inc@cli_prefs_explain(
+settings-themes preferences-themes|extensions.themes
+web-search-show|dc_web_search_get_settings
+web-search-check|dc_web_search_resolve_host
+web-search-enable web-search-disable|dc_web_search_save_settings
+web-search-key web-search-key-clear|dc_web_search_set_vault dc_macos_data_vault_save
+knowledge-collections|projects.list
+knowledge-list|knowledge.list
+knowledge-get knowledge-read|graph.get
+knowledge-import|knowledge.add
+knowledge-move|knowledge.move
+knowledge-reindex|knowledge.reindex
+knowledge-remove|knowledge.remove
+knowledge-search knowledge-memory-search|knowledge.search.page
+knowledge-source|knowledge.source
+knowledge-memory-subjects|memory.subjects
+knowledge-memory-subject-add|memory.subject.add
+knowledge-memory-add knowledge-memory-from|memory.create
+knowledge-memory-evidence|graph.neighbors
+knowledge-memory-list|memory.list
+knowledge-memory-get knowledge-memory-read|graph.get
+knowledge-memory-remove|memory.remove
+knowledge-memory-edit knowledge-memory-set|memory.update
+knowledge-memory-source|memory.source.policy
+knowledge-graph-get|graph.get
+knowledge-graph-neighbors|graph.neighbors
+knowledge-index-status|knowledge.index.status
+knowledge-index-settings|dc_vector_local_overview
+knowledge-index-enable knowledge-index-disable|local.configure
+knowledge-index-pause knowledge-index-resume|knowledge.index.pause
+knowledge-index-rebuild|knowledge.index.rebuild
+knowledge-index-quota|modules/knowledge/vector_store.c@"quota"
+knowledge-index-sweep|modules/knowledge/vector_store.c@sweep(
+knowledge-index-tick knowledge-index-tick-bearer|dc_local_index_tick
+knowledge-search-local knowledge-memory-search-local knowledge-search-local-bearer knowledge-memory-search-local-bearer|dc_local_index_query
+actions history-tools|tools.list
+history-tool|tools.detail
+history-locate|tools.locate
+progress|chat.progress
+history-progress|chat.progress.history
+history-outcomes|chat.outcomes
+history-context|context.records
+history-summary|context.record
+history-sources|context.sources
+history-retrieve|chats.search
+history-source|index.source
+history-index|index.status index.pause index.clear index.rebuild index.quota dc_index_pending
+receipts receipt-list|receipts.list
+receipt-detail|receipts.detail
+receipt-status|receipts.status
+receipt-pending|receipts.pending
+receipt-preview|receipts.preview
+receipt-restore|receipts.restore
+receipt-cleanup|receipts.cleanup
+trace-status|trace.status
+trace-segments|trace.segments
+trace-events trace-follow|trace.events
+trace-export|trace.export
+trace-config|trace.config
+trace-clear|trace.clear
+recovery-inspect|recovery.inspect
+recovery-abandon|recovery.abandon
+recovery-resume|dc_run_message_with_secret
+recovery-retry|dc_retry_chat_turn
+plugin-list plugin-permissions|extensions.list
+plugin-grants|grants.list
+plugin-config|extensions.config.get
+plugin-config-save|extensions.config.save
+plugin-import|extensions.import
+plugin-select plugin-enable plugin-update plugin-disable|extensions.bind
+plugin-remove|extensions.uninstall
+plugin-faults|extensions.faults
+plugin-policy|extensions.faultPolicy.get
+plugin-policy-set|extensions.faultPolicy.set
+plugin-recover|extensions.recover
+plugin-switches|extensions.switches
+plugin-rollback|extensions.switchRollback
+plugin-commands|extensions.contributions extensions.tools
+plugin-run|extensions.command
+plugin-python-enable|python.configure
+plugin-python-disable|python.disable
+plugin-compat-status|compat.status
+plugin-compat-history|compat.transitions
+plugin-compat-disable|compat.disable
+plugin-compat-detect|compat.detect
+plugin-compat-enable|compat.enable
+plugin-compat-switch|compat.plan compat.switch
+plugin-catalog skill-catalog|dc_catalog_read catalog.list
+plugin-source-add|catalog.add
+plugin-source-rename|catalog.rename
+plugin-source-refresh|catalog.refresh
+plugin-source-remove|catalog.remove
+plugin-source-restore|catalog.restore
+plugin-source-verify|catalog.verify
+plugin-plan skill-plan|catalog.planInstall
+plugin-install skill-install|catalog.installPlan
+plugin-install-file skill-install-file|catalog.install
+plugin-assets-install|catalog.installEngineAssets
+plugin-community-list|dc_catalog_read catalog.community.list
+plugin-community-add|catalog.community.add
+plugin-community-sync|catalog.community.sync
+plugin-community-remove|catalog.community.remove
+plugin-community-import|catalog.community.import
+plugin-community-versions|catalog.npm.versions
+plugin-community-install|catalog.npm.install
+skill-list skill-show|skills.list
+skill-import|skills.import
+skill-update|skills.update
+skill-enable skill-disable skill-inherit skill-version|skills.bind
+skill-select|skills.enableSelection
+skill-remove|skills.uninstallLearned
+skill-draft-list|skills.drafts.list
+skill-draft-show|skills.drafts.get
+skill-suggest|skills.drafts.suggest
+skill-draft-create|skills.drafts.create skills.drafts.acceptSuggestion
+skill-draft-discard|skills.drafts.discard
+skill-draft-propose|dc_skill_draft_propose
+skill-draft-update|skills.drafts.update
+skill-draft-approve|skills.drafts.approve
+skill-share-preview|skills.drafts.sharePreview
+skill-share-export|skills.drafts.shareExport
+skill-shared-preview|skills.shared.preview
+skill-shared-import|skills.shared.import
+mcp-list mcp-show|mcp.list
+mcp-add mcp-update mcp-env mcp-enable mcp-disable mcp-remove mcp-limits mcp-allow|mcp.save
+mcp-key mcp-key-clear|dc_mcp_save_bearer
+mcp-status mcp-tools|mcp.probe

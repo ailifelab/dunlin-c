@@ -2,6 +2,9 @@
 #define DUNLIN_AGENT_SCHEDULER_H
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct sqlite3 sqlite3;
 typedef struct dl_agent_scheduler dl_agent_scheduler;
 typedef enum { DL_SCHED_OK, DL_SCHED_EMPTY, DL_SCHED_INVALID, DL_SCHED_CONFLICT,
@@ -44,6 +47,13 @@ dl_sched_status dl_agent_claim_id(dl_agent_scheduler *,const char *id,dl_agent_j
 dl_sched_status dl_agent_claim_offer(dl_agent_scheduler *,const char *id,const char *chat,
     const char *project,int64_t sequence,int64_t offered_generation,dl_agent_job *);
 dl_sched_status dl_agent_job_get(dl_agent_scheduler *,const char *id,dl_agent_job *);
+/* Read the current job and directed interrupt together on the borrowed,
+ * serialized queue connection. Only an exact live generation returns 1.
+ * Pass 0 immediately before dispatch. Pass 1 only to poll a waiting worker.
+ * Missing, stopped, stale and storage errors return 0. Use a fresh read or
+ * the owner's write transaction, never an old read snapshot. This neither
+ * claims a job nor grants permission. Serialize final admission with stop. */
+int dl_agent_job_live(sqlite3 *db,const char *id,int64_t generation,int allow_waiting);
 void dl_agent_job_clear(dl_agent_job *);
 /* Generation-bound completion accepts succeeded/failed. A cancellation or
  * directed interrupt takes precedence when settling that generation.
@@ -80,4 +90,7 @@ dl_sched_status dl_agent_interrupt_owned_in_transaction(dl_agent_scheduler *,con
  * changing that job or its descendants. */
 dl_sched_status dl_agent_cancel_queued(dl_agent_scheduler *,const char *id);
 dl_sched_status dl_agent_scheduler_recover(dl_agent_scheduler *);
+#ifdef __cplusplus
+}
+#endif
 #endif

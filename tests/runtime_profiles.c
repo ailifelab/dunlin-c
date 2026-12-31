@@ -166,6 +166,59 @@ static void legacy(void) {
     CHECK(!dunlin_session_for_model(current,"../escape",id,sizeof id,error,sizeof error));CHECK(!dunlin_session_for_model(current,"legacy",id,2,error,sizeof error));
     CHECK(!dunlin_close(current));current=NULL;
 }
+static void session_spelling(void) {
+    ah_session_service store = {0};
+    void *lease = NULL;
+    struct json_object *value = NULL;
+    CHECK(!ah_linux_sessions(&store, "会话"));
+    CHECK(store.open(store.ctx, "Chat", &lease, &value) == AH_DONE && !value);
+    value = json_tokener_parse("{\"owner\":1}");
+    CHECK(value && !store.save(lease, value));
+    store.close(lease);
+    json_object_put(value);
+    value = NULL;
+    lease = NULL;
+    int folded = access("会话/chat.json", F_OK) == 0;
+    if (folded) {
+        CHECK(ah_session_read_snapshot(&store, "chat", &value) == AH_FAILED && !value);
+        CHECK(store.open(store.ctx, "chat", &lease, &value) == AH_FAILED && !lease && !value);
+        /* A pre-existing checkpoint can lack a lock. A rejected open must
+         * not leave a differently spelled lock blocking the original ID. */
+        CHECK(!unlink("会话/Chat.lock"));
+        CHECK(store.open(store.ctx, "chat", &lease, &value) == AH_FAILED && !lease && !value);
+        CHECK(access("会话/chat.lock", F_OK) != 0);
+    } else {
+        CHECK(ah_session_read_snapshot(&store, "chat", &value) == AH_DONE && !value);
+        CHECK(store.open(store.ctx, "chat", &lease, &value) == AH_DONE && !value);
+        value = json_tokener_parse("{\"owner\":2}");
+        CHECK(value && !store.save(lease, value));
+        store.close(lease);
+        json_object_put(value);
+        CHECK(!unlink("会话/chat.json") && !unlink("会话/chat.lock"));
+    }
+    CHECK(store.open(store.ctx, "Chat", &lease, &value) == AH_DONE && value);
+    CHECK(json_object_get_int(json_object_object_get(value, "owner")) == 1);
+    if (folded) {
+        int fd = open("会话/.chat.tmp", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(fd >= 0 && !close(fd));
+        CHECK(store.save(lease, value) != 0 && !unlink("会话/.chat.tmp"));
+        CHECK(!rename("会话/Chat.json", "会话/CHAT.json"));
+        CHECK(store.save(lease, value) != 0);
+        CHECK(!rename("会话/CHAT.json", "会话/Chat.json"));
+    }
+    CHECK(!store.save(lease, value));
+    store.close(lease);
+    json_object_put(value);
+    CHECK(!unlink("会话/Chat.json"));
+    if (folded) {
+        lease = NULL;
+        value = NULL;
+        CHECK(store.open(store.ctx, "chat", &lease, &value) == AH_FAILED && !lease);
+    }
+    ah_linux_sessions_close(&store);
+    CHECK(!unlink("会话/Chat.lock") && !rmdir("会话"));
+}
+
 static void locked_snapshot(const char *beta,const char *alpha) {
     ah_session_service raw={0};CHECK(!ah_linux_sessions(&raw,"sessions"));
     void *lease=NULL;struct json_object *uncommitted=NULL,*snapshot=NULL,*list=NULL;
@@ -296,6 +349,7 @@ static void invalid_profiles(void) {
 int main(void) {
     hash_vectors();char original[4096],dir[]="/tmp/dunlin-profiles-XXXXXX",error[256];CHECK(getcwd(original,sizeof original));
     CHECK(mkdtemp(dir)&&!chdir(dir));CHECK(dunlin_init_config("config.json",error,sizeof error));CHECK(!setenv("PROFILE_SECRET_ENV","fixture-secret-not-real",1));
+    session_spelling();
     legacy();profiles();invalid_profiles();DIR *d=opendir("sessions");CHECK(d);struct dirent *entry;
     while((entry=readdir(d)))if(strcmp(entry->d_name,".")&&strcmp(entry->d_name,"..")){char path[512];snprintf(path,sizeof path,"sessions/%s",entry->d_name);CHECK(!unlink(path));}
     closedir(d);CHECK(!rmdir("sessions")&&!rmdir("work")&&!unlink("config.json")&&!chdir(original)&&!rmdir(dir));CHECK(!unsetenv("PROFILE_SECRET_ENV"));

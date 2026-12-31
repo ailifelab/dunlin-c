@@ -51,13 +51,28 @@ with tempfile.TemporaryDirectory() as directory:
     assert invoke('plugins') == ['clock']
     invoke('run', 'hello', code=1)
     for bad in [dict(plugins=['loop']), dict(plugins=['clock','clock']),
-                dict(enabled_tools=['bogus']), dict(timeout_ms=True), dict(max_rounds=0), dict(max_tokens=True), dict(max_tokens=0),
+                dict(enabled_tools=['bogus']), dict(timeout_ms=True), dict(max_rounds=0), dict(max_tokens=True), dict(max_tokens=-1),
+                dict(protocol='anthropic',max_tokens=0),
                 dict(omlx_chat_template=42), dict(omlx_chat_template='x'*8193), dict(omlx_chat_template=''), dict(enable_thinking='false'), dict(temperature=True), dict(temperature=-1), dict(tool_result_for=42), dict(tool_result_for='shell'), dict(temperature=2.1),
                 dict(workspace='.'), dict(workspace='work',session_dir='work/state'),
                 dict(key_env='a-b'), dict(base_url='http://user:pass@localhost/x'),
                 dict(base_url='file:///tmp'), dict(steam=True), dict(key='secret')]:
         profile(**bad)
         invoke('validate', code=64)
+    # macOS supports the provider default since ea0c487. Anthropic still
+    # requires an explicit positive output budget on every platform.
+    profile(max_tokens=0)
+    if sys.platform == 'darwin':
+        assert invoke('validate')['status'] == 'valid'
+    else:
+        invoke('validate', code=64)
+    limit = 4194304 if sys.platform == 'darwin' else 65536
+    profile(max_tokens=limit)
+    assert invoke('validate')['status'] == 'valid'
+    profile(max_tokens=limit+1)
+    invoke('validate', code=64)
+    profile(protocol='anthropic', max_tokens=1)
+    assert invoke('validate')['status'] == 'valid'
     for invalid in ['{"model": 1, "model": 2}', '{}#', '{"plugins": null}']:
         with open(path,'w') as f:
             f.write(invalid)

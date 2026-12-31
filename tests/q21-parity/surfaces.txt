@@ -1,0 +1,84 @@
+# 每个共享操作字面量和 GUI 的 dc_ 调用给一个复核归属。事件与标识不算产品动作。
+A01 dc_bind_identity dc_identity_access_error dc_identity_close dc_identity_open dc_identity_request
+A03 dc_guest_manage dc_macos_guest_admin_member
+A04 dc_guest_bind dc_guest_chat dc_guest_close
+A05 chat.messages chats.metadata dc_chats dc_messages dc_search_filtered
+A06 chats.update dc_add_chat dc_add_chat_with_local_default dc_add_chat_with_request_mode dc_rename_chat
+A07 dc_chat_draft_request
+A08 chat.editLatest
+A09 dc_delete_chat dc_delete_chat_preserving_memories
+A10 dc_transcript_export dc_transcript_preview dc_transcript_restore
+A11 chats.cleanup.preview chats.workspace.migration
+A12 projects.create projects.expanded projects.list projects.update
+A13 dc_preview_file files.list files.read files.references
+A14 projects.remove
+A15 chats.workspace.apply chats.workspace.preview
+A16 remote_hosts.list remote_hosts.remove remote_hosts.save
+B01 dc_close dc_hooks dc_native_service_bind dc_native_service_cancelled dc_native_service_catalog dc_native_service_close dc_native_service_finish dc_native_service_finish_with_diagnostic dc_native_service_open_modes dc_native_service_progress dc_native_service_take dc_open dc_open_agent_worker dc_open_chat_worker dc_read_identity_view dc_read_view dc_workspace_request
+B02 chat.commit dc_run_chat_followup dc_run_message_with_inbox_knowledge dc_run_message_with_live_permissions dc_run_native_message_with_knowledge native.followup.basis
+B07 dc_approval_audit_provider dc_approval_waiting_for_user dc_current_approval_risk dc_current_command_review dc_current_image_inventory dc_local_command_class_target dc_native_service_review_begin dc_native_service_review_poll dc_set_approval_audit_provider dc_ssh_class_target
+B08 dc_owner_execution_begin dc_owner_execution_end dc_owner_root_attach dc_owner_root_detach dc_live_permissions_close dc_live_permissions_get dc_live_permissions_open dc_live_permissions_open_for_chat dc_live_permissions_set dc_revoke_temporary_paths permissions.get permissions.live permissions.paths.revoke permissions.select permissions.set
+B09 permissions.shell.get permissions.shell.set
+B10 dc_set_grant_cancellation grants.list grants.revoke
+B11 dc_configure_platform_grants dc_remote_account_record dc_remote_account_revoke dc_remote_account_revoke_generation dc_remote_account_stop_local_generation grants.platform.attempts grants.platform.list grants.platform.page grants.platform.record grants.platform.revoke
+C01 attachments.pending attachments.pendingList attachments.previewFile attachments.read attachments.remove attachments.stageFile dc_attachment_preview dc_attachment_stage
+C02 attachments.queueFile attachments.readQueued attachments.removeQueued
+C03 chat.followups.edit chat.followups.enqueue chat.followups.list chat.followups.withdraw chat.steer.committed dc_native_service_set_inbox
+C05 plan.draft.get plan.draft.save plan.set plan.setActive plan.status
+C06 dc_plan_feedback_request plan.draft.decide plan.draft.submit plan.feedback plan.reviews
+C07 goal.create goal.edit goal.get goal.pause goal.resume goal.rounds
+C08 dc_chat_worker_continue_goal_with_live_permissions dc_chat_worker_handoff_goal dc_goal_continue_with_knowledge dc_goal_next
+C09 schedule.list schedule.listPage
+C10 schedule.create schedule.delete schedule.update
+C11 dc_schedule_next_due dc_schedule_tick_with_knowledge
+D01 agents.list agents.nativePending agents.next agents.pending agents.tree
+D02 agents.members agents.messages agents.progress
+D03 agents.continue agents.create agents.forkActive
+D04 agents.cancel agents.dispatchPending agents.interruptRun agents.join dc_agent_execute dc_agent_execute_manual_with_live_permissions dc_agent_execute_with_knowledge
+D05 agents.cancelMessage agents.editMessage agents.send dc_agent_mail_request
+D07 dc_helper_cancel dc_helper_execute helpers.pending
+E01 config.capabilities config.list config.model config.revision
+E02 config.save
+E03 chats.model.apply chats.model.preview config.apply config.preview
+E04 dc_confirm_model_deployment dc_list_models dc_probe_model_capabilities
+E05 context.preview dc_context_budget_recommend dc_context_budget_with_input_limit dc_context_budget_with_protected_input dc_context_capabilities dc_context_editor_budget dc_context_range
+E06 dc_observe_model_reference_price dc_read_model_reference_price
+E07 config.credentialMaintenance config.credentialRetained config.turnCredential dc_account_model_credential dc_account_model_credential_current dc_deepseek_vault dc_identity_credential_check dc_linux_vault_load dc_linux_vault_load_optional_unlocked dc_linux_vault_load_unlocked dc_linux_vault_save dc_linux_vault_save_unlocked dc_macos_data_vault_import dc_macos_data_vault_load dc_macos_data_vault_save dc_macos_vault dc_macos_vault_copy_access_group dc_macos_vault_copy_application_group dc_macos_vault_delete_migrated dc_macos_vault_load dc_macos_vault_save dc_model_vault dc_ofm_free_key dc_ofm_is_forward_key dc_ofm_is_loopback_url dc_ofm_read_settings dc_plan_vault
+E08 dc_agent_balance_amount dc_provider_usage_query dc_provider_usage_supported dc_test_connection
+E09 dc_deepseek_account_cancel dc_deepseek_account_close dc_deepseek_account_open dc_deepseek_account_reject dc_deepseek_account_request dc_deepseek_account_resolve dc_plan_account_cancel dc_plan_account_close dc_plan_account_mode dc_plan_account_open dc_plan_account_request dc_plan_account_resolve dc_plan_account_target
+E11 dc_agent_quota_recheck dc_agent_quota_sample dc_agent_quota_window dc_agent_rate_limit dc_agent_restart_matches model.quota model.retry_after_ms
+E12 extensions.themes permissions.default.get permissions.default.reset
+E13 dc_web_search_get_settings dc_web_search_save_settings dc_web_search_set_vault dc_web_search_settings dc_web_search_vault
+F01 dc_identity_knowledge_call dc_knowledge_call knowledge.add knowledge.list knowledge.move knowledge.reindex knowledge.remove
+F02 knowledge.search.page knowledge.source
+F03 memory.create memory.subject.add memory.subjects
+F04 memory.list memory.remove memory.source.policy memory.update
+F05 graph.get graph.neighbors
+F06 dc_knowledge_vector_call knowledge.index.pause knowledge.index.status local.configure local.settings
+F07 dc_local_index_prepare_agent dc_local_index_query dc_local_index_tick knowledge.context
+G01 dc_agent_action_summary tools.detail tools.list tools.locate
+G02 chat.outcomes chat.progress chat.progress.history dc_agent_limit_for_model dc_agent_needs_review dc_agent_run_summary dc_agent_unfinished_after_reply
+G03 context.record context.records context.sources
+G04 dc_index_callbacks dc_index_pending index.clear index.pause index.quota index.rebuild index.source index.status
+G05 receipts.cleanup receipts.detail receipts.list receipts.pending receipts.preview receipts.restore receipts.status
+G06 trace.clear trace.config trace.events trace.export trace.segments trace.status
+G07 dc_retry_chat_turn dc_retry_chat_turn_with_vault recovery.abandon recovery.inspect
+H01 extensions.config.get extensions.config.save extensions.list
+H02 dc_extensions_call extensions.bind extensions.import extensions.quiesce extensions.restore extensions.uninstall
+H03 extensions.faultPolicy.get extensions.faultPolicy.set extensions.faults extensions.recover extensions.switchRollback extensions.switches
+H04 extensions.command
+H05 extensions.clientAction extensions.clientContext extensions.clientFault extensions.clientStorage.read extensions.clientStorage.write extensions.clients extensions.contributions extensions.presentation.read extensions.presentation.write extensions.settings.apply http.pending session.prompt ui.close workspace.create
+H06 compat.detect compat.disable compat.enable compat.plan compat.status compat.switch compat.transitions extensions.assets python.configure python.disable python.status
+H07 catalog.add catalog.config catalog.install catalog.installEngineAssets catalog.installPlan catalog.list catalog.planInstall catalog.refresh catalog.remove catalog.rename catalog.restore catalog.verify dc_catalog_call
+H08 catalog.community.add catalog.community.list catalog.community.remove catalog.community.sync catalog.npm.install catalog.npm.versions
+H09 skills.bind skills.enableSelection skills.import skills.list skills.uninstallLearned skills.update
+H11 dc_skill_draft_propose skills.drafts.acceptSuggestion skills.drafts.approve skills.drafts.create skills.drafts.discard skills.drafts.get skills.drafts.list skills.drafts.suggest skills.drafts.update
+H12 skills.drafts.shareExport skills.drafts.sharePreview skills.shared.import skills.shared.preview
+H13 dc_mcp_save_bearer dc_mcp_set_vault dc_mcp_vault mcp.list mcp.save
+H14 mcp.probe
+I02 command.environment.status
+I04 dc_portal_capture_begin_with_options dc_portal_capture_cancel dc_portal_capture_free
+I05 audio.item dc_media_frame_stage dc_media_recording_append dc_media_recording_finish dc_media_recording_open dc_media_recording_read_close dc_media_recording_read_open dc_media_recording_scan media.append media.collect media.context media.frame.read media.frames media.items media.list media.recording media.start media.state response.failed
+事件 admission.result agent.approval agent.child.progress agent.workflow.progress approval.decision approval.envelope approval.manual approval.model approval.model.end approval.readonly approval.request context.compacted context.compacting context.compaction_skipped context.model.end context.model.metrics context.model.request context.model.response context.summary.grounding file.operation.rejected file.operation.request file.operation.result model.first_visible_text model.metrics model.request model.request.end model.response model.visible_text reasoning.delta recovery.abandoned source.committed tool.finalized tool.outcome_unknown tool.post_execute tool.pre_execute tool.result tool.running_summary tool.start turn.auto_continue turn.end turn.start
+基础 dc_free
+标识 abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.- api.deepseek.com assets.json conversation.chat.reasoning.body conversation.composer.dock dunlin.json dunlin.workbench platform.deepseek.com settings.general.item settings.h settings.json shell.overlay

@@ -1,12 +1,12 @@
-"""Distinguish an unfinished summary stream from the full turn deadline."""
+"""区分无工具摘要响应中断与整轮超时，主请求继续使用 SSE。"""
 import argparse
 import ctypes as C
 import http.server
 import json
 import os
-import sys
 from pathlib import Path
 import re
+import socketserver
 import tempfile
 import threading
 import time
@@ -16,10 +16,59 @@ from desktop_provider_context_recovery import (
     ANSWER, CHECKPOINT, FILES, PROMPT, SECRET, SDK, SOURCE_FACTS, SYSTEM, Peer,
     assert_paired, output, receipt_state, tool_results, verify_trace, wire,
 )
+from desktop_plan_review import APPROVE, CANCEL, EVENT, Hooks
 
 
 PARTIAL = "UNFINISHED_AUXILIARY_SSE_MUST_NOT_ENTER_CHAT"
 SMALLER_LIMIT = 16000
+
+
+class ThreadServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    # Python 3.6 没有 ThreadingHTTPServer，悬挂的首个请求必须允许另起连接。
+    daemon_threads = True
+
+    def server_activate(self):
+        # 仅序列化请求编号与阶段记录，不能在等待网络或挂起摘要时持锁。
+        self.record_lock = threading.Lock()
+        super().server_activate()
+
+
+def checkpoint_request(request):
+    # 共享 summarize() 依协议选择 JSON，不能根据宿主平台或待测的 stream 标志反推请求类型。
+    last = request["messages"][-1]
+    summary = isinstance(last.get("content"), str) and last["content"].startswith(CHECKPOINT)
+    if summary:
+        assert last["role"] == "user" and not request.get("tools") and not request.get("tool_choice")
+    return summary
+
+
+def check_transport(requests):
+    expected = [not row["phase"].startswith("summary") for row in requests]
+    actual = [row["stream"] for row in requests]
+    assert actual == expected, (actual, expected)
+    return "".join("S" if stream else "J" for stream in actual)
+
+
+def deadline_segments(sdk, state, peer, started, returned, phases):
+    # 仅记录相对时间。服务端写完并不表示客户端已收齐，更不能推断工具执行。
+    with peer.record_lock:
+        wire_ms = [{key: round((value - started) * 1000, 3) for key, value in row["timing"].items()}
+                   for row in peer.requests]
+    data = dict(wireMs=wire_ms, sdkReturnMs=round((returned - started) * 1000, 3))
+    if phases[:6] != ["read"] * 4 + ["overflow", "summary-timeout"]:
+        # 仅异常停点做额外只读查询。不得让诊断异常覆盖原始断言或计入 SDK 耗时。
+        try:
+            def read(op, **fields):
+                request = wire(dict(op=op, chat="owned", **fields))
+                return sdk.take(sdk.lib.dc_read_trajectory(os.fsencode(state), request))["data"]
+            segment, = read("trace.segments")["items"]
+            trace = read("trace.export", segment=segment["id"])
+            data["traceMore"] = trace["more"]
+            data["traceMs"] = [[e["ms"], e["kind"], e["attempt"]]
+                               for e in sorted(trace["items"], key=lambda e: e["id"])]
+        except Exception as error:
+            data["traceError"] = type(error).__name__
+    return data
 
 
 def chunk(choice=None, usage=None):
@@ -85,20 +134,22 @@ class TimeoutPeer(Peer):
             assert self.path == "/v1/chat/completions"
             assert self.headers["Authorization"] == "Bearer " + SECRET.decode()
             body = self.rfile.read(int(self.headers["Content-Length"]))
+            timing = dict(received=time.monotonic())
             request = json.loads(body)
-            # Native no-tool auxiliary requests have required completed JSON
-            # text since the existing summarize() policy. Main turns still stream.
-            native_summary = sys.platform == "darwin" and str(request["messages"][-1].get("content", "")).startswith("DUNLIN_CONTEXT_CHECKPOINT_V1:")
+            native_summary = checkpoint_request(request)
             assert request["stream"] is (not native_summary)
-            peer.requests.append({})
-            # Reuse the same read and projection assertions; response framing
-            # is streamed independently in this fixture.
-            status, stage, payload = self.response(dict(request, stream=False), len(body))
-            stalled = stage == "summary" and len(body) > SMALLER_LIMIT
-            if stalled:
-                stage = "summary-timeout"
-            peer.requests[-1] = dict(
-                phase=stage, status=status, bytes=len(body), usage=None if stalled else payload.get("usage"))
+            with peer.record_lock:
+                peer.arrivals.append(round((time.monotonic() - peer.started) * 1000))
+                peer.requests.append({})
+                # Reuse the same read and projection assertions; response framing
+                # is streamed independently in this fixture.
+                status, stage, payload = self.response(dict(request, stream=False), len(body))
+                stalled = stage == "summary" and len(body) > SMALLER_LIMIT
+                if stalled:
+                    stage = "summary-timeout"
+                peer.requests[-1] = dict(
+                    phase=stage, status=status, bytes=len(body), stream=request["stream"],
+                    usage=None if stalled else payload.get("usage"), timing=timing)
         except Exception:
             peer.errors.append(traceback.format_exc())
             self.send_error(500)
@@ -108,6 +159,8 @@ class TimeoutPeer(Peer):
             else chunk(dict(index=0, delta=dict(role="assistant", content=PARTIAL), finish_reason=None)) if stalled
             else wire(payload) if native_summary or status != 200 else completion_stream(payload)
         )
+        with peer.record_lock:
+            timing["ready"] = time.monotonic()
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream" if status == 200 and not native_summary else "application/json")
         if not stalled:
@@ -116,14 +169,18 @@ class TimeoutPeer(Peer):
         try:
             self.wfile.write(response)
             self.wfile.flush()
+            with peer.record_lock:
+                timing["prefix" if stalled else "sent"] = time.monotonic()
             if stalled:
+                peer.stalled.set()
                 peer.release.wait(12)
         except (BrokenPipeError, ConnectionResetError):
             assert stalled
 
 
-def run(sdk, base, case, before):
-    root = base / case
+def run(sdk, base, case, before, *, delayed_poll=False):
+    scenario = case + "-delayed-poll" if delayed_poll else case
+    root = base / scenario
     state, work = root / "state", root / "work"
     state.mkdir(parents=True, mode=0o700)
     work.mkdir(mode=0o700)
@@ -131,11 +188,13 @@ def run(sdk, base, case, before):
         item = work / path
         item.write_text(text)
         item.chmod(0o444)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), TimeoutPeer) as peer:
+    with ThreadServer(("127.0.0.1", 0), TimeoutPeer) as peer:
         peer.mode, peer.requests, peer.errors = "recover", [], []
         peer.summarized_facts, peer.full_receipts = set(), []
         peer.covered = {}
         peer.release = threading.Event()
+        peer.stalled = threading.Event()
+        peer.arrivals = []
         worker = threading.Thread(target=peer.serve_forever, daemon=True)
         worker.start()
         try:
@@ -149,17 +208,41 @@ def run(sdk, base, case, before):
                     protocol="chat", stream=True, desktop_tools="readOnly", max_tokens=128,
                     system_prompt=SYSTEM, enable_thinking=False, timeout_ms=model_ms, task_timeout_ms=task_ms,
                 ))
-                started = time.monotonic()
-                result = sdk.take(sdk.lib.dc_run_with_secret(store, b"owned", config, PROMPT.encode(), None, SECRET))
+                polls, approvals = [], []
+
+                def cancelled(_):
+                    # 只延迟摘要挂起后的首次轮询，模拟协调端未及时获调度。始终不主动取消。
+                    if peer.stalled.is_set() and not polls:
+                        polls.append(round((time.monotonic() - started) * 1000))
+                        time.sleep(task_ms / 1000 + .35)
+                        polls.append(round((time.monotonic() - started) * 1000))
+                    return 0
+
+                hooks = Hooks(None, EVENT(), APPROVE(lambda _, name, args: approvals.append(name) or 0),
+                              CANCEL(cancelled)) if delayed_poll else None
+                peer.started = started = time.monotonic()
+                raw = sdk.lib.dc_run_with_secret(
+                    store, b"owned", config, PROMPT.encode(), C.byref(hooks) if hooks else None, SECRET)
+                returned = time.monotonic()
+                result = sdk.take(raw)
                 elapsed_ms = round((time.monotonic() - started) * 1000)
             finally:
                 sdk.lib.dc_close(store)
                 peer.release.set()
-            assert not peer.errors, peer.errors
-            phases = [row["phase"] for row in peer.requests]
-            print(json.dumps(dict(case=case, phases=phases, bytes=[row["bytes"] for row in peer.requests],
+            # 总时限可能在服务端生成响应时结束。统计调用耗时后再等当前记录提交。
+            with peer.record_lock:
+                assert not peer.errors, peer.errors
+                assert all("phase" in row for row in peer.requests), peer.requests
+                phases = [row["phase"] for row in peer.requests]
+            print(json.dumps(dict(case=scenario, phases=phases, bytes=[row["bytes"] for row in peer.requests],
                                   status=result["status"], elapsedMs=elapsed_ms,
-                                  requestMs=model_ms, taskMs=task_ms)), flush=True)
+                                  arrivedMs=peer.arrivals, delayedPollMs=polls,
+                                  requestMs=model_ms, taskMs=task_ms, streamFlags=check_transport(peer.requests),
+                                  contract="chat-sse/summary-json/deadline",
+                                  segments=deadline_segments(sdk, state, peer, started, returned, phases))), flush=True)
+            assert not approvals, approvals
+            if delayed_poll:
+                assert len(polls) == 2 and polls[0] < task_ms < polls[1], polls
             assert phases[:6] == ["read"] * 4 + ["overflow", "summary-timeout"], phases
             assert phases.count("summary-timeout") == 1, phases
             if before or case == "task":
@@ -169,9 +252,15 @@ def run(sdk, base, case, before):
                 assert phases[-1] == "final" and phases[6:-1] and all(p == "summary" for p in phases[6:-1]), phases
                 assert all(row["bytes"] <= SMALLER_LIMIT for row in peer.requests[6:-1])
             assert elapsed_ms >= min(model_ms, task_ms) * .8
-            receipt = receipt_state(state, peer.full_receipts, "recover") if sys.platform == "darwin" else receipt_state(state, peer.full_receipts)
+            receipt = receipt_state(state, peer.full_receipts, "recover")
             assert PARTIAL not in receipt[0] and PARTIAL not in json.dumps(result)
-            verify_trace(sdk, state, peer.requests, result["status"])
+            trace = verify_trace(sdk, state, peer.requests, result["status"])
+            assert PARTIAL not in json.dumps(trace)
+            count = len(peer.requests)
+            reopened = sdk.lib.dc_open(os.fsencode(state))
+            assert reopened
+            sdk.lib.dc_close(reopened)
+            assert receipt_state(state, peer.full_receipts, "recover") == receipt and len(peer.requests) == count
             assert {item.name: item.read_text() for item in work.iterdir()} == FILES
         finally:
             peer.release.set()
@@ -195,6 +284,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="context-summary-timeout-", dir=args.scratch) as folder:
         for case in ("request", "task"):
             run(sdk, Path(folder), case, args.expect_before)
+        if not args.expect_before:
+            run(sdk, Path(folder), "task", False, delayed_poll=True)
 
 
 if __name__ == "__main__":

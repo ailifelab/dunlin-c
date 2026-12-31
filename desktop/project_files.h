@@ -9,11 +9,38 @@
  * Empty root publishes only workspace-independent tools. Policy is
  * ask/readOnly/noTools; every write/command is still Loop-approved. */
 int dc_project_tools_open(ah_tool_service *,const char *root,const char *policy);
-#ifdef __APPLE__
-int dc_project_open_relative(int,const char *,int);
-/* Owned metadata only, no contents. Reuses this service's no-follow parent walker. */
+#if defined(__APPLE__) || defined(__linux__)
+/* 同步借用工作区与最终参数，返回需释放的元数据。Linux 仅为项目文件写入生成结果。 */
 struct json_object *dc_project_authorization_risk(const ah_tool_service *,const char *,struct json_object *);
+/* 宿主在派发前设置本次回合的消息上限，供读取和搜索结果分页。 */
+void dc_project_tools_message_limit(ah_tool_service *,size_t,int default_page);
+#endif
+#ifdef __APPLE__
+/* 只读核对受限根中的当前文件，绝不向索引传递文件正文。参数及服务仅在本次调用内借用。
+ * 匹配返回 AH_DONE，版本失效或已不可读返回 AH_READ_FAILED，忙或取消则沿用工具状态。 */
+ah_status dc_project_memory_current(const ah_tool_service *,const char *device,const char *inode,
+    const char *path,const char *digest,const ah_hooks *);
+/* 父任务拥有，工作线程各借用独立项目服务，全部退出后关闭。 */
+typedef struct dc_project_pair dc_project_pair;
+dc_project_pair *dc_project_pair_open(void);
+void dc_project_pair_close(dc_project_pair *);
+ah_status dc_project_pair_call(dc_project_pair *,const ah_tool_service *,const char *,
+    struct json_object *,const ah_hooks *,size_t,unsigned,char **);
+/* 仅供已配置签名命令路由的受管组。每个线程独占自己的项目服务，同步借用
+ * 参数与并发组，调用者释放非空回执。此入口不能授予审批或执行远程命令。 */
+ah_status dc_project_pair_shell(dc_project_pair *,const ah_tool_service *,struct json_object *,
+    const ah_hooks *,size_t,unsigned,char **);
+/* 在同一批内独占执行一次已准入的未知范围动作。同步借用参数，等待时可取消，
+ * 剩余毫秒预算传给回调；此入口既不授权，也不代替平台执行器的工作区锁。 */
+typedef ah_status (*dc_pair_action)(void *,unsigned);
+ah_status dc_project_pair_exclusive(dc_project_pair *,const ah_hooks *,unsigned,dc_pair_action,void *);
+int dc_project_open_relative(int,const char *,int);
+/* 同步借用完整参数序列，含程序名。敏感目标需独立确认。 */
+int dc_sensitive_arguments(const char *program,struct json_object *argv);
 #define DC_NODE_SNAPSHOT_RULE "signed-node-input-snapshot"
+/* 逐分量检查脚本可见的项目输入，借用名称，仅在同步复制时使用。 */
+int dc_project_script_input_allowed(const char *name);
+int dc_project_keeps_command(const ah_tool_service *,const char *,struct json_object *);
 ah_status dc_project_node_snapshot(const ah_tool_service *,const char *,struct json_object *,const ah_hooks *,size_t,unsigned,char **);
 /* Host safety policy, independent of the general permission mode. Dangerous
  * commands and uninspectable shell text require individual human review. */
@@ -43,10 +70,16 @@ int dc_project_default_open(const ah_tool_service *);
 #endif
 /* Enable the canonical spelling of the pinned root for read-only paths. */
 int dc_project_tools_bound_reads(ah_tool_service *,const char *canonical_root);
-/* Before publishing: 1 uses the approved VM process route, 0 the approved local
- * route, -1 means neither executor is available. Literal inventory stays usable
- * in every state; unavailable process probes return a no-effect observation. */
-void dc_project_tools_require_isolated_commands(ah_tool_service *,int workspace_guest);
+/* 收敛默认面设置：1 拒绝旧封装文件/网络/执行工具的准入（DSH legacy 与只读/无工作区
+ * 配置不设置）。仅影响 check/call，旧工具记录仍可读、已结算动作不重放。 */
+void dc_project_tools_converged_surface(ah_tool_service *,int converged);
+/* 只有 0 表示宿主已核验本机组件，旧路由值和未知值均拒绝执行。 */
+void dc_project_tools_require_isolated_commands(ah_tool_service *,int route);
+#ifdef __APPLE__
+/* 仅供理解 AH_TOOL_SEARCH_MISS 的 Agent 宿主在发布服务前启用。借用服务，
+ * 不与调用并发，忽略非项目服务。未启用的调用者继续收到原始非零退出状态。 */
+void dc_project_tools_search_outcomes(ah_tool_service *);
+#endif
 /* Configure before publishing. Probe execution borrows the pinned workspace
  * and literal argv; input is NULL for version-only or a validated relative
  * syntax input. The host MUST grant only a private input snapshot, never
@@ -57,6 +90,13 @@ void dc_project_tools_require_isolated_commands(ah_tool_service *,int workspace_
 typedef ah_status (*dc_project_probe_runner)(void *,int,const char *const [],const char *,
     const ah_hooks *,size_t,unsigned,char **);
 void dc_project_tools_probes(ah_tool_service *,void *,dc_project_probe_runner,struct json_object *programs);
+#ifdef __APPLE__
+/* 免审批但需要隔离执行器的 shell/exec 由宿主注入执行回调；保留原始参数
+ * （含 workspace_inputs）供工作树选区使用。context 借用期与 tools 相同。 */
+typedef ah_status (*dc_project_command_runner)(void *,const char *,struct json_object *,
+    const ah_hooks *,size_t,unsigned,char **);
+void dc_project_tools_command_runner(ah_tool_service *,void *,dc_project_command_runner);
+#endif
 /* Select before publishing the schema or invoking check/call. Serialized. */
 void dc_project_tools_enable_dsh_mutations(ah_tool_service *);
 void dc_project_tools_enable_web_fetch(ah_tool_service *,int admit_http_errors,int report_redirect);
@@ -103,8 +143,8 @@ ah_status dc_project_tools_approved_process(const ah_tool_service *,const char *
 void dc_project_tools_close(ah_tool_service *);
 void dc_project_tools_skills(ah_tool_service *,const char *data_directory,struct json_object *resolved);
 void dc_project_tools_journal(ah_tool_service *,const dc_file_journal_v1 *);
-/* Optional, borrowed lookup for already settled writes in an open saved batch.
- * Called only to classify a proven no-effect version mismatch. */
+/* 借用查询仅用于未写入的版本冲突。正值表示写入已核验，零表示普通冲突，
+ * 负值表示中断批次缺少匹配证据，必须停止自动纠错。 */
 void dc_project_tools_saved_writes(ah_tool_service *,void *,
     int (*matches)(void *,const char *path,const char *digest,const char *device,const char *inode));
 /* One coordinator-held workspace lease for a group of native local reads.

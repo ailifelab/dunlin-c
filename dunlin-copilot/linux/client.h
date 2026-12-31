@@ -42,6 +42,8 @@ typedef struct {
     gchar *project_id;
     gchar *model_id;
     gboolean busy;
+    /* 工作线程已结束模型和工具调用，主线程仍需等归档、刷新及句柄释放。 */
+    gint native_finishing;
     GMutex lock;
 } LinuxClient;
 

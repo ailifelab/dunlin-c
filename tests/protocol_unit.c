@@ -1,6 +1,7 @@
 #include "dunlin/compact/protocol.h"
 #include "dunlin/compact/agent.h"
 #include "dunlin/compact/json.h"
+#include "../dunlin-compact/plugins/model/protocol_internal.h"
 #include <json-c/json.h>
 #include <assert.h>
 #include <inttypes.h>
@@ -454,6 +455,14 @@ static void ollama_tests(void)
     f.code = 429;
     run(&f, history, defs, "", DUNLIN_MODEL_RATE_LIMIT);
     assert(!f.metrics.response_bytes_known);
+    assert(!strcmp(f.error, "model HTTP 429 (rate limited)"));
+#if defined(__APPLE__) || defined(__linux__)
+    f.transport_result = DUNLIN_HTTP_QUOTA_EXHAUSTED;
+    run(&f, history, defs, "", DUNLIN_MODEL_RATE_LIMIT);
+    assert(f.posts == 1 && !f.metrics.response_bytes_known);
+    assert(!strcmp(f.error, "model HTTP 429 (quota exhausted)"));
+    f.transport_result = DUNLIN_HTTP_OK;
+#endif
     f.code = 400;
     run(&f, history, defs, "", DUNLIN_MODEL_HTTP);
     assert(!f.metrics.response_bytes_known);
@@ -615,6 +624,102 @@ static void anthropic_agent_retry_tests(void)
     }
 }
 
+static J *find_block(J *blocks, const char *type)
+{
+    for (size_t i = 0; i < json_object_array_length(blocks); i++) {
+        J *block = json_object_array_get_idx(blocks, i);
+        if (!strcmp(string(block, "type"), type)) return block;
+    }
+    return NULL;
+}
+
+static void route_sync_tests(void)
+{
+    fixture f;
+    init(&f, DUNLIN_PROTOCOL_ANTHROPIC, 0);
+    J *defs = parse("[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}},"
+                    "{\"type\":\"function\",\"function\":{\"name\":\"host_exec\",\"parameters\":{\"type\":\"object\"}}}]");
+    J *history = parse("[{\"role\":\"user\",\"content\":\"scan\"}]");
+    J *assistant = parse(
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_ls\",\"type\":\"function\","
+        "\"function\":{\"name\":\"host_exec\",\"arguments\":\"{\\\"program\\\":\\\"/bin/ls\\\",\\\"argv\\\":[\\\"-la\\\",\\\"/tmp\\\"]}\"}}],"
+        "\"_dunlin_provider\":{\"protocol\":\"anthropic\",\"output\":["
+        "{\"type\":\"thinking\",\"thinking\":\"scan workspace\",\"signature\":\"signed\"},"
+        "{\"type\":\"tool_use\",\"id\":\"call_ls\",\"name\":\"shell\",\"input\":{\"command\":\"ls -la /tmp\"}}]}}");
+    json_object_array_add(history, assistant);
+    result(history, "call_ls", "observed");
+    /* 旧行为：路由改写 tool_calls 后胶囊仍是 shell，严格续接校验拒绝。 */
+    run(&f, history, defs, anthropic_text, DUNLIN_MODEL_INVALID);
+    assert(!f.posts && !strcmp(f.error, "Messages continuation disagrees with assistant history"));
+    J *native = ahp_native_tool_calls(assistant);
+    assert(native && !strcmp(string(at(native, 0), "id"), "call_ls"));
+    assert(!strcmp(string(field(at(native, 0), "function"), "name"), "shell"));
+    json_object_put(native);
+    /* 同步后只替换名称与参数，thinking 等字段保持原样，续接请求通过。 */
+    assert(ahp_sync_native_calls(assistant) == 1);
+    J *output = field(field(assistant, "_dunlin_provider"), "output");
+    assert(!strcmp(string(at(output, 0), "signature"), "signed"));
+    assert(!strcmp(string(at(output, 1), "name"), "host_exec"));
+    J *input = field(at(output, 1), "input");
+    assert(!strcmp(string(input, "program"), "/bin/ls"));
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(field(input, "argv"), 0)), "-la"));
+    J *reply = run(&f, history, defs, anthropic_text, DUNLIN_MODEL_OK);
+    J *blocks = field(at(field(f.request, "messages"), 1), "content");
+    J *tool_use = find_block(blocks, "tool_use");
+    assert(tool_use && !strcmp(string(tool_use, "name"), "host_exec"));
+    assert(!strcmp(string(field(tool_use, "input"), "program"), "/bin/ls"));
+    json_object_put(reply);
+    /* 实际篡改已保存参数且不同步胶囊时仍拒绝，不扩大放行范围。 */
+    J *tampered = snapshot(history);
+    J *fn = field(at(field(at(tampered, 1), "tool_calls"), 0), "function");
+    json_object_object_add(fn, "arguments", json_object_new_string("{\"program\":\"/bin/rm\",\"argv\":[\"-rf\"]}"));
+    run(&f, tampered, defs, anthropic_text, DUNLIN_MODEL_INVALID);
+    assert(!f.posts && !strcmp(f.error, "Messages continuation disagrees with assistant history"));
+    json_object_put(tampered);
+    clear(&f);
+    json_object_put(history);
+    json_object_put(defs);
+
+    J *responses = parse(
+        "{\"tool_calls\":[{\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"host_exec\","
+        "\"arguments\":\"{\\\"program\\\":\\\"/bin/ls\\\",\\\"argv\\\":[]}\"}}],"
+        "\"_dunlin_provider\":{\"protocol\":\"responses\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\"},"
+        "{\"type\":\"function_call\",\"id\":\"fc1\",\"call_id\":\"r1\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}]}}");
+    assert(ahp_sync_native_calls(responses) == 1);
+    J *item = at(field(field(responses, "_dunlin_provider"), "output"), 1);
+    assert(!strcmp(string(item, "name"), "host_exec"));
+    assert(!strcmp(string(item, "arguments"), "{\"program\":\"/bin/ls\",\"argv\":[]}"));
+    assert(!strcmp(string(item, "id"), "fc1") && !strcmp(string(item, "call_id"), "r1"));
+    json_object_put(responses);
+
+    J *ollama = parse(
+        "{\"tool_calls\":[{\"id\":\"o1\",\"type\":\"function\",\"function\":{\"name\":\"host_exec\","
+        "\"arguments\":\"{\\\"program\\\":\\\"/bin/ls\\\",\\\"argv\\\":[\\\"-la\\\"]}\"}}],"
+        "\"_dunlin_provider\":{\"protocol\":\"ollama\",\"output\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"plan\","
+        "\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":{\"command\":\"ls -la\"},\"index\":0}}]}}}");
+    assert(ahp_sync_native_calls(ollama) == 1);
+    J *ofn = field(at(field(field(field(ollama, "_dunlin_provider"), "output"), "tool_calls"), 0), "function");
+    assert(!strcmp(string(ofn, "name"), "host_exec"));
+    assert(!strcmp(string(field(ofn, "arguments"), "program"), "/bin/ls"));
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(field(field(ofn, "arguments"), "argv"), 0)), "-la"));
+    assert(!strcmp(string(field(field(ollama, "_dunlin_provider"), "output"), "thinking"), "plan"));
+    json_object_put(ollama);
+
+    J *gemini = parse(
+        "{\"tool_calls\":[{\"id\":\"g1\",\"type\":\"function\",\"function\":{\"name\":\"host_exec\","
+        "\"arguments\":\"{\\\"program\\\":\\\"/bin/ls\\\",\\\"argv\\\":[\\\"-la\\\"]}\"}}],"
+        "\"_dunlin_provider\":{\"protocol\":\"gemini\",\"output\":{\"role\":\"model\",\"parts\":["
+        "{\"thought\":true,\"text\":\"plan\",\"thoughtSignature\":\"sig\"},"
+        "{\"functionCall\":{\"name\":\"shell\",\"args\":{\"command\":\"ls -la\"}}}]}}}");
+    assert(ahp_sync_native_calls(gemini) == 1);
+    J *gparts = field(field(field(gemini, "_dunlin_provider"), "output"), "parts");
+    J *fc = field(at(gparts, 1), "functionCall");
+    assert(!strcmp(string(fc, "name"), "host_exec"));
+    assert(!strcmp(string(field(fc, "args"), "program"), "/bin/ls"));
+    assert(!strcmp(string(at(gparts, 0), "thoughtSignature"), "sig"));
+    json_object_put(gemini);
+}
+
 static void anthropic_tests(void)
 {
     fixture f;
@@ -762,6 +867,15 @@ static void chat_tests(void)
     fixture f;
     init(&f, DUNLIN_PROTOCOL_CHAT, 1);
     J *history = messages(), *defs = tools();
+#if defined(__APPLE__) || defined(__linux__)
+    f.code = 429;
+    f.transport_result = DUNLIN_HTTP_QUOTA_EXHAUSTED;
+    run(&f, history, defs, "", DUNLIN_MODEL_RATE_LIMIT);
+    assert(f.posts == 1 && !f.metrics.response_bytes_known);
+    assert(!strcmp(f.error, "model HTTP 429 (quota exhausted)"));
+    f.code = 200;
+    f.transport_result = DUNLIN_HTTP_OK;
+#endif
     /* DeepSeek: usage on the finish chunk. The count includes reasoning. */
     J *a = run(&f, history, defs,
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"public plan\"}}]}\n\n"
@@ -881,6 +995,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[1], "responses")) protocol_responses_tests();
         else if (!strcmp(argv[1], "gemini")) gemini_tests();
         else if (!strcmp(argv[1], "vision")) projected_image_rejection_tests();
+        else if (!strcmp(argv[1], "route")) route_sync_tests();
         else return 64;
         printf("%s protocol public-API mock contracts passed\n", argv[1]);
         return 0;
@@ -892,6 +1007,7 @@ int main(int argc, char **argv)
     protocol_responses_tests();
     gemini_tests();
     projected_image_rejection_tests();
+    route_sync_tests();
     puts("protocol public-API mock request, replay, framing, metrics and failure contracts passed");
     return 0;
 }

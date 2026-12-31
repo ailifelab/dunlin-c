@@ -1,4 +1,5 @@
 """Compare normal Worker guest image staging against the retained Python entry."""
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from macos_helper_runtime import WORKSPACE_HELPERS, sign
+from macos_helper_runtime import FIXTURE, sign
 from macos_workspace_runner import WORKER, helper_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +60,7 @@ def compare(root, fixture, sources, bad, other_helpers):
     )
     for case in cases:
         for index, command in enumerate(COMMANDS):
-            app = root / f"{case} {index}.app"
+            app = root / f"{case} {index}"
             shutil.copytree(fixture, app)
             kernel, base, manifest = destinations(app)
             helper = helper_file(app, WORKER)
@@ -126,7 +127,7 @@ def compare(root, fixture, sources, bad, other_helpers):
     print(f"Worker manifest (96 bytes): {expected[2].hex()}")
 
 
-def check_entry(root, signed, sources):
+def check_entry(root, signed, sources, release_image):
     # Stage in a miniature repo so cache probes cannot touch real build assets.
     repo = root / "entry"
     scripts = repo / "scripts"
@@ -138,16 +139,33 @@ def check_entry(root, signed, sources):
     entitlements = repo / WORKER.entitlements.relative_to(ROOT)
     entitlements.parent.mkdir(parents=True)
     shutil.copy2(WORKER.entitlements, entitlements)
+    shutil.copy2(WORKER.entitlements.with_name("worker_guest_layout.h"), entitlements.parent)
     builder = scripts / "build-macos-worker-guest-helper.sh"
     builder.write_text('#!/bin/sh\nset -eu\nmkdir -p "$(dirname "$1")"\ncp "$SIGNED_FIXTURE" "$1"\n')
     env = dict(os.environ, SIGNED_FIXTURE=str(signed), DUNLIN_WORKER_GUEST_KERNEL="",
                DUNLIN_WORKER_GUEST_RAMDISK="")
     entry = ["/bin/sh", "scripts/stage-macos-worker-guest.sh"]
-    app = repo / "Entry.app"
+    app = repo / "entry-resources"
+    (scripts / "worker-guest").mkdir()
+    shutil.copy2(SCRIPTS / "worker-guest/restore.py", scripts / "worker-guest")
 
     result = run(entry, [app], cwd=repo, env=env)
     assert b"not provisioned" in result.stdout and not app.exists()
     print("PASS entry optional missing cache")
+    image = repo / "dist/macos/release-0.4.0/Dunlin-Copilot-0.4.0-arm64.dmg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"invalid image")
+    result = run(entry, [app], cwd=repo, env=env, status=1)
+    assert b"FAILED" in result.stdout and not app.exists()
+    assert not (repo / "build/native-deps/worker-guest").exists()
+    print("PASS corrupt release image rejected before mount and cache publication")
+    latest = repo / "dist/macos/release-0.4.1/Dunlin-Copilot-0.4.1-arm64.dmg"
+    latest.parent.mkdir(parents=True)
+    latest.write_bytes(b"invalid replacement")
+    result = run(entry, [app], cwd=repo, env=env, status=1)
+    assert latest.name.encode() in result.stdout and b"FAILED" in result.stdout
+    assert not app.exists() and not (repo / "build/native-deps/worker-guest").exists()
+    print("PASS corrupt latest image rejected without fallback")
     overrides = {"DUNLIN_WORKER_GUEST_KERNEL": str(sources[0]),
                  "DUNLIN_WORKER_GUEST_RAMDISK": str(sources[1])}
     run(entry, [app], cwd=repo, env={**env, "DUNLIN_WORKER_GUEST_KERNEL": str(sources[0])}, status=2)
@@ -157,9 +175,12 @@ def check_entry(root, signed, sources):
     cache = repo / "build/native-deps/worker-guest"
     cache.mkdir(parents=True)
     pins = scripts / "worker-guest/default-assets.sha256"
-    pins.parent.mkdir()
+    pins.parent.mkdir(exist_ok=True)
     pins.write_text("".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                             for name, data in (("kernel", KERNEL), ("initramfs.gz", BASE))))
+    bundled = pins.with_name("bundled-assets.sha256")
+    bundled.write_text("".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                               for name, data in zip(WORKER.image_names, (KERNEL, BASE))))
     (cache / "kernel").write_bytes(b"wrong content")
     (cache / "initramfs.gz").write_bytes(BASE)
     result = run(entry, [app], cwd=repo, env=env, status=1)
@@ -172,19 +193,68 @@ def check_entry(root, signed, sources):
     (cache / "kernel").write_bytes(KERNEL)
     result = run(entry, [app], cwd=repo, env=env)
     assert b"kernel: OK" in result.stdout and b"initramfs.gz: OK" in result.stdout
+    assert all(name.encode() + b": OK" in result.stdout for name in WORKER.image_names)
     expect(app, expected)
     print("PASS entry pinned cache pair stages after real SHA verification")
+    bundled.write_text(bundled.read_text().replace(hashlib.sha256(BASE).hexdigest(), "0" * 64))
+    result = run(entry, [app], cwd=repo, env=env, status=1)
+    assert b"worker-guest-base.gz: FAILED" in result.stdout
+    expect(app, expected)
+    print("PASS entry rejects an unexpected sealed ramdisk even when the input cache matches")
+
+    # 两组清单分别匹配整对文件。即使单个摘要均出现过，混合输入仍必须被拒绝。
+    second = (b"other kernel", b"other ramdisk")
+    bundled.write_text("".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                               for name, data in zip(WORKER.image_names, second)))
+    check = [sys.executable, "-B", scripts / "worker-guest/restore.py", "--check-cache"]
+    (cache / "kernel").write_bytes(second[0])
+    run(check, [cache], status=1)
+    (cache / "initramfs.gz").write_bytes(second[1])
+    run(check, [cache])
+    (cache / "kernel").unlink()
+    run(entry, [app], cwd=repo, env=env, status=1)
+    assert not (cache / "kernel").exists()
+    expect(app, expected)
+    print("PASS full pair required, mixed or incomplete cache rejected")
+
+    if release_image is not None:
+        # 只在独立测试树还原资源，绝不写入发布镜像或复用开发目录中的缓存。
+        release = release_image.resolve(strict=True)
+        assert release.name in (latest.name, image.name)
+        shutil.rmtree(cache)
+        latest.unlink()
+        image.unlink()
+        dest = latest if release.name == latest.name else image
+        shutil.copyfile(release, dest)
+        for pin in (pins, bundled):
+            shutil.copyfile(SCRIPTS / "worker-guest" / pin.name, pin)
+        result = run(entry, [app], cwd=repo, env=env)
+        assert b"kernel: OK" in result.stdout and b"initramfs.gz: OK" in result.stdout
+        assert all(name.encode() + b": OK" in result.stdout for name in WORKER.image_names)
+        assert sorted(f.name for f in cache.parent.iterdir()) == [cache.name]
+        for line in bundled.read_text().splitlines():
+            expected_sha, filename = line.split()
+            assert hashlib.sha256((app / "Contents/Resources" / filename).read_bytes()).hexdigest() == expected_sha
+        dest.unlink()
+        run(entry, [app], cwd=repo, env=env)
+        run([sys.executable, "-B", ROOT / "tests/macos_worker_guest_archive.py"], [cache])
+        print("PASS cold restore, signed helper staging, re-use without DMG and archive verification", dest.name)
 
 
 def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--release-image", type=Path, help="在隔离目录中验证指定发布镜像的冷恢复")
+    options = parser.parse_args()
+    if not __debug__:
+        parser.error("必须启用 Python 断言")
     with tempfile.TemporaryDirectory(prefix="macos-worker-image-stage-") as folder:
         root = Path(folder).resolve()
         source = root / "opaque.c"
         source.write_text("int main(void) { return 0; }\n")
         executable = root / "opaque"
         run(["xcrun", "clang", "-std=c11"], [source, "-o", executable])
-        fixture = root / "Fixture.app"
-        # Build a genuine ad hoc signed fixture. No executable helper is launched.
+        # 只构造含独立测试助手的普通资源目录，不制作或启动应用。
+        fixture = root / "fixture-resources"
         signed = fixture / "Contents/Helpers" / WORKER.name
         signed.parent.mkdir(parents=True)
         shutil.copy2(executable, signed)
@@ -206,7 +276,7 @@ def main():
         shutil.copy2(executable, unsigned)
         run(["/usr/bin/codesign", "--remove-signature"], [unsigned])
         other_helpers = {"unsigned helper": unsigned}
-        runner = WORKSPACE_HELPERS[0]
+        runner = FIXTURE
         for case, identifier, entitlements, runtime in (
             ("wrong identifier", runner.identifier, WORKER.entitlements, True),
             ("wrong entitlements", WORKER.identifier, runner.entitlements, True),
@@ -218,7 +288,7 @@ def main():
             other_helpers[case] = helper
 
         compare(root, fixture, (alias, base), bad, other_helpers)
-        check_entry(root, signed, (alias, base))
+        check_entry(root, signed, (alias, base), options.release_image)
 
 
 if __name__ == "__main__":

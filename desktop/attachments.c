@@ -4,6 +4,7 @@
 #include "attachment_queue.h"
 #include "chat_workspace.h"
 #include "project_image.h"
+#include "preparation.h"
 #include "dunlin/image_resource.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/compact/json.h"
@@ -484,6 +485,39 @@ int dc_attachment_policy(dc_store *s,const char *chat){
     if(row==SQLITE_DONE)value=1;
     else if(row==SQLITE_ROW&&sqlite3_column_type(q,0)==SQLITE_INTEGER&&(sqlite3_column_int64(q,0)==0||sqlite3_column_int64(q,0)==1))value=sqlite3_column_int(q,0);
     sqlite3_finalize(q);return value;
+}
+static int offload_manifest_image(J *message,const char *key){
+ J *parts=get(message,key);if(!json_object_is_type(parts,json_type_array))return 0;
+ for(size_t i=0;i<json_object_array_length(parts);i++){
+  J *part=json_object_array_get_idx(parts,i);if(!json_object_is_type(part,json_type_object))continue;
+  const char *format=str(part,"format");if(format&&!strcmp(format,"png"))return 1;
+  if(get(part,"sourceImage"))return 1;
+ }
+ return 0;
+}
+int dc_attachment_is_offloaded(dc_store *s,const char *chat,int64_t seq){
+ if(!s||!ident(chat))return 0;sqlite3_stmt *q=prepare(s,"SELECT 1 FROM attachment_offloads WHERE chat=? AND seq=?");if(!q)return 0;
+ bind(q,1,chat);sqlite3_bind_int64(q,2,seq);int yes=sqlite3_step(q)==SQLITE_ROW;sqlite3_finalize(q);return yes;
+}
+int dc_attachment_offload_oldest(dc_store *s,const char *chat,size_t count,char *error,size_t size){
+ if(!s||!ident(chat)||!count){if(error&&size)snprintf(error,size,"invalid_offload_request");return -1;}
+ if(!sql(s,"CREATE TABLE IF NOT EXISTS attachment_offloads(chat TEXT NOT NULL,seq INTEGER NOT NULL,created INTEGER NOT NULL DEFAULT(unixepoch()),PRIMARY KEY(chat,seq))")){
+  if(error&&size)snprintf(error,size,"offload_storage_unavailable");return -1;
+ }
+ J *messages=dc_preparation_messages(s,chat);if(!json_object_is_type(messages,json_type_array)){json_object_put(messages);if(error&&size)snprintf(error,size,"offload_history_unavailable");return -1;}
+ size_t selected=0;
+ for(size_t i=0;i<json_object_array_length(messages)&&selected<count;i++){
+  J *m=json_object_array_get_idx(messages,i);const char *role=str(m,"role");if(!role)continue;
+  int image=0;
+  if(!strcmp(role,"user"))image=offload_manifest_image(m,"_dunlin_attachments");
+  else if(!strcmp(role,"tool"))image=get(m,"_dunlin_tool_image")!=NULL||offload_manifest_image(m,DC_TOOL_ATTACHMENTS);
+  if(!image||dc_attachment_is_offloaded(s,chat,(int64_t)i))continue;
+  sqlite3_stmt *q=prepare(s,"INSERT OR IGNORE INTO attachment_offloads(chat,seq) VALUES(?,?)");
+  int ok=q!=NULL;if(q){bind(q,1,chat);sqlite3_bind_int64(q,2,(int64_t)i);ok=sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);}
+  if(!ok){json_object_put(messages);if(error&&size)snprintf(error,size,"offload_storage_unavailable");return -1;}
+  selected++;
+ }
+ json_object_put(messages);return (int)selected;
 }
 int dc_attachment_set_policy(dc_store *s,const char *chat,int images){
     if(!s||!s->attachments||!ident(chat)||(images!=0&&images!=1)||sqlite3_get_autocommit(s->db))return 0;

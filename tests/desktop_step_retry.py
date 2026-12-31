@@ -348,7 +348,9 @@ with tempfile.TemporaryDirectory(prefix="dunlin-step-retry-") as folder, \
         assert len(group("cancel", "cancelled", 1)) == 1
         assert not any(name == b"model.retry.started" for name, _ in events)
         cancel_at.clear()
-        assert len(group("paired", "completed", 3)) == 1
+        # macOS 默认项目工具面不暴露原版 write_file，只有用到该入口的夹具显式选择对应协议。
+        file_surface = dict(desktop_file_profile="dsh-rc3") if sys.platform == "darwin" else {}
+        assert len(group("paired", "completed", 3, **file_surface)) == 1
         assert approvals == [(b"write_file", arguments)]
         assert (root / "paired" / "effect.txt").read_text() == arguments["text"]
         print("PASS provider policy, bounded attempts, Retry-After, auth, total budget, empty reply, cancellation and one real file effect", flush=True)
@@ -406,6 +408,7 @@ with tempfile.TemporaryDirectory(prefix="dunlin-step-retry-") as folder, \
             elif phase == "always-scheduled":
                 original_config = dict(always_config, desktop_retry_policy=dict(
                     always, backoff=dict(initialDelayMs=1, maxDelayMs=1, jitterRatio=0)))
+            original_config = dict(original_config, **file_surface)
             proc = subprocess.Popen([sys.executable, "-B", __file__, sdk_path, "--child",
                                      str(data), phase, json.dumps(original_config)], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE)
@@ -435,7 +438,7 @@ with tempfile.TemporaryDirectory(prefix="dunlin-step-retry-") as folder, \
             store = sdk.dc_open(os.fsencode(data))
             assert store
             resume_config = (dict(original_config, desktop_retry_policy=dict(custom, maxRetries=0))
-                             if expected_phase == "scheduled" else config)
+                             if expected_phase == "scheduled" else dict(config, **file_surface))
             result = run(store, phase, resume_config, None, hooks)
             assert result["status"] == ("completed" if expected_phase == "scheduled" else "failed"), (phase, result)
             assert calls[phase] == before + (expected_phase == "scheduled")

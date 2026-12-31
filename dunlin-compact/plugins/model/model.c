@@ -481,19 +481,62 @@ static int chat_loopback_http(const char *url)
     return 0;
 }
 
-/* This local model's installed template concatenates every property type
- * as a string. Offer the existing string form of schedule.at on the wire.
- * The Agent still validates against the original registered schema. */
-static json *chat_tools(const dunlin_model_config *cfg,json *tools) {
-    if(!chat_loopback_http(cfg->base_url) ||
-       strcmp(cfg->model,"Qwen3.5-4B-Uncensored-MLX-4bit"))return json_object_get(tools);
+/* 本机模板会把已结束的思考再次嵌入下一轮。只识别单次调用与下一条回执同 ID 的读操作。 */
+static int paired_read(json *message,json *row)
+{
+    json *calls=field(message,"tool_calls");
+    const char *id=str(row,"tool_call_id");
+    if(!is(str(message,"role"),"assistant") || !is(str(row,"role"),"tool") ||
+       !id || !*id || !json_object_is_type(calls,json_type_array) || json_object_array_length(calls)!=1)
+        return 0;
+    json *call=json_object_array_get_idx(calls,0);
+    const char *name=str(field(call,"function"),"name");
+    return is(str(call,"id"),id) && (is(name,"read_file") || is(name,"read"));
+}
+
+/* 仅给请求副本补充缺少的说明。保留宿主提供的路径约束及分页上下限。 */
+static int describe_field(json *property,const char *description)
+{
+    if(field(property,"description"))return 1;
+    json *hint=json_object_new_string(description);
+    if(!hint)return 0;
+    if(!json_object_object_add(property,"description",hint))return 1;
+    json_object_put(hint);
+    return 0;
+}
+
+/* 该模板仅支持字符串类型名，日程的 at 仍在本地按原始规则校验。 */
+static json *chat_tools(json *tools) {
     json *wire=ahp_clone(tools);
     if(!wire)return NULL;
     for(size_t i=0;i<json_object_array_length(wire);i++) {
         json *fn=field(json_object_array_get_idx(wire,i),"function");
         const char *name=ahp_str(fn,"name");
-        if(!name||(strcmp(name,"schedule_create")&&strcmp(name,"schedule_update")))continue;
+        if(!name)continue;
         json *properties=field(field(fn,"parameters"),"properties");
+        int bytes=!strcmp(name,"read_file");
+        if(bytes||!strcmp(name,"read")) {
+            json *path=field(properties,bytes?"path":"file_path");
+            json *limit=field(properties,bytes?"max_bytes":"limit");
+            if(!is(ahp_str(path,"type"),"string")||!is(ahp_str(limit,"type"),"integer")||
+               !is(ahp_str(field(properties,"offset"),"type"),"integer"))continue;
+            /* 路径格式由宿主声明。不能把项目相对路径当成所有平台的约定。 */
+#define READ_PATH_HINT "按工具要求传路径。项目内文件若需绝对路径，须包含已核实的完整工作目录，不能只在文件名前加 /。相对路径不加前导 /。" \
+                       "单行，不增删空格，不加引号、转义或参数标签。仅在截断时按 nextOffset 续读。"
+            const char *path_hint=bytes?
+                "读整份文本时优先用此工具。从头读时只传 path。" READ_PATH_HINT "读完按用户要求逐项作答。":
+                "从头读时只传 file_path。" READ_PATH_HINT;
+#undef READ_PATH_HINT
+            const char *limit_hint=bytes?
+                "每页字节上限。调用次数与文件数量不填在这里。未要求分页时省略。":
+                "每页行数上限。调用次数与文件数量不填在这里。未要求分页时省略。";
+            if(!describe_field(path,path_hint)||!describe_field(limit,limit_hint)) {
+                json_object_put(wire);
+                return NULL;
+            }
+            continue;
+        }
+        if(strcmp(name,"schedule_create")&&strcmp(name,"schedule_update"))continue;
         json *forms=field(field(properties,"at"),"oneOf");
         if(!json_object_is_type(forms,json_type_array))continue;
         json *string_form=json_object_array_get_idx(forms,0);
@@ -546,10 +589,20 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
     request = json_object_new_object();
     json_object_object_add(request, "model", json_object_new_string(cfg->model));
     json_object_object_add(request, "stream", json_object_new_boolean(cfg->stream));
+    int local=tools && json_object_array_length(tools) && chat_loopback_http(cfg->base_url) &&
+        !strcmp(cfg->model,"Qwen3.5-4B-Uncensored-MLX-4bit");
+    /* 仅压缩末尾连续两次以上的读操作，保留单次读取、消息顺序、正文和回执。 */
+    size_t count=json_object_array_length(messages);
+    int guided=local && ahp_transient_step_tail(messages);
+    size_t end=count-guided,first=end;
+    if(local) {
+        while(first>=2 && paired_read(json_object_array_get_idx(messages,first-2),
+                                      json_object_array_get_idx(messages,first-1)))first-=2;
+    }
     json *wire_messages=json_object_new_array();
     if(!wire_messages) { fail(&r,DUNLIN_MODEL_INVALID,"cannot allocate request messages");goto done; }
     json_object_object_add(request,"messages",wire_messages);
-    for(size_t i=0;i<json_object_array_length(messages);i++) {
+    for(size_t i=0;i<count;i++) {
         validation = (ahp_context){0};
         json *original=json_object_array_get_idx(messages,i),*message=NULL;
         json *content=field(original,"content");
@@ -559,13 +612,15 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
                 goto done;
             }
         }
-        if(field(original,AH_TOOL_CONTEXT_MESSAGE_KEY)||field(original,AH_STEP_INPUT_MESSAGE_KEY)||
+        int omit=end-first>=4 && i>=first && i<end && (i-first)%2==0 && field(original,"reasoning_content");
+        if(omit||field(original,AH_TOOL_CONTEXT_MESSAGE_KEY)||field(original,AH_STEP_INPUT_MESSAGE_KEY)||
            field(original,AH_TRANSIENT_INPUT_MESSAGE_KEY)) {
             if(json_object_deep_copy(original,&message,NULL)) {
                 json_object_put(message);
                 fail(&r,DUNLIN_MODEL_INVALID,"cannot copy tool context");
                 goto done;
             }
+            if(omit)json_object_object_del(message,"reasoning_content");
             json_object_object_del(message,AH_TOOL_CONTEXT_MESSAGE_KEY);
             json_object_object_del(message,AH_STEP_INPUT_MESSAGE_KEY);
             json_object_object_del(message,AH_TRANSIENT_INPUT_MESSAGE_KEY);
@@ -576,8 +631,26 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
             goto done;
         }
     }
+    /* 仅引用配对数量，不把不可信的文件名或正文拼成指令。 */
+    if(!guided && end>first) {
+        const char *syntax=end-first>=4?
+            "参数结束标记单独一行，依次闭合参数、函数和调用。最终答案不用工具标记，按要求逐一对应决定结果的来源，勿混淆决定条件与满足条件。":"";
+        char progress[640];
+        int written=snprintf(progress,sizeof progress,"收到 %zu 条读回执。仅用成功结果。仍需同类读取时沿用成功工具，只读下一项，路径不加引号。%s"
+            "text 原文若为「标签 键=值」，第一个空格前是标签，勿用字段名替代。"
+            "材料齐全后按提问顺序逐项回答，给全所问的标识、数据和计算结果。若问个数，务必写出总数。连续整数含首尾时，个数为间距加一。",
+            (end-first)/2,syntax);
+        json *note=written>0 && (size_t)written<sizeof progress ? json_object_new_object():NULL;
+        if(!note || json_object_object_add(note,"role",json_object_new_string("system")) ||
+           json_object_object_add(note,"content",json_object_new_string(progress)) ||
+           !field(note,"role") || !field(note,"content") || json_object_array_add(wire_messages,note)) {
+            json_object_put(note);
+            fail(&r,DUNLIN_MODEL_INVALID,"cannot allocate read progress");
+            goto done;
+        }
+    }
     if (tools && json_object_array_length(tools)) {
-        json *wire=chat_tools(cfg,tools);
+        json *wire=local?chat_tools(tools):json_object_get(tools);
         if(!wire||json_object_object_add(request,"tools",wire)) {
             json_object_put(wire);
             fail(&r,DUNLIN_MODEL_INVALID,"cannot allocate request tools");
@@ -620,9 +693,11 @@ static dunlin_model_status complete(const dunlin_model_config *cfg, json *messag
         r.done && r.finished && !r.line.n && !r.data.n)
         rc = DUNLIN_HTTP_OK;
 #endif
-    if (code == 400 && rc == DUNLIN_HTTP_CONTEXT_LIMIT)
+    if ((code == 400 || code == 403 || code == 413) && rc == DUNLIN_HTTP_IMAGE_OFFLOAD)
+        fail(&r, DUNLIN_MODEL_IMAGE_OFFLOAD, "model image offload required");
+    else if ((code == 400 || code == 403 || code == 413) && rc == DUNLIN_HTTP_CONTEXT_LIMIT)
         fail(&r, DUNLIN_MODEL_CONTEXT_LIMIT, "model context window exceeded");
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     else if (code == 429 && rc == DUNLIN_HTTP_QUOTA_EXHAUSTED)
         fail(&r, DUNLIN_MODEL_RATE_LIMIT, "model HTTP 429 (quota exhausted)");
 #endif

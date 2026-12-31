@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "store_sql.h"
 #include "recovery.h"
 #include "trajectory.h"
 #include "tool_records.h"
@@ -13,14 +14,89 @@ static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&
 static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
 static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
 static int valid(const char *p,size_t cap){return p&&*p&&strlen(p)<=cap&&ah_utf8_text(p,strlen(p));}
-static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;return sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK?q:NULL;}
-static void bind(sqlite3_stmt *q,int n,const char *v){sqlite3_bind_text(q,n,v?v:"",-1,SQLITE_TRANSIENT);}
-static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;}
-static int sql(dc_store *s,const char *query){return sqlite3_exec(s->db,query,NULL,NULL,NULL)==SQLITE_OK;}
 static J *reply(int ok,const char *error,J *data){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(o,"error",json_object_new_string(error));if(data)json_object_object_add(o,"data",data);return o;}
 static J *fail(const char *e){return reply(0,e,NULL);}
+#ifdef __APPLE__
+/* 仅由独占启动者在工具表与授权表清理前同时检查双方的原阶段。清理后
+ * running、returned、validating、awaiting 和 issued_once 都可能变成 interrupted。
+ * 不保存参数正文，重开时仍须核对当前记录、原提案及全部派发证据。 */
+int dc_recovery_capture_reviews(dc_store *s){
+ if(!sql(s,"CREATE TABLE IF NOT EXISTS macos_interrupted_reviews("
+    "record INTEGER PRIMARY KEY,run TEXT NOT NULL,grant_id INTEGER NOT NULL,args_hash TEXT NOT NULL,"
+    "chat TEXT NOT NULL,proposal INTEGER NOT NULL,call_id TEXT NOT NULL,tool TEXT NOT NULL);"))return 0;
+ sqlite3_stmt *q=prep(s,"SELECT count(*) FROM sqlite_master WHERE type='table' "
+    "AND name IN('run_records','tool_records','grant_records')");
+ int count=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int(q,0):-1;
+ sqlite3_finalize(q);
+ if(count!=3)return count>=0&&sql(s,"DELETE FROM macos_interrupted_reviews");
+ return sql(s,
+    "DELETE FROM macos_interrupted_reviews WHERE NOT EXISTS("
+    "SELECT 1 FROM run_records r JOIN tool_records t ON t.id=macos_interrupted_reviews.record AND t.run=r.id "
+    "WHERE r.id=macos_interrupted_reviews.run AND r.status='running' AND r.finished IS NULL "
+    "AND t.stage='interrupted' AND t.grant_id=macos_interrupted_reviews.grant_id);"
+    "INSERT INTO macos_interrupted_reviews(record,run,grant_id,args_hash,chat,proposal,call_id,tool) "
+    "SELECT t.id,r.id,g.id,g.args_hash,t.chat,t.proposal,t.call_id,t.name "
+    "FROM run_records r JOIN tool_records t ON t.run=r.id AND t.chat=r.chat "
+    "JOIN grant_records g ON g.id=t.grant_id AND g.chat=t.chat AND g.tool=t.name "
+    "WHERE r.status='running' AND r.finished IS NULL AND t.stage='awaiting' AND t.historical=0 "
+    "AND t.wait_ms IS NULL AND t.started IS NULL AND t.result_sequence IS NULL "
+    "AND g.status='awaiting' AND g.allowed=0 AND g.decided IS NULL AND g.ended IS NULL AND g.wait_ms=0 "
+    "AND t.arguments=g.args AND t.result IS NULL AND t.outcome IS NULL "
+    "AND t.execution_ms IS NULL AND t.committed_ms IS NULL;");
+}
+int dc_recovery_unstarted(dc_store *s,int64_t record,int validation_failure){
+ /* 调用者已逐字配对检查点的调用标识、工具名、参数和序号。任何缺表、
+  * 冲突、子调用、授权决定或执行痕迹均不能当成一次新的提案。 */
+ sqlite3_stmt *q=prep(s,
+    "SELECT t.arguments,g.args_hash FROM tool_records t "
+    "JOIN run_records r ON r.chat=t.chat AND r.id=t.run AND "
+    "((?2=0 AND r.status='running' AND r.finished IS NULL) OR "
+    "(?2=1 AND r.status='failed' AND r.finished IS NOT NULL AND t.stage='proposed' "
+    "AND EXISTS(SELECT 1 FROM desktop_validation_faults WHERE run=t.run))) "
+    "LEFT JOIN macos_interrupted_reviews w ON w.record=t.id AND w.run=t.run "
+    "LEFT JOIN grant_records g ON g.id=t.grant_id AND g.chat=t.chat AND g.tool=t.name "
+    "WHERE t.id=?1 AND t.historical=0 AND t.started IS NULL AND t.wait_ms IS NULL "
+    "AND t.result_sequence IS NULL AND t.result IS NULL AND t.outcome IS NULL "
+    "AND t.execution_ms IS NULL AND t.committed_ms IS NULL AND t.diagnostic IS NULL "
+    "AND ((t.stage='proposed' AND t.grant_id IS NULL AND w.record IS NULL) OR "
+    "(t.stage='interrupted' AND t.grant_id>0 AND g.id=w.grant_id AND g.args_hash=w.args_hash "
+    "AND t.chat=w.chat AND t.proposal=w.proposal AND t.call_id=w.call_id AND t.name=w.tool "
+    "AND g.args=t.arguments AND g.status='interrupted' AND g.allowed=0 AND g.decided IS NULL "
+    "AND g.ended IS NOT NULL AND g.wait_ms=0 "
+    "AND NOT EXISTS(SELECT 1 FROM grant_decision_audit WHERE grant_id=g.id) "
+    "AND NOT EXISTS(SELECT 1 FROM tool_records u WHERE u.grant_id=g.id AND u.id<>t.id))) "
+    "AND NOT EXISTS(SELECT 1 FROM tool_records u WHERE u.chat=t.chat AND u.call_id=t.call_id "
+    "AND u.result_sequence IS NULL AND u.id<>t.id) "
+    "AND NOT EXISTS(SELECT 1 FROM tool_execution_facts WHERE record=t.id) "
+    "AND NOT EXISTS(SELECT 1 FROM abandoned_effects WHERE run=t.run AND call_id=t.call_id) "
+    "AND NOT EXISTS(SELECT 1 FROM macos_dispatch_admissions WHERE chat=t.chat AND run=t.run AND call_id=t.call_id) "
+    "AND NOT EXISTS(SELECT 1 FROM file_operations WHERE grant_id=t.grant_id OR "
+    "(chat=t.chat AND run=t.run AND call_id=t.call_id)) "
+    "AND NOT EXISTS(SELECT 1 FROM ptc_calls WHERE chat=t.chat AND run=t.run AND outer_call=t.call_id)");
+ int result=0;
+ if(q&&sqlite3_bind_int64(q,1,record)==SQLITE_OK&&sqlite3_bind_int(q,2,validation_failure)==SQLITE_OK&&
+    sqlite3_step(q)==SQLITE_ROW){
+  const char *args=(const char*)sqlite3_column_text(q,0);
+  int bytes=sqlite3_column_bytes(q,0);
+  J *parsed=args&&bytes>0&&bytes<=1048576&&strlen(args)==(size_t)bytes?dunlin_json_parse(args,(size_t)bytes):NULL;
+  if(json_object_is_type(parsed,json_type_object)){
+   if(sqlite3_column_type(q,1)==SQLITE_NULL)result=DC_RECOVERY_PROPOSED;
+   else{
+    char hash[65];
+    dc_sha256(args,(size_t)bytes,hash);
+    if(sqlite3_column_bytes(q,1)==64&&eq(hash,(const char*)sqlite3_column_text(q,1)))result=DC_RECOVERY_REVIEW;
+   }
+  }
+  json_object_put(parsed);
+ }
+ sqlite3_finalize(q);
+ return result;
+}
+#endif
 int dc_recovery_schema(dc_store *s){return sql(s,
 #ifdef __APPLE__
+ "CREATE TRIGGER IF NOT EXISTS macos_interrupted_review_drop AFTER DELETE ON run_records "
+ "BEGIN DELETE FROM macos_interrupted_reviews WHERE run=OLD.id; END;"
  "CREATE TABLE IF NOT EXISTS macos_dispatch_admissions(chat TEXT NOT NULL,run TEXT NOT NULL,proposal INTEGER NOT NULL,call_id TEXT NOT NULL,at INTEGER NOT NULL DEFAULT(unixepoch()),PRIMARY KEY(chat,run,proposal,call_id));"
  "CREATE TRIGGER IF NOT EXISTS macos_dispatch_drop AFTER DELETE ON chats BEGIN DELETE FROM macos_dispatch_admissions WHERE chat=OLD.id; END;"
 #endif
@@ -30,7 +106,11 @@ static J *state(dc_store *s,const char *id,int *found){
  sqlite3_stmt *q=prep(s,"SELECT state FROM chats WHERE id=?");if(q)bind(q,1,id);J *out=NULL;*found=0;if(q&&sqlite3_step(q)==SQLITE_ROW){*found=1;const char *raw=(const char*)sqlite3_column_text(q,0);if(raw&&strlen(raw)<=8388608)out=dunlin_json_parse(raw,strlen(raw));if(raw&&!out)*found=2;}sqlite3_finalize(q);return out;
 }
 static J *inspect(dc_store *s,const char *id){
- int found=0;J *checkpoint=state(s,id,&found);if(!found){json_object_put(checkpoint);return fail("chat_not_found");}if(found==2){json_object_put(checkpoint);return fail("invalid_recovery_checkpoint");}J *o=json_object_new_object();const char *raw=checkpoint?json_object_to_json_string_ext(checkpoint,JSON_C_TO_STRING_PLAIN):"null";char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_object_add(o,"stateHash",json_object_new_string(hash));json_object_object_add(o,"active",json_object_new_boolean(json_object_get_boolean(get(checkpoint,"active"))));json_object_object_add(o,"run",json_object_new_string(str(checkpoint,"_dunlin_run")?str(checkpoint,"_dunlin_run"):""));json_object_object_add(o,"profile",json_object_new_string(str(checkpoint,"_dunlin_profile")?str(checkpoint,"_dunlin_profile"):""));json_object_object_add(o,"pending",json_object_new_string(str(checkpoint,"pending")?str(checkpoint,"pending"):""));json_object_object_add(o,"arguments",json_object_new_string(str(checkpoint,"pending_arguments")?str(checkpoint,"pending_arguments"):""));json_object_object_add(o,"detail",json_object_new_string(str(checkpoint,"detail")?str(checkpoint,"detail"):""));sqlite3_stmt *q=prep(s,"SELECT count(*) FROM abandoned_effects WHERE chat=?");if(q)bind(q,1,id);J *reads=get(checkpoint,"parallel_reads");if(json_object_is_type(reads,json_type_object))json_object_object_add(o,"parallelReads",json_object_get(reads));int64_t unknown=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0):-1;sqlite3_finalize(q);json_object_object_add(o,"unknownCount",json_object_new_int64(unknown));json_object_put(checkpoint);return reply(1,NULL,o);
+ int found=0;J *checkpoint=state(s,id,&found);if(!found){json_object_put(checkpoint);return fail("chat_not_found");}if(found==2){json_object_put(checkpoint);return fail("invalid_recovery_checkpoint");}J *o=json_object_new_object();const char *raw=checkpoint?json_object_to_json_string_ext(checkpoint,JSON_C_TO_STRING_PLAIN):"null";char hash[65];dc_sha256(raw,strlen(raw),hash);json_object_object_add(o,"stateHash",json_object_new_string(hash));json_object_object_add(o,"active",json_object_new_boolean(json_object_get_boolean(get(checkpoint,"active"))));json_object_object_add(o,"run",json_object_new_string(str(checkpoint,"_dunlin_run")?str(checkpoint,"_dunlin_run"):""));json_object_object_add(o,"profile",json_object_new_string(str(checkpoint,"_dunlin_profile")?str(checkpoint,"_dunlin_profile"):""));json_object_object_add(o,"pending",json_object_new_string(str(checkpoint,"pending")?str(checkpoint,"pending"):""));json_object_object_add(o,"arguments",json_object_new_string(str(checkpoint,"pending_arguments")?str(checkpoint,"pending_arguments"):""));json_object_object_add(o,"detail",json_object_new_string(str(checkpoint,"detail")?str(checkpoint,"detail"):""));sqlite3_stmt *q=prep(s,"SELECT count(*) FROM abandoned_effects WHERE chat=?");if(q)bind(q,1,id);J *reads=get(checkpoint,"parallel_reads");if(json_object_is_type(reads,json_type_object))json_object_object_add(o,"parallelReads",json_object_get(reads));int64_t unknown=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0):-1;sqlite3_finalize(q);json_object_object_add(o,"unknownCount",json_object_new_int64(unknown));
+#ifdef __APPLE__
+ json_object_object_add(o,"terminalReviewOverride",json_object_new_boolean(1));
+#endif
+ json_object_put(checkpoint);return reply(1,NULL,o);
 }
 #ifdef __APPLE__
 static int close_batch_result(J *checkpoint,J *messages,const char *pending,const char *known_result,const char *known_observation){

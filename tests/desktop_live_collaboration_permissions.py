@@ -71,6 +71,9 @@ def seed(sdk, owner, root, port):
     for job in ("manual", "queued", "delegate", "deny", "crash"):
         sdk.get(owner, "agents.create", id=job, project="project", model="profile", task=job, revision=rev)
     cfg = sdk.get(owner, "config.model", id="profile", revision=rev)
+    if sys.platform == "darwin":
+        # 这里切换的是已声明的文件动作权限，默认 shell 另由原生命令测试核对。
+        cfg["desktop_file_profile"] = "dsh-rc3"
     return wire(dict(cfg, stream=False, desktop_tools="ask"))
 
 

@@ -19,7 +19,9 @@ typedef enum {
 } dl_schedule_store_status;
 
 typedef enum {
-    DL_SCHEDULE_ACTIVE=1, DL_SCHEDULE_EXHAUSTED, DL_SCHEDULE_CANCELLED
+    DL_SCHEDULE_ACTIVE=1, DL_SCHEDULE_EXHAUSTED, DL_SCHEDULE_CANCELLED,
+    /* 持久化数值不可重排。暂停仍允许编辑和取消，不能扫描或准入投递。 */
+    DL_SCHEDULE_PAUSED
 } dl_schedule_record_state;
 
 typedef enum {

@@ -44,6 +44,13 @@ int workspace_plan_changes(int baseline, int staged, int live,
                            const int *peers, size_t peer_count,
                            const workspace_snapshot_limits *limits,
                            workspace_change_plan *plan);
+/* 同一规划用于 workspace_inputs 选中的部分快照：live 中已存在但未进入
+ * baseline 的目录可与 staged 新建子项合并，仅发布 live 中不存在的新条目；
+ * 覆盖、删除 live 已有条目或与 peer 冲突仍返回 ESTALE。 */
+int workspace_plan_changes_partial(int baseline, int staged, int live,
+                           const int *peers, size_t peer_count,
+                           const workspace_snapshot_limits *limits,
+                           workspace_change_plan *plan);
 /* Plan the same conflict-checked updates for the staged names. Ignore
  * baseline-only entries and refuse replacement of a different entry type. */
 int workspace_plan_overlay(int baseline, int staged, int live,

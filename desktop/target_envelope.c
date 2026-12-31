@@ -40,16 +40,28 @@ static int push(J *o,J *v) {
     if(json_object_array_add(o,v)) {json_object_put(v);return 0;}
     return 1;
 }
-/* Bound host serialization work before copying or opening a runtime. Six bytes
- * per input byte is a conservative JSON escaping bound, not a token estimate.
- * Native serializers use C strings, so embedded NUL cannot be called complete. */
+/* 限制预序列化工作量，最终协议正文还要独立核对实际长度。 */
 static int charge(size_t *left,size_t n) {
     if(n>*left) return 0;
     *left-=n;return 1;
 }
 static int bounded_text(const char *s,size_t n,size_t *left) {
+#ifdef __APPLE__
+    /* 普通 UTF-8 字节不需要六倍转义。逐字节计入引号、斜杠和控制字符的
+     * 保守上界，避免正常的长历史在压缩前被拒绝。 */
+    if(!s||*left<2||n>*left-2||strlen(s)!=n||!ah_utf8_text(s,n))return 0;
+    size_t available=*left-2;
+    for(size_t i=0;i<n;i++){
+        unsigned char c=(unsigned char)s[i];
+        size_t cost=c<32?6:(c=='"'||c=='/'||c=='\\')?2:1;
+        if(!charge(&available,cost))return 0;
+    }
+    *left=available;
+    return 1;
+#else
     return s && strlen(s)==n && ah_utf8_text(s,n) && *left>=2 &&
         n<=(*left-2)/6 && charge(left,n*6+2);
+#endif
 }
 static int bounded_tree(J *o,size_t *left,unsigned depth) {
     if(depth>64 || !charge(left,2)) return 0;
@@ -94,6 +106,10 @@ static dc_envelope_status fail(dc_target_envelope *out,dc_envelope_status status
 }
 static int public_fields(J *profile) {
     static const char *const allowed[]={"base_url","model","protocol","max_tokens","temperature",
+#ifdef __APPLE__
+        /* 传输前仍逐字核对整个请求，工具面的合法值由运行时配置解析器校验。 */
+        "tool_surface",
+#endif
         "enable_thinking","omlx_chat_template","reasoning_effort","reasoning_capabilities",
         "chat_tool_metadata","stream","timeout_ms","system_prompt","max_messages",
         "max_context_bytes","max_message_bytes","max_response_bytes",NULL};

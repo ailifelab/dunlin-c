@@ -11,7 +11,7 @@ static int stop_during_stage;
 static int stopped;
 static unsigned dispatched_budget;
 
-int dunlin_worker_guest_stage_from_self(int task, dunlin_worker_guest_files *files)
+int dunlin_worker_guest_stage_script_from_self(int task, dunlin_worker_guest_files *files)
 {
     assert(task >= 0);
     memset(files, 0, sizeof *files);

@@ -46,6 +46,7 @@ class Peer(BaseHTTPRequestHandler):
         self.server.requests.append(request)
         last = request["messages"][-1]["content"]
         if last == "Review this write.":
+            assert "write_file" in [tool["function"]["name"] for tool in request["tools"]]
             action = dict(path="must-not-exist.txt", text="Owned synthetic exercise", expected_sha256="new")
             message = dict(role="assistant", content=None, tool_calls=[
                 dict(id="explicit-review", type="function",
@@ -93,13 +94,13 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
         assert reply["ok"], reply
         return reply["data"]
 
-    def send(head, hooks=None, chat=b"chat"):
+    def send(head, hooks=None, chat=b"chat", config=None):
         worker = lib.dc_open_chat_worker(owner, chat)
         assert worker
         committed = C.c_int()
         try:
             result = take(lib.dc_run_chat_followup(
-                worker, chat, b"fixture", head["id"].encode(), settings, head["text"].encode(),
+                worker, chat, b"fixture", head["id"].encode(), settings if config is None else config, head["text"].encode(),
                 C.byref(hooks) if hooks else None, b"", C.byref(committed), None, None, None))
             return result["status"], committed.value
         finally:
@@ -257,11 +258,13 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
 
     hooks = Hooks(None, event, approve, CANCEL())
     active_worker = lib.dc_open_chat_worker(owner, b"chat")
+    # 该拒绝场景明确请求旧文件工具。默认的工作区只暴露 Shell，其余队列场景沿用默认配置。
+    review_settings = wire(dict(json.loads(settings), desktop_file_profile="dsh-rc3")) if sys.platform == "darwin" else settings
     control = lib.dc_live_permissions_open()
     assert active_worker and control
     outcomes = []
     turn = Thread(target=lambda: outcomes.append(take(lib.dc_run_message_with_live_permissions(
-        active_worker, b"chat", settings, b"Review this write.", C.byref(hooks), b"", None,
+        active_worker, b"chat", review_settings, b"Review this write.", C.byref(hooks), b"", None,
         None, None, None, None, control))))
     try:
         turn.start()
@@ -401,6 +404,52 @@ with tempfile.TemporaryDirectory(prefix="desktop-followups-") as temp, \
             assert attachment == [(frozen["items"][0]["id"],)]
         assert request("chat.followups.enqueue", chat="attached", **attached)["data"]["count"] == 0
         if sys.platform == "darwin":
+            # 在首条排队消息提交后才投递协作消息，确保两次输入有独立的来源和认领事务。
+            mail = root / "mail"
+            mail.mkdir()
+            private = "PINNED_BUT_NOT_SELECTED_825"
+            (mail / "unused.txt").write_text(private)
+            sdk.get(owner, "projects.create", id="mail", name="Mail", path=str(mail),
+                    instructions="", model="", policy="ask", context=["unused.txt"])
+            for name in ("sender", "manual-inbox", "auto-inbox"):
+                assert lib.dc_add_chat(owner, name.encode(), name.encode(), bytes(mail))
+                sdk.get(owner, "chats.update", id=name, field="model", value="fixture")
+                sdk.get(owner, "chats.update", id=name, field="project", value="mail")
+                sdk.get(owner, "agents.join", project="mail", chat=name)
+            for name, auto in (("manual-inbox", False), ("auto-inbox", True)):
+                mail_id = "late-" + name
+                late = "LATE_MAIL_" + name
+                sent = []
+
+                @EVENT
+                def after_source(_user, event_name, body):
+                    if event_name == b"chat.commit" and not sent:
+                        sent.append(sdk.request(owner, "agents.send", project="mail", sender="sender",
+                                                receiver=name, id=mail_id, target="next-turn", text=late))
+
+                queued = dict(id=str(uuid4()), text="Deliver queued text once.")
+                assert request("chat.followups.enqueue", chat=name, **queued)["ok"]
+                config = dict(json.loads(settings), desktop_project_context=[])
+                if auto:
+                    config["desktop_inbox_profile"] = "dsh-rc3"
+                before = len(server.requests)
+                result = send(queued, Hooks(None, after_source, APPROVE(), CANCEL()), name.encode(), wire(config))
+                assert len(sent) == 1 and sent[0]["ok"], sent
+                assert result == ("completed", 1), result
+                turns = server.requests[before:]
+                assert len(turns) == 1 + int(auto) and pending(name)["count"] == 0
+                assert late not in json.dumps(turns[0]) and private not in json.dumps(turns)
+                if auto:
+                    assert late in turns[1]["messages"][-1]["content"]
+                with isolated_sqlite.connect(state / "conversations.sqlite") as db:
+                    first, = db.execute("SELECT canonical_seq FROM chat_followups WHERE chat=? AND id=?",
+                                        (name, queued["id"])).fetchone()
+                    second, = db.execute("SELECT ack_sequence FROM agent_mailbox_messages WHERE message_id=?",
+                                         (mail_id,)).fetchone()
+                    assert first is not None and (second > first if auto else second is None)
+                assert send(queued, chat=name.encode()) == ("busy", 0)
+                assert len(server.requests) == before + 1 + int(auto)
+            print("PASS queued chat and late mail have independent acknowledgments, no implicit files or replay")
             for name, stop, rounds in (("steer-after-text", False, 2),
                                        ("steer-round-limit", False, 1), ("steer-stop", True, 1)):
                 chat = name.encode()

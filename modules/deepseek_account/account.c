@@ -7,6 +7,9 @@
 #include "dunlin/compact/json.h"
 #include <curl/curl.h>
 #include <json-c/json.h>
+#ifdef __APPLE__
+#include "../provider_catalog/token_fields.h"
+#endif
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdatomic.h>
@@ -28,12 +31,14 @@
 
 typedef struct json_object J;
 enum { IDLE, STARTING, WAITING, EXCHANGING, COMMITTING, CANCELLED, SUCCEEDED, FAILED, EXPIRED };
+enum { CATALOG_IDLE, CATALOG_READING, CATALOG_CANCELLED };
 #define PLATFORM "https://platform.deepseek.com"
 #define INFERENCE "https://api.deepseek.com"
 #define ACCOUNT_UA DUNLIN_DEEPSEEK_USER_AGENT
 struct dc_deepseek_account {
     dc_deepseek_vault vault; dc_deepseek_http http;
     atomic_int phase; int listener, port, transport_error, local_completion;
+    atomic_int catalog;
     uint64_t expires;
     char key[65], state[44], verifier[44], redirect[128], locale[8];
     char *authorize_id,*browser_url; const char *error;
@@ -68,7 +73,12 @@ int dc_deepseek_account_target(const char *url){
 }
 typedef struct {dc_deepseek_account *account;char *bytes;size_t used,cap;int check_cancel;} transfer;
 static size_t receive(char *p,size_t n,size_t m,void *user){transfer *t=user;if(n&&m>SIZE_MAX/n)return 0;size_t len=n*m;if(len>t->cap-t->used)return 0;char *next=realloc(t->bytes,t->used+len+1);if(!next)return 0;t->bytes=next;memcpy(next+t->used,p,len);t->used+=len;next[t->used]=0;return len;}
-static int progress(void *user,curl_off_t x,curl_off_t y,curl_off_t z,curl_off_t w){(void)x;(void)y;(void)z;(void)w;transfer *t=user;return t->check_cancel&&(cancelled(t->account)||(t->account->expires&&now_ms()>=t->account->expires));}
+static int progress(void *user,curl_off_t x,curl_off_t y,curl_off_t z,curl_off_t w){
+    (void)x;(void)y;(void)z;(void)w;
+    transfer *t=user;
+    if(atomic_load(&t->account->catalog)==CATALOG_CANCELLED)return 1;
+    return t->check_cancel&&(cancelled(t->account)||(t->account->expires&&now_ms()>=t->account->expires));
+}
 static char *http(dc_deepseek_account *a,const char *method,const char *url,const char *token,J *body,long *status,int check_cancel){
     *status=0;a->transport_error=0;const char *raw=body?json_object_to_json_string_ext(body,JSON_C_TO_STRING_PLAIN):NULL;
     if(a->http.request){char *r=a->http.request(a->http.user,method,url,token,raw,status);if(r&&strlen(r)>1048576){wipe(r);return NULL;}return r;}
@@ -81,7 +91,7 @@ static char *http(dc_deepseek_account *a,const char *method,const char *url,cons
 #else
     headers=curl_slist_append(headers,"x-client-platform: web");
 #endif
-    headers=curl_slist_append(headers,"x-client-version: 0.3.1-dev");
+    headers=curl_slist_append(headers,"x-client-version: 0.4.1");
     char locale[64];snprintf(locale,sizeof locale,"x-client-locale: %s",a->locale);headers=curl_slist_append(headers,locale);
     headers=curl_slist_append(headers,"x-client-timezone-offset: 0");
     if(token){if(!printable(token,16384)){curl_slist_free_all(headers);curl_easy_cleanup(c);return NULL;}snprintf(credential,sizeof credential,"x-dsh-auth-token: %s",token);headers=curl_slist_append(headers,credential);}
@@ -201,8 +211,22 @@ static char *poll_login(dc_deepseek_account *a){
     else{if(!cancelled(a)){atomic_store(&a->phase,FAILED);a->error="account_exchange_failed";}browser_reply(fd,410,NULL);}
     close(fd);json_object_put(r);if(atomic_load(&a->phase)!=SUCCEEDED)remote_cancel(a);clear_attempt(a);return state_reply(a);
 }
-static char *models(dc_deepseek_account *a){
-    char *token=NULL;if(!load_token(a,&token))return failure("account_storage_unavailable");if(!token)return failure("account_sign_in_required");long status=0;char *raw=http(a,"GET",INFERENCE "/models",token,NULL,&status,0);wipe(token);J *r=raw?dunlin_json_parse(raw,strlen(raw)):NULL;wipe(raw);
+static char *read_models(dc_deepseek_account *a,const char *reference){
+    char *token=NULL;
+    if(!load_token(a,&token))return failure("account_storage_unavailable");
+    if(!token)return failure("account_sign_in_required");
+    /* 状态预检后可能已重新登录，目录请求只能使用与所选连接相同的令牌。 */
+    if(reference){
+        char current[65];
+        credential_id(a,token,current);
+        if(!eq(current,reference)){wipe(token);return failure("account_selection_changed");}
+    }
+    if(atomic_load(&a->catalog)==CATALOG_CANCELLED){wipe(token);return NULL;}
+    long status=0;
+    char *raw=http(a,"GET",INFERENCE "/models",token,NULL,&status,0);
+    wipe(token);
+    if(atomic_load(&a->catalog)==CATALOG_CANCELLED){wipe(raw);return NULL;}
+    J *r=raw?dunlin_json_parse(raw,strlen(raw)):NULL;wipe(raw);
     J *rows=get(r,"data");if(status<200||status>=300||!json_object_is_type(rows,json_type_array)||json_object_array_length(rows)>256){json_object_put(r);J *error=json_object_new_object();json_object_object_add(error,"ok",json_object_new_boolean(0));field(error,"error",status==401?"account_listing_unauthorized":a->transport_error==CURLE_OPERATION_TIMEDOUT?"account_models_timeout":status>=200&&status<300?"account_models_response_invalid":"account_models_unavailable");json_object_object_add(error,"httpStatus",json_object_new_int64(status));json_object_object_add(error,"transportCode",json_object_new_int(a->transport_error));return encoded(error);}
     J *list=json_object_new_array();
     for(size_t i=0;i<json_object_array_length(rows);i++){
@@ -214,13 +238,40 @@ static char *models(dc_deepseek_account *a){
         const char *minimum=text(get(get(v,"client_requirements"),"deepseek-harness"),"min_version");
         if(minimum&&!eq(minimum,"0.2.1-rc.3")&&strncmp(minimum,"0.2.0",5)&&strncmp(minimum,"0.1.",4))compatible=0;
         J *item=json_object_new_object();field(item,"id",id);field(item,"name",name&&strlen(name)<256?name:id);json_object_object_add(item,"compatible",json_object_new_boolean(compatible));
+#ifdef __APPLE__
+        const char *const *keys[]={dc_window_keys,dc_input_keys,dc_output_keys};
+        const char *fields[]={"contextLimit","inputLimit","outputLimit"};
+        for(size_t k=0;k<3;k++)for(size_t j=0;keys[k][j];j++){
+            J *value=get(v,keys[k][j]);
+            if(!json_object_is_type(value,json_type_int))continue;
+            int64_t n=json_object_get_int64(value);
+            if(n<1||n>(k==2?65536:4194304))continue;
+            json_object_object_add(item,fields[k],json_object_new_int64(n));
+            break;
+        }
+#else
         int64_t window=json_object_get_int64(get(v,"context_window")),output=json_object_get_int64(get(v,"max_output_tokens"));
         if(window>0&&window<=4194304)json_object_object_add(item,"contextLimit",json_object_new_int64(window));
         if(output>0&&output<=65536)json_object_object_add(item,"outputLimit",json_object_new_int64(output));
+#endif
     dc_catalog_reasoning(item,v);
         json_object_array_add(list,item);
     }
     json_object_put(r);J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(1));json_object_object_add(o,"data",list);return encoded(o);
+}
+static char *models(dc_deepseek_account *a,J *request){
+    J *value=NULL;
+    const char *reference=text(request,"credentialID");
+    if(json_object_object_get_ex(request,"credentialID",&value)&&!printable(reference,256))
+        return failure("account_invalid_request");
+    /* 句柄串行使用，目录取消仅在本次读取内有效，不能更改登录状态或后续重试。 */
+    atomic_store(&a->catalog,CATALOG_READING);
+    char *reply=read_models(a,reference);
+    if(atomic_exchange(&a->catalog,CATALOG_IDLE)==CATALOG_CANCELLED){
+        free(reply);
+        return failure("account_models_cancelled");
+    }
+    return reply;
 }
 static char *logout(dc_deepseek_account *a){
     dc_deepseek_account_cancel(a);remote_cancel(a);clear_attempt(a);char *token=NULL;if(!load_token(a,&token))return failure("account_storage_unavailable");if(!a->vault.save(a->vault.user,a->key,NULL)){wipe(token);return failure("account_storage_unavailable");}
@@ -230,13 +281,19 @@ static char *logout(dc_deepseek_account *a){
 dc_deepseek_account *dc_deepseek_account_open(const char *directory,const dc_deepseek_vault *vault,const dc_deepseek_http *transport){
     char canonical[PATH_MAX],hash[65];struct stat st;
     if(!directory||!vault||!vault->load||!vault->save||!realpath(directory,canonical)||stat(canonical,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=geteuid()||(st.st_mode&077))return NULL;
-    dc_deepseek_account *a=calloc(1,sizeof *a);if(!a)return NULL;a->vault=*vault;if(transport)a->http=*transport;a->listener=-1;atomic_init(&a->phase,IDLE);snprintf(a->locale,sizeof a->locale,"en_US");dc_sha256(canonical,strlen(canonical),hash);snprintf(a->key,sizeof a->key,"deepseek-account-%.30s",hash);return a;
+    dc_deepseek_account *a=calloc(1,sizeof *a);if(!a)return NULL;a->vault=*vault;if(transport)a->http=*transport;a->listener=-1;atomic_init(&a->phase,IDLE);atomic_init(&a->catalog,CATALOG_IDLE);snprintf(a->locale,sizeof a->locale,"en_US");dc_sha256(canonical,strlen(canonical),hash);snprintf(a->key,sizeof a->key,"deepseek-account-%.30s",hash);return a;
 }
-void dc_deepseek_account_cancel(dc_deepseek_account *a){if(!a)return;int p=atomic_load(&a->phase);while(p>=STARTING&&p<COMMITTING&&!atomic_compare_exchange_weak(&a->phase,&p,CANCELLED)){} }
+void dc_deepseek_account_cancel(dc_deepseek_account *a){
+    if(!a)return;
+    int expected=CATALOG_READING;
+    if(atomic_compare_exchange_strong(&a->catalog,&expected,CATALOG_CANCELLED)||expected==CATALOG_CANCELLED)return;
+    int p=atomic_load(&a->phase);
+    while(p>=STARTING&&p<COMMITTING&&!atomic_compare_exchange_weak(&a->phase,&p,CANCELLED)){}
+}
 void dc_deepseek_account_close(dc_deepseek_account *a){if(a){dc_deepseek_account_cancel(a);clear_attempt(a);free(a);}}
 int dc_deepseek_account_reject(dc_deepseek_account *a,const char *rejected){if(!a||!rejected)return 0;char *current=NULL;if(!load_token(a,&current))return 0;int same=current&&strlen(current)==strlen(rejected)&&!CRYPTO_memcmp(current,rejected,strlen(current));if(same){same=a->vault.save(a->vault.user,a->key,NULL);if(same){atomic_store(&a->phase,EXPIRED);a->error="account_token_expired";}}wipe(current);return same;}
 char *dc_deepseek_account_resolve(dc_deepseek_account *a,const char *id){if(!a||!id)return NULL;char *token=NULL,key[65];if(!load_token(a,&token)||!token)return NULL;credential_id(a,token,key);if(!eq(key,id)){wipe(token);return NULL;}return token;}
 char *dc_deepseek_account_request(dc_deepseek_account *a,const char *raw){
     if(!a||!raw||strlen(raw)>4096)return failure("account_invalid_request");J *r=dunlin_json_parse(raw,strlen(raw));const char *op=text(r,"op");char *result=NULL;
-    if(eq(op,"status"))result=state_reply(a);else if(eq(op,"begin"))result=begin(a,r);else if(eq(op,"poll"))result=poll_login(a);else if(eq(op,"cancel")){dc_deepseek_account_cancel(a);result=poll_login(a);}else if(eq(op,"models"))result=models(a);else if(eq(op,"logout"))result=logout(a);else result=failure("account_invalid_request");json_object_put(r);return result;
+    if(eq(op,"status"))result=state_reply(a);else if(eq(op,"begin"))result=begin(a,r);else if(eq(op,"poll"))result=poll_login(a);else if(eq(op,"cancel")){dc_deepseek_account_cancel(a);result=poll_login(a);}else if(eq(op,"models"))result=models(a,r);else if(eq(op,"logout"))result=logout(a);else result=failure("account_invalid_request");json_object_put(r);return result;
 }

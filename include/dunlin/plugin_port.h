@@ -1,6 +1,6 @@
 #ifndef DUNLIN_PLUGIN_PORT_H
 #define DUNLIN_PLUGIN_PORT_H
-#include "desktop.h"
+#include "hooks.h"
 #include "worker_resources.h"
 #ifdef __cplusplus
 extern "C" {
@@ -32,7 +32,9 @@ typedef struct {
 dc_worker *dc_worker_open_transport(const dc_worker_transport *,unsigned timeout_ms,
                                   const dc_hooks *,char **error);
 /* JSON-RPC methods must be declared by the nonce-bound v1 handshake. Owned
- * {ok,data?,error?,effectState}. Interrupted calls are unknown, never replayed. */
+ * {ok,data?,error?,effectState}. A send interrupted before any bytes or
+ * reverse admissions is not_started. Otherwise interruption is unknown.
+ * Neither result authorizes a retry. */
 char *dc_worker_call(dc_worker *,const char *method,const char *params_json,const dc_hooks *);
 /* Optional reverse admission channel. Only explicitly opted-in desktop hosts
  * receive this private FD. The callback runs on the waiting C caller, must not

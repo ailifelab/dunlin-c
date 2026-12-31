@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import threading
 
@@ -73,18 +74,23 @@ class CorrectionPeer(Peer):
         return 200, "answer", output(dict(content=FACTS + " " + DISCLOSURE), index)
 
 
-def state_rows(state):
+def state_rows(state, denied=False):
     with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
         state_json, = db.execute("SELECT state FROM chats WHERE id='owned'").fetchone()
         rows = db.execute("""SELECT run,call_id,name,stage,outcome,result
                              FROM tool_records WHERE chat='owned' ORDER BY id""").fetchall()
         run_id, = db.execute("SELECT id FROM run_records WHERE chat='owned'").fetchone()
         grants, = db.execute("SELECT count(*) FROM grant_records WHERE chat='owned'").fetchone()
-    assert not grants
+        if denied:
+            assert grants == 1 and db.execute("SELECT allowed FROM grant_records WHERE chat='owned'").fetchone() == (0,)
+        else:
+            assert not grants
     return state_json, rows, run_id
 
 
 def run(sdk, base, mode, before):
+    # 桌面端共用纠错和新调用复审逻辑，历史版本仍由 --expect-before 严格核验。
+    current = (sys.platform == "darwin" or sys.platform.startswith("linux")) and not before
     root = base / mode
     state, work = root / "state", root / "work"
     state.mkdir(parents=True, mode=0o700)
@@ -112,7 +118,8 @@ def run(sdk, base, mode, before):
             finally:
                 sdk.lib.dc_close(store)
             assert not peer.errors, peer.errors
-            state_json, rows, run_id = state_rows(state)
+            denied = current and mode == "effectful-alternative"
+            state_json, rows, run_id = state_rows(state, denied)
             messages = json.loads(state_json)["messages"]
             assert_paired(messages)
             assert [row["content"] for row in messages if row["role"] == "user"] == [PROMPT]
@@ -130,7 +137,17 @@ def run(sdk, base, mode, before):
             print(json.dumps(dict(case=mode, status=result["status"], text=result["text"], phases=phases,
                                   receipts=[row[1:5] for row in rows])), flush=True)
             strict = mode in ("effectful-alternative", "reused-id", "no-observations")
-            if strict or (before and mode != "same-tool"):
+            if denied:
+                assert result == dict(status="denied", text="permission denied"), result
+                assert len(rows) == 5 and rows[-1][1:5] == ("blocked-write", "write_file", "denied", "denied")
+                assert len(phases) == 5 and not (work / "must-not-exist.txt").exists()
+            elif current and mode == "reused-id":
+                assert result["status"] == "failed" and result["text"] == "continuation requires fresh tool call IDs"
+                assert len(rows) == 4 and len(phases) == 5
+            elif current and mode == "no-observations":
+                assert result["status"] == "completed" and result["text"] == "No files verified. " + DISCLOSURE
+                assert len(rows) == 1 and len(phases) == 2
+            elif strict or (before and mode != "same-tool"):
                 assert result == dict(status="failed", text=OLD_ERROR), result
                 assert len(rows) == read_count + 1 and len(phases) == read_count + 2
             else:
@@ -147,7 +164,7 @@ def run(sdk, base, mode, before):
             reopened = sdk.lib.dc_open(os.fsencode(state))
             assert reopened
             sdk.lib.dc_close(reopened)
-            assert count == len(peer.requests) and state_rows(state) == (state_json, rows, run_id)
+            assert count == len(peer.requests) and state_rows(state, denied) == (state_json, rows, run_id)
         finally:
             peer.shutdown()
             worker.join()

@@ -1,5 +1,9 @@
 #ifdef __APPLE__
 #include "ssh_broker.h"
+#include "../dunlin-compact/platform/destructive_guard.h"
+#include "authorization_v2.h"
+#include "project_files.h"
+#include "dunlin/compact/readonly_command.h"
 #include "remote_hosts.h"
 #include "remote_ssh.h"
 #include "docker_broker.h"
@@ -31,8 +35,8 @@ int dc_ssh_broker_path(char path[4096]){
  CFDictionaryRef info=NULL;if(ok){ok=SecCodeCopySigningInformation(code,kSecCSSigningInformation,&info)==errSecSuccess;if(ok){CFDictionaryRef ent=CFDictionaryGetValue(info,kSecCodeInfoEntitlementsDict);if(ent&&CFDictionaryGetCount(ent))ok=0;}}
  if(info)CFRelease(info);if(requirement)CFRelease(requirement);if(code)CFRelease(code);if(url)CFRelease(url);return ok;
 }
-typedef struct {char broker[PATH_MAX],root[PATH_MAX],id[65];char *database,*input;uint64_t device,inode;unsigned timeout;} ssh_job;
-static void release(void *p){ssh_job *job=p;free(job->database);free(job->input);free(job);}
+typedef struct {char broker[PATH_MAX],root[PATH_MAX],id[65];char *database,*input;unsigned char *payload;size_t length;uint64_t device,inode;unsigned timeout;} ssh_job;
+static void release(void *p){ssh_job *job=p;free(job->database);free(job->input);free(job->payload);free(job);}
 typedef struct {const dl_job_worker *worker;char *bytes;size_t used;} capture;
 static int output(void *p,const void *bytes,size_t n){capture *c=p;if(n>DL_JOB_SPOOL_LIMIT_BYTES-c->used)return 0;memcpy(c->bytes+c->used,bytes,n);c->used+=n;return c->worker->output(c->worker->user,bytes,n);}
 static int cancelled(void *p){capture *c=p;return c->worker->cancelled(c->worker->user);}
@@ -45,7 +49,7 @@ static dl_job_state execute(void *p,const dl_job_worker *worker,int *exit_code){
  bytes.bytes=malloc(DL_JOB_SPOOL_LIMIT_BYTES);if(!bytes.bytes)goto finish;
  const char *argv[]={job->broker,job->database,job->id,job->root,NULL};const char *env[]={"PATH=/usr/bin:/bin","LANG=C","LC_ALL=C",NULL};
  dl_job_worker observed=*worker;observed.user=&bytes;observed.output=output;observed.cancelled=cancelled;
- (void)dc_discovery_process_observed(argv,env,root,1,job->input,NULL,&observed,DL_JOB_SPOOL_LIMIT_BYTES,job->timeout,NULL,&code,&truncated,&spawned);
+ (void)dc_discovery_process_payload(argv,env,root,1,job->input,job->payload,job->length,NULL,&observed,DL_JOB_SPOOL_LIMIT_BYTES,job->timeout,NULL,&code,&truncated,&spawned);
  /* The helper settles after its owned SSH waitpid. Compare exact delivered raw
   * output before accepting that durable result; cancellation is never rollback. */
  if(spawned){
@@ -71,11 +75,18 @@ finish:
 static J *target(dc_ssh_tool_run *run,const char *name){
  for(size_t i=0;i<json_object_array_length(run->targets);i++){J *v=json_object_array_get_idx(run->targets,i);if(name&&!strcmp(str(v,"name"),name))return v;}return NULL;
 }
+#include "ssh_write.inc"
+#include "ssh_upload.inc"
 static ah_status check(void *p,const char *name,J *args,int *approval,int *effect,char *why,size_t size){
  dc_ssh_tool_run *run=p;if(strcmp(name,"ssh_exec"))return run->base->check(run->base->ctx,name,args,approval,effect,why,size);
  *approval=*effect=1;const char *message=NULL,*alias=str(args,"target"),*command=str(args,"command");J *limit=get(args,"timeout_ms");
- if(!json_object_is_type(args,json_type_object)||json_object_object_length(args)!=3||!dc_remote_host_name(alias)||!command||!*command||strlen(command)>16384||!ah_utf8_text(command,strlen(command))||!json_object_is_type(limit,json_type_int)||json_object_get_int64(limit)<1||json_object_get_int64(limit)>86400000)message="ssh_exec accepts only registered target, nonempty command and timeout_ms1..86400000; host/user/port/SSH flags cannot be supplied";
+ J *upload=get(args,"upload");
+ int valid_body=upload?run->bound_project&&upload_valid(upload):get(args,"write")?ssh_write_valid(get(args,"write")):
+     command&&*command&&strlen(command)<=16384&&ah_utf8_text(command,strlen(command));
+ if(!json_object_is_type(args,json_type_object)||json_object_object_length(args)!=3||!dc_remote_host_name(alias)||!valid_body||!json_object_is_type(limit,json_type_int)||json_object_get_int64(limit)<1||json_object_get_int64(limit)>86400000)message="ssh_exec accepts only registered target, one command, write, or bound workspace upload (source or files and fresh temporary path) and timeout_ms 1..86400000; host/user/port/SSH flags cannot be supplied";
  else if(!run->effects)message="SSH commands disabled by project policy";
+ /* 检查和实际派发共用此入口，写入数据不作为脚本扫描。 */
+ else if(command&&mac_remote_refusal(command))message="hard-refusal: prohibited remote system operation";
  else{J *host=target(run,alias);if(!host)message="SSH target is not registered for this identity. Open Settings → 远程主机 and register name, host, port, user, identity and known_hosts paths; no local shell/default identity fallback";
   else if(!str(host,"known_hosts")||!*str(host,"known_hosts"))message="SSH known_hosts absolute path is missing; configure this registered target; strict checking is never downgraded";
   else if(!dc_remote_ssh_target_valid(host))message="Registered SSH target is invalid; review its paths and connection fields in Settings → 远程主机";
@@ -84,8 +95,8 @@ static ah_status check(void *p,const char *name,J *args,int *approval,int *effec
  }
  if(message){snprintf(why,size,"%s",message);return AH_DENIED;}return AH_DONE;
 }
-static J *schemas(void *p){dc_ssh_tool_run *run=p;J *array=run->base->schema(run->base->ctx);if(!array)return NULL;
- J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"ssh_exec\",\"description\":\"Execute one command on an identity-registered SSH target through the signed host broker. Command is one argument, interpreted by the REMOTE shell only. Returns job_id; use job_status/job_output/job_cancel. Cancelling local SSH does not guarantee remote effects stop. No free host/user/port/options or default identity.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000}},\"required\":[\"target\",\"command\",\"timeout_ms\"],\"additionalProperties\":false}}}");
+J *dc_ssh_tool_schema(void *p){dc_ssh_tool_run *run=p;J *array=run->base->schema(run->base->ctx);if(!array)return NULL;
+ J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"ssh_exec\",\"description\":\"Execute one command on an identity-registered SSH target through the signed host broker. Command is one argument, interpreted by the REMOTE shell only. For one existing project file supply source (relative path) and target (registered alias). The host creates a fresh /tmp destination and returns its path. Do not put JSON inside target. Supply exactly one of source, command, upload or write. For custom destinations use upload with an absolute path under /tmp and either source for raw bytes or files for an explicit list of relative files to package as tar.gz. Up to 256 regular files, archive member names up to 100 UTF-8 bytes, 64 MiB total. No local shell, base64 or model chunks needed. Remote /usr/bin/python3 verifies SHA-256. A completed upload returns exit_code and verified output directly. Only a submitted job needs job_output. For inline text use write with a fresh unique file under /tmp/ or /var/tmp/ (existing subdirectories must be owned by the SSH user, with no symlinks or group/other write access), UTF-8 text (up to 12000 Base64 characters or 4000 arbitrary UTF-8 bytes per chunk), and offset in bytes starting at 0. Requires /usr/bin/python3 on target. Wait for each job to return exit_code 0 and use the first integer of its output as the next offset. Stop on unknown results. Separate deployment and deletion from transfers. Returns job_id; use job_status/job_output/job_cancel. Cancelling local SSH does not guarantee remote effects stop. No free host/user/port/options or default identity.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"upload\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":256}},\"required\":[\"path\"],\"additionalProperties\":false},\"write\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"text\":{\"type\":\"string\",\"maxLength\":12000}},\"required\":[\"path\",\"offset\",\"text\"],\"additionalProperties\":false},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000}},\"required\":[\"target\",\"timeout_ms\"],\"additionalProperties\":false}}}");
  if(!entry){json_object_put(array);return NULL;}json_object_array_add(array,entry);return array;
 }
 static ah_status call(void *p,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
@@ -98,21 +109,77 @@ static ah_status call(void *p,const char *name,J *args,const ah_hooks *hooks,siz
  ssh_job *job=calloc(1,sizeof *job);if(!job)return AH_FAILED;
  snprintf(job->broker,sizeof job->broker,"%s",broker);snprintf(job->root,sizeof job->root,"%s",run->root);job->device=run->device;job->inode=run->inode;job->timeout=(unsigned)json_object_get_int64(get(args,"timeout_ms"));if(job->timeout>timeout)job->timeout=timeout;
  const char *database=sqlite3_db_filename(run->turn->store->db,"main");job->database=database?strdup(database):NULL;
- char raw[768],id[65],digest[65],summary[128];int n=snprintf(raw,sizeof raw,"ssh:v1:%s:%lld:%s",run->turn->run,run->turn->proposal,run->turn->call);if(n<0||n>=(int)sizeof raw||!job->database){release(job);return AH_FAILED;}dc_sha256(raw,(size_t)n,id);snprintf(job->id,sizeof job->id,"%s",id);
- const char *command=str(args,"command");dc_sha256(command,strlen(command),digest);snprintf(summary,sizeof summary,"sha256:%s bytes:%zu",digest,strlen(command));
- J *input=json_object_new_object();text(input,"command",command);json_object_object_add(input,"timeout_ms",json_object_new_int64(job->timeout));job->input=strdup(json_object_to_json_string_ext(input,JSON_C_TO_STRING_PLAIN));json_object_put(input);if(!job->input){release(job);return AH_FAILED;}
- sqlite3 *db=run->turn->store->db;sqlite3_stmt *q=NULL;
- int ok=sqlite3_get_autocommit(db)&&sqlite3_exec(db,"PRAGMA synchronous=FULL",NULL,NULL,NULL)==SQLITE_OK&&sqlite3_prepare_v2(db,"INSERT INTO ssh_broker_audit(id,chat,target,host,port,user,identity,known_hosts,target_revision,command_summary,command_sha256,grant_id,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'admitted')",-1,&q,NULL)==SQLITE_OK;
+ char raw[768],id[65],digest[65],summary[320];int n=snprintf(raw,sizeof raw,"ssh:v1:%s:%lld:%s",run->turn->run,run->turn->proposal,run->turn->call);if(n<0||n>=(int)sizeof raw||!job->database){release(job);return AH_FAILED;}dc_sha256(raw,(size_t)n,id);snprintf(job->id,sizeof job->id,"%s",id);
+ const char *command=str(args,"command");
+ char generated[16385],metadata[192]="";
+ sqlite3 *db=run->turn->store->db;
+ if(!sqlite3_get_autocommit(db)||sqlite3_exec(db,"PRAGMA synchronous=FULL",NULL,NULL,NULL)!=SQLITE_OK){
+  release(job);
+  return error(out,AH_DENIED,"SSH admission audit unavailable");
+ }
+ int assisted_write=run->auto_write_grant&&*run->auto_write_grant==run->turn->grant&&run->turn->grant>0;
+ J *upload=get(args,"upload");
+ if(upload&&!upload_snapshot(job,upload)){
+  release(job);
+  return error(out,AH_DENIED,"Upload not sent. Check bound workspace, regular files, links, protected paths and 64 MiB limit.");
+ }
+ int writing=upload||assisted_write||get(args,"write");
+ if(writing){
+  /* 同一事务读取上一块并登记下一块，其他提交只能看到完整的待结算记录。 */
+  if(sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK){
+   release(job);
+   return error(out,AH_DENIED,"SSH write admission busy");
+  }
+  J *plan=upload?NULL:ssh_write_plan(args);
+  int valid=upload?upload_command(run,host,upload,job,generated,metadata):plan&&(!assisted_write||dc_authorization_host_rule(run->turn->store,run->turn->grant,DC_SSH_WRITE_RULE))
+      &&ssh_write_command(run,host,plan,generated,metadata);
+  json_object_put(plan);
+  if(!valid){
+   sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+   release(job);
+   return error(out,AH_DENIED,upload?"This upload was not dispatched. Read the previous job_output and verify the destination before any new upload. Do not retry automatically.":"SSH write not sent. Check previous job settlement, offset, repeated implicit append or encoded size. Use explicit offsets and at most 4000 UTF-8 bytes or 12000 Base64 characters. Never replay an uncertain chunk.");
+  }
+  command=generated;
+ }
+ dc_sha256(command,strlen(command),digest);
+ snprintf(summary,sizeof summary,"sha256:%s bytes:%zu%s",digest,strlen(command),metadata);
+ J *input=json_object_new_object();text(input,"command",command);json_object_object_add(input,"timeout_ms",json_object_new_int64(job->timeout));job->input=strdup(json_object_to_json_string_ext(input,JSON_C_TO_STRING_PLAIN));json_object_put(input);if(!job->input){if(writing)sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);release(job);return AH_FAILED;}
+ sqlite3_stmt *q=NULL;
+ int ok=sqlite3_prepare_v2(db,"INSERT INTO ssh_broker_audit(id,chat,target,host,port,user,identity,known_hosts,target_revision,command_summary,command_sha256,grant_id,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'admitted')",-1,&q,NULL)==SQLITE_OK;
  if(ok){const char *values[]={id,run->turn->chat,str(host,"name"),str(host,"host"),NULL,str(host,"user"),str(host,"identity"),str(host,"known_hosts")};for(int i=0;i<8;i++)if(i==4)sqlite3_bind_int64(q,i+1,json_object_get_int64(get(host,"port")));else sqlite3_bind_text(q,i+1,values[i],-1,SQLITE_TRANSIENT);sqlite3_bind_int64(q,9,json_object_get_int64(get(host,"revision")));sqlite3_bind_text(q,10,summary,-1,SQLITE_TRANSIENT);sqlite3_bind_text(q,11,digest,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(q,12,run->turn->grant);ok=sqlite3_step(q)==SQLITE_DONE;}
- sqlite3_finalize(q);if(!ok){release(job);return error(out,AH_DENIED,"SSH admission audit unavailable; no process dispatched");}
+ sqlite3_finalize(q);
+ if(writing){
+  ok=ok&&sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK;
+  if(!ok)sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+ }
+ if(!ok){release(job);return error(out,AH_DENIED,"SSH admission audit unavailable; no process dispatched");}
  dl_process_jobs *registry=dc_background_job_registry(run->turn->store->background_jobs);dl_job_status started=registry?dl_process_job_start(registry,run->turn->chat,id,execute,release,job):DL_JOB_INVALID;
  if(started!=DL_JOB_OK){char empty[65];dc_sha256("",0,empty);if(!dc_ssh_audit_finish(db,id,"not_dispatched",0,-1,empty))(void)dc_ssh_audit_finish(db,id,"not_dispatched",0,-1,empty);release(job);return error(out,AH_DENIED,"SSH job admission failed; no process dispatched or automatic replay");}
- J *receipt=json_object_new_object();text(receipt,"job_id",id);text(receipt,"state","submitted");text(receipt,"outputTool","job_output");text(receipt,"commandInterpreter","remote shell; no local shell");text(receipt,"cancellation","Stopping local SSH does not guarantee remote processes stop; inspect remote state before retrying");
+ /* 短上传直接交付原任务结果，避免模型为读取摘要重抄任务号。未结束时只交付查询凭据。 */
+ if(upload&&cap>=4096){
+  J *page=NULL;
+  ah_status waited=dc_background_wait_page(run->turn->store->background_jobs,run->turn->chat,id,
+      hooks,timeout<3000?timeout:3000,cap,&page);
+  if(waited!=AH_DONE){
+   char detail[192];
+   snprintf(detail,sizeof detail,"Upload wait interrupted. Check job_output for %s before any retry.",id);
+   return error(out,waited,detail);
+  }
+  const char *kind=str(page,"kind");
+  if(kind&&!strcmp(kind,"foreground")){
+   ah_status status=error(out,AH_DONE,json_object_to_json_string_ext(page,JSON_C_TO_STRING_PLAIN));
+   json_object_put(page);
+   return status;
+  }
+  json_object_put(page);
+ }
+ J *receipt=json_object_new_object();text(receipt,"job_id",id);text(receipt,"state","submitted");text(receipt,"outputTool","job_output");text(receipt,"commandInterpreter",*metadata?"bounded remote file write":"remote shell; no local shell");text(receipt,"cancellation","Stopping local SSH does not guarantee remote processes stop; inspect remote state before retrying");
+ if(upload)text(receipt,"next","Upload already submitted. Call job_output with this job_id to check exit_code, byte count and SHA-256. Stop when completed. Do not submit another upload.");
  ah_status status=error(out,AH_DONE,json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN));json_object_put(receipt);return status;
 }
 int dc_ssh_tools(dc_ssh_tool_run *run,ah_tool_service *out){
  if(!run||!out||!run->base||!run->turn||!run->root||!dc_remote_hosts_schema(run->turn->store->db))return 0;
- run->targets=dc_remote_hosts_snapshot(run->turn->store->db);if(!run->targets)return 0;*out=(ah_tool_service){run,schemas,check,call};return 1;
+ run->targets=dc_remote_hosts_snapshot(run->turn->store->db);if(!run->targets)return 0;*out=(ah_tool_service){run,dc_ssh_tool_schema,check,call};return 1;
 }
 void dc_ssh_tools_close(dc_ssh_tool_run *run){if(run){json_object_put(run->targets);run->targets=NULL;}}
 #endif

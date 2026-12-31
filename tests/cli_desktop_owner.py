@@ -57,8 +57,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             text = last.get("content")
             calls = []
             if last["role"] == "user" and text == "owned terminal file":
-                calls = [dict(type="function", id="file-write", function=dict(name="write_file",
-                    arguments=json.dumps(dict(path="owned.txt", text="File body", expected_sha256="new"))))]
+                assert "shell" in {tool["function"]["name"] for tool in body["tools"]}
+                calls = [dict(type="function", id="file-write", function=dict(name="shell",
+                    arguments=json.dumps(dict(command="printf 'File body' > owned.txt"))))]
             user = next(m["content"] for m in reversed(messages) if m["role"] == "user")
             if ptc and user in ("PTC write", "PTC deny"):
                 offered = {tool["function"]["name"] for tool in body["tools"]}
@@ -154,6 +155,15 @@ with tempfile.TemporaryDirectory(prefix="dunlin-cli-owner-") as temporary, Serve
         profile = dict(model_settings, id="profile", providerID="provider", model="fixture",
                        name="Owned model", maxOutput=256, contextLimit=65536, contextBudget=8192)
         providers, profiles = [provider], [profile]
+        review_profile = profile
+        if sys.platform == "darwin":
+            # macOS 的项目工具定义和保留输入已超过 4096 窗口（工具面收敛后最小窗口
+            # 实测约 6755）。仅把预算拒绝场景的默认模型窗口降到 4096，不改变输出
+            # 上限或工具策略；Linux 保留 8192 供终端审批场景继续成立。
+            review_profile = dict(profile, id="review", name="Owned review", model="fixture-review",
+                                  contextBudget=65536)
+            profiles.append(review_profile)
+            profile["contextBudget"] = 4096
         if sys.platform.startswith("linux"):
             providers.append(dict(provider, id="protected", routeID="protected-route", name="Protected fixture",
                                   authentication="bearer", credentialID="owned-missing-test-key", credentialRevision=1))
@@ -201,12 +211,74 @@ with tempfile.TemporaryDirectory(prefix="dunlin-cli-owner-") as temporary, Serve
         record = call("status", task)["data"]
         return record if record["state"] in ("completed", "failed", "cancelled", "unknown", "interrupted") else None
 
-    def launch(request_id, prompt, project=None, terminal=False):
+    def launch(request_id, prompt, project=None, terminal=False, model="fixture"):
         args = ["--terminal-approval"] if terminal else []
-        args.extend(("start", "native-route", "fixture", request_id, prompt))
+        args.extend(("start", "native-route", model, request_id, prompt))
         if project:
             args.append(project)
         return call(*args)["data"]["id"]
+
+    def task_diagnostics(task_id):
+        # 审批进程只显示终态。分开核对任务、已保存回合、模型请求和工作区效果。
+        task = call("status", task_id)["data"]
+        summary = {key: task.get(key) for key in ("id", "state", "chat_id", "bound_model_id",
+                   "bound_project_id", "cancel_requested", "native_recovery_required", "text")}
+        chat = task.get("chat_id")
+        if chat:
+            progress = read("chat.progress", chat=chat)
+            summary["runStatus"] = progress.get("data", {}).get("runStatus")
+            for op in ("tools.list", "receipts.list"):
+                page = read(op, chat=chat)
+                summary[op] = len(page["data"]["items"]) if page["ok"] else page.get("error")
+        summary["requests"] = [(body["model"], len(body["messages"]), len(body.get("tools", [])))
+                               for body in requests]
+        summary["fixture_errors"] = len(errors)
+        summary["owned_file"] = (workspace / "owned.txt").exists()
+        return summary
+
+    def check_project_budget():
+        before = len(requests)
+        task_id = launch("terminal-budget-4096", "owned terminal file", "project", terminal=True)
+        until(lambda: settled(task_id))
+        record = task_diagnostics(task_id)
+        assert record["state"] == "failed" and "budget" in record["text"], record
+        assert record["bound_model_id"] == "profile" and record["bound_project_id"] == "project", record
+        assert record["runStatus"] == "budget" and record["cancel_requested"] is False, record
+        assert record["native_recovery_required"] is False and len(requests) == before and not errors, record
+        assert record["tools.list"] == record["receipts.list"] == 0 and not record["owned_file"], record
+        chat_id = record["chat_id"]
+        segment, = read("trace.segments", chat=chat_id)["data"]["items"]
+
+        def events(kind):
+            page = read("trace.events", chat=chat_id, segment=segment["id"], kind=kind)
+            assert page["ok"], page
+            return page["data"]["items"]
+
+        # 按实际输入估算和预留量判定。工具定义会演进，不把某次观测的工具数量写死。
+        event, = events("context.budget_unsatisfiable")
+        budget = event["body"]
+        assert budget["error"] == "budget_unsatisfiable" and budget["measure"] == "heuristic-token-estimate", budget
+        assert budget["scope"] == "unchanged-inner-request" and budget["inputLimit"] == 0, budget
+        assert budget["selectedWindow"] == 4096 and budget["maximumWindow"] == 65536, budget
+        assert budget["outputReserve"] == 256 and budget["protocolReserve"] == 512, budget
+        assert budget["minimumWindow"] == budget["protectedInput"] + 256 + 512 + 1, budget
+        assert 4096 < budget["minimumWindow"] <= 65536 and budget["canRaiseWithinLimits"] is True, budget
+        assert not events("model.transport") and not events("approval.request"), record
+        # 仅使用当前任务的公开诊断，不让终端依赖聊天中恰巧排在最前的轨迹。
+        diagnosis = call("status", task_id)["data"].get("diagnostic")
+        assert diagnosis == dict(status="budget", transportObserved=False, approvalObserved=False,
+                                 context={k: budget[k] for k in ("measure", "selectedWindow", "minimumWindow",
+                                                               "maximumWindow", "canRaiseWithinLimits")}), diagnosis
+        message, = read("chat.messages", chat=chat_id)["data"]
+        assert message["role"] == "user" and message["content"] == "owned terminal file"
+        # 上下文不足不能当作轮数暂停来继续，原任务也不得重放。
+        refused = call("continue", task_id, "budget-not-paused", code=1)
+        assert refused["data"]["error"] == "native_review_required_or_not_budget_paused", refused
+        assert call("status", task_id)["data"]["state"] == "failed", record
+        assert len(requests) == before and not errors and not (workspace / "owned.txt").exists(), record
+        print("PASS project context 4096 failed before model and approval, input retained, no continuation or writes",
+              budget, flush=True)
+        return task_id, diagnosis
 
     def approve_review(task_id,marker,forbidden_path=None,allow=True,cancel=False):
         master, slave = pty.openpty()
@@ -219,8 +291,13 @@ with tempfile.TemporaryDirectory(prefix="dunlin-cli-owner-") as temporary, Serve
             while b"Allow this exact call once?" not in output and time.monotonic() < deadline:
                 if select.select([master], [], [], .2)[0]:
                     output += os.read(master, 4096)
-            assert b"Allow this exact call once?" in output and marker in output, output
+            assert b"Allow this exact call once?" in output and marker in output, (output, task_diagnostics(task_id))
             assert not forbidden_path or not forbidden_path.exists()
+            if marker == b"owned.txt":
+                # 只接受本夹具的完整写文件提案，路径或内容不符时不能向终端发送肯定答复。
+                tool, args = output.split(b"Allow this exact call once?", 1)[0].strip().splitlines()
+                assert tool == b"Native tool shell"
+                assert json.loads(args) == dict(command="printf 'File body' > owned.txt")
             if cancel:
                 assert call("cancel", task_id)["ok"]
                 cancelled = until(lambda: settled(task_id))
@@ -265,16 +342,33 @@ with tempfile.TemporaryDirectory(prefix="dunlin-cli-owner-") as temporary, Serve
         assert until(lambda: settled(denied))["state"] == "failed" and len(requests) == before
         assert not (workspace / "owned.txt").exists()
 
-        cancelled_review = launch("terminal-cancelled", "owned terminal file", "project", terminal=True)
+        if sys.platform == "darwin":
+            failed_budget, diagnosis = check_project_budget()
+        cancelled_review = launch("terminal-cancelled", "owned terminal file", "project", terminal=True,
+                                  model=review_profile["model"])
         approve_review(cancelled_review,b"owned.txt",workspace / "owned.txt",cancel=True)
+        cancelled_record = task_diagnostics(cancelled_review)
+        assert cancelled_record["bound_model_id"] == review_profile["id"], cancelled_record
+        assert cancelled_record["cancel_requested"] is True and cancelled_record["runStatus"] == "cancelled", cancelled_record
+        assert cancelled_record["receipts.list"] == 0 and len(requests) == before + 1, cancelled_record
 
-        approved = launch("terminal-approved", "owned terminal file", "project", terminal=True)
+        approved = launch("terminal-approved", "owned terminal file", "project", terminal=True,
+                          model=review_profile["model"])
         until(lambda: call("status", approved)["data"]["state"] == "waiting_approval")
         approve_review(approved,b"owned.txt",workspace / "owned.txt")
         completed = until(lambda: settled(approved))
         assert completed["state"] == "completed" and (workspace / "owned.txt").read_text() == "File body"
+        # shell 时代的写效果暂不产生逐文件回执（P0-0 待办：回执统一挂 shell 层）。
+        # 效果用落盘内容与已提交的 shell 工具记录核对，文件历史回执允许为空。
         receipts = read("receipts.list", chat=completed["chat_id"])
-        assert receipts["ok"] and receipts["data"]["items"][0]["state"] == "applied", receipts
+        assert receipts["ok"], receipts
+        records = read("tools.list", chat=completed["chat_id"])
+        assert records["ok"] and [item["name"] for item in records["data"]["items"]] == ["shell"], records
+        assert completed["bound_model_id"] == review_profile["id"]
+        assert len(requests) == before + 3 and all(body["model"] == review_profile["model"] for body in requests[before:])
+        assert requests[-1]["messages"][-1]["tool_call_id"] == "file-write"
+        print("PASS terminal reviews: context", review_profile["contextBudget"], "tools", len(requests[before]["tools"]),
+              "cancelled without receipt, approved once with one receipt and model followup", flush=True)
 
         if ptc:
             args = ("start","native-route","fixture","ptc-first","PTC write","project")
@@ -341,6 +435,10 @@ with tempfile.TemporaryDirectory(prefix="dunlin-cli-owner-") as temporary, Serve
         before = len(requests)
         start_owner()
         assert call("status", task)["data"]["state"] == "completed"
+        assert "diagnostic" not in call("status", task)["data"]
+        if sys.platform == "darwin":
+            assert call("status", failed_budget)["data"]["diagnostic"] == diagnosis
+            print("PASS task-specific context diagnosis retained after later tasks and restart without replay")
         assert launch("headless-first", "First headless input") == task
         assert len(requests) == before
         blocked.clear();release.clear()

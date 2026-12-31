@@ -47,29 +47,30 @@ def run(command):
 
 
 jobs = 'modules/process_jobs/jobs.c'
+hash_source = 'modules/content/hash.c'
 jsonlib = 'build/native-deps/macos26/lib/libjson-c.a'
 link = ['-Wl,-undefined,dynamic_lookup,-dead_strip', '-lsqlite3']
 run(flags + ['tests/macos_process_jobs_p2.c', jobs, 'dunlin-compact/plugins/text.c',
-             jsonlib, *link, '-o', out / 'p2'])
+             hash_source, jsonlib, *link, '-o', out / 'p2'])
 run([out / 'p2', out / 'jobs.sqlite', report / f'{mode}.raw'])
-run(flags + ['tests/process_jobs.c', jobs, jsonlib, *link, '-o', out / 'registry'])
+run(flags + ['tests/process_jobs.c', jobs, hash_source, jsonlib, *link, '-o', out / 'registry'])
 run([out / 'registry', '--registry-only'])
 run(flags + ['-Dpthread_create=fixture_pthread_create', '-c', jobs,
              '-o', out / 'dispatch.o'])
-run(flags + ['tests/process_job_dispatch.c', out / 'dispatch.o',
+run(flags + ['tests/process_job_dispatch.c', out / 'dispatch.o', hash_source,
              '-lsqlite3', '-o', out / 'dispatch'])
 run([out / 'dispatch'])
 old_include = out / 'old-include' / 'dunlin'
 old_include.mkdir(parents=True)
 legacy = 'tests/macos_process_jobs_p2_legacy.h'
 (old_include / 'process_jobs.h').write_bytes((root / legacy).read_bytes())
-run(flags + ['-dynamiclib', jobs, '-lsqlite3', '-o', out / 'jobs.dylib'])
+run(flags + ['-dynamiclib', jobs, hash_source, '-lsqlite3', '-o', out / 'jobs.dylib'])
 # Put the historical include directory before the candidate includes. This host
 # never sees v2 declarations and loads the separately built new module at run time.
 run(['cc', '-I' + str(old_include.parent), *flags[1:],
              'tests/macos_process_jobs_p2_abi.c', '-lsqlite3', '-o', out / 'old-host'])
 run([out / 'old-host', out / 'jobs.dylib'])
-files = ['modules/process_jobs/jobs.c', 'include/dunlin/process_jobs.h',
+files = [hash_source, 'modules/process_jobs/jobs_spool.h', 'modules/process_jobs/jobs.c', 'include/dunlin/process_jobs.h',
          'desktop/background_jobs.c', 'dunlin-compact/plugins/text.c',
          'tests/macos_process_jobs_p2.c', 'tests/macos_process_jobs_p2.py',
          'tests/process_jobs.c', 'tests/process_job_dispatch.c',

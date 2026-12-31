@@ -306,12 +306,23 @@ static int rp_item_matches(rp_response *r, rp_item *seen, ahp_json *snapshot)
             return rp_bad(&r->ctx, "Responses final message changed completed content");
     } else {
         if (!rp_parts_match(&r->ctx, ahp_field(snapshot, "summary"), seen->summary, seen->summary_count, "summary_text")) return 0;
+#ifdef __APPLE__
+        /* added 是生成中的占位，密文不是正文增量；只对完成项锁定非空状态。 */
+        const char *opaque = rp_str(snapshot, "encrypted_content");
+        const char *done = rp_str(seen->done, "encrypted_content");
+        if ((ahp_field(snapshot, "encrypted_content") && !opaque) ||
+            (ahp_field(seen->added, "encrypted_content") && !rp_str(seen->added, "encrypted_content")))
+            return rp_bad(&r->ctx, "invalid Responses reasoning item");
+        if (seen->done && (!rp_snapshot_parts(ahp_field(seen->done, "summary"), ahp_field(snapshot, "summary")) ||
+            (done && *done && !rp_same(done, opaque))))
+#else
         if (ahp_field(seen->added, "encrypted_content") &&
             !rp_same(rp_str(seen->added, "encrypted_content"), rp_str(snapshot, "encrypted_content")))
             return rp_bad(&r->ctx, "Responses snapshot changed opaque reasoning state");
         if (seen->done && (!rp_snapshot_parts(ahp_field(seen->done, "summary"), ahp_field(snapshot, "summary")) ||
             (ahp_field(seen->done, "encrypted_content") &&
              !rp_same(rp_str(seen->done, "encrypted_content"), rp_str(snapshot, "encrypted_content")))))
+#endif
             return rp_bad(&r->ctx, "Responses final reasoning changed completed state");
     }
     return 1;
@@ -352,7 +363,7 @@ static int rp_terminal(rp_response *r, ahp_json *response, const char *type)
     if (!ahp_is(type, "response.completed")) {
         if (ahp_is(type, "response.incomplete") &&
             ahp_is(rp_str(ahp_field(response, "incomplete_details"), "reason"), "max_output_tokens"))
-            return ahp_fail(&r->ctx, DUNLIN_MODEL_LIMIT, "Responses output token limit reached");
+            return ahp_fail(&r->ctx, DUNLIN_MODEL_LIMIT, AHP_RESPONSES_OUTPUT_TOKEN_LIMIT);
         return rp_bad(&r->ctx, "Responses generation did not complete");
     }
     if (!ahp_is(rp_str(response, "status"), "completed") || ahp_field(response, "error") ||
@@ -532,6 +543,11 @@ static int rp_message(ahp_context *c, ahp_json *input, const char *role, const c
     ahp_json *message = rp_object(c);
     if (!message) return 0;
     json_object_array_add(input, message);
+#ifdef __APPLE__
+    /* 从其他协议切来时，已有答复没有原生输出项。显式声明消息类型，
+     * 让按类型区分推理和函数调用的服务识别纯文本助手历史。 */
+    if (ahp_is(role, "assistant") && !rp_string(c, message, "type", "message")) return 0;
+#endif
     return rp_string(c, message, "role", role) && rp_string(c, message, "content", text);
 }
 

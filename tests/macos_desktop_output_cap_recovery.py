@@ -163,7 +163,7 @@ def check(sdk, stage, cap_at, repeated=False, hard_cap=None, visible=False,
                 settings = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1",
                                 protocol="anthropic", model="fixture", stream=True, desktop_tools="ask",
                                 max_tokens=4096, reasoning_effort="high", reasoning_capabilities=["high"],
-                                task_timeout_ms=10000, desktop_context=dict(
+                                task_timeout_ms=10000, tool_timeout_ms=1000, desktop_context=dict(
                                     modelLimit=131072, deploymentLimit=0, selectedLimit=65536,
                                     outputLimit=4096, requestedOutput=4096, reserve=256,
                                     strategy="recent", automatic=True, threshold=0.8,
@@ -227,7 +227,7 @@ def check(sdk, stage, cap_at, repeated=False, hard_cap=None, visible=False,
             assert not (project / SECOND["path"]).exists()
         else:
             assert (project / SECOND["path"]).read_text() == SECOND["text"]
-        with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
+        with closing(sqlite3.connect((state / "conversations.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
             [(run, status, snapshot)] = db.execute(
                 "SELECT id,status,snapshot FROM run_records WHERE chat=?", (CHAT,)
             ).fetchall()
@@ -389,7 +389,7 @@ def check_text_cap(sdk, stage, case, *, admitted_empty_queue=False):
                     sdk.dc_close(owner)
                 server.shutdown()
                 peer.join()
-        with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
+        with closing(sqlite3.connect((state / "conversations.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
             checkpoint = json.loads(db.execute("SELECT state FROM chats WHERE id=?", (chat,)).fetchone()[0])
             tool_count = db.execute("SELECT count(*) FROM tool_records WHERE chat=?", (chat,)).fetchone()[0]
             run_rows = db.execute("SELECT id,status FROM run_records WHERE chat=?", (chat,)).fetchall()

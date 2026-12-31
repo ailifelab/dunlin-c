@@ -22,6 +22,13 @@ void copilot_chat_flush(LinuxClient *c) {
 void copilot_chat_refresh(LinuxClient *c) {
     (void)c;
 }
+void copilot_chat_sync_model_caption(LinuxClient *c,UiJson *registry) {
+    (void)c;(void)registry;
+}
+/* 仅测试插件分发的宿主没有聊天控制器，不能回报已打开。 */
+gboolean copilot_chat_open(LinuxClient *c,const char *id) {
+    (void)c;(void)id;return FALSE;
+}
 int copilot_chat_approval(LinuxClient *c, const char *name, const char *args) {
     (void)c;
     (void)name;

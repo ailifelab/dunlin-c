@@ -141,11 +141,19 @@ with tempfile.TemporaryDirectory(prefix='dunlin-sandbox-lifecycle-') as temporar
         assert good('python.configure', executable=sys.executable) == {}
         guest = sys.platform == 'darwin'
         available = guest or '--available' in sys.argv[3:]
-        if not available:
+        absent = '--expect-no-guest' in sys.argv[3:]
+        if absent:
+            assert guest and '--available' not in sys.argv[3:]
+        if not available or absent:
             isolated = import_package('isolated', 'sandboxed')
+            if absent:
+                no(request('extensions.bind', enabled=True, **isolated),
+                   'host_permission_confirmation_required')
             no(request('extensions.bind', enabled=True, acceptHostPermissions=True, **isolated),
                'worker_os_sandbox_unavailable')
             assert not any(row['active'] for row in good('extensions.list'))
+            if absent:
+                assert not good('extensions.contributions')
             print('PASS desktop cannot admit an explicitly sandboxed package on this platform')
             sys.exit(0)
 

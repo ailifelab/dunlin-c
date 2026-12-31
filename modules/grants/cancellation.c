@@ -3,6 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+int dl_grant_is_active(const char *status, size_t length)
+{
+    return status && ((length == sizeof "awaiting" - 1 && !memcmp(status, "awaiting", length)) ||
+                      (length == sizeof "issued_once" - 1 && !memcmp(status, "issued_once", length)));
+}
 
 struct dl_grant_registration {
     dl_grant_cancellation *control;

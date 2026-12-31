@@ -1,5 +1,7 @@
 #include "dunlin/agent_presentation.h"
+#include "dunlin/compact/agent.h"
 #include <assert.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -30,7 +32,101 @@ static void web_fetch_presentation(void) {
  puts("PASS Web Fetch bounds, full UTF-8 scalars, model-only truncation and stored truncation");
 }
 
+static void recovery_policy(void) {
+ dc_agent_restart_facts f={0};
+ f.resume_matches=true;
+ f.active=true;
+ assert(dc_agent_restart_matches(f));
+ f.review=dc_agent_needs_review(true,false);
+ assert(!dc_agent_restart_matches(f));
+ dc_agent_limit_view limit=dc_agent_limit_for_model(true,true,false,f.review);
+ assert(limit.current&&!limit.show_notice);
+ assert(!dc_agent_limit_for_model(true,true,true,false).current);
+ f.quota=f.current_limit=f.can_continue=f.retry_matches=true;
+ f.review=false;
+ assert(!dc_agent_restart_matches(f));
+ f.active=false;
+ assert(dc_agent_restart_matches(f));
+ f.retry_matches=false;
+ assert(!dc_agent_restart_matches(f));
+ assert(dc_agent_unfinished_after_reply(false,true,3,1)==2);
+ assert(!dc_agent_unfinished_after_reply(true,true,3,1));
+ assert(!dc_agent_unfinished_after_reply(false,false,3,1));
+ assert(!dc_agent_unfinished_after_reply(false,true,3,-1));
+ assert(!dc_agent_unfinished_after_reply(false,true,3,4));
+}
+
+static void quota_recovery(void) {
+ char text[68],large[64];
+ memset(large,'9',sizeof large);
+ assert(dc_agent_balance_amount(large,sizeof large,text,sizeof text)==1);
+ assert(!memcmp(text,large,sizeof large)&&!strcmp(text+64,".00"));
+ assert(dc_agent_balance_amount("0.001",5,text,sizeof text)==1&&!strcmp(text,"0.00"));
+ assert(dc_agent_balance_amount("-0.001",6,text,sizeof text)==0&&!strcmp(text,"0.00"));
+ assert(dc_agent_balance_amount("-9.995",6,text,sizeof text)==0&&!strcmp(text,"-10.00"));
+ assert(dc_agent_balance_amount("1\0.5",4,NULL,0)<0);
+ assert(dc_agent_balance_amount("1",1,text,sizeof text-1)<0);
+ assert(!dc_agent_quota_window("7d\0",3,1,0,false).valid);
+ assert(!dc_agent_quota_window("timed",5,1,525601,false).valid);
+ assert(!dc_agent_quota_window("timed",5,1,10079,false).long_window);
+ assert(dc_agent_quota_window("timed",5,1,10080,false).long_window);
+ assert(dc_agent_quota_window("5h",2,1,0,true).empty);
+ dc_agent_quota_sample s={.now=100,.complete=true};
+ dc_agent_quota_decision d=dc_agent_quota_recheck(s);
+ assert(!d.ready&&!d.unavailable&&d.attempts==1&&d.check_at==130);
+ s.attempts=1;s.needs_plan=true;
+ assert(dc_agent_quota_recheck(s).unavailable);
+ s.long_window=true;s.retry_after=300;
+ d=dc_agent_quota_recheck(s);
+ assert(!d.ready&&d.check_at==300);
+ s.now=300;
+ assert(dc_agent_quota_recheck(s).ready);
+ s.blocked=true;s.earliest_reset=310;
+ d=dc_agent_quota_recheck(s);
+ assert(!d.ready&&d.check_at==310);
+ s.complete=false;s.retry_depth=PTRDIFF_MAX;s.attempts=PTRDIFF_MAX;s.now=400;
+ d=dc_agent_quota_recheck(s);
+ assert(!d.ready&&d.unavailable&&d.attempts==6&&d.check_at==1300);
+}
+
+static void rejected_proposal_summary(void){
+ const char *invalid="model emitted an invalid tool call";
+ dc_agent_run_observations receipts={.executed=3,.records_complete=1};
+ char *s=dc_agent_run_summary(AH_FAILED,invalid,&receipts);
+ assert(s&&strstr(s,"工具调用格式无效")&&strstr(s,"该次调用未执行")&&strstr(s,"已保存 3 次工具结果"));
+ free(s);
+ receipts.unknown=1;
+ s=dc_agent_run_summary(AH_FAILED,"model emitted an incomplete tool call",&receipts);
+ assert(s&&strstr(s,"工具调用不完整")&&strstr(s,"1 次结果待核对")&&strstr(s,"不要重新发送"));
+ free(s);
+ s=dc_agent_run_summary(AH_UNKNOWN,invalid,&receipts);
+ assert(s&&strstr(s,"尚未确认")&&!strstr(s,"该次调用未执行"));
+ free(s);
+ s=dc_agent_run_summary(AH_FAILED,"model emitted an invalid tool call: private-marker",NULL);
+ assert(s&&!strstr(s,"private-marker")&&!strstr(s,"该次调用未执行"));
+ free(s);
+}
+
 int main(void){
+ rejected_proposal_summary();
+ quota_recovery();
+ recovery_policy();
+ const char quota[]="model HTTP 429 (quota exhausted)";
+ const char rate[]="model HTTP 429 (rate limited)";
+ const char suffix[]="model HTTP 429 (rate limited)\0other";
+ assert(dc_agent_rate_limit(quota,sizeof quota-1)==DC_AGENT_QUOTA_EXHAUSTED);
+ assert(dc_agent_rate_limit(rate,sizeof rate-1)==DC_AGENT_RATE_LIMITED);
+ assert(dc_agent_rate_limit(rate,sizeof rate-2)==DC_AGENT_NO_RATE_LIMIT);
+ assert(dc_agent_rate_limit(suffix,sizeof suffix-1)==DC_AGENT_NO_RATE_LIMIT);
+ assert(dc_agent_rate_limit(NULL,0)==DC_AGENT_NO_RATE_LIMIT);
+#if defined(__APPLE__) || defined(__linux__)
+ char *summary=dc_agent_run_summary(AH_FAILED,quota,NULL);
+ assert(summary&&strstr(summary,"额度已用尽")&&!strstr(summary,"暂时限制"));
+ free(summary);
+ summary=dc_agent_run_summary(AH_FAILED,rate,NULL);
+ assert(summary&&strstr(summary,"暂时限制")&&!strstr(summary,"额度已用尽"));
+ free(summary);
+#endif
  char *s=dc_agent_action_summary("read_file","{\"path\":\"docs/说明.md\"}","{\"text\":\"hello\"}","completed");assert(s&&strstr(s,"读取文件")&&strstr(s,"5 字节")&&!strstr(s,"{\""));free(s);
  s=dc_agent_action_summary("list_files","{\"path\":\"docs\"}","[{},{}]","completed");assert(s&&strstr(s,"2 个项目"));free(s);
  s=dc_agent_action_summary("list_files","{\"path\":\"docs\"}",

@@ -18,6 +18,7 @@
 **/node_modules/
 **/build-embed/
 **/xcuserdata/
+/dunlin-copilot/macos/com.apple.DeveloperTools/
 *.xcuserstate
 *.xcarchive
 *.app

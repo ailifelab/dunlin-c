@@ -1,0 +1,4 @@
+source tests/q23-models/env.sh
+appsrc=dunlin-copilot/macos/Sources/DunlinApp
+shasum -a 256 tests/q23-models/* tests/{cli_desktop_{pricing,models,controls,discovery,providers,batch},cli_q21_gap,desktop_fixture_sqlite,q21-parity/fixture}.py "$appsrc"/Providers/{ProviderConfigurationView,ProviderModelSelection,PlanAccountView,DeepSeekAccountView,Models,ModelInventoryField,PublicModelPricing,ReferencePriceNumber,ModelReferencePricing,DeploymentConfirmationStore,DeploymentConfirmationView,ModelCapabilityRecord,ModelContextBudget,ModelDeploymentConfirmation,ModelSwitchView,ChatBudgetPreview}.swift "$appsrc"/Settings/{SettingsView,ConfigRegistryStore,GeneralPreferences}.swift "$appsrc"/App/NavigationControls.swift "$appsrc"/Workspace/WorkspaceStore.swift dunlin-command/src/{desktop_providers.c,desktop_*.inc} "$appsrc"/Platform/IdentityStore.swift desktop/permissions.c > "$r/mac1-inputs.sha256"
+sw_vers;uname -m;date -u;swiftc --version;python3.12 --version

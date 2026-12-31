@@ -44,10 +44,13 @@ int cli_input_open(cli_input *input,volatile sig_atomic_t *cancelled) {
     if(!input->history) return 0;
     HistEvent event;
     history(input->history,&event,H_SETSIZE,50);
+    /* macOS 由 libedit 读取实际终端能力，不覆盖进程及后续子命令的 TERM。 */
+#ifndef __APPLE__
     const char *term=getenv("TERM");
     if((!term || !*term || !strcmp(term,"dumb")) && setenv("TERM","xterm",1)) {
         history_end(input->history);input->history=NULL;return 0;
     }
+#endif
     EditLine *editor=input->editor=el_init("dunlin",stdin,stderr,stderr);
     if(!editor) {history_end(input->history);input->history=NULL;return 0;}
     el_set(editor,EL_EDITOR,"emacs");

@@ -1,10 +1,12 @@
 #ifndef DUNLIN_PROTOCOL_INTERNAL_H
 #define DUNLIN_PROTOCOL_INTERNAL_H
 #include "dunlin/compact/protocol.h"
+#include "dunlin/compact/agent.h"
 #include <json-c/json.h>
 /* Fixed local Chat finish_reason=length diagnostic, never remote error text. */
 #define AHP_OUTPUT_TOKEN_LIMIT "model stopped at its token limit"
 #define AHP_MESSAGES_OUTPUT_TOKEN_LIMIT "Messages response was truncated"
+#define AHP_RESPONSES_OUTPUT_TOKEN_LIMIT "Responses output token limit reached"
 #define AHP_RESPONSE_PAYLOAD_MAX (16u * 1024u * 1024u)
 static inline size_t ahp_response_buffer_limit(const dunlin_model_config *cfg) {
     return cfg->max_response_bytes ? cfg->max_response_bytes : AHP_RESPONSE_PAYLOAD_MAX;
@@ -35,6 +37,18 @@ void ahp_buffer_free(ahp_buffer *);
 ahp_json *ahp_field(ahp_json *, const char *);
 const char *ahp_str(ahp_json *, const char *);
 int ahp_is(const char *, const char *);
+/* 分页提示只在请求副本中出现。普通用户消息和已投递的步骤输入仍划分历史。 */
+static inline int ahp_transient_step_tail(ahp_json *history)
+{
+    size_t count=json_object_array_length(history);
+    if(!count)return 0;
+    ahp_json *tail=json_object_array_get_idx(history,count-1);
+    ahp_json *step=ahp_field(tail,AH_STEP_INPUT_MESSAGE_KEY);
+    ahp_json *origin=ahp_field(tail,AH_TRANSIENT_INPUT_MESSAGE_KEY);
+    return ahp_is(ahp_str(tail,"role"),"user") && ahp_str(tail,"content") &&
+        json_object_is_type(step,json_type_boolean) && json_object_get_boolean(step) &&
+        json_object_is_type(origin,json_type_boolean) && json_object_get_boolean(origin);
+}
 #define AHP_PNG_URL_PREFIX "data:image/png;base64,"
 /* Values borrow the projector's JSON. Image values are full PNG data URLs.
  * The host verifies the PNG bytes before projection; this checks the wire
@@ -45,6 +59,11 @@ ahp_json *ahp_clone(ahp_json *);
 /* Return native output, NULL if absent; mismatched/malformed metadata sets error. */
 ahp_json *ahp_native(ahp_context *, ahp_json *message, const char *protocol);
 int ahp_metadata(ahp_context *, ahp_json *assistant, const char *protocol, ahp_json *native);
+/* 宿主路由改写新提案后同步原生续接胶囊中的工具名与参数，保留不可变字段。
+ * 无法识别的协议或畸形参数保持原样，由后续严格续接校验继续拒绝。 */
+int ahp_sync_native_calls(ahp_json *assistant);
+/* 提取原生续接胶囊里的工具调用；无法识别或畸形时返回 NULL。 */
+ahp_json *ahp_native_tool_calls(ahp_json *message);
 int ahp_metric(ahp_context *, ahp_json *usage, const char *field,
                unsigned flag, uint64_t *value);
 void ahp_reasoning(ahp_context *, const char *event, const char *text);

@@ -5,11 +5,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
+from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 import sys
 import tempfile
 import threading
 
+import desktop_web_search
 from desktop_web_search import Desktop, Model, Server, P, S, proposals, requests, tools, approvals
 
 Load = C.CFUNCTYPE(C.c_int, P, S, S, C.POINTER(P))
@@ -33,7 +34,7 @@ allow_remove = True
 
 @Load
 def load(_, directory, reference, output):
-    assert threading.get_ident() == owner
+    assert threading.get_ident() == desktop_web_search.owner
     calls.append(('load', directory, reference))
     # This fixture exercises the locked/unavailable native vault path with
     # a positive metadata binding. No request should reach the real Exa API.
@@ -130,7 +131,8 @@ def main():
                 db.execute("DROP TRIGGER reject_search_update")
                 db.execute("INSERT INTO web_search_retired VALUES(2)")
             secrets[ref(identity, 2)] = key3
-            assert settings(worker) == (1, 1, 1)
+            pending = settings(worker)
+            assert pending == (1, 1, 1), pending
             result = run(worker, 'interrupted-save', ('web_search', {'queries': ['fixture']}))
             assert result['status'] == 'failed' and calls[-1] == ('load', *ref(identity, 1)), result
 

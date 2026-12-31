@@ -107,14 +107,16 @@ static dc_worker *open_extension_script(dc_store *s,int64_t generation,unsigned 
     extension_state *host=dc_extensions_scope_enter(s);
     J *stored=NULL,*identity=NULL;
     struct stat node_file;
+    /* 有系统只读映射时，持久化身份指向安装位置。执行只能使用本次核验的实际资源路径，
+     * 并将路径保存在调用栈内，释放宿主锁后不再借用宿主字段。 */
+    char root[PATH_MAX];
     int executable_image=-1;
     if(generation>0&&workflow_generation(s,host)==generation){
         stored=compat_stored_identity(s);
         if(compat_assets_eligible(s,stored))
-            identity=compat_observe_identity(s,host,host->node,str(stored,"assetDigest"),&node_file,deadline,&executable_image);
+            identity=compat_observe_identity(s,host,host->node,str(stored,"assetDigest"),&node_file,deadline,&executable_image,root);
     }
     dc_extensions_scope_leave(host);
-    const char *root=str(identity,"assets");
     const char *error="workflow_engine_changed";
     dc_worker *worker=NULL;
     if(compat_cancelled(hooks)||compat_deadline_expired(deadline)){

@@ -15,6 +15,7 @@ vault={};calls=[];fail_save=False;fail_load=False;mode='normal';handle=None;init
 def load(_,key,out):
  try:
   if fail_load:return 0
+  if mode=='cancel-loading':lib.dc_deepseek_account_cancel(handle)
   value=vault.get(key.decode());out[0]=allocator.strdup(value.encode()) if value else None;return 1
  except BaseException as e:errors.append(repr(e));return 0
 @Save
@@ -50,6 +51,7 @@ def request(_,method,url,token,raw,status):
    assert token==b'OWNED_ACCOUNT_TOKEN' and not any(v=='OWNED_ACCOUNT_TOKEN' for v in vault.values()),'local credential must be gone before remote logout'
    status[0]=503 if mode=='logout-fail' else 200;data={}
   elif url.endswith('/models'):
+   if mode=='cancel-listing':lib.dc_deepseek_account_cancel(handle)
    assert method=='GET' and token==b'OWNED_ACCOUNT_TOKEN';data={'data':[{'id':'deepseek-flash','context_window':524288,'max_output_tokens':32768},{'id':'unknown-model'},{'id':'deepseek-v4-pro','client_requirements':{'deepseek-harness':{'min_version':'9.0.0'}}}]};status[0]=401 if mode=='listing401' else 200;return allocator.strdup(json.dumps(data).encode())
   else:raise AssertionError(url)
   return allocator.strdup(json.dumps({'code':0,'data':{'biz_code':0,'biz_data':data}}).encode())
@@ -90,6 +92,15 @@ with tempfile.TemporaryDirectory(prefix='dunlin-deepseek-') as tmp:
   reference=result['data']['credentialID'];resolved=lib.dc_deepseek_account_resolve(handle,reference.encode());assert resolved and C.string_at(resolved)==b'OWNED_ACCOUNT_TOKEN';lib.dc_free(resolved)
   models=call('models');assert models['ok'] and [x['id'] for x in models['data']]==['deepseek-flash','unknown-model','deepseek-v4-pro'],models
   assert [x['id'] for x in models['data'] if x['compatible']]==['deepseek-flash'],models
+  # 读凭据中取消不能发起请求，已返回的目录也不能覆盖下一次选择或改变登录状态。
+  for mode,delta in [('cancel-loading',0),('cancel-listing',1)]:
+   before=len(calls)
+   reply=call('models')
+   assert reply==dict(ok=False,error='account_models_cancelled'),reply
+   assert len(calls)==before+delta and vault[key]=='OWNED_ACCOUNT_TOKEN'
+   mode='normal'
+   assert call('status')['data']['credentialID']==reference and call('models')==models
+  print('PASS cancellation during account read and listing, same handle reload, same identity')
   mode='listing401';assert not call('models')['ok'] and vault[key]=='OWNED_ACCOUNT_TOKEN','listing refusal must not erase login'
   vault[key]='NEWER_OWNED_TOKEN';assert not lib.dc_deepseek_account_resolve(handle,reference.encode()),'old model reference must not resolve a newer login';assert not lib.dc_deepseek_account_reject(handle,b'OWNED_ACCOUNT_TOKEN') and vault[key]=='NEWER_OWNED_TOKEN'
   assert lib.dc_deepseek_account_reject(handle,b'NEWER_OWNED_TOKEN') and key not in vault

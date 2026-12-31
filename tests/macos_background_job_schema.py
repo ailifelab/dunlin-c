@@ -37,6 +37,7 @@ def main():
     proposal = None
     schemas, receipts, text_receipts, receipt_branches, events, approval_requests = [], [], [], [], [], []
     branch_counts = dict(json=0, text=0)
+    synchronous = set()
     job_id = 'a' * 64
 
     class Model(BaseHTTPRequestHandler):
@@ -46,6 +47,14 @@ def main():
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             schemas.append({tool['function']['name'] for tool in request.get('tools', [])})
+            # 同步工具不能要求模型去派发本平台并未提供的后台命令。
+            for tool in request.get('tools', []):
+                fn = tool['function']
+                if fn['name'] in ('shell', 'exec'):
+                    assert 'job_start' not in str(fn)
+                    synchronous.add(fn['name'])
+                if fn['name'] == 'shell':
+                    assert 'synchronous' in fn['description'] and 'never a job_id' in fn['description']
             last = request['messages'][-1]
             if last['role'] == 'tool':
                 content = last['content']
@@ -130,6 +139,7 @@ def main():
             assert schemas, result
             assert all('job_start' not in schema for schema in schemas), schemas[0]
             assert all(inspection | {'job_cancel'} <= schema for schema in schemas), schemas
+            assert 'shell' in synchronous
             assert result['status'] == 'completed' and receipts[0]['jobs'][0]['job_id'] == job_id
             assert receipt_branches == ['json'] and not text_receipts
 

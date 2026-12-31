@@ -15,8 +15,8 @@ static int stopped(const ah_hooks *h,const dl_job_worker *w,uint64_t start,unsig
  return (h&&h->cancelled&&h->cancelled(h->user))||(w&&w->cancelled(w->user))||
   ah_os_now_ms(NULL)-start>=timeout;
 }
-ah_status dc_discovery_process_observed(const char *const argv[],const char *const env[],int cwd,int own_group,
- const char *input,const ah_hooks *h,const dl_job_worker *worker,size_t cap,unsigned timeout,char **out,int *code,int *truncated,int *spawned){
+ah_status dc_discovery_process_payload(const char *const argv[],const char *const env[],int cwd,int own_group,
+ const char *input,const void *payload,size_t length,const ah_hooks *h,const dl_job_worker *worker,size_t cap,unsigned timeout,char **out,int *code,int *truncated,int *spawned){
  *spawned=0;
  if(out)*out=NULL;*code=-1;*truncated=0;
  if(!argv||!argv[0]||argv[0][0]!='/'||!cap||cap>16*1024*1024||!timeout)return AH_INVALID_ARGUMENTS;
@@ -24,7 +24,10 @@ ah_status dc_discovery_process_observed(const char *const argv[],const char *con
  int p[2]={-1,-1},in=-1;FILE *f=NULL;char *bytes=out?calloc(cap+1,1):NULL;size_t used=0;ah_status status=AH_FAILED;
  if((out&&!bytes)||pipe(p))goto finish;
  f=tmpfile();if(!f)goto finish;
- size_t n=input?strlen(input):0;if((n&&fwrite(input,1,n,f)!=n)||fflush(f)||fseek(f,0,SEEK_SET))goto finish;
+ size_t n=input?strlen(input):0;
+ if(n&&fwrite(input,1,n,f)!=n)goto finish;
+ if(payload&&(fputc(0,f)==EOF||fwrite(payload,1,length,f)!=length))goto finish;
+ if(fflush(f)||fseek(f,0,SEEK_SET))goto finish;
  in=fileno(f);posix_spawn_file_actions_t actions;
  if(posix_spawn_file_actions_init(&actions))goto finish;
  int err=posix_spawn_file_actions_adddup2(&actions,in,0);
@@ -63,6 +66,10 @@ ah_status dc_discovery_process_observed(const char *const argv[],const char *con
  if(out){if(!ah_utf8_text(bytes,used)){status=AH_READ_FAILED;goto finish;}*out=bytes;bytes=NULL;}
 finish:
  if(f)fclose(f);if(p[0]>=0)close(p[0]);if(p[1]>=0)close(p[1]);free(bytes);return status;
+}
+ah_status dc_discovery_process_observed(const char *const argv[],const char *const env[],int cwd,int own_group,
+ const char *input,const ah_hooks *h,const dl_job_worker *worker,size_t cap,unsigned timeout,char **out,int *code,int *truncated,int *spawned){
+ return dc_discovery_process_payload(argv,env,cwd,own_group,input,NULL,0,h,worker,cap,timeout,out,code,truncated,spawned);
 }
 ah_status dc_discovery_process(const char *const argv[],const char *const env[],int cwd,int own_group,
  const char *input,const ah_hooks *h,const dl_job_worker *worker,size_t cap,unsigned timeout,char **out,int *code,int *truncated){

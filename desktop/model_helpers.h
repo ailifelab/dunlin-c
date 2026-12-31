@@ -19,6 +19,13 @@ int dc_helpers_handoff(dc_store *,const char *call);
 int dc_helpers_cancel_call(dc_store *,const char *call);
 struct json_object *dc_helpers_native(dc_store *,const char *method,struct json_object *args,const char *call);
 struct json_object *dc_helpers_pending(dc_store *);
+/* 在当前身份的串行读连接或工作连接上按编号查回执。参数仅借用，调用者释放返回的
+ * JSON。记录缺失或不可核验时返回错误，不返回原文、生成内容、配置或错误详情。 */
+struct json_object *dc_helpers_status(dc_store *,struct json_object *request);
+#ifdef __APPLE__
+/* 当前身份串行读连接，借用请求，调用者释放返回的分页回执。游标失效返回错误。 */
+struct json_object *dc_helpers_history(dc_store *,struct json_object *request);
+#endif
 unsigned dc_helpers_running(void *store);
 int dc_helpers_uncertain(dc_store *,const char *source,const char *package,const char *instance);
 int dc_helpers_chat_busy(dc_store *,const char *chat);

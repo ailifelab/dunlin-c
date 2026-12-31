@@ -23,13 +23,7 @@ WORKER = Helper("dunlin-worker-guest-helper", "com.ailifelab.dunlin.worker-guest
                 PLATFORM / "workspace_guest_job.entitlements",
                 ("worker-guest-kernel", "worker-guest-base.gz"), "worker-guest.sha256")
 
-WORKSPACE_HELPERS = (
-    Helper("dunlin-workspace-runner", "com.ailifelab.dunlin.workspace-runner",
-           PLATFORM / "workspace_runner.entitlements"),
-    Helper("dunlin-workspace-guest-job", "com.ailifelab.dunlin.workspace-guest-job",
-           PLATFORM / "workspace_guest_job.entitlements"),
-)
-HELPERS = (*WORKSPACE_HELPERS, WORKER)
+HELPERS = (WORKER,)
 
 
 def digest_file(app, helper):
@@ -85,9 +79,3 @@ def seal_helper(app, helper):
         raise ValueError("workspace helper digest path is aliased: " + helper.name)
     resource.parent.mkdir(parents=True, exist_ok=True)
     run_digest_tool("seal", app, path, helper)
-
-
-if __name__ == "__main__":
-    app = Path(sys.argv[1]).resolve(strict=True)
-    for helper in WORKSPACE_HELPERS:
-        seal_helper(app, helper)

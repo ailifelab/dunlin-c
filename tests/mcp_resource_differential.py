@@ -121,7 +121,7 @@ class FixtureServer(ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def dunlin(endpoint, isolated):
+def dunlin(endpoint, isolated, default_budget=False):
     lib = ctypes.CDLL(str(sdk))
     ptr, string = ctypes.c_void_p, ctypes.c_char_p
     for name, args, result in (
@@ -146,13 +146,21 @@ def dunlin(endpoint, isolated):
         trace.append(dict(id=id, accepted=accepted, **fields))
 
     try:
-        for server in ('docs', 'mixed'):
+        for server in (('budget',) if default_budget else ('docs', 'mixed')):
             settings = send('mcp.list')
             assert settings['ok']
             config = dict(serverName=server, enabled=True, transport='streamable-http',
                           url=f'{endpoint}/{server}', toolCallTimeoutMs=3000)
             saved = send('mcp.save', revision=settings['data']['revision'], servers=[config])
             assert saved['ok'], saved
+            if default_budget:
+                # 用真实桌面默认限额读取同一份资源，保留小限额拒绝用例。
+                result = send('mcp.resources.read', serverName=server, uri=doc)
+                assert result['ok'], result.get('error')
+                item, = result['data']
+                assert item['text'] == 'x' * (512 * 1024)
+                record(server, True, textBytes=len(item['text'].encode()))
+                continue
             start = len(requests)
             for operation, id, key in [('list', 'catalog', 'uri'), ('templates', 'templates', 'uriTemplate')]:
                 result = send('mcp.resources.' + operation, serverName=server)
@@ -302,6 +310,15 @@ with FixtureServer(('127.0.0.1', 0), Peer) as server:
             assert [row['id'] for row in upstream] == [row['id'] for row in selected]
         if fault_probe:
             assert_faults(upstream, current, upstream_wire, requests)
+            if not local_only:
+                requests.clear()
+                with tempfile.TemporaryDirectory(prefix='mcp-default-', dir=scratch) as directory:
+                    observed = dunlin(endpoint, Path(directory), default_budget=True)
+                assert observed == [upstream[1]], observed
+                assert [params['uri'] for _, name, params in requests if name == 'resources/read'] == [doc]
+                assert not errors, errors
+                for name, value in [('default', observed), ('default-wire', requests)]:
+                    output.with_name(output.name + '-' + name + '.json').write_text(json.dumps(value) + '\n')
         else:
             assert upstream == current, (upstream, current)
     finally:

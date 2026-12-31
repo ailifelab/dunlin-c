@@ -6,6 +6,18 @@ import Foundation
 struct ReferencePriceRoute: Equatable, Sendable {
   let endpoint, model, protocolName: String
   let authentication: String?
+
+  // 与报价存储及命令的适用范围一致。目录里的同名模型不能证明转发线路的价格。
+  var supportsRefresh: Bool {
+    guard authentication == "deepseek-account", protocolName == "anthropic",
+      model == "deepseek-flash" else { return false }
+    switch endpoint {
+    case "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/",
+         "https://api.deepseek.com:443/anthropic", "https://api.deepseek.com:443/anthropic/":
+      return true
+    default: return false
+    }
+  }
 }
 
 struct ModelReferencePrice: Codable, Hashable, Sendable {
@@ -58,17 +70,17 @@ struct ModelReferenceAdvice: Decodable, Sendable {
   var reasonDescription: String? {
     guard let reason else { return nil }
     switch reason {
-    case "reference_request_invalid": return "草稿或价格参数已变化，请刷新预览。"
-    case "target_measurement_incomplete": return "当前请求的计量尚不完整，暂不能给出费用建议。"
-    case "reference_strategy_unsupported": return "当前策略尚不能生成无需执行的完整费用建议。"
-    case "reference_storage_error": return "参考记录暂不可读取，请稍后刷新。"
-    case "capabilities_unconfirmed_or_changed": return "需要匹配当前连接的服务能力记录或部署确认，请重新检查能力。"
+    case "reference_request_invalid": return appText("public_model_pricing.draft_price_parameters_33d712bd4")
+    case "target_measurement_incomplete": return appText("public_model_pricing.measurement_currently_requeste_bedd827b1")
+    case "reference_strategy_unsupported": return appText("public_model_pricing.strategy_does_827ef0e9a")
+    case "reference_storage_error": return appText("public_model_pricing.reference_records_which_b5d3bff71")
+    case "capabilities_unconfirmed_or_changed": return appText("public_model_pricing.re_check_capability_8f86baaf5")
     case "reference_quote_missing_or_changed", "reference_quote_expired_or_changed":
-      return "公开价格记录已变化或过期，请刷新后重新应用。"
-    case "reference_charge_unrepresentable": return "参考费用超出本次精确计算范围，暂不提供建议。"
-    case "confirmed_capacity_insufficient_for_strategy": return "已确认的容量与规划上限无法满足当前完整请求和策略。"
-    case "reference_cancelled": return "费用建议已取消，请刷新。"
-    default: return "当前没有可用的费用建议，请刷新或手动设置窗口。"
+      return appText("public_model_pricing.publicly_available_price_recor_045ef2949")
+    case "reference_charge_unrepresentable": return appText("public_model_pricing.reference_costs_outside_0406f79bd")
+    case "confirmed_capacity_insufficient_for_strategy": return appText("public_model_pricing.confirmed_capacity_planned_3183cd249")
+    case "reference_cancelled": return appText("public_model_pricing.cost_proposal_c44d28bc1")
+    default: return appText("public_model_pricing.cost_proposals_currently_acf5f41c1")
     }
   }
 
@@ -104,11 +116,11 @@ enum ReferencePricingError: LocalizedError {
   case unavailable, ambiguous, unsupportedRoute, oversized, invalidResponse
   var errorDescription: String? {
     switch self {
-    case .unavailable: return "公开目录没有此线路与模型的有效输入价格；缺失价格不会按零元计算。"
-    case .ambiguous: return "公开目录存在多个相同线路与模型，暂不选择其中一个价格。"
-    case .unsupportedRoute: return "此线路尚未建立公开 API 价格的适用关系，暂不提供费用建议。"
-    case .oversized: return "公开价格目录超过本次读取限制，未更新价格。"
-    case .invalidResponse: return "公开价格目录未返回有效数据，请稍后刷新。"
+    case .unavailable: return appText("public_model_pricing.public_directory_does_1dc743c68")
+    case .ambiguous: return appText("public_model_pricing.public_catalogues_multiple_sam_e42548592")
+    case .unsupportedRoute: return appText("public_model_pricing.line_yet_6cb8c1a7c")
+    case .oversized: return appText("public_model_pricing.public_price_catalogue_exceede_b8931a77d")
+    case .invalidResponse: return appText("public_model_pricing.public_price_directory_does_00a48bc8b")
     }
   }
 }
@@ -177,6 +189,8 @@ enum PublicModelPricing {
   // Called only by the explicit price Refresh action. A dedicated ephemeral
   // session has no account credentials, cookies, cache, redirects or user URLs.
   static func fetch(route: ReferencePriceRoute) async throws -> ReferencePriceObservation {
+    guard route.supportsRefresh else { throw ReferencePricingError.unsupportedRoute }
+    try Task.checkCancellation()
     let configuration = URLSessionConfiguration.ephemeral
     configuration.urlCredentialStorage = nil
     configuration.httpCookieStorage = nil

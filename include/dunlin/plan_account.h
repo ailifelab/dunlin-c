@@ -19,6 +19,11 @@ typedef struct dc_plan_account dc_plan_account;
 typedef struct {void *user;int (*load)(void *,const char *,char **);int (*save)(void *,const char *,const char *);} dc_plan_vault;
 typedef struct {void *user;char *(*request)(void *,const char *,const char *,const char *,const char *,long *);} dc_plan_http;
 dc_plan_account *dc_plan_account_open(const char *directory,const char *kind,const dc_plan_vault *,const dc_plan_http *);
+/* macOS 的 renew 必须携带本身份当前的 credentialID，仅续期并返回状态，不返回令牌。
+ * models 可带 credentialID 限定账号代次，换代返回 account_selection_changed。
+ * 自动检查同时传 allowRefresh=false，距到期不超过 60 秒时返回 plan_renewal_required，
+ * 不续期或写入。指定 allowRefresh 必须同时提供代次。旧调用默认允许续期。
+ * 目录失败的 httpStatus 仅在收到有效 HTTP 状态时提供，不包含远端响应正文。 */
 char *dc_plan_account_request(dc_plan_account *,const char *json);
 char *dc_plan_account_resolve(dc_plan_account *,const char *reference);
 /* Kimi only. After HTTP 401, get a different token for the same generation.

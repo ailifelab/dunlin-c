@@ -26,7 +26,9 @@ binary.parent.mkdir(parents=True)
 (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier="org.dunlin.desktop.acceptance", CFBundleExecutable="Executor",
     CFBundleName="Independent Executor", CFBundlePackageType="APPL", LSBackgroundOnly=True)))
-normal = Path("/Users/sherard/Library/Developer/Xcode/DerivedData/DunlinCopilot-gavzkqymwvtxlgekbndwqoaqdeya/Build/Products/Debug/Dunlin Copilot.app")
+from os import getuid
+from pwd import getpwuid
+normal = (Path(getpwuid(getuid()).pw_dir) / "Library/Developer/Xcode/DerivedData/DunlinCopilot-gavzkqymwvtxlgekbndwqoaqdeya/Build/Products/Debug/Dunlin Copilot.app")
 helper = app / "Contents/Helpers/Dunlin Project Command.app"
 shutil.copytree(normal / "Contents/Helpers/Dunlin Project Command.app", helper)
 sdk, deps = root / "build/desktop/xcode-Debug", root / "build/native-deps"

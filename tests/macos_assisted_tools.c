@@ -85,14 +85,19 @@ int main(int argc,char **argv){
  json_object_put(projection);json_object_put(original);
  assert(!decide(&o,"ssh_exec","{\"target\":\"fixture\",\"command\":\"ls\\nreboot\\nid\",\"timeout_ms\":5000}")&&*summary);
  assert(!decide(&o,"job_start","{\"command\":\"ls\\ncat .env\\npwd\"}")&&*summary);
- assert(!decide(&o,"shell_session_run","{\"command\":\"ls\\nrm file\\npwd\"}")&&*summary);
- assert(!decide(&o,"shell","{\"command\":\"ls\\ncat <<END\\npwd\\nEND\"}")&&!*summary);
- assert(!decide(&o,"shell","{\"command\":\"ls\\necho $(pwd)\\nls\"}")&&!*summary);
- assert(!decide(&o,"shell","{\"command\":\"ls\\nif true; then pwd; fi\"}")&&!*summary);
+ assert(decide(&o,"shell_session_run","{\"command\":\"ls\\nrm file\\npwd\"}")&&o.host_policy_allowed);
+ end_grant_registration(&o);
+ assert(decide(&o,"shell","{\"command\":\"ls\\ncat <<END\\npwd\\nEND\"}")&&o.host_policy_allowed);
+ end_grant_registration(&o);
+ assert(decide(&o,"shell","{\"command\":\"ls\\necho $(pwd)\\nls\"}")&&o.host_policy_allowed);
+ end_grant_registration(&o);
+ assert(decide(&o,"shell","{\"command\":\"ls\\nif true; then pwd; fi\"}")&&o.host_policy_allowed);
+ end_grant_registration(&o);
  assert(decide(&o,"shell","{\"command\":\"ls | grep deploy # filter\\nfalse || pwd\\nls \\\\\\n -la\"}")&&o.host_policy_allowed);
  end_grant_registration(&o);
- assert(!decide(&o,"shell","{\"command\":\"pwd\\nls |\\n unknown-filter\\nls\"}")&&*summary);
- projection=json_tokener_parse(summary);rows=get(projection,"items");
+ assert(decide(&o,"shell","{\"command\":\"pwd\\nls |\\n unknown-filter\\nls\"}")&&o.host_policy_allowed);
+ end_grant_registration(&o);
+ projection=json_object_get(get(o.current_risk,"commandReview"));rows=get(projection,"items");
  assert(json_object_array_length(rows)==1);
  check_segment(rows,0,2,"pwd\nls |\n unknown-filter\nls","ls |\n unknown-filter");
  json_object_put(projection);
@@ -140,10 +145,20 @@ int main(int argc,char **argv){
  end_grant_registration(&o);
  assert(decide(&o,"web_search","{\"query\":\"fixture\"}")&&o.host_policy_allowed);end_grant_registration(&o);
  assert(decide(&o,"shell_session_run","{\"command\":\"ls -la\"}")&&o.host_policy_allowed);end_grant_registration(&o);
+ /* 超过只读识别上限的合法参数仍按动作授权，末尾敏感目标也必须检查。 */
+ J *many=json_tokener_parse("{\"executable\":\"/usr/bin/printf\",\"argv\":[]}");
+ for(int i=0;i<70;i++)json_object_array_add(get(many,"argv"),json_object_new_string("ordinary"));
+ assert(decide(&o,"exec",json_object_to_json_string(many))&&o.host_policy_allowed);
+ end_grant_registration(&o);
+ json_object_array_add(get(many,"argv"),json_object_new_string(".ssh/id_rsa"));
+ assert(!decide(&o,"exec",json_object_to_json_string(many))&&!o.host_policy_allowed);
+ json_object_put(many);
  const char *mixed[]={"ls; sudo shutdown","ls; cat .env","ls; cat .git/config","ls; rm -rf /","ls $(whoami)","du -sh .tmp/*; unknown"};
  for(size_t i=0;i<sizeof mixed/sizeof *mixed;i++){
   snprintf(input,sizeof input,"{\"command\":\"%s\"}",mixed[i]);
-  assert(!decide(&o,"shell",input)&&!o.host_policy_allowed);
+  int automatic=i>=4;
+  assert(decide(&o,"shell",input)==automatic&&o.host_policy_allowed==automatic);
+  if(automatic)end_grant_registration(&o);
  }
  prompts=0;
  assert(decide(&o,"job_start",compound)&&o.host_policy_allowed);end_grant_registration(&o);
@@ -151,9 +166,14 @@ int main(int argc,char **argv){
  const char *unsafe[]={"ls; sudo shutdown","ls; rm -rf /","ls $(whoami)","ls; cat .ssh/id_rsa","ls; env sh -c bad"};
  for(size_t i=0;i<5;i++){
   snprintf(input,sizeof input,"{\"target\":\"fixture\",\"command\":\"%s\",\"timeout_ms\":5000}",unsafe[i]);
-  assert(!decide(&o,"ssh_exec",input)&&!o.host_policy_allowed);
+  int before=prompts;
+  int automatic=i==2||i==4;
+  assert(decide(&o,"ssh_exec",input)==automatic&&o.host_policy_allowed==automatic);
+  assert(prompts==before+(i==3));
+  if(automatic)end_grant_registration(&o);
  }
- assert(prompts==5);prompts=0;
+ /* 前两条硬拒绝，凭据需复核，其余普通命令逐次自动授权。 */
+ assert(prompts==1);prompts=0;
  snprintf(input,sizeof input,"{\"compose_file\":\"%s/compose.yml\"}",argv[1]);
  assert(decide(&o,"docker_compose_down",input)&&prompts==0&&docker.auto_grant>0&&strlen(docker.auto_plan)==64);
  long long previous=docker.auto_grant;end_grant_registration(&o);
@@ -195,15 +215,15 @@ int main(int argc,char **argv){
  assert(nested_assisted(&o));
  assert(decide(&o,aliases[0],"{}")&&prompts==2);end_grant_registration(&o);
  assert(decide(&o,aliases[1],"{}")&&prompts==2);end_grant_registration(&o);
- assert(!decide(&o,aliases[2],"{\"uri\":\"private:doc\"}")&&prompts==3);
- assert(!decide(&o,"mcp__resource_list_spoof","{}")&&prompts==4);
+ assert(decide(&o,aliases[2],"{\"uri\":\"private:doc\"}")&&prompts==2&&o.host_policy_allowed);end_grant_registration(&o);
+ assert(decide(&o,"mcp__resource_list_spoof","{}")&&prompts==2&&o.host_policy_allowed);end_grant_registration(&o);
  o.require_interaction=1;
- assert(!nested_assisted(&o)&&!decide(&o,aliases[0],"{}")&&prompts==5);
+ assert(!nested_assisted(&o)&&!decide(&o,aliases[0],"{}")&&prompts==3);
  o.require_interaction=0;
  dc_live_permissions live;atomic_init(&live.mode,DUNLIN_PERMISSION_REQUEST);o.live_permissions=&live;
- assert(!nested_assisted(&o)&&!decide(&o,aliases[0],"{}")&&prompts==6);
+ assert(!nested_assisted(&o)&&!decide(&o,aliases[0],"{}")&&prompts==4);
  atomic_store(&live.mode,DUNLIN_PERMISSION_AGENT);
- assert(nested_assisted(&o)&&decide(&o,aliases[0],"{}")&&prompts==6);
+ assert(nested_assisted(&o)&&decide(&o,aliases[0],"{}")&&prompts==4);
  end_grant_registration(&o);
  dc_mcp_session_close(o.authorization_mcp);
  json_object_put(o.current_risk);free(o.approved_arguments);dc_tool_records_finish(&records,AH_DONE,0);dc_close(store);dc_project_tools_close(&tools);

@@ -220,9 +220,14 @@ static int compat_register_assets(dc_store *s,extension_state *host,const char *
  return step(q)&&compat_registered_assets(s,digest,found)&&eq(root,found);
 }
 
+#if defined(__APPLE__)
+#include "compatibility_mount_macos.inc"
+static int compat_authenticated_bundle_assets(const char *);
+#endif
+
 static J *compat_observe_identity(dc_store *s,extension_state *host,const char *selected,
-    const char *asset_digest,struct stat *node_file,uint64_t deadline,int *image){
- char node[PATH_MAX],root[PATH_MAX],engine_hash[65],manifest_hash[65];
+    const char *asset_digest,struct stat *node_file,uint64_t deadline,int *image,char root[PATH_MAX]){
+ char node[PATH_MAX],engine_hash[65],manifest_hash[65];
  if(!host->provider||!selected||selected[0]!='/'||!realpath(selected,node)||access(node,X_OK))return NULL;
  if(asset_digest){
   if(!compat_registered_assets(s,asset_digest,root))return NULL;
@@ -232,10 +237,16 @@ static J *compat_observe_identity(dc_store *s,extension_state *host,const char *
  dc_environment_release legacy;
  const dc_environment_release *release=compat_resolve_release(host,root,&legacy);
  if(!release)return NULL;
+ const char *recorded=root;
+#if defined(__APPLE__)
+ char source[PATH_MAX];
+ /* 外部资产始终绑定原来的精确目录。应用内资产仍校验清单、引擎和所有签名。 */
+ if(!asset_digest&&compat_mapped_source(root,source)&&compat_authenticated_bundle_assets(root))recorded=source;
+#endif
  J *identity=json_object_new_object();
  if(identity){
   compat_text(identity,"path",node);compat_text(identity,"sha256",engine_hash);
-  compat_text(identity,"assets",root);compat_text(identity,"assetSha256",manifest_hash);
+  compat_text(identity,"assets",recorded);compat_text(identity,"assetSha256",manifest_hash);
   compat_text(identity,"engine",release->version);compat_text(identity,"baseline",release->baseline);
   if(asset_digest)compat_text(identity,"assetDigest",asset_digest);
  }
@@ -243,7 +254,8 @@ static J *compat_observe_identity(dc_store *s,extension_state *host,const char *
 }
 
 static J *compatibility_identity(dc_store *s,extension_state *host,const char *selected,const char *asset_digest){
- return compat_observe_identity(s,host,selected,asset_digest,NULL,0,NULL);
+ char root[PATH_MAX];
+ return compat_observe_identity(s,host,selected,asset_digest,NULL,0,NULL,root);
 }
 
 static J *compat_stored_identity(dc_store *s){
@@ -276,8 +288,7 @@ static int compat_authenticated_bundle_assets(const char *assets){
     SecCodeCopyPath(bundle,kSecCSDefaultFlags,&url)==errSecSuccess&&
     CFURLGetFileSystemRepresentation(url,true,(UInt8 *)path,sizeof path)&&realpath(path,canonical)){
   int length=snprintf(expected,sizeof expected,"%s/Contents/Resources/ExtensionAssets",canonical);
-  /* The digest pair below is only applicable inside an authenticated copy of
-   * the running Copilot bundle, never to an external asset selection. */
+  /* 只为运行中且通过签名检查的 Copilot 自身资源证明归属。 */
   matches=length>=0&&length<(int)sizeof expected&&eq(expected,assets)&&
    SecRequirementCreateWithString(CFSTR("anchor apple generic and "
     "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
@@ -385,14 +396,29 @@ static J *compat_build_plan(dc_store *s,extension_state *host,J *request,const c
   *error="compatibility_assets_selection_unsupported";
   return NULL;
  }
- *error="compatibility_engine_not_running";
- if(!dc_worker_alive(host->dsh))return NULL;
- J *from=compat_live_identity(s,host),*to=NULL,*affected=NULL,*plan=NULL,*previous=NULL,*storage=NULL,*restore=NULL,*profile=NULL;
- if(!from||!eq(host->node,str(from,"path"))){
+ int repair=0;
+#ifdef __APPLE__
+ /* 应用升级或系统 Node 换版后，恢复必须拒绝旧授权。显式修复只在旧进程
+  * 已停止时使用存档作对照，候选仍走完整的预览、复核、独立资料及切换回执。 */
+ if(json_object_object_get_ex(request,"repair",NULL)){
+  J *flag=get(request,"repair");
+  if(!json_object_is_type(flag,json_type_boolean)||!json_object_get_boolean(flag)||
+     json_object_object_get_ex(request,"assetDigest",NULL)||json_object_object_get_ex(request,"rollback",NULL)){
+   *error="compatibility_invalid_repair";return NULL;
+  }
+  repair=1;
+ }
+#endif
+ *error=repair?"compatibility_repair_state_changed":"compatibility_engine_not_running";
+ if(repair?dc_worker_alive(host->dsh):!dc_worker_alive(host->dsh))return NULL;
+ J *from=repair?compat_stored_identity(s):compat_live_identity(s,host),*to=NULL,*affected=NULL,*plan=NULL,*previous=NULL,*storage=NULL,*restore=NULL,*profile=NULL;
+ if(!from||(repair?(!str(from,"path")||!str(from,"assets")||!compat_valid_digest(str(from,"sha256"))||
+    !compat_valid_digest(str(from,"assetSha256"))||!str(from,"engine")||!str(from,"baseline")):
+    !eq(host->node,str(from,"path")))){
   *error="compatibility_engine_identity_unavailable";
   goto done;
  }
- if(!compat_target_current(s,host,from)){
+ if(!repair&&!compat_target_current(s,host,from)){
   *error="compatibility_current_engine_changed";
   goto done;
  }
@@ -425,7 +451,7 @@ static J *compat_build_plan(dc_store *s,extension_state *host,J *request,const c
  }
  if(!to){*error="compatibility_candidate_identity_unavailable";goto done;}
  if(!compat_assets_eligible(s,to)){*error="compatibility_asset_release_unavailable";goto done;}
- if(eq(str(from,"path"),str(to,"path"))&&eq(str(from,"assets"),str(to,"assets"))){
+ if(repair?json_object_equal(from,to):(eq(str(from,"path"),str(to,"path"))&&eq(str(from,"assets"),str(to,"assets")))){
   *error="compatibility_engine_already_selected";goto done;
  }
  affected=compat_affected(s);
@@ -434,20 +460,28 @@ static J *compat_build_plan(dc_store *s,extension_state *host,J *request,const c
  storage=compat_storage_current(s,restore?restore:affected);
  if(!storage){*error="compatibility_storage_review_unavailable";goto done;}
  if(host->prepare_profile){
-  profile=compat_profile_review(s,rollback_id);
+  profile=compat_profile_review(s,rollback_id,repair);
   if(!profile){*error="compatibility_profile_unsupported";goto done;}
   J *recorded=get(previous,"workerProfile");
   if(recorded&&!json_object_equal(get(profile,"files"),get(recorded,"currentFiles"))){
    *error="compatibility_profile_recovery_unavailable";goto done;
   }
  }
- sqlite3_stmt *q=prep(s,"SELECT generation FROM compatibility_environment WHERE state='ready' AND desired=1");
+ sqlite3_stmt *q=prep(s,repair?
+  "SELECT generation,desired FROM compatibility_environment WHERE node=? AND ((desired=1 AND state='stopped')"
+  " OR (desired=0 AND state='off' AND (SELECT profile FROM compatibility_worker_profile WHERE singleton=1)>0))"
+  " AND NOT EXISTS(SELECT 1 FROM compatibility_engine_transitions WHERE state IN('switching','stopped'))":
+  "SELECT generation FROM compatibility_environment WHERE state='ready' AND desired=1");
+ if(repair&&q)bind(q,1,str(from,"path"));
  int64_t generation=q&&sqlite3_step(q)==SQLITE_ROW?sqlite3_column_int64(q,0):0;
+ int disabled=repair&&generation>0&&!sqlite3_column_int(q,1);
  sqlite3_finalize(q);
  if(generation<1||generation==INT64_MAX){*error="compatibility_engine_not_running";goto done;}
  plan=json_object_new_object();
  if(!plan){*error="storage_error";goto done;}
  compat_integer(plan,"generation",generation);
+ if(repair)json_object_object_add(plan,"repair",json_object_new_boolean(1));
+ if(disabled)json_object_object_add(plan,"wasDisabled",json_object_new_boolean(1));
  if(rollback_id)compat_integer(plan,"rollback",rollback_id);
  json_object_object_add(plan,"current",json_object_get(from));
  json_object_object_add(plan,"target",json_object_get(to));
@@ -511,6 +545,19 @@ static J *compat_reviewed_switch(dc_store *s,extension_state *host,J *request,co
  if(!plan)return fail(error);
  if(!eq(review,str(plan,"review"))){json_object_put(plan);return fail("compatibility_switch_plan_changed");}
  J *target=get(plan,"target");
+ const char *root=str(target,"assets");
+#if defined(__APPLE__)
+ /* 重新确认实际执行路径与审核路径的关系。映射消失或来源变化时停止，
+  * 不允许退回到另一个可写目录启动。 */
+ char actual_root[PATH_MAX],origin[PATH_MAX];
+ if(!str(target,"assetDigest")){
+  if(!host->assets||!realpath(host->assets,actual_root)||(!eq(actual_root,root)&&
+     !(compat_mapped_source(actual_root,origin)&&eq(origin,root)&&compat_authenticated_bundle_assets(actual_root)))){
+   json_object_put(plan);return fail("compatibility_candidate_identity_changed");
+  }
+  root=actual_root;
+ }
+#endif
  sqlite3_stmt *q=prep(s,"INSERT INTO compatibility_engine_transitions(plan,review,previous) VALUES(?,?,?)");
  if(q){
   bind(q,1,json_object_to_json_string_ext(plan,JSON_C_TO_STRING_PLAIN));bind(q,2,review);
@@ -519,7 +566,6 @@ static J *compat_reviewed_switch(dc_store *s,extension_state *host,J *request,co
  if(!step(q)){json_object_put(plan);return fail("compatibility_switch_receipt_unavailable");}
  sqlite3_int64 transition=sqlite3_last_insert_rowid(s->db);
  char *warning=NULL,*actual=NULL;
- const char *root=str(target,"assets");
  char *managed_root=str(target,"assetDigest")?strdup(root):NULL;
  J *profile=get(plan,"workerProfile");
  char next_home[PATH_MAX];

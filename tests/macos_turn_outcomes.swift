@@ -1,4 +1,5 @@
 import Foundation
+import CDesktop
 
 @main struct TurnOutcomeChecks {
   static func main() throws {
@@ -13,9 +14,12 @@ import Foundation
     let prefix = AgentTurnOutcome.placements([rows[0]], visibleSequences: [0, 1, 3, 5])
     precondition(prefix[1] == [rows[0]] && prefix[3] == nil && prefix[5] == nil)
     precondition(AgentTurnOutcome.placements([], visibleSequences: [0]).isEmpty)
-    precondition(agentActivityLabel(for: "exec.result") == "命令已返回，正在核对执行结果…")
-    precondition(agentActivityLabel(for: "tool.outcome_unknown") == "工具效果尚未确认，请勿重复执行。")
-    precondition(agentActivityLabel(for: "untrusted.event") == nil)
+    precondition(agentActivityLabel(for: "exec.result", payload: "private") == "命令已返回，正在核对执行结果…")
+    precondition(agentActivityLabel(for: "tool.outcome_unknown", payload: "private") == "工具效果尚未确认，请勿重复执行。")
+    precondition(agentActivityLabel(for: "untrusted.event", payload: "private") == nil)
+    precondition(AgentTurnOutcome.limitReason("model HTTP 429 (quota exhausted)") == DC_AGENT_QUOTA_EXHAUSTED)
+    precondition(AgentTurnOutcome.limitReason("model HTTP 429 (rate limited)") == DC_AGENT_RATE_LIMITED)
+    precondition(AgentTurnOutcome.limitReason("model HTTP 429 (rate limited)\0extra") == DC_AGENT_NO_RATE_LIMIT)
     print("PASS C outcome DTO decoding, nullable technical detail, unknown-effect flag and stable ordering across hidden rows/prefix/empty transcripts")
   }
 }

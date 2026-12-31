@@ -52,13 +52,21 @@ def verify(prefix, key):
 
 
 def fetch(pin, archive):
-    request = urllib.request.Request(pin["url"], headers={"User-Agent": "Dunlin-C-native-build"})
-    with urllib.request.urlopen(request, timeout=60) as response, archive.open("xb") as stream:
-        if not response.url.startswith("https://"):
+    cached = ROOT / "build/native-deps/downloads" / Path(pin["url"]).name
+    if cached.is_symlink() or (cached.exists() and not cached.is_file()):
+        raise RuntimeError("Invalid PCRE2 source archive")
+    if cached.exists():
+        source = cached.open("rb")
+    else:
+        request = urllib.request.Request(pin["url"], headers={"User-Agent": "Dunlin-C-native-build"})
+        source = urllib.request.urlopen(request, timeout=60)
+    with source:
+        if hasattr(source, "url") and not source.url.startswith("https://"):
             raise RuntimeError("Non-HTTPS PCRE2 source redirect")
-        blob = response.read(8 * 1024 * 1024 + 1)
+        blob = source.read(8 * 1024 * 1024 + 1)
         if len(blob) > 8 * 1024 * 1024:
             raise RuntimeError("PCRE2 source download exceeds 8 MiB")
+    with archive.open("xb") as stream:
         stream.write(blob)
     if sha256(archive) != pin["sha256"]:
         raise RuntimeError("PCRE2 source archive hash mismatch")

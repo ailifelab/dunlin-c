@@ -1,19 +1,17 @@
 """Exercise prior-turn and single-receipt provider-overflow fallback paths."""
 import argparse
-from contextlib import closing
 import ctypes as C
 import http.server
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import tempfile
 import threading
 
 from desktop_provider_context_recovery import (
     CHECKPOINT, ERROR_DETAIL, SECRET, SDK, SYSTEM, Peer, assert_paired, check_receipt, output,
-    tool_results, verify_trace, wire,
+    receipt_reader, tool_results, verify_trace, wire,
 )
 
 
@@ -139,7 +137,7 @@ def run(sdk, root, mode):
                 assert phases[:3] == ["seed", "seed", "overflow"], phases
                 assert phases[3:-1] and all(phase == "summary" for phase in phases[3:-1]), phases
             assert phases[-1] == "final"
-            with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
+            with receipt_reader(state) as db:
                 state_json, = db.execute("SELECT state FROM chats WHERE id='owned'").fetchone()
                 receipts = db.execute("SELECT call_id,stage,outcome,result FROM tool_records").fetchall()
                 runs = db.execute("SELECT status FROM run_records").fetchall()

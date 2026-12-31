@@ -130,7 +130,7 @@ def check(sdk, root):
         server.recovery_request, server.release_response = Signal(), Signal()
         settings = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1", protocol="anthropic",
                         model="owned", stream=True, desktop_tools="ask", max_tokens=4096,
-                        task_timeout_ms=30000)
+                        task_timeout_ms=30000, tool_timeout_ms=1000)
         peer = Thread(target=server.serve_forever, daemon=True)
         peer.start()
         turn = None

@@ -13,8 +13,7 @@ typedef ah_status (*dc_mcp_resource_sink)(void *,const char *call,struct json_ob
 /* Borrowed records and context live through the session. Only direct serial
  * resource calls can stage bytes against a canonical tool result. */
 #ifdef __APPLE__
-/* Borrow the live session and args. Return owned risk or NULL. Only parameterless host-generated metadata routes
- * qualify, never a server tool with a similar display name. */
+/* 同步借用会话和参数，返回自有风险对象。仅宿主目录和模板查询标为只读。 */
 struct json_object *dc_mcp_metadata_risk(dc_mcp_session *,const char *,struct json_object *);
 #endif
 int dc_mcp_session_has_resource_reads(const dc_mcp_session *);

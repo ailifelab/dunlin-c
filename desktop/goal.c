@@ -19,6 +19,7 @@ typedef struct {
     char id[GOAL_ID_BYTES+1];
     char *objective,*code,*message;
     int64_t created,updated;
+    int completion_pending;
 } goal;
 
 static sqlite3_stmt *prepare(dc_store *store,const char *sql)
@@ -178,6 +179,7 @@ static J *view(const goal *g,int snapshot,int tombstone)
     if(tombstone)return out;
     json_object_object_add(out,"objective",json_object_new_string(g->objective));
     json_object_object_add(out,"phase",json_object_new_string(phase_names[g->state.phase]));
+    if(g->completion_pending)json_object_object_add(out,"completionPending",json_object_new_boolean(1));
     json_object_object_add(out,"maxGoalRounds",json_object_new_int64(g->state.max_rounds));
     json_object_object_add(out,"roundsStarted",json_object_new_int64(g->state.started));
     json_object_object_add(out,"createdAt",json_object_new_int64(g->created));
@@ -200,7 +202,114 @@ static void clear(goal *g)
     free(g->message);
 }
 
-/* One read observes the chat and its latest committed journal record. */
+#ifdef __APPLE__
+/* 主查询仍在读，附加查询与它共用同一快照。旧版本可能在自动轮失败之前
+ * 已写终态。只在同轮、同修订、确有模型完成回执时显示为暂停，保留原日志，
+ * 不能把用户手动完成或别的目标、轮次当成待恢复的任务。 */
+static int read_completion(dc_store *store,const char *chat,goal *g)
+{
+    int legacy=g->state.phase==DL_GOAL_COMPLETE;
+    if(!g->state.started||(!legacy&&g->state.phase!=DL_GOAL_ACTIVE))return 1;
+    const char *sql=legacy?
+        "SELECT 1 FROM chat_goal_rounds r JOIN tool_records t ON t.chat=r.chat AND t.run=r.run"
+        " WHERE r.chat=?1 AND r.goal=?2 AND r.revision=?3-1 AND r.round=?4"
+        " AND r.status NOT IN('running','completed')"
+        " AND t.name='update_goal' AND t.stage='committed' AND t.outcome='completed' AND t.historical=0"
+        " AND CASE WHEN json_valid(t.arguments) AND json_valid(t.result) THEN"
+        " json_extract(t.arguments,'$.action')='complete' AND json_extract(t.arguments,'$.goal_id')=?2"
+        " AND json_extract(t.arguments,'$.revision')=r.revision AND json_extract(t.result,'$.goal.id')=?2"
+        " AND json_extract(t.result,'$.goal.revision')=?3 AND json_extract(t.result,'$.goal.phase')='complete' END"
+        " LIMIT 1":
+        "SELECT 1 FROM chat_goal_rounds WHERE chat=?1 AND goal=?2 AND revision=?3 AND round=?4"
+        " AND status='running' AND reason='completion_pending'";
+    sqlite3_stmt *q=prepare(store,sql);
+    if(!q)return 0;
+    bind_text(q,1,chat);bind_text(q,2,g->id);
+    sqlite3_bind_int64(q,3,g->state.revision);sqlite3_bind_int64(q,4,g->state.started);
+    int rc=sqlite3_step(q);
+    sqlite3_finalize(q);
+    if(rc==SQLITE_ROW){
+        if(legacy)g->state.phase=DL_GOAL_PAUSED;
+        else g->completion_pending=1;
+    }
+    return rc==SQLITE_ROW||rc==SQLITE_DONE;
+}
+
+/* 自主轮的工具只能登记完成意向。若最后一次推理、清单核验或落盘失败，
+ * 不留下已完成的目标，也不自动重试已执行的操作。 */
+static const char *request_completion(dc_store *store,const char *chat,const char *run,goal *g)
+{
+    sqlite3_stmt *q=prepare(store,"UPDATE chat_goal_rounds SET reason='completion_pending'"
+        " WHERE chat=?1 AND run=?2 AND goal=?3 AND revision=?4 AND round=?5"
+        " AND status='running' AND reason IN('','completion_pending')");
+    if(q){
+        bind_text(q,1,chat);bind_text(q,2,run);bind_text(q,3,g->id);
+        sqlite3_bind_int64(q,4,g->state.revision);sqlite3_bind_int64(q,5,g->state.started);
+    }
+    if(!finish(q)||sqlite3_changes(store->db)!=1)return "goal_storage_error";
+    g->completion_pending=1;
+    return NULL;
+}
+
+/* 一次写入已经过工具服务、检查点和操作回执三层确认后才允许提交终态。 */
+static int completion_recorded(dc_store *store,const char *chat,const char *run,const goal *g)
+{
+    sqlite3_stmt *q=prepare(store,"SELECT 1 FROM tool_records WHERE chat=?1 AND run=?2 AND name='update_goal'"
+        " AND stage='committed' AND outcome='completed' AND historical=0"
+        " AND CASE WHEN json_valid(arguments) AND json_valid(result) THEN"
+        " json_extract(arguments,'$.action')='complete' AND json_extract(arguments,'$.goal_id')=?3"
+        " AND json_extract(arguments,'$.revision')=?4 AND json_extract(result,'$.goal.id')=?3"
+        " AND json_extract(result,'$.goal.revision')=?4 AND json_type(result,'$.goal.completionPending')='true' END"
+        " LIMIT 1");
+    if(!q)return 0;
+    bind_text(q,1,chat);bind_text(q,2,run);bind_text(q,3,g->id);sqlite3_bind_int64(q,4,g->state.revision);
+    int recorded=sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);
+    return recorded;
+}
+
+/* 历史展示、人工续接、自动换轮共用一个判定。执行结果不明或仍在等待
+ * 确认时不能重新派发。预算中止即使已有确定回执，也必须重新确认目标。 */
+#define ROUND_CLEAN "NOT EXISTS(SELECT 1 FROM tool_records t WHERE t.chat=r.chat AND t.run=r.run" \
+    " AND (t.stage NOT IN('committed','not_executed','denied') OR t.outcome='unknown'))" \
+    " AND NOT EXISTS(SELECT 1 FROM grant_records a WHERE a.chat=r.chat AND a.status IN('awaiting','issued_once'))"
+/* 仅允许人工核对后开启新轮。必须仍是同一落盘回合，工具及主请求均已
+ * 结算。用户输入、队列、计划和模型版本还要在正式派发时再检查。 */
+#define CLOSED_BUDGET "EXISTS(SELECT 1 FROM run_records u JOIN chats c ON c.id=u.chat" \
+    " JOIN chat_properties cp ON cp.chat=c.id WHERE u.chat=r.chat AND u.id=r.run AND u.finished IS NOT NULL" \
+    " AND u.status='budget' AND json_extract(c.state,'$._dunlin_run')=r.run" \
+    " AND json_extract(c.state,'$.status')=?2 AND cp.active=0 AND cp.archived=0" \
+    " AND json_extract(c.state,'$.pending') IS NULL AND json_extract(c.state,'$.sealed') IS NULL)"
+enum { ROUND_WAIT, ROUND_REVIEW, ROUND_CONTINUE, ROUND_FINISHED };
+static int round_policy(const char *status,const char *reason,int clean)
+{
+    if(!clean||!status||!reason)return ROUND_WAIT;
+    if(!strcmp(status,"completed")){
+        if(!strcmp(reason,"continue")||!strcmp(reason,"context_boundary"))return ROUND_CONTINUE;
+        if(!strcmp(reason,"goal_complete"))return ROUND_FINISHED;
+        if(!strcmp(reason,"goal_blocked")||!strcmp(reason,"goal_changed")||!strcmp(reason,"round_budget"))
+            return ROUND_REVIEW;
+    }else if(!strcmp(status,reason)&&(!strcmp(status,"cancelled")||!strcmp(status,"denied")||
+              !strcmp(status,"failed")||!strcmp(status,"budget")))return ROUND_REVIEW;
+    return ROUND_WAIT;
+}
+static int prior_round_settled(dc_store *store,const char *chat,const goal *g)
+{
+    if(!g->state.started)return 1;
+    sqlite3_stmt *q=prepare(store,"SELECT r.status,r.reason," ROUND_CLEAN
+        " AND (r.status<>'budget' OR " CLOSED_BUDGET ")"
+        " FROM chat_goal_rounds r WHERE r.chat=?1 AND r.goal=?3 AND r.round=?4");
+    if(!q)return 0;
+    bind_text(q,1,chat);sqlite3_bind_int(q,2,AH_BUDGET);bind_text(q,3,g->id);sqlite3_bind_int64(q,4,g->state.started);
+    int policy=sqlite3_step(q)==SQLITE_ROW?
+        round_policy((const char *)sqlite3_column_text(q,0),(const char *)sqlite3_column_text(q,1),
+                     sqlite3_column_int(q,2)):ROUND_WAIT;
+    sqlite3_finalize(q);
+    return policy==ROUND_CONTINUE||policy==ROUND_REVIEW;
+}
+#endif
+
+/* 沿当前会话的最后一条已提交记录读取目标。 */
 static const char *read_goal(dc_store *store,const char *chat,int snapshot,goal *g,int64_t *count)
 {
 #define STARTED "MAX(j.started,COALESCE((SELECT MAX(round) FROM chat_goal_rounds WHERE chat=c.id AND goal=j.goal),0))"
@@ -240,6 +349,9 @@ static const char *read_goal(dc_store *store,const char *chat,int snapshot,goal 
                 g->code=strdup(fields[1]);
                 g->message=strdup(fields[2]);
                 if(g->objective&&g->code&&g->message)error=NULL;
+#ifdef __APPLE__
+                if(!error&&!read_completion(store,chat,g))error="goal_storage_error";
+#endif
             }
         }
     }
@@ -331,7 +443,8 @@ static int64_t now_ms(void)
     return (int64_t)now.tv_sec*1000+now.tv_nsec/1000000;
 }
 
-static const char *change(dc_store *store,const char *chat,J *request,dl_goal_action action,goal *g,int model)
+static const char *change(dc_store *store,const char *chat,J *request,dl_goal_action action,goal *g,int model,
+                          const char *autonomous_run)
 {
     int64_t count=0,revision=0,max_rounds=0;
     const char *error=read_goal(store,chat,0,g,&count);
@@ -359,6 +472,12 @@ static const char *change(dc_store *store,const char *chat,J *request,dl_goal_ac
     dl_goal_state next;
     dl_goal_status result=dl_goal_change(&g->state,action,max_rounds,&next);
     if(result!=DL_GOAL_OK)return status_errors[result];
+#ifdef __APPLE__
+    if(autonomous_run&&action==DL_GOAL_FINISH)return request_completion(store,chat,autonomous_run,g);
+#else
+    (void)autonomous_run;
+#endif
+    g->completion_pending=0;
     if(objective_present){
         char *objective=text(get(request,"objective"),GOAL_OBJECTIVE_BYTES);
         if(!objective)return "goal_invalid_objective";
@@ -451,9 +570,12 @@ static const char *round_eligible(dc_store *store,const char *chat,const dc_goal
     int64_t count;
     const char *error=read_goal(store,chat,0,g,&count);
     if(error)return error;
-    if(g->state.phase!=DL_GOAL_ACTIVE||!g->state.armed)return "goal_disarmed";
+    if(g->state.phase!=DL_GOAL_ACTIVE||!g->state.armed||g->completion_pending)return "goal_disarmed";
     if(g->state.revision!=round->revision||strcmp(g->id,round->id))return "goal_stale_revision";
     if(g->state.started>=g->state.max_rounds)return "goal_round_budget";
+#ifdef __APPLE__
+    if(!prior_round_settled(store,chat,g))return "goal_round_recovery_required";
+#endif
     if(!dc_chat_autonomous_ready(store,chat))return "goal_yield_to_input";
     return NULL;
 }
@@ -464,14 +586,41 @@ char *dc_goal_next(dc_store *store,const char *chat,int64_t *revision)
     goal g={0};
     int64_t count;
     char *id=NULL;
-    if(!read_goal(store,chat,0,&g,&count)&&g.state.phase==DL_GOAL_ACTIVE&&g.state.armed&&
-       g.state.started<g.state.max_rounds&&dc_chat_autonomous_ready(store,chat)){
+    if(!read_goal(store,chat,0,&g,&count)&&g.state.phase==DL_GOAL_ACTIVE&&g.state.armed&&!g.completion_pending&&
+       g.state.started<g.state.max_rounds&&dc_chat_autonomous_ready(store,chat)
+#ifdef __APPLE__
+       &&prior_round_settled(store,chat,&g)
+#endif
+       ){
         id=strdup(g.id);
         if(id)*revision=g.state.revision;
     }
     clear(&g);
     return id;
 }
+
+#ifdef __APPLE__
+int dc_goal_can_yield_context(dc_store *store,const char *chat,const char *run,const dc_goal_round *round)
+{
+    goal g={0};
+    int64_t count=0;
+    int eligible=!read_goal(store,chat,0,&g,&count)&&g.state.phase==DL_GOAL_ACTIVE&&g.state.armed&&!g.completion_pending&&
+        !strcmp(g.id,round->id)&&g.state.revision==round->revision&&g.state.started==round->number&&
+        g.state.started<g.state.max_rounds;
+    clear(&g);
+    if(!eligible)return 0;
+    sqlite3_stmt *q=prepare(store,"SELECT 1 FROM chat_goal_rounds WHERE chat=?1 AND run=?2 AND status='running'"
+        " AND NOT EXISTS(SELECT 1 FROM tool_records WHERE chat=?1 AND run=?2"
+        " AND stage NOT IN('committed','not_executed','denied'))"
+        " AND NOT EXISTS(SELECT 1 FROM grant_records WHERE chat=?1 AND status IN('awaiting','issued_once'))"
+        " AND NOT EXISTS(SELECT 1 FROM agent_jobs WHERE chat=?1 AND state IN('queued','running','waiting','cancel_requested'))");
+    if(!q)return 0;
+    bind_text(q,1,chat);bind_text(q,2,run);
+    int ready=sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);
+    return ready;
+}
+#endif
 
 const char *dc_goal_offer(dc_store *store,const char *chat,dc_goal_round *round,char **prompt)
 {
@@ -481,8 +630,26 @@ const char *dc_goal_offer(dc_store *store,const char *chat,dc_goal_round *round,
     const char *error=round_eligible(store,chat,round,&g);
     if(!error){
         round->number=g.state.started+1;
+#ifdef __APPLE__
+        sqlite3_stmt *previous=prepare(store,"SELECT reason FROM chat_goal_rounds WHERE chat=? AND goal=?"
+            " AND revision=? AND round=? AND status='completed'");
+        if(!previous){clear(&g);return "goal_storage_error";}
+        bind_text(previous,1,chat);bind_text(previous,2,round->id);
+        sqlite3_bind_int64(previous,3,round->revision);sqlite3_bind_int64(previous,4,g.state.started);
+        int rc=sqlite3_step(previous);
+        const char *reason=rc==SQLITE_ROW?(const char *)sqlite3_column_text(previous,0):NULL;
+        round->after_context_boundary=reason&&!strcmp(reason,"context_boundary");
+        sqlite3_finalize(previous);
+        if(rc!=SQLITE_DONE&&rc!=SQLITE_ROW){clear(&g);return "goal_storage_error";}
+#endif
         static const char format[]="Continue the existing goal in round %lld of %lld. "
             "Use get_goal for its current revision. Complete only with evidence. "
+#ifdef __APPLE__
+            "Prior tool receipts remain committed. Recover unfinished work from the current goal, progress and context_search when available. "
+            "Check current state before acting. Do not repeat completed effects or replay uncertain actions. "
+            "Report a blocker only once per round. Recheck in a later round and reuse the exact blocked_reason only if the same blocker remains. "
+            "When update_goal returns completionPending, give your final report now. Completion commits only after this round succeeds. "
+#endif
             "If the same concrete blocker prevents progress, report it through update_goal.\n\n%s";
         size_t size=sizeof format+strlen(g.objective)+48;
         *prompt=malloc(size);
@@ -517,10 +684,25 @@ int dc_goal_settle(dc_store *store,const char *chat,const char *run,const dc_goa
     int ok=!read_goal(store,chat,0,&g,&count);
     int same=ok&&g.state.phase!=DL_GOAL_NONE&&!strcmp(g.id,round->id);
     int current=same&&g.state.revision==round->revision&&g.state.phase==DL_GOAL_ACTIVE;
+#ifdef __APPLE__
+    if(current&&g.completion_pending&&status==AH_DONE){
+        /* 终态和轮次同事务提交，最后一轮确实完成时优先于预算耗尽。 */
+        int64_t updated=now_ms();
+        ok=g.state.armed&&g.state.started==round->number&&updated>=0&&completion_recorded(store,chat,run,&g)&&
+            dl_goal_change(&g.state,DL_GOAL_FINISH,0,&g.state)==DL_GOAL_OK;
+        if(updated>g.updated)g.updated=updated;
+        if(ok)ok=save(store,chat,DL_GOAL_FINISH,&g,count);
+        current=0;
+    }
+#endif
     const char *reason=status!=AH_DONE?ah_status_name(status):
         same&&g.state.phase==DL_GOAL_COMPLETE?"goal_complete":
         same&&g.state.phase==DL_GOAL_BLOCKED?"goal_blocked":
-        current&&g.state.started>=g.state.max_rounds?"round_budget":current?"continue":"goal_changed";
+        current&&g.state.started>=g.state.max_rounds?"round_budget":
+#ifdef __APPLE__
+        current&&round->context_boundary?"context_boundary":
+#endif
+        current?"continue":"goal_changed";
     int exhausted=current&&status==AH_DONE&&g.state.started>=g.state.max_rounds;
     if(current&&(exhausted||status==AH_CANCELLED)){
         dl_goal_action action=exhausted?DL_GOAL_BLOCK:DL_GOAL_PAUSE;
@@ -540,10 +722,11 @@ int dc_goal_settle(dc_store *store,const char *chat,const char *run,const dc_goa
         ok=set_activation(store,chat,&g);
     }
     sqlite3_stmt *q=ok?prepare(store,"UPDATE chat_goal_rounds SET status=?,reason=?"
-        " WHERE chat=? AND run=? AND status='running'"):NULL;
+        " WHERE chat=? AND run=? AND goal=? AND revision=? AND round=? AND status='running'"):NULL;
     if(q){
         bind_text(q,1,ah_status_name(status));bind_text(q,2,reason);
         bind_text(q,3,chat);bind_text(q,4,run);
+        bind_text(q,5,round->id);sqlite3_bind_int64(q,6,round->revision);sqlite3_bind_int64(q,7,round->number);
     }
     ok=finish(q)&&sqlite3_changes(store->db)==1;
     if(!ok||!execute(store,"COMMIT")){execute(store,"ROLLBACK");ok=0;}
@@ -600,9 +783,15 @@ static const char *authorize_round(dc_store *store,const char *chat,const char *
 static J *round_history(dc_store *store,const char *chat)
 {
     sqlite3_stmt *q=prepare(store,"SELECT r.goal,r.revision,r.round,r.run,r.status,r.reason,r.blocker"
+#ifdef __APPLE__
+        "," ROUND_CLEAN " AND (r.status<>'budget' OR " CLOSED_BUDGET ")"
+#endif
         " FROM chat_goal_rounds r JOIN chats c ON c.id=r.chat JOIN chat_properties p ON p.chat=r.chat"
-        " WHERE r.chat=? AND p.archived=0 ORDER BY r.source_count DESC LIMIT 20");
+        " WHERE r.chat=?1 AND p.archived=0 ORDER BY r.source_count DESC LIMIT 20");
     if(q)bind_text(q,1,chat);
+#ifdef __APPLE__
+    if(q)sqlite3_bind_int(q,2,AH_BUDGET);
+#endif
     J *out=json_object_new_array();
     int rc=SQLITE_ERROR;
     while(q&&out&&(rc=sqlite3_step(q))==SQLITE_ROW){
@@ -614,6 +803,13 @@ static J *round_history(dc_store *store,const char *chat)
                 json_object_new_string((const char*)sqlite3_column_text(q,i));
             json_object_object_add(row,fields[i],value);
         }
+#ifdef __APPLE__
+        int policy=round_policy(string(get(row,"status")),string(get(row,"reason")),sqlite3_column_int(q,7));
+        json_object_object_add(row,"settled",json_object_new_boolean(policy!=ROUND_WAIT));
+        json_object_object_add(row,"continueAutomatically",json_object_new_boolean(policy==ROUND_CONTINUE));
+        json_object_object_add(row,"reviewBudget",json_object_new_boolean(
+            policy==ROUND_REVIEW&&!strcmp(string(get(row,"status")),"budget")));
+#endif
         if(json_object_array_add(out,row)){json_object_put(row);rc=SQLITE_ERROR;break;}
     }
     sqlite3_finalize(q);
@@ -653,7 +849,7 @@ static J *request_goal(dc_store *store,J *request,const char *run,int autonomous
         if(!execute(store,"COMMIT")){execute(store,"ROLLBACK");error="goal_storage_error";}
         return reply(NULL,error);
     }
-    if(!error)error=change(store,chat,request,(dl_goal_action)action,&g,model_limit!=0);
+    if(!error)error=change(store,chat,request,(dl_goal_action)action,&g,model_limit!=0,autonomous?run:NULL);
     J *out=error?NULL:view(&g,0,action==DL_GOAL_CLEAR);
     if(out&&model_limit){
         out=model_view(out);

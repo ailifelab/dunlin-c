@@ -23,5 +23,19 @@ typedef struct {
  * ECANCELED, and source identity or timestamp changes use ESTALE. */
 int workspace_snapshot_copy(int source, int destination, const int *peers,
                             size_t peer_count, const workspace_snapshot_limits *limits);
+#ifdef __APPLE__
+#define WORKSPACE_INPUT_COUNT 64
+/* 本地命令在落盘前先核算累计用量。借用参数和返回值同普通快照，
+ * 预检和复制在同一线程执行，复制仍独立检查限额及文件变化。 */
+/* 同步借用以 NULL 结尾的最多 WORKSPACE_INPUT_COUNT 个相对路径，NULL 表示完整项目，空数组表示空工作树。 */
+int workspace_snapshot_copy_inputs(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits, const char *const *inputs);
+int workspace_snapshot_copy_checked(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits);
+/* 过滤项目输入时逐项同步调用借用的名称判定，跳过链接和特殊文件。
+ * 目录描述符、限额与错误约定同普通快照，调用方负责丢弃未完成的副本。 */
+int workspace_snapshot_copy_filtered(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits, int (*include_name)(const char *));
+#endif
 
 #endif

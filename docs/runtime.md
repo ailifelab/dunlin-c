@@ -36,6 +36,20 @@ int main(int argc, char **argv) {
 不包含 `_dunlin_provider` 私有延续状态，不创建写租约或修改恢复格式。它是派生视图，
 不是 append-only 事件真源、跨进程订阅接口或 DSH wire 兼容声明。
 
+### 请求投影与恢复
+
+以下是当前源码中 macOS 桌面使用的可选接口，不是对上述旧版归档的接口承诺。宿主在实例空闲时设置回调，
+持有回调表及 `user` 至解除绑定或关闭，在本轮线程同步处理。设置时运行实例或模型正忙则返回 0；传 `NULL` 可禁用对应回调。
+
+- `dunlin_set_context_projector` 从规范历史生成本次请求视图。摘要、剪枝和图片省略不改写已提交的工具调用与回执。
+- `DUNLIN_MODEL_IMAGE_OFFLOAD`：若安装了 `dunlin_set_image_offload`，运行时调用 `offload(user, 1)`。桌面宿主成功标记一条图片消息才返回非零。运行时在回调前后检查取消，重新调用已安装的投影器，重发当前模型请求，**首发之外最多四次**。回调返回零、投影失败或取消时不再重发。
+- `DUNLIN_MODEL_CONTEXT_LIMIT`：包括图片重试后改报窗口超限的情况。`dunlin_set_context_recovery` 注册的恢复器收到被拒绝的视图，辅助请求不向用户流发送增量。仅当结果是消息数组、条数未超限且紧凑 JSON 字节数严格缩小时，才在同一模型步骤内再发**一次**。不会循环回到图片卸载，也不通过工具提议纠错重建已被拒绝的原请求。
+
+以上重发是模型请求，不是重新执行工具或重新授予权限。服务商拒绝的判定见[模型协议](model-protocol.md)，
+持久图片标记和本地整理策略由[桌面宿主](desktop.md)负责。
+
+### 工具执行管线
+
 宿主可选安装 `tool.pipeline` version 1，并与 `loop` version 2 配合使用。旧 `ah_agent`、
 `ah_hooks` 和 loop version 1 布局不变；缺少任一 v2 服务时保持旧路径。pre hook 的替换
 参数会再次通过工具 check，审批和 effect 分类只可保持或增强，effect 调用前保存最终
@@ -105,22 +119,15 @@ token，也不保证未来输出或投影的上界。
 
 `dunlin_open` 的 hooks.approve 决定运行实例的审批服务。向 `dunlin_turn` 传入的 observer 提供本次取消与事件回调。审批获得工具名和原始完整 JSON 参数，返回非零仅允许本次调用。无审批提供者时拒绝需要审批的能力。所有回调、服务表和 JSON 借用值的使用都必须遵守对应头文件的生命周期。插件与宿主是同地址空间的受信任 C 代码。
 
-macOS ARM64 上，带签名来宾助手的独立 Command 可用全局选项
-`--workspace-guest TEMPLATE STATE` 配置工作区进程隔离。两个参数都必须是本用户拥有的
-绝对路径、权限为 `0700` 的现有目录，并位于同一卷。模板必须已完成来宾安装。
-模板和状态目录都要与工作区分开，不能互为父子目录。状态目录保留供恢复检查。交互式 `chat` 或 `resume` 会在收到审批并
-保存参数与操作 ID 后，派发 `exec`、`shell` 和支持的 Xcode 命令。没有终端审批的
-`run` 拒绝需要许可的请求。结果未知时保留操作记录，恢复时不重放。来宾配置和签名
-校验都是执行前提。独立 Command 可直接返回字面 `pwd` 和单个名称的
-`command -v`／`which` 结果。工作区路径会核对目录身份，命令查找限于系统目录，
-两者均在进程内完成。配置来宾后，其它进程请求走逐次审批。
+macOS 独立 Command 可在进程内核对工作区身份并返回字面 `pwd`，也可在系统目录中查询单个名称的 `command -v` 或 `which`。独立入口缺少认证执行器时拒绝进程请求，即使已经审批也不会运行或伪造进度。
+项目命令由完整 Copilot 宿主按聊天权限派发给签名的本机 App Sandbox 子进程。结果未知时保留操作记录，恢复时不重放。
+
 在 macOS ARM64 上从仓库根目录构建独立应用包，并通过包内入口运行。
 
 ```sh
 python3 -B scripts/build-macos-command-app.py "build/Dunlin Command.app"
 "build/Dunlin Command.app/Contents/MacOS/dunlin" \
-  --config /absolute/path/dunlin.json \
-  --workspace-guest /absolute/path/template /absolute/path/state chat
+  --config /absolute/path/dunlin.json chat
 ```
 
 构建入口默认使用本机临时签名，可用 `--identity` 指定签名身份。输出路径必须是新的
@@ -136,10 +143,6 @@ python3 -B scripts/build-macos-command-app.py "build/Dunlin Command.app" \
 ```
 
 该 profile 的应用标识须为 `org.dunlin.command`。上述参数用于独立 Command 包。
-Copilot 的 `Contents/MacOS/dunlin` 入口使用同一来宾接口。
-它先核对自身签名和外层 Copilot 应用包签名，再校验封存的助手摘要。若采用证书签名，
-内嵌入口与外层应用须由同一 Apple 签名团队签名。已安装来宾内的执行与工作区写回、
-发布签名各有独立验收项。
 
 内置 Command 的正式钥匙串接入采用单独的嵌套应用包。Apple TN3125 要求
 `keychain-access-groups` 由 provisioning profile 授权，命令行可执行文件须有自己的
@@ -150,9 +153,7 @@ Copilot 的 `Contents/MacOS/dunlin` 入口使用同一来宾接口。
 `--command-vault-profile`。两个 profile 分别绑定 Copilot 和 Command 的应用标识。
 正式 profile 的本机授权仍待验收。
 
-来宾派发验收须从实际运行的嵌套 Command 定位外层 Copilot，核验固定路径、内外签名团队、
-包签名和封存的助手摘要，再使用外层来宾助手。拒绝替换、别名以及移出外层应用后的
-来宾派发。正式授权验收使用两个分别绑定应用标识的 profile，在两个进程之间验证同一
+正式授权验收使用两个分别绑定应用标识的 profile，在两个进程之间验证同一
 私有钥匙串条目的写入、读取、轮换和撤销，并检查无授权时的拒绝。
 
 图片回合调用 `dunlin_turn_png(scope, limits, observer, session, prompt, &image)`。`ah_png image` 包含借用的 PNG 字节指针和字节数，调用方保存到函数返回。传入图片时需要新的文本提示。恢复已有图像会话直接使用文本 API。具体文件和预算限制见[模型接入指南](model-protocol.md)。
@@ -177,8 +178,8 @@ Linux 预设接受 JSON 配置中的 `plugins` 列表和 `enabled_tools`。省�
 
 C 微内核使用宿主的 alloc/free/pump/now_ms 函数表。JSON、HTTP、文件系统和进程都在内核以外。当前桌面模型和 Loop 使用 json-c；替换网络传输不需要更改内核。历史业务没有写进 CLI，未来 Python / Node 绑定可以包装同一 C ABI。
 
-公共组件、厂商插件与原生宿主的依赖边界、望仔接入方式及独立 C++ 宿主检查见
-[可复用组件](reusable-components.md)。组件独立运行通过，不等于完整望仔集成或桌面发布验收通过。
+公共组件、厂商插件与原生宿主的依赖边界、宿主接入方式及独立 C++ 宿主检查见
+[可复用组件](reusable-components.md)。组件独立运行通过，不等于完整应用集成或桌面发布验收通过。
 
 ## Shell 和事件
 

@@ -20,6 +20,11 @@ void dl_agent_progress_close(ah_tool_service *);
  * both serialized input and canonical output; error is optional, caller-owned. */
 struct json_object *dl_agent_progress_normalize(struct json_object *,int allow_parallel,
                                                size_t limit,char *error,size_t size);
+/* Returns 1 only for valid todos requiring no trimming under both byte
+ * limits above. Returns 0 on error. Borrow plain UTF-8 json-c arguments
+ * exclusively during the call (no custom serializers). No content changes,
+ * retained references or authorization. Recheck at dispatch. */
+int dl_agent_progress_is_canonical(struct json_object *,int allow_parallel,size_t limit);
 /* Pure replay of committed OpenAI-shaped message history, inclusive through.
  * Clears on a new turn's user message. Host step input and tool context leave
  * the current turn unchanged. Accepts only paired successful todo_write results.

@@ -61,15 +61,7 @@ static dunlin_http_result curl_post(void *unused, const dunlin_http_request *r, 
     }
 #define SET(option, value) do { if (curl_easy_setopt(t.easy, option, value) != CURLE_OK) goto done; } while (0)
     SET(CURLOPT_URL, r->url);
-#if LIBCURL_VERSION_NUM >= 0x075500
-    SET(CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-    SET(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-#endif
-    SET(CURLOPT_FOLLOWLOCATION, 0L);
-    SET(CURLOPT_SSL_VERIFYPEER, 1L);
-    SET(CURLOPT_SSL_VERIFYHOST, 2L);
-    SET(CURLOPT_NOSIGNAL, 1L);
+    if (!dl_curl_post_options(t.easy)) goto done;
 #ifdef __APPLE__
     SET(CURLOPT_CONNECTTIMEOUT_MS, (long)DL_HTTP_CONNECT_TIMEOUT_MS);
 #endif

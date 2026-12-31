@@ -2,6 +2,10 @@
 
 The GTK 3 client uses the desktop C API in `include/dunlin/desktop.h`. It shares the macOS client's conversation, project, model, tool, permission, extension and index services. GDK selects X11 or Wayland from the desktop session. Credentials are accessed through the desktop Secret Service, such as an unlocked GNOME Keyring in the login session. Voice and video remain experimental TODOs.
 
+## Chat approvals
+
+The permission menu applies to the selected idle chat and to new chats created in this GTK profile. The choice survives a restart. Each existing chat keeps its own mode. Use General settings to reset the default for future chats to “请求批准”. Command and external tasks do not inherit this GTK preference.
+
 ## Build
 
 Build on the Ubuntu release used by the intended machine. Install the release's WebKitGTK and libedit development packages and the native build tools.
@@ -61,5 +65,7 @@ This opens the application on Xvfb and on a headless Weston compositor. Each che
 The optional workspace regression uses Xvfb, Openbox, and xdotool. It opens
 the production client with temporary data and a loopback model, drives the
 GTK folder chooser, then reads the saved chat and verifies the actual model
-tool results. Run `tests/optional_workspace.py <app> <desktop-so> current` with
-Python inside that isolated X11 and D-Bus session.
+tool results. Run `tests/optional_workspace.py <app> <desktop-so> temporary-access`
+with Python inside that isolated X11 and D-Bus session. This checks the default
+workspace and path-request tool set without a project binding. The older
+`current` fixture retains the historical zero-file-tool assertions.

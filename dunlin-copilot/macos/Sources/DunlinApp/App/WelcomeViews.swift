@@ -7,21 +7,21 @@ struct FirstLaunchView: View {
     VStack(spacing: 0) {
       Spacer(minLength: 30)
       Text("Dunlin Copilot").font(.largeTitle.weight(.semibold))
-      Text("让想法在你的 Mac 上继续。").font(.body).foregroundStyle(.secondary).padding(.top, 8)
+      Text(appText("welcome_views.let_idea_continue_da651dd01")).font(.body).foregroundStyle(.secondary).padding(.top, 8)
       HStack(spacing: 16) {
-        step("连接模型", lines: ["使用自己的 API 服务", "或连接本地模型"], number: "01")
-        step("准备一个项目", lines: ["关联本地文件夹", "让相关聊天放在一起"], number: "02")
-        step("从一次对话开始", lines: ["保留聊天与项目上下文", "随时回来继续"], number: "03")
+        step(appText("welcome_views.connection_model_c1985760b"), lines: [appText("welcome_views.use_own_api_service_454511d35"), appText("welcome_views.connect_local_models_7762ee001")], number: "01")
+        step(appText("welcome_views.prepare_project_0db371ba9"), lines: [appText("welcome_views.link_local_folder_71983067d"), appText("welcome_views.let_put_chat_together_d11772c33")], number: "02")
+        step(appText("welcome_views.starting_conversation_b50c0a285"), lines: [appText("welcome_views.keep_chat_item_context_cd646a6bb"), appText("welcome_views.ll_back_any_minute_787458d27")], number: "03")
       }.padding(.top, 40).padding(.bottom, 32)
-      Button("配置第一个服务商") {
+      Button(appText("welcome_views.configure_first_server_8621a5330")) {
         store.showSettings("服务商", using: openSettings)
       }
       .buttonStyle(.borderedProminent).controlSize(.large).accessibilityIdentifier(
         "onboarding.provider")
-      Button("先浏览项目", action: store.browseProjects).buttonStyle(.plain).padding(.top, 22)
+      Button(appText("welcome_views.browse_items_first_6848fe219"), action: store.browseProjects).buttonStyle(.plain).padding(.top, 22)
         .accessibilityIdentifier("onboarding.projects")
       Spacer(minLength: 40)
-      Text("模型请求发往你配置的服务商；聊天保存在本机。")
+      Text(appText("welcome_views.model_requests_sent_6c682dfd6"))
         .font(.body).foregroundStyle(.secondary).padding(.bottom, 36)
     }.chatContentColumn().frame(maxHeight: .infinity)
   }
@@ -48,12 +48,19 @@ struct NewConversationView: View {
       let verticalInset: CGFloat = viewport.size.height < 330 ? 8 : 24
       ScrollView {
         VStack(spacing: 8) {
-          Text("今天想一起做什么？").font(.largeTitle.weight(.semibold))
-          Text("从一个问题开始，或者打开你的项目。").font(.body).foregroundStyle(.secondary)
-          HStack(spacing: 12) {
-            suggestion("把想法讲清楚", detail: "梳理思路，写一份清楚的说明", draft: "帮我梳理思路，写一份清楚的说明：")
-            suggestion("理解一段内容", detail: "添加文本或一张 PNG 图片", draft: "帮我理解以下内容，提取关键点：")
-          }.frame(maxWidth: 560).padding(.top, spacing)
+          // Command 可以在第一轮发送前写入队列。空聊天也要显示同一份队列，
+          // 只刷新回执，是否投递仍由用户选择并交由现有的恢复检查处理。
+          if let chat = store.selected {
+            QueuedMessagesView().id(chat)
+          }
+          if (store.selectedFollowupQueue?.count ?? 0) == 0 {
+            Text(appText("welcome_views.what_would_like_8b5467f43")).font(.largeTitle.weight(.semibold))
+            Text(appText("welcome_views.start_problem_open_7fa9d4532")).font(.body).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+              suggestion(appText("welcome_views.tell_me_what_think_6c32509be"), detail: appText("welcome_views.going_get_clear_idea_98e0339c6"), draft: appText("welcome_views.help_me_get_straight_c3257f4b2"))
+              suggestion(appText("welcome_views.understanding_paragraph_a065e4781"), detail: appText("welcome_views.add_text_png_picture_9a2a86c3b"), draft: appText("welcome_views.help_me_understand_following_extracting_0fb741ed8"))
+            }.frame(maxWidth: 560).padding(.top, spacing)
+          }
         }
         .padding(.vertical, verticalInset)
         .chatContentColumn()
@@ -73,6 +80,6 @@ struct NewConversationView: View {
         .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.07)))
     }.buttonStyle(.plain).disabled(
-      store.selected == nil || !store.draft.isEmpty || store.creatingChat)
+      store.selected == nil || store.selected.flatMap({ store.drafts[$0] }) == nil || !store.draft.isEmpty || store.creatingChat)
   }
 }

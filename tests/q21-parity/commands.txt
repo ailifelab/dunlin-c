@@ -1,0 +1,438 @@
+# 只给缺失身份的解析探测。绝不替换成现有身份或接入宿主。@mac 和 @linux 限定编译平台。
+[view]
+providers 0 1
+models 0 1
+model m
+model p m
+projects 0 1
+project proj
+sessions 0 1
+session first
+messages first 0 1
+permissions first
+progress first
+actions first 2
+receipts first 2
+grants first 2
+goal first
+schedules first
+[edit]
+draft first
+--stdin draft-save first HASH
+draft-clear first HASH
+goal-detail first
+--stdin goal-create first 2
+--stdin --revision 1 goal-edit first GOAL 3
+--revision 1 goal-limit first GOAL 2
+--revision 1 goal-pause first GOAL
+--revision 1 goal-resume first GOAL
+--revision 1 provider-add p test chat http://127.0.0.1:9
+--revision 1 provider-rename p name
+--revision 1 model-add p m text test 512
+--revision 1 model-add-batch p m text test 512
+--revision 1 model-edit m maxRounds 3
+--revision 1 switch-model first m
+project-add proj sample ABS
+--revision 1 project-rename proj title
+session-add first title
+--revision 1 session-add first title proj
+session-rename first title
+session-archive first
+session-unarchive first
+session-pin first
+session-unpin first
+permissions first request
+[direct]
+--revision 1 discover p
+chat first
+--reference sample.txt HASH --project-inbox chat first
+--reinclude 1 HASH chat first
+owner
+--local-knowledge owner
+--compat-assets ABS owner
+review task
+wait task 1
+[task]
+catalog
+catalog models 0 1
+status task 0 100
+request req
+cancel task
+start p m req prompt
+--reference sample.txt HASH --project-inbox start p m req prompt proj
+--terminal-approval --ptc-only start p m req prompt proj
+@linux --terminal-approval --persistent-shell start p m req prompt proj
+continue task req
+followup first req prompt none
+--reinclude 1 HASH followup first req prompt
+--reference sample.txt HASH --project-inbox followup first req prompt ask
+--terminal-approval followup first req prompt ask
+--chat-permissions --stdin followup first req
+[delivery]
+attachment-send first req HASH text
+--chat-permissions --stdin attachment-send first req HASH
+--reinclude 1 HASH --stdin attachment-send first req HASH
+queue-send first req UUID 1 HASH
+--project-inbox queue-send first req UUID 1 HASH
+--reference sample.txt HASH queue-send first req UUID 1 HASH
+[identities]
+identity-current
+identity-list 0 1
+identity-init
+identity-add user name
+--revision 1 identity-switch user
+--revision 1 identity-remove user
+--revision 1 identity-restore user
+@mac --revision 1 identity-purge user
+@mac identity-guest-add visitor
+@mac --revision 1 identity-guest-rename guest name
+@mac --revision 1 identity-guest-promote guest name
+[inbox]
+queue-live first
+--stdin queue-post first UUID
+--stdin queue-insert first UUID HASH
+--stdin queue-revise first UUID 1 HASH
+queue-withdraw first UUID 1 HASH
+[attachments]
+attachment-list first
+attachment-preview first HASH
+attachment-add first ABS
+--stdin attachment-add first sample.txt
+attachment-remove first SHORT HASH
+queue-list first
+queue-add first UUID HASH
+--stdin queue-add first UUID
+--stdin queue-edit first UUID 1 HASH
+queue-cancel first UUID 1 HASH
+[knowledge]
+knowledge-collections
+knowledge-list global 0 1
+knowledge-get doc
+--stdin knowledge-import doc name global
+knowledge-search global harbour
+--revision 1 knowledge-source doc:chunk:0 HASH global
+--revision 1 knowledge-read doc
+--revision 1 knowledge-move doc global
+--revision 1 knowledge-reindex doc
+--revision 1 knowledge-remove doc
+knowledge-memory-list global
+knowledge-memory-get note
+knowledge-memory-search global harbour
+--revision 1 knowledge-memory-read note
+--revision 1 knowledge-memory-remove note
+knowledge-memory-subjects
+knowledge-memory-subject-add local person name
+--stdin knowledge-memory-add note local fact global
+--stdin knowledge-memory-from note local fact global first 1 HASH
+--revision 1 knowledge-memory-evidence note
+--revision 1 knowledge-memory-edit note
+--revision 1 knowledge-memory-set note proposed
+knowledge-memory-source first
+knowledge-index-status
+knowledge-index-settings
+knowledge-index-enable embed r1 8765 128 ipv4 anonymous
+knowledge-index-disable
+knowledge-index-pause
+knowledge-index-resume
+knowledge-index-rebuild
+knowledge-index-quota 67108864
+knowledge-index-sweep
+knowledge-index-tick
+knowledge-search-local global harbour
+knowledge-memory-search-local global harbour
+@mac knowledge-index-tick-bearer
+@mac knowledge-search-local-bearer global harbour
+@mac knowledge-memory-search-local-bearer global harbour
+[credentials]
+--revision 1 provider-connect p name chat http://127.0.0.1:9
+--revision 1 provider-key p
+--revision 1 model-key m
+--revision 1 provider-key-delete p
+--revision 1 model-key-delete m
+@mac --revision 1 provider-key-migrate p
+@mac --revision 1 model-key-migrate m
+--revision 1 provider-import-ofm p ABS
+--revision 1 provider-test p m
+--revision 1 provider-check p
+--revision 1 provider-usage p
+[plugins]
+plugin-list
+plugin-commands source sample 1.0.0 HASH python ABS ABS/python3
+plugin-run source sample 1.0.0 HASH sample python ABS ABS/python3
+plugin-permissions source sample 1.0.0
+plugin-grants source sample active
+plugin-config source sample 1.0.0
+plugin-switches source sample
+plugin-faults
+plugin-policy
+--revision 1 plugin-policy-set true true
+--stdin plugin-config-save source sample 1.0.0 HASH HASH confirm-replace
+plugin-import ABS
+plugin-select source sample 1.0.0 HASH
+plugin-enable source sample 1.0.0 HASH
+plugin-update source sample 1.0.0 HASH HASH
+plugin-disable source sample 1.0.0
+plugin-remove source sample
+plugin-recover source sample 1.0.0 HASH
+plugin-rollback source sample 1.0.0 HASH SHORT
+plugin-python-enable ABS ABS/python3
+plugin-python-disable
+plugin-compat-status
+plugin-compat-history
+plugin-compat-disable
+plugin-compat-detect ABS auto
+plugin-compat-enable ABS auto
+plugin-compat-switch ABS ABS/node rollback 1
+plugin-catalog
+plugin-source-add source title https://example.invalid/ HASH
+plugin-source-rename source title
+plugin-source-refresh source
+plugin-source-remove source
+plugin-source-restore source
+--stdin plugin-source-verify source HASH confirm-verify
+plugin-plan source sample 1.0.0
+plugin-install source sample 1.0.0 HASH
+--stdin plugin-install-file source sample 1.0.0 HASH confirm-install
+plugin-assets-install source sample 1.0.0 HASH
+plugin-community-list
+plugin-community-add source title https://example.invalid/
+plugin-community-sync source
+plugin-community-remove source
+--stdin plugin-community-import source HASH confirm-index
+plugin-community-versions source sample
+plugin-community-install source sample 1.0.0 node-dsh ABS ABS/node
+[schedules]
+schedule-detail first reminder
+schedule-paused first
+schedule-due first
+schedule-history first
+--stdin schedule-create first title after 3600
+--revision 1 schedule-edit first reminder 1000 title
+--revision 1 schedule-pause first reminder 1000
+--revision 1 schedule-enable first reminder 1000
+--revision 1 schedule-cancel first reminder 1000
+--revision 1 schedule-delete first reminder 1000
+[plans]
+plan-status first
+plan-history first
+plan-draft first
+plan-review first 1
+--revision 0 plan-mode first on
+--revision 0 --stdin plan-save first
+--revision 1 plan-clear first
+--revision 1 plan-submit first
+--revision 1 plan-approve first 1 HASH
+--revision 1 plan-dismiss first 1 HASH
+--revision 1 plan-restore first 1 HASH
+--revision 1 --stdin plan-return first 1 HASH
+goal-history first
+--revision 1 --stdin goal-block first GOAL
+--revision 1 goal-clear first GOAL
+--revision 1 goal-complete first GOAL
+--revision 1 goal-run first GOAL
+--chat-permissions --revision 1 goal-run first GOAL
+--terminal-approval --revision 1 goal-run first GOAL
+[models]
+profile-provider p
+profile-capabilities m
+profile-pricing m
+profile-default
+profile-budget m 100
+--revision 1 provider-update p name sample
+--revision 1 model-update m name sample
+--revision 1 --stdin model-update m system-prompt
+--revision 1 profile-batch p m maxOutput 512
+--revision 1 profile-add-batch p m text name 512
+--revision 1 provider-remove p
+--revision 1 model-remove m
+--revision 1 profile-default-set m HASH
+--revision 1 profile-default-clear HASH
+--revision 1 profile-import ABS
+--revision 1 --stdin profile-import-preview
+--revision 1 profile-confirm m 8192 512
+--revision 1 profile-probe m
+--revision 1 profile-advice m first
+--revision 1 profile-advice-apply m first 8192 HASH
+[workspace]
+session-delete-batch preview
+project-show proj
+project-search title available true
+session-search title pinned true
+project-references proj
+project-preview proj file sample.txt
+--revision 1 project-expanded proj true
+--revision 1 project-set proj name title preview
+--revision 1 --stdin project-set proj instructions preview
+--revision 1 project-rebind proj ABS preview
+--revision 1 project-remove proj keep preview
+--revision 1 project-delete proj preview
+--revision 1 session-project first proj preview
+session-workspace first
+session-bind first ABS preview
+session-clear first preview
+session-edit first second preview
+session-delete first keep-memories preview
+[collab]
+agent-list proj
+agent-show job
+agent-tree proj
+agent-pending proj
+agent-next proj
+agent-native proj
+agent-history first
+team-members proj
+team-progress proj
+team-messages proj
+team-message proj 1
+--revision 1 --stdin agent-create job proj m
+--revision 1 --stdin team-assign job proj m first
+--revision 1 --stdin agent-fork job first m
+--revision 1 --stdin agent-fork-live job first m
+--revision 1 --stdin agent-continue new job
+--revision 1 agent-run job
+--chat-permissions --revision 1 agent-run job
+--terminal-approval --revision 1 agent-run job
+--revision 1 team-run proj 1
+--chat-permissions --revision 1 team-run proj 1
+--terminal-approval --revision 1 team-run proj 1
+agent-cancel job
+team-join proj first
+team-flush
+agent-interrupt job 1
+--stdin team-send proj first second msg next-step
+--stdin team-edit proj first second 1 HASH
+team-withdraw proj first second 1 HASH
+[accounts]
+account-status deepseek
+account-available kimi
+account-login kimi
+account-cancel kimi
+account-logout kimi
+@mac account-migrate deepseek
+account-models chatgpt
+--revision 1 account-connect kimi
+--revision 1 account-add-batch kimi m text name 512
+[history]
+history-tools first
+history-tool first 1
+history-locate first 1
+history-progress first
+history-outcomes first
+history-context first
+history-summary first 1 text
+history-sources first 1
+--stdin --revision 1 history-budget first m
+--stdin history-retrieve
+history-source first 1 HASH text
+history-index status
+receipt-list first
+receipt-detail first HASH
+receipt-status
+receipt-pending
+receipt-preview first HASH
+receipt-cleanup
+receipt-restore first HASH HASH
+trace-status
+trace-segments first
+trace-clear first
+trace-events first SHORT
+trace-follow first SHORT
+trace-export first SHORT
+trace-config enabled off
+recovery-inspect first
+recovery-abandon first HASH
+--revision 1 recovery-resume first HASH
+--chat-permissions --revision 1 recovery-resume first HASH
+--terminal-approval --revision 1 recovery-resume first HASH
+--revision 1 recovery-retry first HASH
+--chat-permissions --revision 1 recovery-retry first HASH
+--terminal-approval --revision 1 recovery-retry first HASH
+[tools]
+skill-list global
+skill-show source sample
+skill-import ABS
+skill-update source sample
+skill-enable source sample 1.0.0
+skill-disable source sample
+skill-inherit source sample project proj
+skill-version source sample 1.0.0
+skill-select project proj source sample 1.0.0
+skill-remove source sample 1.0.0 HASH
+skill-catalog
+skill-plan source sample 1.0.0
+skill-install source sample 1.0.0 HASH
+--stdin skill-install-file source sample 1.0.0 HASH confirm-install
+skill-draft-list all
+skill-draft-show note
+skill-suggest first
+skill-draft-create first 1 HASH
+--revision 1 skill-draft-discard note
+--revision 1 skill-draft-propose note m 1
+--revision 1 --stdin skill-draft-update note confirm-update
+--revision 1 --stdin skill-draft-approve note confirm-install
+--revision 1 --stdin skill-share-preview note
+--revision 1 --stdin skill-share-export note HASH confirm-export
+--stdin skill-shared-preview
+--stdin skill-shared-import HASH confirm-import
+mcp-list
+mcp-show server
+--revision 1 mcp-tools
+--revision 1 mcp-status
+--revision 1 mcp-add server http https://example.invalid/ none
+--revision 1 mcp-update server http https://example.invalid/ none
+--revision 1 mcp-env server unset LANG
+--revision 1 mcp-enable server
+--revision 1 mcp-disable server
+--revision 1 mcp-remove server
+--revision 1 mcp-limits server 1000 16384
+--revision 1 mcp-allow server none
+--revision 1 mcp-key server https://example.invalid/
+--revision 1 mcp-key-clear server https://example.invalid/
+[prefs]
+settings-show
+settings-themes
+settings-explain
+--revision 1 settings-set HASH text-size standard
+preferences-show
+preferences-themes
+preferences-explain
+--revision 1 preferences-set HASH text-size standard
+[search]
+web-search-show
+web-search-check
+--revision 1 web-search-enable
+--revision 1 web-search-key
+--revision 1 web-search-disable
+--revision 1 web-search-key-clear
+[transcript]
+transcript-export-markdown first ABS
+transcript-export first ABS
+transcript-preview ABS
+--stdin transcript-preview
+transcript-restore second ABS
+--stdin transcript-restore second
+[grants]
+grant-list first active
+grant-list @all history 5 status=denied
+grant-show first 1
+grant-revoke first 1
+grant-revoke-batch tool first 1 local first lease 1
+grant-platform first
+grant-platform @all 5
+grant-platform-show first 1
+grant-attempts first 1
+--revision 1 grant-stop-local first 1
+--revision 1 grant-revoke-account first 1
+permission-path-audit first
+permission-paths first
+permission-revoke-paths first
+shell-status first
+@linux shell-set first on
+@linux shell-clear first
+[remote_settings]
+@mac remote-host-list 0 1
+@mac remote-host-show sample
+@mac remote-host-show sample paths
+@mac --revision 0 remote-host-save sample sample.invalid 22 test ABS/key ABS/known
+@mac --revision 1 remote-host-save sample sample.invalid 22 test keep-paths
+@mac --revision 1 remote-host-remove sample

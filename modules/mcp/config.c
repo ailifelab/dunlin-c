@@ -6,19 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 typedef struct json_object J;
-static J *get(J *j,const char *k){J *v=NULL;if(json_object_is_type(j,json_type_object))json_object_object_get_ex(j,k,&v);return v;}
-static const char *str(J *j,const char *k){J *v=get(j,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *s=json_object_get_string(v);return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
-static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
+#include "../json_fields.h"
+#include "settings.h"
 static void field(J *j,const char *k,const char *v){json_object_object_add(j,k,json_object_new_string(v));}
 static char *result(const char *error,J *data){J *j=json_object_new_object();json_object_object_add(j,"ok",json_object_new_boolean(!error));if(error)field(j,"error",error);if(data)json_object_object_add(j,"data",data);char *out=strdup(json_object_to_json_string_ext(j,JSON_C_TO_STRING_PLAIN));json_object_put(j);return out;}
 static int path(const char *p){return p&&p[0]=='/'&&strlen(p)<=4096&&!strpbrk(p,"\r\n");}
 static int add(J *out,J *row,J *bindings){
  if(!eq(str(row,"name"),"@deepseek-ai/dsh-mcp-client"))return 1;
  J *config=get(row,"config");const char *kind=str(config,"transport"),*name=str(config,"serverName");
- if(!name||!*name||strlen(name)>32||strspn(name,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")!=strlen(name)||json_object_array_length(out)>=8)return 0;
+ J *allowed;
+ if(!dc_mcp_allowlist(config,&allowed)||!namespace_ok(name)||json_object_array_length(out)>=8)return 0;
  for(size_t i=0;i<json_object_array_length(out);i++)if(eq(name,str(json_object_array_get_idx(out,i),"serverName")))return 0;
  J *copy=json_object_new_object();field(copy,"serverName",name);json_object_object_add(copy,"enabled",json_object_new_boolean(0));
- const char *keys[]={"transport","command","args","env","cwd","url","toolCallTimeoutMs","messageBytes","catalogBytes","exposedBytes","allowedTools","toolResultBytes"};for(size_t i=0;i<sizeof keys/sizeof *keys;i++){J *v=get(config,keys[i]);if(v)json_object_object_add(copy,keys[i],json_object_get(v));}
+ const char *keys[]={"transport","command","args","env","cwd","url","toolCallTimeoutMs","messageBytes","catalogBytes","exposedBytes","allowedTools","toolResultBytes"};for(size_t i=0;i<sizeof keys/sizeof *keys;i++){J *v=get(config,keys[i]);
+  if(v&&!put(copy,keys[i],json_object_get(v))){
+   json_object_put(copy);return 0;
+  }
+ }
  if(eq(kind,"stdio")){
   if(!path(str(copy,"command"))){json_object_put(copy);return 0;}
   if(!get(copy,"cwd")&&path(str(bindings,"cwd")))field(copy,"cwd",str(bindings,"cwd"));

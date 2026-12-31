@@ -1,6 +1,11 @@
 import Foundation
 import CDesktop
 
+struct NativeHelperControl: Decodable {
+  let id, identity, action: String
+  let epoch, revision: Int64
+}
+
 struct NativeModelHelper:Decodable {
   let id:String
   let model:String
@@ -8,23 +13,44 @@ struct NativeModelHelper:Decodable {
 }
 extension WorkspaceStore {
   private var canStartNativeModelHelpers: Bool {
-    pendingIdentitySwitch == nil && !terminating && !stopping && !hasChatRuns &&
+    pendingIdentitySwitch == nil && !workspaceTransitioning && !creatingChat && !attachmentInteraction &&
+      mediaCallID == nil && !terminating && !stopping && !hasChatRuns &&
       configurationReady && !switchingModel && !configSaving && !checkingConnection && handle != nil &&
       (!busy || !agentWorkers.isEmpty || !helperWorkers.isEmpty)
   }
 
   // Only C-eligible helpers from an explicit original workbench action enter.
   // The Node host never receives profile JSON, Keychain references or secrets.
-  func startNativeModelHelpers() {
-    guard !helperReading, canStartNativeModelHelpers else { return }
-    helperReading=true
+  func handleHelperControl(_ request: NativeHelperControl, allowRun: Bool) {
+    guard currentIdentity?.id == request.identity, identityEpoch == request.epoch,
+          pendingIdentitySwitch == nil, !workspaceTransitioning, !terminating,
+          let owner = handle else { return }
+    // 取消不需要空闲执行位，服务按任务及原版本处理。不能用全局停止代替。
+    if request.action == "cancel" {
+      queue.async { _ = dc_helper_cancel(owner.raw, request.id, request.revision) }
+      return
+    }
+    guard request.action == "run", allowRun, !creatingChat, !attachmentInteraction,
+          mediaCallID == nil, request.revision == configRevision else { return }
+    startNativeModelHelpers(only: request)
+  }
+
+  func startNativeModelHelpers(only request: NativeHelperControl? = nil) {
+    // 自动扫描合并，显式控制单独核对。两个回调都必须通过主线程占位和数据库领取。
+    guard canStartNativeModelHelpers, request != nil || !helperReading else { return }
+    if request == nil { helperReading=true }
     let epoch=identityEpoch
     readLocalView(["op":"helpers.pending"],as:[NativeModelHelper].self){result in
       guard self.identityEpoch==epoch else{return}
-      self.helperReading=false
+      if let request {
+        guard self.currentIdentity?.id == request.identity, request.epoch == epoch else { return }
+      } else {
+        self.helperReading=false
+      }
       guard self.canStartNativeModelHelpers, result.ok, let jobs = result.data else { return }
       for job in jobs where self.helperWorkers[job.id]==nil {
-        if self.helperWorkers.count+self.agentWorkers.count>=2 {break}
+        if let request, request.id != job.id || request.revision != job.revision { continue }
+        if self.helperWorkers.count+self.agentWorkers.count >= (self.agentLimits?.concurrency ?? 0) {break}
         guard job.revision==self.configRevision,
           let profile=self.profiles.first(where:{$0.id==job.model}),let owner=self.handle else{continue}
         let callbacks=Callbacks()
@@ -54,7 +80,8 @@ extension WorkspaceStore {
     guard identityEpoch==epoch else{return}
     helperWorkers.removeValue(forKey:id)
     if helperWorkers.isEmpty && agentWorkers.isEmpty && !agentQueueRunning {
-      busy=false;stopping=false
+      busy=hasChatRuns
+      if !busy { stopping=false }
     }
     startNativeModelHelpers()
     startNativePluginJobs()

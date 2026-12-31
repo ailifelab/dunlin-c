@@ -32,7 +32,7 @@ def main():
     commands, results, deleted = [], [], []
     private = []
     server, log = None, None
-    source_names = ["desktop/remote_ssh.c", "desktop/remote_ssh.h", "desktop/workspace_guest.c",
+    source_names = ["desktop/remote_ssh.c", "desktop/remote_ssh.h", "desktop/workspace_commands.c",
                     "desktop/project_files.c", "dunlin-compact/platform/tools.c",
                     "tests/mac_desktop_remote_ssh_route.c", "tests/mac_desktop_remote_ssh_route.py"]
     initial_hashes = {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in source_names}
@@ -49,7 +49,7 @@ def main():
                     "artifactSHA256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in artifact_paths},
                     "limits": ["Deterministic C proposal/approval and positive bundle-resolver fixtures; not native/model/manual approval.",
                                "Actual Loop pending snapshot, project/core approved seam, SSH and nonroot loopback sshd.",
-                               "Local/Guest fallback callees are routing stubs; no VM/local arbitrary process acceptance.",
+                               "本机执行器使用路由桩，未运行本机命令。",
                                "Static Loop/session/dependencies and system SSH/sshd are not sanitizer-instrumented."]}
         args.report.write_text(json.dumps(document, indent=2) + "\n")
 
@@ -142,7 +142,7 @@ def main():
                 command = "mkdir -p " + shlex.quote(str(marker)) + "; printf ROUTED >" + shlex.quote(str(marker / "receipt"))
                 value = route("actual approved route " + form, base + [command], suffix=suffix, form=form)
                 check("actual effect " + form + suffix, (marker / "receipt").read_text(), "ROUTED")
-                for key, expected in [("status", 0), ("transport", 0), ("approvals", 1), ("dispatches", 1), ("ssh", 1), ("local", 0), ("guest", 0)]:
+                for key, expected in [("status", 0), ("transport", 0), ("approvals", 1), ("dispatches", 1), ("ssh", 1), ("local", 0)]:
                     check(form + " " + key + suffix, value[key], expected)
             for mode in ["deny", "save-fail", "pre-cancel", "unauth", "auth-real", "classifier-failure"]:
                 marker = fixture / ("must-not-exist-" + mode + suffix)
@@ -154,7 +154,7 @@ def main():
                     check(mode + " denied by route" + suffix, value["dispatchStatus"], 3)
                 if mode in ["unauth", "auth-real"]:
                     check(mode + " original detail and exact Settings guide" + suffix, value["denialText"],
-                          "Local project command helper failed code signature validation. 可通过 设置 → 命令执行环境 启用本机执行器")
+                          "Local project command helper failed code signature validation. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用")
             value = route("unsupported recognized", ["-oProxyCommand=forbidden", *base, "true"], suffix=suffix)
             check("unsupported no SSH" + suffix, value["ssh"], 0)
             check("unsupported no fallback" + suffix, value["local"], 0)
@@ -179,10 +179,11 @@ def main():
                 if option in ["known", "both"]:
                     missing.remove("-oUserKnownHostsFile=" + str(known))
                 value = route("preflight " + option, missing + ["true"], suffix=suffix)
-                check("preflight domain14 " + option + suffix, value["transport"], 14)
-                check("preflight known no effect " + option + suffix, value["receipt"]["effectApplied"], False)
-                check("preflight no fallback " + option + suffix, value["local"], 0)
-                assert "-i /" in value["receipt"]["message"] and "UserKnownHostsFile=" in value["receipt"]["message"]
+                for key in ["approvals", "dispatches", "pendingSaves", "ssh", "local"]:
+                    check("preflight " + key + " " + option + suffix, value[key], 0)
+                check("preflight no pending " + option + suffix, value["pending"], False)
+                assert value["admission"] != 0
+                assert "-i /" in value["admissionReason"] and "UserKnownHostsFile=" in value["admissionReason"]
             for policy in ["readOnly", "noTools"]:
                 value = route(policy, base + ["true"], suffix=suffix, policy=policy)
                 check(policy + " no approval" + suffix, value["approvals"], 0)
@@ -191,13 +192,14 @@ def main():
             check("none no dispatch" + suffix, value["dispatches"], 0)
             value = route("readonly alias", "pwd", suffix=suffix, form="literal")
             check("readonly no dispatch" + suffix, value["dispatches"], 0)
-            value = route("local unchanged", "printf literal-ssh", suffix=suffix, form="literal")
+            value = route("local unchanged", "touch fixture-local.txt", suffix=suffix, form="literal")
             check("local route" + suffix, value["local"], 1)
             check("local no SSH" + suffix, value["ssh"], 0)
-            value = route("guest unchanged", base + ["true"], suffix=suffix, mode="guest")
-            check("guest route" + suffix, value["guest"], 1)
-            check("guest no SSH" + suffix, value["ssh"], 0)
-            check("guest not resolved locally" + suffix, value["resolutions"], 0)
+            value = route("missing executor", base + ["true"], suffix=suffix, mode="missing")
+            check("missing executor denied" + suffix, value["dispatchStatus"], 3)
+            check("no local dispatch" + suffix, value["local"], 0)
+            check("missing no SSH" + suffix, value["ssh"], 0)
+            check("missing not resolved locally" + suffix, value["resolutions"], 0)
             for code in [7, 255]:
                 value = route("remote exit " + str(code), base + ["exit " + str(code)], suffix=suffix)
                 check("known vs unknown exit " + str(code) + suffix, value["transport"], 9 if code == 7 else 5)

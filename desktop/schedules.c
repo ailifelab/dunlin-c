@@ -3,6 +3,7 @@
 #include "agents.h"
 #include "goal.h"
 #include "internal.h"
+#include "../modules/json_fields.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/schedule_posix_zone.h"
 #include "dunlin/schedule_zone_name.h"
@@ -18,21 +19,6 @@
 typedef struct json_object J;
 
 static dl_schedule_scope scope(const char *chat) { return (dl_schedule_scope){"local",chat}; }
-
-static J *get(J *o,const char *key)
-{
-    J *value=NULL;
-    if(o)json_object_object_get_ex(o,key,&value);
-    return value;
-}
-
-static const char *string(J *o,const char *key)
-{
-    J *value=get(o,key);
-    if(!json_object_is_type(value,json_type_string))return NULL;
-    const char *text=json_object_get_string(value);
-    return text&&strlen(text)==(size_t)json_object_get_string_len(value)?text:NULL;
-}
 
 static int integer(J *o,const char *key,int64_t *out)
 {
@@ -70,6 +56,10 @@ int dc_schedules_initialize(dc_store *s)
             "DELETE FROM session_schedules WHERE identity='local' AND session=OLD.id;END;"
             "CREATE INDEX IF NOT EXISTS session_schedule_catalog"
             " ON session_schedules(session,target_ms,id) WHERE identity='local' AND state=1;"
+            "CREATE INDEX IF NOT EXISTS session_schedule_paused"
+            " ON session_schedules(session,target_ms,id) WHERE identity='local' AND state=4;"
+            "CREATE INDEX IF NOT EXISTS session_schedule_history"
+            " ON session_schedule_receipts(session,decision_ms,id,revision,occurrence_ms) WHERE identity='local';"
             "UPDATE session_schedules SET recurring=0 WHERE identity='local' AND recurring=1"
             " AND CASE WHEN json_valid(rule) THEN json_extract(rule,'$.kind') END='at';",
             NULL,NULL,NULL)==SQLITE_OK&&
@@ -104,7 +94,7 @@ static int64_t wall_clock(void)
 static dl_schedule_status timing(J *rule,int64_t now,const dl_schedule_record *stored,
     dl_schedule_occurrence *out,int *recurring)
 {
-    const char *kind=string(rule,"kind");
+    const char *kind=str(rule,"kind");
     if(!kind)return DL_SCHEDULE_INVALID;
     size_t fields=json_object_object_length(rule);
     int64_t value=0;
@@ -114,11 +104,11 @@ static dl_schedule_status timing(J *rule,int64_t now,const dl_schedule_record *s
         if(fields==2&&integer(rule,"utcMs",&value))
             return dl_schedule_first(DL_SCHEDULE_AT,value,now,&out->occurrence_ms);
         if(fields!=4)return DL_SCHEDULE_INVALID;
-        const char *name=string(rule,"timeZone");
+        const char *name=str(rule,"timeZone");
         dl_schedule_posix_zone *owner=dl_schedule_posix_zone_open(SCHEDULE_ZONE_ROOT,name);
         if(!owner)return DL_SCHEDULE_INVALID;
         dl_schedule_zone zone=dl_schedule_posix_zone_callbacks(owner);
-        dl_schedule_status status=dl_schedule_local_at(&zone,string(rule,"date"),string(rule,"time"),
+        dl_schedule_status status=dl_schedule_local_at(&zone,str(rule,"date"),str(rule,"time"),
                                                        now,&out->occurrence_ms);
         dl_schedule_posix_zone_close(owner);
         return status;
@@ -135,17 +125,17 @@ static dl_schedule_status timing(J *rule,int64_t now,const dl_schedule_record *s
     dl_schedule_status status;
     if(!strcmp(kind,"cron")){
         if(fields!=3)return DL_SCHEDULE_INVALID;
-        status=dl_schedule_calendar_cron(string(rule,"expression"),&calendar);
+        status=dl_schedule_calendar_cron(str(rule,"expression"),&calendar);
     }else if(!strcmp(kind,"weekly")){
         if(fields!=4||!integer(rule,"weekdayMask",&value)||value<1||value>127)return DL_SCHEDULE_INVALID;
-        status=dl_schedule_calendar_clock(DL_SCHEDULE_WEEKLY,string(rule,"time"),(unsigned)value,&calendar);
+        status=dl_schedule_calendar_clock(DL_SCHEDULE_WEEKLY,str(rule,"time"),(unsigned)value,&calendar);
     }else if(!strcmp(kind,"daily")){
         if(fields!=3)return DL_SCHEDULE_INVALID;
-        status=dl_schedule_calendar_clock(DL_SCHEDULE_DAILY,string(rule,"time"),0,&calendar);
+        status=dl_schedule_calendar_clock(DL_SCHEDULE_DAILY,str(rule,"time"),0,&calendar);
     }else return DL_SCHEDULE_INVALID;
     if(status!=DL_SCHEDULE_OK)return status;
     *recurring=1;
-    dl_schedule_posix_zone *owner=dl_schedule_posix_zone_open(SCHEDULE_ZONE_ROOT,string(rule,"timeZone"));
+    dl_schedule_posix_zone *owner=dl_schedule_posix_zone_open(SCHEDULE_ZONE_ROOT,str(rule,"timeZone"));
     if(!owner)return DL_SCHEDULE_INVALID;
     dl_schedule_zone zone=dl_schedule_posix_zone_callbacks(owner);
     status=stored?dl_schedule_calendar_due(&calendar,&zone,stored->target_ms,now,out):
@@ -175,6 +165,7 @@ static J *view(const dl_schedule_record *record)
     json_object_object_add(data,"revision",json_object_new_int64(record->revision));
     json_object_object_add(data,"targetMs",json_object_new_int64(record->target_ms));
     const char *state=record->state==DL_SCHEDULE_ACTIVE?"active":
+        record->state==DL_SCHEDULE_PAUSED?"paused":
         record->state==DL_SCHEDULE_EXHAUSTED?"exhausted":"cancelled";
     json_object_object_add(data,"state",json_object_new_string(state));
     return data;
@@ -192,47 +183,64 @@ static J *read_schedule(dc_store *s,const char *chat,const char *id)
 
 /* A cursor is the last returned sort key. It remains usable after that row is
  * edited or cancelled, and the query always stays within the requested chat. */
-static J *schedule_page(J *items,int more)
+static J *schedule_page(J *items,int more,int history,int64_t as_of)
 {
     J *data=json_object_new_object(),*next=more?json_object_new_object():NULL;
-    if(!data||(more&&!next)){
-        json_object_put(data);
-        json_object_put(next);
-        json_object_put(items);
-        return reply("schedule_storage_error",NULL);
-    }
-    if(next){
+    if(!data)goto failed;
+    if(as_of>=0&&!put(data,"asOfMs",json_object_new_int64(as_of)))goto failed;
+    if(more){
         J *last=json_object_array_get_idx(items,json_object_array_length(items)-1);
-        json_object_object_add(next,"targetMs",json_object_get(get(last,"targetMs")));
-        json_object_object_add(next,"id",json_object_get(get(last,"id")));
-        json_object_object_add(data,"next",next);
+        if(!put(next,"id",json_object_get(get(last,"id"))))goto failed;
+        if(history){
+            if(!put(next,"revision",json_object_get(get(last,"revision")))||
+               !put(next,"occurrenceMs",json_object_get(get(last,"occurrenceMs"))))goto failed;
+        }else if(!put(next,"targetMs",json_object_get(get(last,"targetMs"))))goto failed;
+        if(!put(data,"next",json_object_get(next)))goto failed;
     }
-    json_object_object_add(data,"items",items);
+    if(!put(data,"items",json_object_get(items)))goto failed;
+    json_object_put(items);
+    json_object_put(next);
     return reply(NULL,data);
+failed:
+    json_object_put(data);
+    json_object_put(next);
+    json_object_put(items);
+    return reply("schedule_storage_error",NULL);
 }
 
-static J *list_schedules(dc_store *s,const char *chat,J *page_request)
+static J *list_schedules(dc_store *s,const char *chat,J *page_request,int paused)
 {
     int64_t target=INT64_MIN;
     const char *after_id="";
     J *after=NULL;
     if(page_request&&json_object_object_get_ex(page_request,"after",&after)){
-        after_id=string(after,"id");
+        after_id=str(after,"id");
         if(!json_object_is_type(after,json_type_object)||json_object_object_length(after)!=2||
            !valid(after_id)||!integer(after,"targetMs",&target)||
            target<DL_SCHEDULE_MIN_MS||target>DL_SCHEDULE_MAX_MS)
             return reply("schedule_invalid_request",NULL);
     }
+    /* 先在本次快照内截取已到期的记录，再用多读一行的结果决定是否有下一页。 */
+    int64_t as_of=-1;
+    J *due=NULL;
+    if(page_request&&json_object_object_get_ex(page_request,"dueOnly",&due)){
+        if(paused||!json_object_is_type(due,json_type_boolean)||!json_object_get_boolean(due))
+            return reply("schedule_invalid_request",NULL);
+        as_of=wall_clock();
+        if(as_of<0)return reply("schedule_clock_unavailable",NULL);
+    }
     const size_t limit=page_request?SCHEDULE_CATALOG_PAGE_SIZE:DL_SCHEDULE_SCAN_MAX;
     sqlite3_stmt *q=NULL;
     const char *sql="SELECT id FROM session_schedules WHERE identity='local' AND session=?"
-        " AND state=1 AND (target_ms,id)>(?2,?3) ORDER BY target_ms,id LIMIT ?4";
+        " AND state=?5 AND (target_ms,id)>(?2,?3) AND target_ms<=?6 ORDER BY target_ms,id LIMIT ?4";
     J *array=json_object_new_array();
     if(!array||sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK||
        sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
        sqlite3_bind_int64(q,2,target)!=SQLITE_OK||
        sqlite3_bind_text(q,3,after_id,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
-       sqlite3_bind_int(q,4,(int)limit+1)!=SQLITE_OK)goto failed;
+       sqlite3_bind_int(q,4,(int)limit+1)!=SQLITE_OK||
+       sqlite3_bind_int(q,5,paused?DL_SCHEDULE_PAUSED:DL_SCHEDULE_ACTIVE)!=SQLITE_OK||
+       sqlite3_bind_int64(q,6,as_of<0?INT64_MAX:as_of)!=SQLITE_OK)goto failed;
     int rc;
     while((rc=sqlite3_step(q))==SQLITE_ROW){
         if(json_object_array_length(array)==limit)break;
@@ -246,17 +254,75 @@ static J *list_schedules(dc_store *s,const char *chat,J *page_request)
     /* Only the paged operation can represent a partial result. */
     if(rc!=SQLITE_DONE&&!(page_request&&rc==SQLITE_ROW))goto failed;
     sqlite3_finalize(q);
-    return page_request?schedule_page(array,rc==SQLITE_ROW):reply(NULL,array);
+    return page_request?schedule_page(array,rc==SQLITE_ROW,0,as_of):reply(NULL,array);
 failed:
     sqlite3_finalize(q);
     json_object_put(array);
     return reply("schedule_storage_error",NULL);
 }
 
+/* 只展示与原聊天消息一同提交的回执。到期和耗尽都不能证明执行成功。
+ * 用完整回执键找回同一快照中的决策时间，避免批量投递在分页边界漏项。 */
+static J *schedule_history(dc_store *s,const char *chat,J *request)
+{
+    static const char *const states[]={NULL,"running","completed","failed","stopped",
+                                      "interrupted","effect_unknown"};
+    const char *id="";
+    int64_t revision=0,occurrence=0,decision=DL_SCHEDULE_MAX_MS+1;
+    J *before=NULL;
+    dl_schedule_receipt receipt;
+    if(json_object_object_get_ex(request,"before",&before)){
+        id=str(before,"id");
+        if(!valid(id)||json_object_object_length(before)!=3||
+           !integer(before,"revision",&revision)||revision<1||
+           !integer(before,"occurrenceMs",&occurrence)||
+           dl_schedule_store_receipt(s->db,scope(chat),id,revision,occurrence,&receipt)!=DL_SCHEDULE_STORE_OK)
+            return reply("schedule_invalid_request",NULL);
+        decision=receipt.decision_ms;
+    }
+    const char *sql="SELECT id,revision,occurrence_ms FROM session_schedule_receipts"
+        " WHERE identity='local' AND session=?1 AND (decision_ms,id,revision,occurrence_ms)<(?2,?3,?4,?5)"
+        " ORDER BY decision_ms DESC,id DESC,revision DESC,occurrence_ms DESC LIMIT ?6";
+    sqlite3_stmt *q=NULL;
+    J *rows=json_object_new_array();
+    if(!rows||sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK||
+       sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
+       sqlite3_bind_int64(q,2,decision)!=SQLITE_OK||sqlite3_bind_text(q,3,id,-1,SQLITE_TRANSIENT)!=SQLITE_OK||
+       sqlite3_bind_int64(q,4,revision)!=SQLITE_OK||sqlite3_bind_int64(q,5,occurrence)!=SQLITE_OK||
+       sqlite3_bind_int(q,6,SCHEDULE_CATALOG_PAGE_SIZE+1)!=SQLITE_OK)goto failed;
+    int rc;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        if(json_object_array_length(rows)==SCHEDULE_CATALOG_PAGE_SIZE)break;
+        id=(const char *)sqlite3_column_text(q,0);
+        revision=sqlite3_column_int64(q,1);
+        occurrence=sqlite3_column_int64(q,2);
+        if(!valid(id)||strlen(id)!=(size_t)sqlite3_column_bytes(q,0)||
+           sqlite3_column_type(q,1)!=SQLITE_INTEGER||sqlite3_column_type(q,2)!=SQLITE_INTEGER||
+           dl_schedule_store_receipt(s->db,scope(chat),id,revision,occurrence,&receipt)!=DL_SCHEDULE_STORE_OK||
+           occurrence>receipt.decision_ms)goto failed;
+        J *row=json_object_new_object();
+        if(!row||json_object_array_add(rows,row)){json_object_put(row);goto failed;}
+        if(!put(row,"id",json_object_new_string(id))||
+           !put(row,"revision",json_object_new_int64(revision))||
+           !put(row,"occurrenceMs",json_object_new_int64(occurrence))||
+           !put(row,"decisionMs",json_object_new_int64(receipt.decision_ms))||
+           !put(row,"sourceSequence",json_object_new_int64(receipt.source_sequence))||
+           !put(row,"run",json_object_new_string(receipt.run))||
+           !put(row,"state",json_object_new_string(states[receipt.state])))goto failed;
+    }
+    if(rc!=SQLITE_DONE&&rc!=SQLITE_ROW)goto failed;
+    sqlite3_finalize(q);
+    return schedule_page(rows,rc==SQLITE_ROW,1,-1);
+failed:
+    sqlite3_finalize(q);
+    json_object_put(rows);
+    return reply("schedule_storage_error",NULL);
+}
+
 static int canonicalize_rule_zone(J *rule)
 {
     if(!get(rule,"timeZone"))return 1;
-    const char *original=string(rule,"timeZone");
+    const char *original=str(rule,"timeZone");
     const char *canonical=dl_schedule_zone_canonical(original);
     if(!canonical)return 0;
     if(!strcmp(original,canonical))return 1;
@@ -271,7 +337,7 @@ static J *edit_schedule(dc_store *s,const char *chat,const char *id,J *request)
 {
     int64_t now=wall_clock(),revision=0,seen=0;
     if(now<0)return reply("schedule_clock_unavailable",NULL);
-    const char *title=string(request,"title"),*prompt=string(request,"prompt");
+    const char *title=str(request,"title"),*prompt=str(request,"prompt");
     J *rule=get(request,"timing");
     dl_schedule_record before={0};
     if(id){
@@ -294,7 +360,7 @@ static J *edit_schedule(dc_store *s,const char *chat,const char *id,J *request)
         same=zone_ok&&prior&&json_object_equal(prior,rule);
     }
     if(same)rule=prior;
-    if(same&&before.state==DL_SCHEDULE_ACTIVE&&title&&prompt&&
+    if(same&&(before.state==DL_SCHEDULE_ACTIVE||before.state==DL_SCHEDULE_PAUSED)&&title&&prompt&&
        !strcmp(title,before.title)&&!strcmp(prompt,before.prompt)){
         J *data=view(&before);
         json_object_put(prior);
@@ -331,19 +397,80 @@ static J *edit_schedule(dc_store *s,const char *chat,const char *id,J *request)
     return error?reply(error,NULL):read_schedule(s,chat,id?id:generated);
 }
 
+/* 启用与真正投递共用同一份持久规则校验。若时区失效或周期标志损坏，
+ * 保留暂停状态，避免一个错误条目阻断同批其他提醒。 */
+static int stored_occurrence(const dl_schedule_record *record,int64_t now,dl_schedule_occurrence *out)
+{
+    J *rule=dunlin_json_parse(record->rule,strlen(record->rule));
+    int recurring=0;
+    dl_schedule_status result=timing(rule,now,record,out,&recurring);
+    json_object_put(rule);
+    return result==DL_SCHEDULE_OK&&recurring==record->recurring;
+}
+
+/* 暂停只改变后续准入资格，不回退已准入的投递或改变其结果。启用保留原
+ * 触发时间，错过的重复项由原调度器合并。修改版本使暂停前的邀约失效。 */
+static J *change_schedule_state(dc_store *s,const char *chat,const char *id,J *request,int enable)
+{
+    int64_t revision,target;
+    if(!integer(request,"revision",&revision)||revision<1||revision==INT64_MAX||
+       !integer(request,"targetMs",&target)||target<DL_SCHEDULE_MIN_MS||target>DL_SCHEDULE_MAX_MS)
+        return reply("schedule_invalid_request",NULL);
+    if(enable){
+        dl_schedule_record prior={0};
+        const char *error=storage_error(dl_schedule_store_get(s->db,scope(chat),id,&prior));
+        if(error)return reply(error,NULL);
+        dl_schedule_occurrence occurrence={0};
+        if(prior.revision!=revision||prior.target_ms!=target||prior.state!=DL_SCHEDULE_PAUSED)
+            error="schedule_stale";
+        else if(!stored_occurrence(&prior,target,&occurrence))error="schedule_invalid_timing";
+        dl_schedule_record_clear(&prior);
+        if(error)return reply(error,NULL);
+    }
+    sqlite3_stmt *q=NULL;
+    const char *sql="UPDATE session_schedules SET state=?1,revision=revision+1"
+        " WHERE identity='local' AND session=?2 AND id=?3 AND state=?4 AND revision=?5 AND target_ms=?6";
+    int ok=sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK&&
+        sqlite3_bind_int(q,1,enable?DL_SCHEDULE_ACTIVE:DL_SCHEDULE_PAUSED)==SQLITE_OK&&
+        sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+        sqlite3_bind_text(q,3,id,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+        sqlite3_bind_int(q,4,enable?DL_SCHEDULE_PAUSED:DL_SCHEDULE_ACTIVE)==SQLITE_OK&&
+        sqlite3_bind_int64(q,5,revision)==SQLITE_OK&&sqlite3_bind_int64(q,6,target)==SQLITE_OK&&
+        sqlite3_step(q)==SQLITE_DONE;
+    sqlite3_finalize(q);
+    if(!ok)return reply("schedule_storage_error",NULL);
+    return sqlite3_changes(s->db)==1?read_schedule(s,chat,id):reply("schedule_stale",NULL);
+}
+
 static J *request_schedule(dc_store *s,J *request,const char *op,const char *chat)
 {
     if(!controlled_chat(s,chat))return reply("schedule_root_chat_required",NULL);
-    const char *id=string(request,"id");
+    const char *id=str(request,"id");
     if(!strcmp(op,"schedule.create"))return edit_schedule(s,chat,NULL,request);
-    if(!strcmp(op,"schedule.list"))return list_schedules(s,chat,NULL);
-    if(!strcmp(op,"schedule.listPage"))return list_schedules(s,chat,request);
+    if(!strcmp(op,"schedule.list"))return list_schedules(s,chat,NULL,0);
+    if(!strcmp(op,"schedule.listPage"))return list_schedules(s,chat,request,0);
+    if(!strcmp(op,"schedule.pausedPage"))return list_schedules(s,chat,request,1);
+    if(!strcmp(op,"schedule.history"))return schedule_history(s,chat,request);
     if(!valid(id))return reply("schedule_invalid_request",NULL);
     if(!strcmp(op,"schedule.get"))return read_schedule(s,chat,id);
     if(!strcmp(op,"schedule.update"))return edit_schedule(s,chat,id,request);
+    if(!strcmp(op,"schedule.pause"))return change_schedule_state(s,chat,id,request,0);
+    if(!strcmp(op,"schedule.enable"))return change_schedule_state(s,chat,id,request,1);
     if(!strcmp(op,"schedule.delete")){
         int64_t revision;
         if(!integer(request,"revision",&revision))return reply("schedule_invalid_request",NULL);
+        /* 保留原客户端只提交版本号的契约。携带时间时还要防止同一版本的重复项已推进。 */
+        J *value=NULL;
+        if(json_object_object_get_ex(request,"targetMs",&value)){
+            int64_t seen;
+            if(!integer(request,"targetMs",&seen))return reply("schedule_invalid_request",NULL);
+            dl_schedule_record before={0};
+            const char *check=storage_error(dl_schedule_store_get(s->db,scope(chat),id,&before));
+            if(check)return reply(check,NULL);
+            int current=seen==before.target_ms;
+            dl_schedule_record_clear(&before);
+            if(!current)return reply("schedule_stale",NULL);
+        }
         const char *error=storage_error(dl_schedule_store_cancel(s->db,scope(chat),id,revision));
         return error?reply(error,NULL):read_schedule(s,chat,id);
     }
@@ -352,10 +479,11 @@ static J *request_schedule(dc_store *s,J *request,const char *op,const char *cha
 
 J *dc_schedule_request(dc_store *s,J *request)
 {
-    const char *op=string(request,"op"),*chat=string(request,"chat");
+    const char *op=str(request,"op"),*chat=str(request,"chat");
     if(!op||!valid(chat)||dc_agents_job_input(s))return reply("schedule_root_chat_required",NULL);
-    if(!strcmp(op,"schedule.get"))return request_schedule(s,request,op,chat);
-    const char *transaction=!strcmp(op,"schedule.listPage")?"BEGIN":"BEGIN IMMEDIATE";
+    int reading=!strcmp(op,"schedule.get")||!strcmp(op,"schedule.listPage")||
+        !strcmp(op,"schedule.pausedPage")||!strcmp(op,"schedule.history");
+    const char *transaction=reading?"BEGIN":"BEGIN IMMEDIATE";
     if(sqlite3_exec(s->db,transaction,NULL,NULL,NULL)!=SQLITE_OK)
         return reply("schedule_storage_error",NULL);
     J *out=request_schedule(s,request,op,chat);
@@ -372,7 +500,7 @@ static const char *basis(dc_store *s,const char *chat,const char *profile,char o
     if(!valid(chat)||!valid(profile))return "schedule_route_required";
     if(!dc_chat_autonomous_ready(s,chat))return "schedule_chat_unavailable_or_busy";
     J *binding=dc_native_followup_basis(s,chat),*data=get(binding,"data");
-    const char *current=string(data,"model"),*hash=string(data,"basis"),*error=NULL;
+    const char *current=str(data,"model"),*hash=str(data,"basis"),*error=NULL;
     if(!json_object_get_boolean(get(binding,"ok"))||!hash||strlen(hash)!=64)
         error="schedule_chat_unavailable_or_busy";
     else if(!current||strcmp(current,profile))error="schedule_route_changed";
@@ -416,8 +544,32 @@ char *dc_schedule_next_due(dc_store *s,int64_t now_ms,const char *after_chat)
 
 void dc_schedule_batch_clear(dc_schedule_batch *batch)
 {
-    for(size_t i=0;i<DL_SCHEDULE_SCAN_MAX;++i)dl_schedule_record_clear(&batch->records[i]);
     free(batch->prompt);
+}
+
+static const char *prepare_reminders(dc_schedule_batch *batch,const char *profile,int64_t now,
+    const dl_schedule_record *records,size_t count)
+{
+    batch->prompt=malloc(SCHEDULE_PROMPT_MAX);
+    if(!batch->prompt)return "schedule_storage_error";
+    memcpy(batch->profile,profile,strlen(profile)+1);
+    batch->decision_ms=now;
+    size_t used=0;
+    for(size_t i=0;i<count;++i){
+        const dl_schedule_record *record=&records[i];
+        dl_schedule_occurrence occurrence={0};
+        if(!stored_occurrence(record,now,&occurrence))return "schedule_unusable_rule";
+        int written=snprintf(batch->prompt+used,SCHEDULE_PROMPT_MAX-used,
+            "%s[Scheduled reminder] %s\n%s",used?"\n\n":"",record->title,record->prompt);
+        if(written<0)return "schedule_storage_error";
+        if((size_t)written>=SCHEDULE_PROMPT_MAX-used){batch->prompt[used]=0;break;}
+        used+=(size_t)written;
+        memcpy(batch->ids[i],record->id,strlen(record->id)+1);
+        batch->deliveries[i]=(dl_schedule_delivery){batch->ids[i],record->revision,
+                                                  record->target_ms,occurrence};
+        ++batch->count;
+    }
+    return batch->count?NULL:"schedule_unusable_rule";
 }
 
 const char *dc_schedule_offer(dc_store *s,const char *chat,const char *profile,int64_t now,
@@ -425,34 +577,16 @@ const char *dc_schedule_offer(dc_store *s,const char *chat,const char *profile,i
 {
     const char *error=basis(s,chat,profile,batch->basis);
     if(error)return error;
+    dl_schedule_record records[DL_SCHEDULE_SCAN_MAX]={0};
     size_t count=0;
-    error=storage_error(dl_schedule_store_due(s->db,scope(chat),now,batch->records,
+    error=storage_error(dl_schedule_store_due(s->db,scope(chat),now,records,
                                               DL_SCHEDULE_SCAN_MAX,&count));
     if(error)return error;
     if(!count)return "schedule_not_due";
-    batch->prompt=malloc(SCHEDULE_PROMPT_MAX);
-    if(!batch->prompt)return "schedule_storage_error";
-    memcpy(batch->profile,profile,strlen(profile)+1);
-    batch->decision_ms=now;
-    size_t used=0;
-    for(size_t i=0;i<count;++i){
-        dl_schedule_record *record=&batch->records[i];
-        J *rule=dunlin_json_parse(record->rule,strlen(record->rule));
-        dl_schedule_occurrence occurrence={0};
-        int recurring=0;
-        dl_schedule_status result=timing(rule,now,record,&occurrence,&recurring);
-        json_object_put(rule);
-        if(result!=DL_SCHEDULE_OK||recurring!=record->recurring)return "schedule_unusable_rule";
-        int written=snprintf(batch->prompt+used,SCHEDULE_PROMPT_MAX-used,
-            "%s[Scheduled reminder] %s\n%s",used?"\n\n":"",record->title,record->prompt);
-        if(written<0)return "schedule_storage_error";
-        if((size_t)written>=SCHEDULE_PROMPT_MAX-used){batch->prompt[used]=0;break;}
-        used+=(size_t)written;
-        batch->deliveries[i]=(dl_schedule_delivery){record->id,record->revision,
-                                                  record->target_ms,occurrence};
-        ++batch->count;
-    }
-    return batch->count?NULL:"schedule_unusable_rule";
+    error=prepare_reminders(batch,profile,now,records,count);
+    /* Only the assembled prompt and delivery IDs survive into the model call. */
+    for(size_t i=0;i<count;++i)dl_schedule_record_clear(&records[i]);
+    return error;
 }
 
 J *dc_schedule_source(const dc_schedule_batch *batch)
@@ -529,7 +663,7 @@ static J *model_view(J *record,int64_t now)
 {
     int64_t target=0;
     J *rule=get(record,"timing");
-    const char *kind=string(rule,"kind");
+    const char *kind=str(rule,"kind");
     if(!kind||!integer(record,"targetMs",&target))return NULL;
     int64_t seconds=target/1000-(target%1000<0);
     time_t epoch=(time_t)seconds;
@@ -553,7 +687,7 @@ static J *model_view(J *record,int64_t now)
     if(!strcmp(kind,"every"))copy_field(out,rule,"seconds","everySeconds");
     if(strcmp(kind,"at")&&get(rule,"timeZone"))copy_field(out,rule,"timeZone","timeZone");
     if(!strcmp(kind,"daily")||!strcmp(kind,"weekly")){
-        const char *time=string(rule,"time");
+        const char *time=str(rule,"time");
         if(!time){json_object_put(out);return NULL;}
         char formatted[13];
         size_t length=strlen(time);
@@ -600,7 +734,7 @@ static int live_chat_run(dc_store *s,const char *chat,const char *run)
 
 static J *model_operation(dc_store *s,const char *chat,dc_schedule_tool tool,J *request,int *changed)
 {
-    const char *op=string(request,"op"),*id=string(request,"id");
+    const char *op=str(request,"op"),*id=str(request,"id");
     const int edit=tool==DC_SCHEDULE_UPDATE||tool==DC_SCHEDULE_DELETE;
     const char *flag=tool==DC_SCHEDULE_UPDATE?"updated":"deleted";
     if(edit){
@@ -613,7 +747,8 @@ static J *model_operation(dc_store *s,const char *chat,dc_schedule_tool tool,J *
         json_object_object_add(request,"revision",json_object_new_int64(current.revision));
         json_object_object_add(request,"targetMs",json_object_new_int64(current.target_ms));
         dl_schedule_record_clear(&current);
-        if(state==DL_SCHEDULE_CANCELLED)return edit_result(id,flag,"schedule_not_found");
+        if(state==DL_SCHEDULE_CANCELLED||state==DL_SCHEDULE_PAUSED)
+            return edit_result(id,flag,"schedule_not_found");
         if(state==DL_SCHEDULE_EXHAUSTED&&tool==DC_SCHEDULE_UPDATE)
             return edit_result(id,flag,"schedule_ended");
     }
@@ -621,7 +756,7 @@ static J *model_operation(dc_store *s,const char *chat,dc_schedule_tool tool,J *
     if(now<0)return tool_error("internal_error");
     J *rule=get(request,"timing");
     if(integer(rule,"utcMs",&at)&&at<=now)return tool_error("not_future");
-    const char *zone_name=string(rule,"timeZone");
+    const char *zone_name=str(rule,"timeZone");
     if(zone_name){
         const char *canonical=dl_schedule_zone_canonical(zone_name);
         dl_schedule_posix_zone *zone=dl_schedule_posix_zone_open(SCHEDULE_ZONE_ROOT,canonical);
@@ -640,7 +775,7 @@ static J *model_operation(dc_store *s,const char *chat,dc_schedule_tool tool,J *
             }
         }else value=model_view(data,now);
     }else{
-        const char *error=string(operation,"error");
+        const char *error=str(operation,"error");
         if(error&&!strcmp(error,"schedule_invalid_timing"))value=tool_error("invalid_rule");
         else if(edit&&error&&!strcmp(error,"schedule_stale"))value=edit_result(id,flag,"schedule_conflict");
         else value=tool_error("internal_error");
@@ -658,7 +793,7 @@ ah_status dc_schedule_model_request(dc_store *s,const char *chat,const char *run
         return AH_CANCELLED;
     }
     J *value=NULL;
-    const char *error=string(request,"_error");
+    const char *error=str(request,"_error");
     if(!began)value=tool_error("internal_error");
     else if(dc_agents_job_input(s)||!controlled_chat(s,chat))value=tool_error("subagent_session");
     else if(!live_chat_run(s,chat,run))value=tool_error("internal_error");

@@ -26,7 +26,7 @@ static int recovery_review_inputs(dc_store *s, extension_state *e,
 {
     if (!client_data_digest(digest)) return 0;
     memcpy(review->package_digest, digest, sizeof review->package_digest);
-    hash_configuration(json_object_to_json_string_ext(config, JSON_C_TO_STRING_PLAIN),
+    dl_switch_config_hash(json_object_to_json_string_ext(config, JSON_C_TO_STRING_PLAIN),
         review->configuration_digest);
     if (guest_assets) {
         if (!client_data_digest(guest_assets)) return 0;
@@ -35,7 +35,7 @@ static int recovery_review_inputs(dc_store *s, extension_state *e,
         if (!dc_worker_alive(e->dsh)) return 0;
         J *identity = compat_live_identity(s, e);
         if (!identity) return 0;
-        hash_configuration(json_object_to_json_string_ext(identity, JSON_C_TO_STRING_PLAIN),
+        dl_switch_config_hash(json_object_to_json_string_ext(identity, JSON_C_TO_STRING_PLAIN),
             review->engine_digest);
         json_object_put(identity);
     }

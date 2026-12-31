@@ -128,44 +128,56 @@ static bool source_digest(const char *source, size_t size, const char *hex) {
            digest_matches(digest, length, hex);
 }
 
-static bool replace_source(const char *path, const char *source, size_t offset,
-                           const char *old, const char *replacement, const char *after) {
+static bool patch_source(char **bytes, struct json_object *step) {
+    const char *before = field(step, "original_sha256"), *after = field(step, "patched_sha256");
+    const char *old = field(step, "old"), *replacement = field(step, "new");
+    const char *source = *bytes;
+    if (!source || !checksum(before) || !checksum(after) || !old || !*old || !replacement ||
+        strlen(replacement) > patch_limit) return false;
+    if (source_digest(source, strlen(source), after)) return true;
+    if (!source_digest(source, strlen(source), before)) return false;
+    const char *position = strstr(source, old);
+    if (!position || strstr(position + strlen(old), old)) return false;
+    size_t offset = (size_t)(position - source);
     size_t replacement_size = strlen(replacement);
     size_t old_size = strlen(old);
     size_t size = strlen(source) - old_size + replacement_size;
+    if (size > patch_limit) return false;
     char *patched = malloc(size + 1);
     if (!patched) return false;
     memcpy(patched, source, offset);
     memcpy(patched + offset, replacement, replacement_size);
     strcpy(patched + offset + replacement_size, source + offset + old_size);
 
-    /* This source tree is private to one dependency build. */
-    bool ok = false;
-    if (source_digest(patched, size, after)) {
-        FILE *file = fopen(path, "wb");
-        if (file) {
-            ok = fwrite(patched, 1, size, file) == size;
-            if (fclose(file) != 0) ok = false;
-        }
+    if (!source_digest(patched, size, after)) {
+        free(patched);
+        return false;
     }
-    free(patched);
-    return ok;
+    free(*bytes);
+    *bytes = patched;
+    return true;
 }
 
 static bool patch_json_c(const char *spec, const char *path) {
     struct json_object *patch = read_json(spec);
-    const char *before = field(patch, "original_sha256"), *after = field(patch, "patched_sha256");
-    const char *old = field(patch, "old"), *replacement = field(patch, "new");
+    struct json_object *ownership = NULL;
+    if (patch) json_object_object_get_ex(patch, "root_ownership", &ownership);
+    const char *intermediate = field(patch, "patched_sha256");
+    const char *previous = field(ownership, "original_sha256");
+    const char *after = field(ownership, "patched_sha256");
     char *source = read_source(path);
     bool ok = false;
-    if (source && checksum(before) && checksum(after) && old && *old && replacement &&
-        strlen(replacement) <= patch_limit) {
-        size_t size = strlen(source);
-        if (source_digest(source, size, after)) ok = true;
-        else if (source_digest(source, size, before)) {
-            const char *position = strstr(source, old);
-            if (position && !strstr(position + strlen(old), old))
-                ok = replace_source(path, source, (size_t)(position - source), old, replacement, after);
+    if (source && checksum(intermediate) && checksum(previous) &&
+        !strcmp(intermediate, previous) && checksum(after)) {
+        if (source_digest(source, strlen(source), after)) ok = true;
+        else if (patch_source(&source, patch) && patch_source(&source, ownership)) {
+            /* 两阶段摘要都通过后才写入本轮私有构建源目录。 */
+            size_t size = strlen(source);
+            FILE *file = fopen(path, "wb");
+            if (file) {
+                ok = fwrite(source, 1, size, file) == size;
+                if (fclose(file) != 0) ok = false;
+            }
         }
     }
     free(source);

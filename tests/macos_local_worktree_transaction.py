@@ -45,7 +45,7 @@ def main():
     transaction = lib.workspace_run_local_worktree
     transaction.argtypes = [C.POINTER(Worktree), C.POINTER(Limits), Callback, C.c_void_p, C.POINTER(Result)]
     transaction.restype = C.c_int
-    inspect = lib.workspace_guest_operation_inspect
+    inspect = lib.workspace_local_operation_inspect
     inspect.argtypes = [C.c_int, C.c_char_p, C.POINTER(LaunchReceipt)]
     inspect.restype = C.c_int
     binaries = root / "supervisor", root / "Transaction Fixture.app/Contents/MacOS/dunlin-project-command"

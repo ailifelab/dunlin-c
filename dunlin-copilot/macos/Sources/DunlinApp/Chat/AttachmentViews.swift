@@ -22,11 +22,15 @@ struct AttachmentCard: View {
             }
           }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(store.attachmentBusy)
+          .help(appText("attachment_views.look_attachment_content_e6fd27db0", "\(attachment.name)"))
+          .accessibilityLabel(appText("attachment_views.view_attachments_f5fa732be", "\(attachment.name)", "\(attachment.detail)"))
           .accessibilityIdentifier(pending ? "attachment.pending.preview" : "attachment.history.\(attachment.id)")
         if pending {
           Button { store.removeAttachment(attachment) } label: {
             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-          }.buttonStyle(.plain).help("移除待发附件")
+          }.buttonStyle(.plain).help(appText("attachment_views.remove_pending_attachment_9c883601f"))
+            .accessibilityLabel(appText("attachment_views.remove_pending_attachments_23cd24e84", "\(attachment.name)"))
+            .accessibilityHint(appText("attachment_views.removes_original_document_831b24c02"))
             .disabled(attachment.id == store.pendingAttachment?.id ? !store.canEditAttachment : !store.canOrganizeDraftAttachments)
             .accessibilityIdentifier("attachment.remove")
         }
@@ -35,7 +39,7 @@ struct AttachmentCard: View {
         Button { store.viewAttachment(attachment, chat: chat) } label: {
           Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 300, maxHeight: 220)
             .clipShape(RoundedRectangle(cornerRadius: 8))
-        }.buttonStyle(.plain).accessibilityLabel("预览图片 \(attachment.name)")
+        }.buttonStyle(.plain).accessibilityLabel(appText("attachment_views.preview_picture_4a2388999", "\(attachment.name)"))
       }
     }.padding(12).background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
       .task(id: "\(store.identityEpoch):\(chat):\(attachment.id):\(pending)") {
@@ -68,22 +72,22 @@ struct AttachmentPreviewView: View {
   @State private var imageRequest = UUID()
   var body: some View {
     VStack(alignment: .leading, spacing: 22) {
-      Text(selection.adding ? "添加本轮上下文" : "查看原始附件")
+      Text(selection.adding ? appText("attachment_views.add_context_e337a057f") : appText("attachment_views.view_original_attachments_d3bab50b7"))
         .font(.title.weight(.semibold))
       Text(selection.adding
-        ? (selection.payload.format == "file" ? "消息会提供文件信息，允许读取工具时模型可按需读取。" : "这些内容将在下一条消息中发送给所选模型。")
-        : (selection.payload.format == "file" ? "可以将已保存的原文件导出到所选位置。" : "此处展示已保存的原始内容，切换模型不会删除附件。"))
+        ? (selection.payload.format == "file" ? appText("attachment_views.messages_provide_file_informat_7ab5462bf") : appText("attachment_views.these_sent_4610cd800"))
+        : (selection.payload.format == "file" ? appText("attachment_views.export_saved_d9e7f1b8a") : appText("attachment_views.displays_original_stored_conte_2091d6b14")))
         .font(.callout).foregroundStyle(.secondary)
       VStack(alignment: .leading, spacing: 6) {
         Text(selection.payload.name).font(.headline.weight(.medium))
         Text(selection.payload.record.detail).font(.caption).foregroundStyle(.secondary)
         if selection.payload.kind == "screenshot" {
-          Text("系统选取的窗口或屏幕 · 最长边 1024 像素 · SDR PNG")
+          Text(appText("attachment_views.system_selected_window_screen_d6e7cc5ed"))
             .font(.caption).foregroundStyle(.secondary)
         }
       }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
-      Text(selection.payload.format == "file" ? "文件信息" : "内容预览").font(.body.weight(.semibold))
+      Text(selection.payload.format == "file" ? appText("attachment_views.file_information_800e19b42") : appText("attachment_views.content_preview_fb12af752")).font(.body.weight(.semibold))
       Group {
         if selection.payload.format == "png" {
           if let image {
@@ -91,14 +95,14 @@ struct AttachmentPreviewView: View {
               Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 660, maxHeight: 340)
                 .padding(14)
             }
-          } else if decoding { ProgressView("正在读取图片…").frame(maxWidth: .infinity, maxHeight: .infinity) }
-          else { ContentUnavailableView("系统无法显示这张 PNG", systemImage: "photo.badge.exclamationmark") }
+          } else if decoding { ProgressView(appText("attachment_views.reading_pictures_0ecc16e7f")).frame(maxWidth: .infinity, maxHeight: .infinity) }
+          else { ContentUnavailableView(appText("attachment_views.system_show_a313cda45"), systemImage: "photo.badge.exclamationmark") }
         } else if selection.payload.format == "file" {
-          ContentUnavailableView("二进制文件", systemImage: "doc",
+          ContentUnavailableView(appText("attachment_views.binary_file_4e8c1baac"), systemImage: "doc",
             description: Text(selection.payload.mime))
         } else {
           ScrollView {
-            Text(selection.payload.text?.isEmpty == false ? selection.payload.text! : "（空文本文件）")
+            Text(selection.payload.text?.isEmpty == false ? selection.payload.text! : appText("attachment_views.empty_text_files_e42ef7b36"))
               .font(.system(.body, design: .monospaced)).textSelection(.enabled)
               .frame(maxWidth: .infinity, alignment: .leading).padding(16)
           }
@@ -108,8 +112,8 @@ struct AttachmentPreviewView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1), lineWidth: 1))
       if selection.adding {
         Text(selection.expectedID == nil
-          ? "正文为本次读取快照；发送前可移除。不会静默裁剪超限内容。"
-          : "添加后将替换当前待发附件。已发送的历史附件保持原样。")
+          ? appText("attachment_views.text_0718c3d0b")
+          : appText("attachment_views.add_replace_0bfd83ddd"))
           .font(.caption).foregroundStyle(.secondary)
       }
       if !store.attachmentError.isEmpty {
@@ -117,15 +121,15 @@ struct AttachmentPreviewView: View {
       }
       HStack {
         if !selection.adding, let png = selection.payload.png, !decodeError {
-          Button("复制图片") {
+          Button(appText("attachment_views.copy_pictures_4c2b82e6b")) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setData(png, forType: .png)
           }.accessibilityIdentifier("attachment.copyImage")
         }
         if !selection.adding, selection.payload.format == "file" {
-          Button("保存原文件…") {
+          Button(appText("attachment_views.save_original_file_d6b0acbc1")) {
             let panel = NSSavePanel()
-            panel.title = "保存原文件"
+            panel.title = appText("attachment_views.save_original_file_84a2079ee")
             panel.nameFieldStringValue = (selection.payload.name as NSString).lastPathComponent
             guard panel.runModal() == .OK, let destination = panel.url else { return }
             store.exportAttachment(selection, to: destination)
@@ -133,11 +137,11 @@ struct AttachmentPreviewView: View {
             .accessibilityIdentifier("attachment.saveOriginal")
         }
         Spacer()
-        Button(selection.adding ? "取消" : "完成") { store.attachmentSelection = nil }
+        Button(selection.adding ? appText("common.cancel") : appText("common.done")) { store.attachmentSelection = nil }
           .keyboardShortcut(.cancelAction).disabled(store.attachmentBusy)
           .accessibilityIdentifier("attachment.preview.cancel")
         if selection.adding {
-          Button(store.attachmentBusy ? "正在添加…" : "添加上下文") { store.addSelectedAttachment(selection) }
+          Button(store.attachmentBusy ? appText("attachment_views.adding_cc708a7a2") : appText("attachment_views.add_context_949c38196")) { store.addSelectedAttachment(selection) }
             .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             .disabled(store.attachmentBusy || (selection.payload.format == "png" && (decoding || decodeError)))
             .accessibilityIdentifier("attachment.preview.add")

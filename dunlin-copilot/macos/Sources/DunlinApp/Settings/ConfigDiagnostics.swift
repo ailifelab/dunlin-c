@@ -2,60 +2,60 @@ import Foundation
 
 func configDiagnosticMessage(_ diagnostic: ConfigDiagnostic) -> String {
   let messages: [String: String] = [
-    "static_syntax": "配置语法有误，请检查缩进、引号与括号。",
-    "static_limit": "配置超过大小、层级、节点数量或数字范围限制。",
-    "static_tag": "不支持 YAML 显式标签，请移除 !!js 等标签后重新导入。",
-    "static_alias": "不支持锚点、引用或合并字段，请展开成静态数据。",
-    "static_duplicate": "配置中有重复字段，请保留唯一字段。",
-    "static_key": "配置字段名必须是普通字符串。",
-    "static_document": "只接受单个 YAML 1.2 兼容文档。",
-    "static_root": "配置顶层必须是对象或受支持的 DSH 插件列表。",
-    "static_encoding": "请使用 UTF-8，内容中不能含有空字节。",
-    "static_memory": "本地解析资源不足，原配置保留。",
-    "explicit_models_required": "需要显式 models 清单。当前不从未知内置目录展开 modelOverrides。",
-    "explicit_providers_required": "未找到显式的服务商清单。",
-    "explicit_protocol_required": "请填写受支持的 api 协议，不会猜测目录中的默认协议。",
-    "explicit_endpoint_required": "请填写显式 baseURL，不会自动采用目录默认地址。",
-    "unsupported_field": "这个字段暂不支持映射，请移除后重试或在本应用中单独配置。",
-    "dynamic_include_not_supported": "不执行动态 include，请先展开成静态配置。",
-    "object_required": "此处需要配置对象。",
-    "invalid_route": "路由 ID 仅支持 1–64 位字母、数字、连字符和下划线。",
-    "invalid_name": "请填写有效的显示名称。",
-    "invalid_credential_reference": "凭据引用格式无效；不会从环境变量复制密钥。",
-    "duplicate_provider_route": "配置中出现重复的服务商路由。",
-    "duplicate_model_id": "同一服务商的模型 ID 不能重复。",
-    "explicit_model_id_required": "每个模型都需要显式的字符串 ID。",
-    "model_protocol_override_not_supported": "请将不同协议的模型拆分为独立服务商。",
-    "invalid_capability": "模型能力字段的类型或取值无效。",
-    "unsupported_modality": "当前模型路由仅映射文本与图片输入能力。",
-    "text_modality_required": "聊天模型需要声明文本输入能力。",
-    "invalid_output_limit": "最大输出上限无效。",
-    "invalid_context_window": "模型上下文窗口无效。",
-    "configuration_limit": "导入清单超过服务商或模型数量上限。",
-    "plugin_id_required": "DSH 静态列表需要显式插件 ID。",
-    "invalid_disabled_flag": "disabled 必须是布尔值。",
-    "multiple_provider_blocks_not_supported": "请先把多个 llm-pi-ai 块合并为一个显式 providers 清单。",
+    "static_syntax": appText("config_diagnostics.check_indents_quotation_marks_979e21245"),
+    "static_limit": appText("config_diagnostics.configures_more_size_75ef64d7d"),
+    "static_tag": appText("config_diagnostics.yaml_visible_tabs_02a00161e"),
+    "static_alias": appText("config_diagnostics.do_support_anchors_references_79844f694"),
+    "static_duplicate": appText("config_diagnostics.save_only_field_563e53ac7"),
+    "static_key": appText("config_diagnostics.configure_field_names_must_ca33fb2f5"),
+    "static_document": appText("config_diagnostics.accepts_only_single_yaml_compa_75376ef97"),
+    "static_root": appText("config_diagnostics.configure_top_layer_must_504631be5"),
+    "static_encoding": appText("config_diagnostics.use_utf_which_contain_644d9a8d3"),
+    "static_memory": appText("config_diagnostics.local_resolution_inadequate_195ac4ead"),
+    "explicit_models_required": appText("config_diagnostics.visible_models_list_required_b7fd03424"),
+    "explicit_providers_required": appText("config_diagnostics.visible_list_service_72256ad36"),
+    "explicit_protocol_required": appText("config_diagnostics.fill_supported_5cc2650ce"),
+    "explicit_endpoint_required": appText("config_diagnostics.fill_active_3e78670f0"),
+    "unsupported_field": appText("config_diagnostics.field_does_support_7711040ad"),
+    "dynamic_include_not_supported": appText("config_diagnostics.do_execute_dynamic_include_198267bc0"),
+    "object_required": appText("config_diagnostics.here_need_configure_7fea4f55b"),
+    "invalid_route": appText("config_diagnostics.route_id_only_supports_bit_1a73f4aa6"),
+    "invalid_name": appText("config_diagnostics.fill_valid_display_d6c672cbc"),
+    "invalid_credential_reference": appText("config_diagnostics.documented_reference_format_in_254f24aae"),
+    "duplicate_provider_route": appText("config_diagnostics.there_duplicate_service_route_18d388981"),
+    "duplicate_model_id": appText("config_diagnostics.same_service_provider_model_041aa75e2"),
+    "explicit_model_id_required": appText("config_diagnostics.each_model_requires_visible_st_8777bdee2"),
+    "model_protocol_override_not_supported": appText("config_diagnostics.break_down_models_1c8f6cef6"),
+    "invalid_capability": appText("config_diagnostics.type_value_512a32a4e"),
+    "unsupported_modality": appText("config_diagnostics.model_path_245913740"),
+    "text_modality_required": appText("config_diagnostics.chat_model_requires_statement_17305bf69"),
+    "invalid_output_limit": appText("config_diagnostics.maximum_output_cap_invalid_7ca539f00"),
+    "invalid_context_window": appText("config_diagnostics.model_context_window_invalid_0c1ba6e93"),
+    "configuration_limit": appText("config_diagnostics.import_lists_exceed_maximum_00da893e1"),
+    "plugin_id_required": appText("config_diagnostics.dsh_static_list_requires_visib_9e7caa0ac"),
+    "invalid_disabled_flag": appText("config_diagnostics.disabled_must_boolean_value_44c8e74a5"),
+    "multiple_provider_blocks_not_supported": appText("config_diagnostics.merge_several_llm_pi_eed7ac817"),
   ]
-  var message = messages[diagnostic.code] ?? "配置字段无法映射，请核对后重试。"
-  if let path = diagnostic.path { message += " 位置：\(path)" }
+  var message = messages[diagnostic.code] ?? appText("config_diagnostics.configure_fields_mapped_5e4d066c9")
+  if let path = diagnostic.path { message += appText("config_diagnostics.location_04ef64f3d", "\(path)") }
   if let line = diagnostic.line, line > 0 {
-    message += " 第 \(line) 行，第 \(diagnostic.column ?? 1) 列。"
+    message += appText("config_diagnostics.line_column_a042f12a1", "\(line)", "\(diagnostic.column ?? 1)")
   }
   return message
 }
 func configImportWarning(_ code: String) -> String {
   switch code {
   case "credential_value_omitted", "Credential value omitted; enter it separately in Keychain.":
-    return "文件中的密钥值不会导入，请稍后在钥匙串中单独配置。"
-  case "imported_routes_are_new": return "所有路由均使用新身份，现有聊天与凭据保持原关联。"
-  case "provider_alias_renamed": return "同名服务商将作为新路由导入，已在预览中添加 imported 后缀。"
-  case "default_model_not_replaced": return "不会替换现有默认模型，导入后由你单独选择。"
-  case "pricing_not_imported": return "定价数据不导入，也不会据此计算费用。"
-  case "plugin_declaration_not_installed": return "其他插件声明未安装；本次只提取模型连接。"
-  case "static_dsh_subset_only": return "只导入受支持的静态 DSH 服务商与显式模型，不执行插件或 includes。"
-  case "static_runtime_subset_only": return "只导入模型参数，原工作区、会话目录和显示偏好不会导入。"
+    return appText("config_diagnostics.key_value_05266ef91")
+  case "imported_routes_are_new": return appText("config_diagnostics.new_identities_used_1c080aef7")
+  case "provider_alias_renamed": return appText("config_diagnostics.service_provider_same_0d4f31d32")
+  case "default_model_not_replaced": return appText("config_diagnostics.replace_be13d4a4c")
+  case "pricing_not_imported": return appText("config_diagnostics.pricing_data_neither_imported_9d19f3871")
+  case "plugin_declaration_not_installed": return appText("config_diagnostics.other_plugins_declare_they_e81f6b6de")
+  case "static_dsh_subset_only": return appText("config_diagnostics.only_supported_static_dsh_serv_6dd7a8a18")
+  case "static_runtime_subset_only": return appText("config_diagnostics.imports_only_model_parameters__97ebb66ca")
   case "reasoning_effort is not imported by this static subset.":
-    return "reasoning_effort 请求选项暂不导入，请在模型设置中核对。"
+    return appText("config_diagnostics.request_options_29c30ac7b")
   default: return code
   }
 }

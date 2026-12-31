@@ -4,7 +4,7 @@ Use an extracted Release app, the archived macOS open.swift and approval-ax.swif
 drivers, and a normal desktop test SDK. Supply --interactive to start the owned
 fixture and wait for a human to approve its one shell proposal in the native app.
 No approval action is sent by the driver. The default case uses a fixed no-op.
-With --guest-template the fixed command writes a marker in the fixture workspace.
+使用 --local-effect 验证签名本机组件写入标记及冷启动不重放。
 """
 import argparse
 from contextlib import closing
@@ -29,16 +29,26 @@ CHAT = "owned-backend-approval"
 CALL = "owned-backend-noop"
 PROMPT = "Check the command environment with the owned no-op fixture."
 COMMAND = {"command": "true"}
-BACKEND = "macOS workspace execution requires a configured Dunlin guest"
-BANNER = "命令未运行。任意命令需要独立的 macOS 虚拟机"
-SUMMARY = "命令未运行，尚未配置独立的 macOS 虚拟机，本轮未完成。"
-EFFECT_NAME = "owned-guest-effect.txt"
-EFFECT_TEXT = "DUNLIN_GUEST_WORKTREE_PROOF"
-GUEST_COMMAND = {
+BACKEND = "macOS workspace execution requires an authenticated local executor"
+BANNER = "命令执行环境不可用，命令未运行。"
+SUMMARY = "命令未运行，当前环境不支持此命令，本轮未完成。"
+EFFECT_NAME = "owned-local-effect.txt"
+EFFECT_TEXT = "DUNLIN_LOCAL_WORKTREE_PROOF"
+LOCAL_COMMAND = {
     "command": f"printf '%s\\n' {EFFECT_TEXT} >> {EFFECT_NAME} && cat {EFFECT_NAME}"
 }
-GUEST_RESULT = f"exit_code=0\n{EFFECT_TEXT}\n"
-FINAL_REPLY = "Owned guest result received."
+def local_result(value):
+    # 退出码、隔离工作树的绝对目录和命令输出共同构成本机回执。
+    if not isinstance(value, str):
+        return False
+    parts = value.split("\n", 2)
+    if len(parts) != 3 or parts[0] != "exit_code=0" or not parts[1].startswith("cwd="):
+        return False
+    path = json.loads(parts[1][4:])
+    return isinstance(path, str) and os.path.isabs(path) and parts[2] == EFFECT_TEXT + "\n"
+
+
+FINAL_REPLY = "Owned local result received."
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -58,9 +68,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             call = dict(id=CALL, index=0, type="function",
                         function=dict(name="shell", arguments=json.dumps(self.server.command)))
             delta, finish = dict(tool_calls=[call]), "tool_calls"
-        elif (self.server.command == GUEST_COMMAND and self.server.requests == 2 and
+        elif (self.server.command == LOCAL_COMMAND and self.server.requests == 2 and
               latest.get("role") == "tool" and latest.get("tool_call_id") == CALL and
-              latest.get("content") == GUEST_RESULT):
+              local_result(latest.get("content"))):
             delta, finish = dict(content=FINAL_REPLY), "stop"
         else:
             self.send_error(400)
@@ -116,23 +126,7 @@ def no_backend(data):
             raise ValueError("the isolated app must not have a configured command environment")
 
 
-def checked_guest(template, stage):
-    template = template.expanduser().resolve(strict=True)
-    info = template.stat()
-    marker = (template / "installed").lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or
-            stat.S_IMODE(info.st_mode) != 0o700 or not stat.S_ISREG(marker.st_mode) or
-            marker.st_uid != os.geteuid() or marker.st_nlink != 1 or
-            not marker.st_mode & 0o400 or marker.st_mode & 0o7133 or
-            not 1 <= marker.st_size <= 256):
-        raise ValueError("guest needs its private owned directory and a real installed marker")
-    if (info.st_dev != stage.parent.stat().st_dev or
-            template.is_relative_to(stage) or stage.is_relative_to(template)):
-        raise ValueError("guest and isolated stage must be disjoint on the same volume")
-    return template
-
-
-def settled_guest_operation(data):
+def settled_local_operation(data):
     journal = data / "workspace-guest" / "journal"
     starts = [entry for entry in journal.iterdir() if entry.name.startswith("start-")]
     assert len(starts) == 1 and re.fullmatch(r"start-[0-9a-f]{64}", starts[0].name), starts
@@ -250,14 +244,14 @@ def exercise(stage, app, opener, driver, data, workspace, timeout, command, prio
             assert outcome == "denied" and result == BACKEND, record
             snapshot = view(BANNER, SUMMARY, "最近一步：")
             turn = snapshot.split(PROMPT, 1)[1]
-            assert "命令未运行，尚未配置独立的 macOS 虚拟机" in turn.split("最近一步：", 1)[1]
+            assert "命令未运行，当前环境不支持此命令" in turn.split("最近一步：", 1)[1]
             assert "未获授权" not in turn and "没有获得批准" not in turn
             (stage / "backend-blocked.ax").write_text(snapshot)
             outcome_label = "调用受阻"
         else:
-            assert outcome == "completed" and result == GUEST_RESULT, record
+            assert outcome == "completed" and local_result(result), record
             view(FINAL_REPLY)
-            wait(lambda: run_finished(data, run), "guest run did not finish")
+            wait(lambda: run_finished(data, run), "local run did not finish")
             outcome_label = "已完成"
         decision = verify_trace(data, run, grant)
         press("trajectory.open")
@@ -284,15 +278,13 @@ def main():
     parser.add_argument("--build-number", type=int, required=True)
     parser.add_argument("--approval-timeout", type=int, default=120)
     parser.add_argument("--interactive", action="store_true")
-    parser.add_argument("--guest-template", type=Path,
-                        help="already initialized private workspace guest with the service installed")
+    parser.add_argument("--local-effect", action="store_true")
     args = parser.parse_args()
     if sys.platform != "darwin" or not args.interactive or not 1 <= args.approval_timeout <= 600:
         parser.error("requires macOS, --interactive, and a 1–600 second manual approval timeout")
     stage = args.stage.parent.resolve(strict=True) / args.stage.name
     if os.path.lexists(stage):
         parser.error("stage must be a new task-owned directory")
-    template = checked_guest(args.guest_template, stage) if args.guest_template else None
     app, opener, driver, sdk_path = (
         path.resolve(strict=True) for path in (args.app, args.opener, args.driver, args.sdk)
     )
@@ -312,40 +304,38 @@ def main():
     marker = workspace / "owned-marker.txt"
     marker.write_text("OWNED_WORKSPACE_CONTENT\n")
     marker.chmod(0o400)
-    command = GUEST_COMMAND if template else COMMAND
-    if template:
-        (data / "command-environment-path").write_text(str(template), encoding="utf-8")
-    else:
+    command = LOCAL_COMMAND if args.local_effect else COMMAND
+    if not args.local_effect:
         workspace.chmod(0o500)
     try:
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
             server.requests = 0
             server.command = command
             seed(sdk_path, data, workspace, f"http://127.0.0.1:{server.server_port}/v1")
-            if not template:
+            if not args.local_effect:
                 no_backend(data)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 record, receipt = exercise(stage, app, opener, driver, data, workspace,
                                            args.approval_timeout, command)
-                if template:
+                if args.local_effect:
                     effect = workspace / EFFECT_NAME
                     assert not effect.is_symlink() and effect.read_bytes() == (EFFECT_TEXT + "\n").encode()
                     original = effect.stat()
-                    operation = settled_guest_operation(data)
+                    operation = settled_local_operation(data)
                     exercise(stage, app, opener, driver, data, workspace, args.approval_timeout,
                              command, prior=record)
                     current = effect.stat()
                     assert (current.st_ino, current.st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
                     assert not effect.is_symlink() and effect.read_bytes() == (EFFECT_TEXT + "\n").encode()
-                    assert settled_guest_operation(data) == operation
-                    receipt["guest_operation"] = dict(name=operation[0], receipt_hex=operation[1])
-                assert server.requests == (2 if template else 1), server.requests
+                    assert settled_local_operation(data) == operation
+                    receipt["local_operation"] = dict(name=operation[0], receipt_hex=operation[1])
+                assert server.requests == (2 if args.local_effect else 1), server.requests
             finally:
                 server.shutdown()
                 thread.join()
-        if template:
+        if args.local_effect:
             assert {p.name for p in workspace.iterdir()} == {marker.name, EFFECT_NAME}
         else:
             no_backend(data)
@@ -355,7 +345,7 @@ def main():
         # Restore write permission only on the task-owned fixture directory for cleanup.
         workspace.chmod(0o700)
     (stage / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print("PASS human approval, configured guest effect, and cold no-replay." if template else
+    print("PASS human approval, signed local effect, and cold no-replay." if args.local_effect else
           "PASS human approval, committed backend refusal and unchanged isolated fixture workspace.")
 
 

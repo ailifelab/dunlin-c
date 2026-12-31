@@ -76,9 +76,10 @@ ak_handle ak_on(ak_scope *, const char *event, ak_listener, void *user, int prep
 ak_result ak_dispatch(ak_context *, ak_mode, const char *event, const void *payload,
                       ak_listener inner, void *inner_user);
 typedef struct ak_event ak_event;
-/* Nonblocking entry point. poll returns 1 when final, 0 when still running.
- * Release before destroying context; release on a pending event abandons its
- * borrowed futures. Listeners using next may resume only inside poll(). */
+/* 同一上下文由宿主串行调用。事件由调用方持有，销毁上下文前须释放。
+ * 初始化、停止、卸载和资源清理期间不接收新事件，失败返回 NULL。
+ * poll 完成返回 1，等待返回 0。提前释放会放弃借用的异步结果。
+ * 使用 next 的监听器只可在 poll 内恢复。 */
 ak_event *ak_begin(ak_context *, ak_mode, const char *, const void *,
                    ak_listener inner, void *inner_user);
 int ak_poll(ak_event *, ak_result *);

@@ -1,0 +1,63 @@
+# Swift 操作控件所在的文件及人工复核分区。单一面板可服务多项，控件数量不作为功能计数。
+AgentCollaborationView D01 D02 D03 D04 D05 D06 B08
+AgentTaskProgress G02
+AgentTurnOutcomeView G02 G07 E11
+ApplicationGrantBatchView B11
+ApprovalArgumentsView B07
+DockerImageChecklist B07 I02
+GrantStore B10 B11
+PermissionModePicker B08 C05 C06
+QuotaLimitBanner E11
+RecoveryView G07
+ToolApprovalPanel B07
+ToolRecordsView G01
+TrajectoryView G06
+AppearanceStore E12
+NavigationControls I03
+WelcomeViews A01 A02 I03
+AttachmentViews C01 C04
+ChatContentView A05 A08 G02
+ChatGoalView C07 C08
+ChatHTMLAnimationView I03
+ChatScheduleView C09 C10 C11
+CatalogView H07 H10 H06
+ExtensionCommandSheet H04
+ExtensionsView H01 H02 H03 H04 H05 H06
+MCPSettingsView H13 H14
+PluginFaultLogView H03
+PluginPageView H05
+PluginWorkbenchView H05
+SkillSharingView H12
+SkillsView H09 H11 H12
+IndexSettingsView G04
+KnowledgeView F01 F02 F03 F04 F05 F07
+LocalIndexControls F06 F07
+FileHistoryView G05
+IdentityStore A01 A02 A03 A04
+MediaRecordingPlayback I05
+MediaViews I05
+DeepSeekAccountView E09 E10
+DeploymentConfirmationView E04
+DiscoveryView H08
+ModelInventoryField E04 E08
+ModelSwitchView E03
+PlanAccountView E09 E10
+ProviderConfigurationView E01 E02 E07 E08
+ProviderModelSelection E01 E02 E04 E08
+ProviderSettingsView E01 E02 E07 E09
+ProviderUsageView E08 E11
+ConfigImportView E03
+ContextSettingsView G03 E05 E12
+DataSettingsView A10 A11 G05
+GeneralSettingsView E12 B08
+RemoteHostsSettingsView A16
+SettingsCommandEnvironment I02 B05
+SettingsView E01 E02 E03 E04 E05 E06 E07 E12 I01
+WebSearchSettingsView E13
+ArchivedChatsView A05 A06 A09
+ChatWorkspaceView A15
+ProjectSidebarHeader A12
+ProjectViews A12 A13 A14 A15
+QueuedMessagesView C02 C03
+SidebarSectionHeader A05 A12
+WorkspaceView A05 A06 A07 A08 A09 A10 A15 B02 B03 B04 B06 B08 C01 C02 C03 C04 C05 D01 G02 G04 I03 I04

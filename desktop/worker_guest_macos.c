@@ -310,7 +310,7 @@ dc_worker *dc_worker_guest_open_script_macos(const char *task_path, int ptc,
     uint64_t staged_from = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     int task = open(task_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     dunlin_worker_guest_files boot;
-    int ready = task >= 0 && !dunlin_worker_guest_stage_from_self(task, &boot);
+    int ready = task >= 0 && !dunlin_worker_guest_stage_script_from_self(task, &boot);
     if (task >= 0) close(task);
     if (!ready) {
         if (failure) *failure = strdup("workflow_guest_assets_unavailable");
@@ -325,7 +325,9 @@ dc_worker *dc_worker_guest_open_script_macos(const char *task_path, int ptc,
         if (failure) *failure = strdup("timeout");
         return NULL;
     }
-    dc_worker *worker = dunlin_guest_worker_open_helper_role(boot.bundled_helper, boot.kernel, boot.ramdisk,
+    /* 与独立插件 Guest 一样使用这一次暂存并验签的助手。进程仍须在挂起时
+     * 通过签名清单所绑定的 CDHash 核验，之后才能恢复并交接通道。 */
+    dc_worker *worker = dunlin_guest_worker_open_helper_role(boot.helper, boot.kernel, boot.ramdisk,
         ptc ? DUNLIN_GUEST_WORKER_PTC : DUNLIN_GUEST_WORKER_WORKFLOW,
         timeout - (unsigned)staging_ms, 2 * timeout, hooks, failure, boot.helper_cdhash);
     if (worker && !dc_script_worker_matches(worker, ptc)) {

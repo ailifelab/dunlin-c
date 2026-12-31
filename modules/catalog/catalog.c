@@ -24,9 +24,7 @@
 #include <stdint.h>
 #include <strings.h>
 typedef struct json_object J;
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return p&&strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
-static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
+#include "../json_fields.h"
 static int text(const char *s,size_t n){return s&&*s&&strlen(s)<=n&&ah_utf8_text(s,strlen(s));}
 static int ident(const char *s){return text(s,128)&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:/@+")==strlen(s);}
 static int hex(const char *s,size_t n){return s&&strlen(s)==n&&strspn(s,"0123456789abcdef")==n;}
@@ -59,12 +57,60 @@ int dc_catalog_schema(dc_store *s){int ok=sql(s,
 }
 static const char *compatibility(dc_store *,J *,const char *);
 static int engine_release_withdrawn(dc_store *,const char *,const char *,const char *);
-static J *sources(dc_store *s){
- sqlite3_stmt *q=prep(s,"SELECT id,url,title,public_key,catalog_id,revision,verified_at,error,enabled,payload FROM catalog_sources ORDER BY title,id");if(!q)return fail("storage_error");J *a=json_object_new_array();int rc;
+/* 目录只投影兼容性。独立读者没有运行实例，纯数据主题与原生宿主的静态规则一致。
+ * 只有平台、架构、ABI 和依赖检查全部满足才会走到此处。安装仍由写者重新执行完整检查。 */
+static const char *listed_compatibility(dc_store *s,J *version,const char *kind){
+ const char *reason=compatibility(s,version,kind);
+ if(eq(reason,"extension_state_unavailable")&&eq(kind,"theme")&&
+    eq(str(get(version,"engines"),"host"),"native-theme")&&s->lock==-1&&sqlite3_db_readonly(s->db,"main")==1)
+  return NULL;
+ return reason;
+}
+/* 两条路径共用同一份兼容性、撤回、过期和已安装状态投影。接管并释放查询。 */
+static J *source_rows(dc_store *s,sqlite3_stmt *q){
+ if(!q)return fail("storage_error");J *a=json_object_new_array();int rc;
  const char *keys[]={"id","url","title","publicKey","catalogID","revision","verifiedAt","error","enabled"};
- while((rc=sqlite3_step(q))==SQLITE_ROW){J *o=json_object_new_object();for(int i=0;i<9;i++)json_object_object_add(o,keys[i],i==5||i==6?json_object_new_int64(sqlite3_column_int64(q,i)):i==8?json_object_new_boolean(sqlite3_column_int(q,i)):json_object_new_string((const char*)sqlite3_column_text(q,i)));const char *raw=(const char*)sqlite3_column_text(q,9);J *p=raw?dunlin_json_parse(raw,strlen(raw)):NULL;json_object_object_add(o,"expiresAt",json_object_new_int64(json_object_get_int64(get(p,"expiresAt"))));J *entries=get(p,"entries");for(size_t j=0;entries&&j<json_object_array_length(entries);j++){J *e=json_object_array_get_idx(entries,j),*versions=get(e,"versions");for(size_t k=0;versions&&k<json_object_array_length(versions);k++){J *v=json_object_array_get_idx(versions,k);const char *reason=compatibility(s,v,str(e,"kind"));if(!sqlite3_column_int(q,8))reason="source_disabled";if(json_object_get_int64(get(p,"expiresAt"))<=(int64_t)time(NULL))reason="catalog_expired";J *ws=get(p,"withdrawals");for(size_t w=0;ws&&w<json_object_array_length(ws);w++){J *item=json_object_array_get_idx(ws,w);if(eq(str(item,"packageId"),str(e,"packageId"))&&eq(str(item,"version"),str(v,"version")))reason="version_withdrawn";}if(eq(str(e,"kind"),"engine-assets")&&engine_release_withdrawn(s,(const char*)sqlite3_column_text(q,0),str(e,"packageId"),str(v,"version")))reason="version_withdrawn";json_object_object_add(v,"installable",json_object_new_boolean(!reason));json_object_object_add(v,"reason",json_object_new_string(reason?reason:""));sqlite3_stmt *installed=prep(s,"SELECT 1 FROM catalog_packages WHERE source=? AND package=? AND version=?");if(installed){db_bind(installed,1,(const char*)sqlite3_column_text(q,0));db_bind(installed,2,str(e,"packageId"));db_bind(installed,3,str(v,"version"));}int found=installed&&sqlite3_step(installed)==SQLITE_ROW;sqlite3_finalize(installed);json_object_object_add(v,"installed",json_object_new_boolean(found));}}
+ while((rc=sqlite3_step(q))==SQLITE_ROW){
+  if(sqlite3_column_int(q,10)){
+   sqlite3_finalize(q);json_object_put(a);return fail("source_identity_changed");
+  }
+  J *o=json_object_new_object();for(int i=0;i<9;i++)json_object_object_add(o,keys[i],i==5||i==6?json_object_new_int64(sqlite3_column_int64(q,i)):i==8?json_object_new_boolean(sqlite3_column_int(q,i)):json_object_new_string((const char*)sqlite3_column_text(q,i)));const char *raw=(const char*)sqlite3_column_text(q,9);J *p=raw?dunlin_json_parse(raw,strlen(raw)):NULL;json_object_object_add(o,"expiresAt",json_object_new_int64(json_object_get_int64(get(p,"expiresAt"))));J *entries=get(p,"entries");for(size_t j=0;entries&&j<json_object_array_length(entries);j++){J *e=json_object_array_get_idx(entries,j),*versions=get(e,"versions");for(size_t k=0;versions&&k<json_object_array_length(versions);k++){J *v=json_object_array_get_idx(versions,k);const char *reason=listed_compatibility(s,v,str(e,"kind"));if(!sqlite3_column_int(q,8))reason="source_disabled";if(json_object_get_int64(get(p,"expiresAt"))<=(int64_t)time(NULL))reason="catalog_expired";J *ws=get(p,"withdrawals");for(size_t w=0;ws&&w<json_object_array_length(ws);w++){J *item=json_object_array_get_idx(ws,w);if(eq(str(item,"packageId"),str(e,"packageId"))&&eq(str(item,"version"),str(v,"version")))reason="version_withdrawn";}if(eq(str(e,"kind"),"engine-assets")&&engine_release_withdrawn(s,(const char*)sqlite3_column_text(q,0),str(e,"packageId"),str(v,"version")))reason="version_withdrawn";json_object_object_add(v,"installable",json_object_new_boolean(!reason));json_object_object_add(v,"reason",json_object_new_string(reason?reason:""));sqlite3_stmt *installed=prep(s,"SELECT 1 FROM catalog_packages WHERE source=? AND package=? AND version=?");if(installed){db_bind(installed,1,(const char*)sqlite3_column_text(q,0));db_bind(installed,2,str(e,"packageId"));db_bind(installed,3,str(v,"version"));}int found=installed&&sqlite3_step(installed)==SQLITE_ROW;sqlite3_finalize(installed);json_object_object_add(v,"installed",json_object_new_boolean(found));}}
  json_object_object_add(o,"entries",get(p,"entries")?json_object_get(get(p,"entries")):json_object_new_array());json_object_put(p);json_object_array_add(a,o);}
  sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(a);return fail("storage_error");}return reply(1,NULL,a);
+}
+static J *sources(dc_store *s){
+ return source_rows(s,prep(s,"SELECT id,url,title,public_key,catalog_id,revision,verified_at,error,enabled,payload,0 "
+                            "FROM catalog_sources ORDER BY title,id"));
+}
+static J *source_config_view(dc_store *s){
+ J *root=NULL;
+ const char *error=source_config_read(s,&root);
+ if(error)return fail(error);
+ if(!root){
+  /* 与首次初始化使用同一合法性检查，但不发布文件。 */
+  root=source_config_snapshot(s);
+  if(!root)return fail("source_config_invalid");
+  json_object_put(root);
+  return sources(s);
+ }
+ /* 配置文件决定名称和启用状态。只在原标识、地址和公钥均匹配时沿用缓存。
+  * 与写者同步规则相同，文件中删掉的旧来源仍展示为停用，新来源尚无签名版本。 */
+ sqlite3_stmt *q=prep(s,
+  "WITH cfg(id,url,title,pk,enabled) AS ("
+  "SELECT json_extract(value,'$.id'),json_extract(value,'$.url'),json_extract(value,'$.title'),"
+  "json_extract(value,'$.publicKey'),json_extract(value,'$.enabled') FROM json_each(?1,'$.sources')) "
+  "SELECT c.id,c.url,c.title,c.pk,coalesce(d.catalog_id,''),coalesce(d.revision,-1),"
+  "coalesce(d.verified_at,0),coalesce(d.error,''),c.enabled,d.payload,"
+  "d.id IS NOT NULL AND (d.id<>c.id OR d.url<>c.url OR d.public_key<>c.pk) "
+  "FROM cfg c LEFT JOIN catalog_sources d ON d.id=c.id OR d.url=c.url "
+  "UNION ALL SELECT id,url,title,public_key,catalog_id,revision,verified_at,error,0,payload,0 "
+  "FROM catalog_sources d WHERE NOT EXISTS(SELECT 1 FROM cfg WHERE cfg.id=d.id) ORDER BY 3,1");
+ const char *raw=json_object_to_json_string_ext(root,JSON_C_TO_STRING_PLAIN);
+ if(!q||!raw||sqlite3_bind_text(q,1,raw,-1,SQLITE_TRANSIENT)!=SQLITE_OK){
+  sqlite3_finalize(q);json_object_put(root);return fail("storage_error");
+ }
+ json_object_put(root);
+ return source_rows(s,q);
 }
 static char *base64(J *object,const char *key,size_t max,size_t *n){
  const char *b=str(object,key);if(!b)return NULL;size_t length=strlen(b);if(!length||length%4||length>max*4/3+8||strspn(b,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")!=length)return NULL;
@@ -268,7 +314,8 @@ typedef struct catalog_range_response {
  int invalid;
  CURL *curl;
  long status;
- int headers_ready;
+ unsigned fields_seen;
+ int fields_open;
  void (*checkpoint)(void *,const struct catalog_range_response *,const char *,size_t);
  void *stream;
 } catalog_range_response;
@@ -290,33 +337,58 @@ static size_t receive(char *p,size_t size,size_t count,void *ctx){
 }
 static size_t receive_header(char *p,size_t size,size_t count,void *ctx){transfer *t=ctx;if(size&&count>SIZE_MAX/size)return 0;size_t n=size*count;if(n>6&&!strncasecmp(p,"etag: ",6)){size_t k=n-6;while(k&&(p[6+k-1]=='\r'||p[6+k-1]=='\n'))k--;if(k<sizeof t->etag&&!memchr(p+6,0,k)){memcpy(t->etag,p+6,k);t->etag[k]=0;}}return n;}
 static int progress(void *ctx,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){(void)a;(void)b;(void)c;(void)d;transfer *t=ctx;return t->hooks&&t->hooks->cancelled?t->hooks->cancelled(t->hooks->user):0;}
-static int range_header(CURL *curl,const char *name,char *value,size_t capacity){
- struct curl_header *header=NULL;
- CURLHcode rc=curl_easy_header(curl,name,0,CURLH_HEADER,-1,&header);
- if(rc==CURLHE_MISSING||rc==CURLHE_NOHEADERS)return 1;
- if(rc!=CURLHE_OK||header->amount!=1||strlen(header->value)>=capacity)return 0;
- memcpy(value,header->value,strlen(header->value)+1);
- return 1;
-}
-static void range_headers(CURL *curl,catalog_range_response *range,CURLcode result){
- char encoding[64]="";
- range->etag[0]=range->content_range[0]=range->length[0]=0;
- range->result=result;
- range->invalid=!range_header(curl,"ETag",range->etag,sizeof range->etag)||
-  !range_header(curl,"Content-Range",range->content_range,sizeof range->content_range)||
-  !range_header(curl,"Content-Length",range->length,sizeof range->length)||
-  !range_header(curl,"Content-Encoding",encoding,sizeof encoding)||
-  (*encoding&&strcasecmp(encoding,"identity"));
+/* Capture only the current response block. The first body callback needs
+ * these fields before publishing a checkpoint, including on older libcurl.
+ * A proxy CONNECT response, interim headers and trailers cannot supply them. */
+static size_t receive_range_header(char *line,size_t size,size_t count,void *ctx){
+ catalog_range_response *r=((transfer *)ctx)->range;
+ if(size&&count>SIZE_MAX/size)return 0;
+ size_t bytes=size*count,n=bytes;
+ while(n&&(line[n-1]=='\r'||line[n-1]=='\n'))--n;
+ if(n>=5&&!memcmp(line,"HTTP/",5)){
+  r->etag[0]=r->content_range[0]=r->length[0]=0;
+  r->fields_open=1;
+  r->invalid=r->fields_seen=0;
+  return bytes;
+ }
+ if(!r->fields_open)return bytes;
+ if(!n){r->fields_open=0;return bytes;}
+ if(line[0]==' '||line[0]=='\t'||memchr(line,0,n)){r->invalid=1;return bytes;}
+ const char *colon=memchr(line,':',n);
+ if(!colon)return bytes;
+ size_t key=(size_t)(colon-line),start=key+1;
+ while(start<n&&(line[start]==' '||line[start]=='\t'))++start;
+ while(n>start&&(line[n-1]==' '||line[n-1]=='\t'))--n;
+ const struct {const char *name;char *out;size_t cap;} fields[]={
+  {"ETag",r->etag,sizeof r->etag},
+  {"Content-Range",r->content_range,sizeof r->content_range},
+  {"Content-Length",r->length,sizeof r->length},
+  {"Content-Encoding",NULL,0}
+ };
+ for(unsigned i=0;i<sizeof fields/sizeof fields[0];++i){
+  if(key!=strlen(fields[i].name)||strncasecmp(line,fields[i].name,key))continue;
+  size_t len=n-start;
+  if(r->fields_seen&(1u<<i))r->invalid=1;
+  else if(!fields[i].out){
+   if(len&&(len!=8||strncasecmp(line+start,"identity",8)))r->invalid=1;
+  }else if(len>=fields[i].cap)r->invalid=1;
+  else{
+   memcpy(fields[i].out,line+start,len);
+   fields[i].out[len]=0;
+  }
+  r->fields_seen|=1u<<i;
+  break;
+ }
+ return bytes;
 }
 static size_t receive_catalog_range(char *bytes,size_t size,size_t count,void *ctx){
  transfer *download=ctx;
  catalog_range_response *response=download->range;
  size_t used=receive(bytes,size,count,ctx);
  if(!used)return 0;
- if(!response->headers_ready){
+ if(!response->status){
   curl_easy_getinfo(response->curl,CURLINFO_RESPONSE_CODE,&response->status);
-  range_headers(response->curl,response,CURLE_OK);
-  response->headers_ready=1;
+  if(response->fields_open)response->invalid=1;
  }
  response->checkpoint(response->stream,response,bytes,used);
  return used;
@@ -336,7 +408,8 @@ static int fetch(const char *url,const char *etag,transfer *t,long *status){
  const char *ca=getenv("SSL_CERT_FILE");
  if(ca&&*ca)SET(CURLOPT_CAINFO,ca);
  long timeout=t->archive_timeout_ms?t->archive_timeout_ms:t->catalog_timeout_ms?t->catalog_timeout_ms:60000L;
- SET(CURLOPT_URL,url);SET(CURLOPT_HTTPHEADER,headers);SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_SSL_VERIFYPEER,1L);SET(CURLOPT_SSL_VERIFYHOST,2L);SET(CURLOPT_NOSIGNAL,1L);SET(CURLOPT_CONNECTTIMEOUT_MS,5000L);SET(CURLOPT_TIMEOUT_MS,timeout);SET(CURLOPT_WRITEDATA,t);SET(CURLOPT_HEADERFUNCTION,receive_header);SET(CURLOPT_HEADERDATA,t);SET(CURLOPT_NOPROGRESS,0L);SET(CURLOPT_XFERINFOFUNCTION,progress);SET(CURLOPT_XFERINFODATA,t);
+ SET(CURLOPT_URL,url);SET(CURLOPT_HTTPHEADER,headers);SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_SSL_VERIFYPEER,1L);SET(CURLOPT_SSL_VERIFYHOST,2L);SET(CURLOPT_NOSIGNAL,1L);SET(CURLOPT_CONNECTTIMEOUT_MS,5000L);SET(CURLOPT_TIMEOUT_MS,timeout);SET(CURLOPT_WRITEDATA,t);SET(CURLOPT_HEADERDATA,t);SET(CURLOPT_NOPROGRESS,0L);SET(CURLOPT_XFERINFOFUNCTION,progress);SET(CURLOPT_XFERINFODATA,t);
+ SET(CURLOPT_HEADERFUNCTION,t->range?receive_range_header:receive_header);
  if(t->range&&t->range->checkpoint){
   t->range->curl=c;
   SET(CURLOPT_WRITEFUNCTION,receive_catalog_range);
@@ -349,7 +422,7 @@ static int fetch(const char *url,const char *etag,transfer *t,long *status){
  SET(CURLOPT_PROTOCOLS,(long)CURLPROTO_HTTPS);
 #endif
  {CURLcode rc=curl_easy_perform(c);curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,status);
-  if(t->range)range_headers(c,t->range,rc);
+  if(t->range)t->range->result=rc;
   curl_slist_free_all(headers);curl_easy_cleanup(c);return rc==CURLE_OK;}
  failed:curl_slist_free_all(headers);curl_easy_cleanup(c);return 0;
 #undef SET
@@ -640,6 +713,21 @@ static J *install_engine_assets(dc_store *,J *,const dc_hooks *);
 #include "engine_assets.inc"
 #include "discovery.h"
 #include "npm_install.h"
+J *dc_catalog_read(dc_store *s,J *r){
+ const char *op=str(r,"op");
+ if(!op||(!eq(op,"catalog.list")&&!eq(op,"catalog.community.list"))||json_object_object_length(r)!=1)
+  return fail("invalid_catalog_request");
+ if(!dc_reader_snapshot_begin(s))return fail("storage_error");
+ J *out=NULL;
+ if(eq(op,"catalog.list"))out=source_config_view(s);
+ else{
+  J *config=discovery_read(s,0);
+  out=config?discovery_list(s,config):fail("community_config_invalid");
+  json_object_put(config);
+ }
+ if(!dc_reader_snapshot_end(s)){json_object_put(out);return fail("storage_error");}
+ return out;
+}
 J *dc_catalog_request(dc_store *s,J *r,const dc_hooks *hooks){
  const char *op=str(r,"op");if(!op)return fail("invalid_catalog_request");if(eq(op,"catalog.npm.versions"))return npm_versions(r,hooks);if(eq(op,"catalog.npm.install"))return npm_install(s,r,hooks);if(!strncmp(op,"catalog.community.",18))return discovery_request(s,r,hooks);if(eq(op,"catalog.config")){char path[PATH_MAX];if(!source_path(s,path))return fail("source_config_path_invalid");J *data=json_object_new_object();json_object_object_add(data,"path",json_object_new_string(path));return reply(1,NULL,data);}const char *config_error=source_config_sync(s);if(config_error)return fail(config_error);if(eq(op,"catalog.list"))return sources(s);const char *id=str(r,"id");
  if(eq(op,"catalog.add")){

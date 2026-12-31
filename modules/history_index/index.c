@@ -98,7 +98,7 @@ char *dl_index_terms(const char *s,int query) {
 char *dl_index_hybrid_terms(const char *s) {
     return index_terms(s,1,1);
 }
-dl_index *dl_index_open(const char *path) {
+static dl_index *open_index(const char *path,int readonly) {
     /* macOS /var and /tmp are system links. Resolve the parent only, so
      * SQLITE_OPEN_NOFOLLOW still rejects a linked database leaf. */
     if(!path||strlen(path)>=PATH_MAX)return NULL;
@@ -112,19 +112,23 @@ dl_index *dl_index_open(const char *path) {
     if(!realpath(parent,resolved)||snprintf(canonical,sizeof canonical,"%s/%s",resolved,name)>=(int)sizeof canonical)return NULL;
     struct stat st;
     if(!lstat(canonical,&st)){if(!S_ISREG(st.st_mode)||st.st_nlink!=1)return NULL;}
-    else if(errno!=ENOENT)return NULL;
+    else if(readonly||errno!=ENOENT)return NULL;
     dl_index *x=calloc(1,sizeof *x);
     if(!x)return NULL;
-    int flags=SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE;
+    int flags=readonly?SQLITE_OPEN_READONLY:SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags|=SQLITE_OPEN_NOFOLLOW;
 #endif
-    if(sqlite3_open_v2(canonical,&x->db,flags,NULL)!=SQLITE_OK || sqlite3_exec(x->db,"CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(scope UNINDEXED,chat UNINDEXED,sequence UNINDEXED,text UNINDEXED,terms);",0,0,0)!=SQLITE_OK){
+    const char *schema=readonly?"SELECT scope, chat, sequence, text, terms FROM history_fts LIMIT 0":
+        "CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(scope UNINDEXED,chat UNINDEXED,sequence UNINDEXED,text UNINDEXED,terms);";
+    if(sqlite3_open_v2(canonical,&x->db,flags,NULL)!=SQLITE_OK || sqlite3_exec(x->db,schema,0,0,0)!=SQLITE_OK){
         dl_index_close(x);
         return NULL;
     }
     return x;
 }
+dl_index *dl_index_open(const char *path){return open_index(path,0);}
+dl_index *dl_index_open_readonly(const char *path){return open_index(path,1);}
 void dl_index_close(dl_index *x){
     if(x){
         sqlite3_close(x->db);

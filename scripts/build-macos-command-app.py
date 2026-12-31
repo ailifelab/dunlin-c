@@ -11,12 +11,10 @@ import subprocess
 import sys
 import tempfile
 
-from macos_workspace_runner import HELPERS, seal_helper, verify_digest
 from macos_vault_profile import COMMAND_APP_ID, read_vault_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GUEST = next(helper for helper in HELPERS if helper.name == 'dunlin-workspace-guest-job')
 IDENTIFIER = COMMAND_APP_ID
 DEPLOYMENT = '26.0'
 
@@ -80,15 +78,9 @@ def build(output, identity, profile=None, desktop_sdk=None):
         if pcre2_notice:
             shutil.copyfile(pcre2_notice, licenses / 'PCRE2-LICENSE.txt')
 
-        helper = contents / 'Helpers' / GUEST.name
-        subprocess.run(['sh', ROOT / 'scripts/build-macos-workspace-guest-host.sh', helper],
-                       check=True, env=env)
         signature = ['/usr/bin/codesign', '--force', '--options', 'runtime', '--sign', identity]
         if identity != '-':
             signature.append('--timestamp')
-            subprocess.run(signature + ['--identifier', GUEST.identifier,
-                                         '--entitlements', GUEST.entitlements, helper], check=True)
-        seal_helper(app, GUEST)
         grants = []
         if profile:
             (contents / 'embedded.provisionprofile').write_bytes(profile.content)
@@ -98,7 +90,6 @@ def build(output, identity, profile=None, desktop_sdk=None):
         subprocess.run(signature + ['--identifier', IDENTIFIER, *grants, app], check=True)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '--deep',
                         f'-R=identifier "{IDENTIFIER}"', app], check=True)
-        verify_digest(app, helper, GUEST)
         if profile:
             claims = subprocess.check_output(
                 ['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', app],
@@ -124,7 +115,7 @@ def main():
     parser.add_argument('--desktop-sdk', type=Path, help='directory containing the macOS static Desktop SDK')
     options = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
-        parser.error('Dunlin Command guest packaging requires native macOS ARM64')
+        parser.error('Dunlin Command packaging requires native macOS ARM64')
     output = options.output.parent.resolve() / options.output.name
     if output.suffix != '.app' or not output.parent.is_dir() or os.path.lexists(output):
         parser.error('output must be a new .app path in an existing directory')

@@ -3,21 +3,18 @@ import SwiftUI
 // Host-established status only. The query must not launch commands or authorize
 // effects. A successful check never replaces execution-time revalidation.
 struct CommandEnvironmentStatus: Decodable {
-  enum Backend: String, Decodable { case local, guest, unavailable }
+  enum Backend: String, Decodable { case local, unavailable }
   struct Local: Decodable {
     let available: Bool
     let reason: String?
   }
-  struct Guest: Decodable { let configured: Bool }
   let backend: Backend
   let local: Local
-  let guest: Guest
 
   var isConsistent: Bool {
     switch backend {
-    case .local: return local.available && !guest.configured
-    case .guest: return guest.configured
-    case .unavailable: return !local.available && !guest.configured
+    case .local: return local.available
+    case .unavailable: return !local.available
     }
   }
 }
@@ -31,55 +28,55 @@ struct SettingsCommandEnvironment: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      SettingsPanel("当前状态") {
+      SettingsPanel(appText("settings_command_environment.status_82b7cf40b")) {
         if checking {
-          ProgressView("正在检查命令执行环境…")
+          ProgressView(appText("settings_command_environment.checking_command_execution_env_65addbbfc"))
             .accessibilityIdentifier("command-environment.checking")
         } else if let status {
-          LabeledContent("当前执行器", value: backendName(status.backend))
+          LabeledContent(appText("settings_command_environment.executor_2dc150151"), value: backendName(status.backend))
             .accessibilityIdentifier("command-environment.status")
-          Text("本机命令执行器：" + (status.local.available ? "可用" : "不可用"))
+          Text(appText("settings_command_environment.local_command_executioner_72d9ec7f4") + (status.local.available ? appText("settings_command_environment.available_4d99c976b") : appText("extensions.available_460b3574e")))
             .accessibilityIdentifier("command-environment.local-status")
           if !status.local.available {
             Text(localIssue(status.local.reason)).foregroundStyle(.secondary)
               .accessibilityIdentifier("command-environment.local-issue")
           }
-          if status.backend == .guest {
-            Text("已配置独立虚拟机。模板加载不代表虚拟机中的工作区服务已就绪，首次运行前仍须完成服务设置。")
-          } else if status.backend == .local {
-            Text("本机命令组件由完整客户端提供，无需选择虚拟机目录。关联项目后，可按当前聊天权限发起命令。")
+          if status.backend == .local {
+            Text(appText("settings_command_environment.local_command_components_provi_f2bfecdda"))
           } else {
-            Text("当前没有可用的命令执行器，命令不会运行。工作区只读文件工具的可用性单独判断。")
+            Text(appText("settings_command_environment.there_currently_command_59ebd7b3e"))
           }
         } else if !issue.isEmpty {
           Text(issue).foregroundStyle(.orange)
             .accessibilityIdentifier("command-environment.status-error")
         }
-        Button("重新检查", action: refresh)
+        Button(appText("model_switch.recheck_c25fb86b1"), action: refresh)
           .disabled(checking || store.handle == nil)
           .accessibilityIdentifier("command-environment.refresh")
-        Text("检查状态不会执行命令或授予权限；执行时仍会重新校验组件、工作区和当前聊天权限。")
+        Text(appText("settings_command_environment.checking_state_7e6f3578d"))
           .font(.callout).foregroundStyle(.secondary)
       }
-      SettingsPanel("启用方式") {
-        Text("本机执行：使用包含本机命令组件的完整 Dunlin Copilot，重新打开后在“设置 → 命令执行环境”检查状态。组件缺失或签名不通过时，请重新构建或安装完整客户端。")
-        Text("独立虚拟机：选择已准备好的目录，重新打开客户端后检查加载状态。选择目录不会自动安装或启动虚拟机。")
-        if store.commandTemplateNeedsRestart {
-          Text("新目录已登记，尚未用于当前执行器。重新打开客户端后会检查并加载。")
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier("command-environment.restart")
+      SettingsPanel(appText("settings_command_environment.query_comand_jobs_request_f885389ff")) {
+        if let identity = store.currentIdentity, let host = store.inboundMCP,
+           let owner = store.handle, identity.epoch == store.identityEpoch,
+           identity.directory == store.directory.path, !store.guestLocked, !identity.hidden,
+           !store.terminating, store.pendingIdentitySwitch == nil {
+          let scope = CommandRequestRead.Scope(root: store.rootDirectory, directory: store.directory,
+                                               identity: identity.id, epoch: identity.epoch)
+          CommandLookupPanel(scope: scope) { [weak host, weak owner] in
+            guard let host, let owner else { return false }
+            return !store.guestLocked && !store.terminating && store.pendingIdentitySwitch == nil &&
+              store.currentIdentity?.id == scope.identity && store.identityEpoch == scope.epoch &&
+              store.directory == scope.directory && store.handle === owner && store.inboundMCP === host
+          }
+          .id(ObjectIdentifier(host))
+          .id(scope)
+        } else {
+          Text(appText("settings_command_environment.task_queries_4f2a4639d")).foregroundStyle(.secondary)
         }
-        if let template = store.commandTemplate {
-          LabeledContent("已登记的虚拟机目录", value: template.path)
-            .textSelection(.enabled)
-        }
-        Button("选择已准备好的目录…", action: store.chooseCommandTemplate)
-          .accessibilityIdentifier("command-environment.choose")
-        if !store.commandTemplateError.isEmpty {
-          Text(store.commandTemplateError).foregroundStyle(.secondary)
-        }
-        Text("虚拟机模板由应用维护者使用 Dunlin 安装器准备。在虚拟机中完成 macOS 首次设置、安装 Dunlin 工作区服务并关机后，再选择目录。")
-          .font(.callout).foregroundStyle(.secondary)
+      }
+      SettingsPanel(appText("settings_command_environment.component_inspection_a79ba1581")) {
+        Text(appText("settings_command_environment.local_components_automatically_f84048fcf"))
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -94,7 +91,7 @@ struct SettingsCommandEnvironment: View {
     issue = ""
     guard let handle = store.handle else {
       checking = false
-      issue = "本地服务尚未就绪，无法取得执行环境状态。请稍后重新检查。"
+      issue = appText("settings_command_environment.local_service_7a277e956")
       return
     }
     let epoch = store.identityEpoch
@@ -103,7 +100,7 @@ struct SettingsCommandEnvironment: View {
       guard requestID == attempt, store.identityEpoch == epoch, store.handle === handle else { return }
       checking = false
       guard reply.ok, let result = reply.data, result.isConsistent else {
-        issue = "无法取得可验证的执行环境状态。请使用完整客户端构建，并重新检查。"
+        issue = appText("settings_command_environment.couldnt_verify_execution_environment_us_20541156c")
         return
       }
       status = result
@@ -112,18 +109,206 @@ struct SettingsCommandEnvironment: View {
 
   private func backendName(_ backend: CommandEnvironmentStatus.Backend) -> String {
     switch backend {
-    case .local: return "本机项目命令"
-    case .guest: return "独立虚拟机"
-    case .unavailable: return "不可用"
+    case .local: return appText("settings_command_environment.local_project_command_bd73e1310")
+    case .unavailable: return appText("extensions.available_460b3574e")
     }
   }
 
   private func localIssue(_ reason: String?) -> String {
     switch reason {
-    case "unsupported_host": return "当前宿主不提供本机命令执行器。"
-    case "signature_invalid": return "本机命令组件签名检查未通过，命令不会运行。"
-    case "helper_unavailable": return "本机命令组件缺失或不可验证，请使用完整客户端。"
-    default: return "本机命令组件尚不可用；没有据此推断工作区文件不可访问。"
+    case "unsupported_host": return appText("settings_command_environment.currently_host_does_0df006c2a")
+    case "signature_invalid": return appText("settings_command_environment.local_command_component_signat_078f2d385")
+    case "helper_unavailable": return appText("settings_command_environment.local_command_component_missin_3a20a101f")
+    default: return appText("settings_command_environment.local_command_components_dca2fe1aa")
+    }
+  }
+}
+
+// 外层只在当前身份和服务均可核对时创建面板，切换时销毁输入和结果。
+private struct CommandLookupPanel: View {
+  let scope: CommandRequestRead.Scope
+  let stillCurrent: @MainActor () -> Bool
+  @State private var input = ""
+  @State private var result: CommandRequestRead?
+  @State private var attempt: UUID?
+  @State private var waiting = false
+  @State private var confirmation: CommandRequestRead.Change?
+  @State private var page: CommandRequestRead.Page?
+  @State private var offsets = [Int]()
+  @State private var notice = ""
+  @State private var continuationID: String?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(appText("settings_command_environment.querying_waiting_2acf00b70"))
+        .foregroundStyle(.secondary)
+      HStack {
+        TextField(appText("settings_command_environment.request_number_e3f2068f7"), text: $input)
+          .accessibilityIdentifier("command.request.input")
+          .autocorrectionDisabled()
+          .disabled(attempt != nil && !waiting)
+          .onSubmit { lookup() }
+        Button(appText("knowledge.question_bcd6771e0"), action: lookup)
+          .disabled(attempt != nil || !CommandRequestRead.valid(input))
+          .accessibilityIdentifier("command.request.lookup")
+        if attempt != nil { ProgressView().controlSize(.small) }
+      }
+      if !input.isEmpty && !CommandRequestRead.valid(input) {
+        Text(appText("settings_command_environment.enter_bits_letters_93a9e9250")).foregroundStyle(.secondary)
+      }
+      if let result, stillCurrent() {
+        switch result {
+        case .unavailable: Text(appText("settings_command_environment.couldnt_verify_task_status_check_9edc7b1b9")).accessibilityIdentifier("command.request.unavailable")
+        case .missing: Text(appText("settings_command_environment.request_found_177de8b62")).accessibilityIdentifier("command.request.missing")
+        case let .found(id, phase, cancelled, effects, recovery):
+          LabeledContent(appText("settings_command_environment.task_number_3b130b834")) { Text(verbatim: id).textSelection(.enabled) }
+          LabeledContent(appText("tool_records.status_6320b4a87"), value: phase.label).accessibilityIdentifier("command.request.state")
+          if cancelled { Text(appText("settings_command_environment.canceled_requested_904a5b8b5")) }
+          if effects { Text(appText("settings_command_environment.operation_may_effective_c4510eaad")) }
+          if recovery { Text(appText("settings_command_environment.check_recovery_9ed25993e")) }
+          controls(result)
+          if let page { pageView(page) }
+        }
+      }
+      if let continuationID {
+        LabeledContent(appText("settings_command_environment.re_run_request_31a90c254")) { Text(verbatim: continuationID).textSelection(.enabled) }
+      }
+      if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
+    }
+    .confirmationDialog(confirmation == .cancel ? appText("settings_command_environment.delete_folder_019e0d00e") :
+      appText("settings_command_environment.continue_budget_pause_f6c284b28"),
+      isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+      titleVisibility: .visible, presenting: confirmation) { action in
+        Button(action == .cancel ? appText("settings_command_environment.confirm_abort_870be13e0") : appText("settings_command_environment.confirm_continuation_b9ce222cc"), role: action == .cancel ? .destructive : nil) {
+          perform(action)
+        }
+        Button(appText("common.back"), role: .cancel) {}
+      }
+    .onChange(of: input) { _, _ in invalidate() }
+    .onDisappear { invalidate(); input = "" }
+  }
+
+  @ViewBuilder private func controls(_ value: CommandRequestRead) -> some View {
+    HStack {
+      if waiting {
+        Button(appText("settings_command_environment.stop_waiting_4622e3526")) { attempt = nil; waiting = false; notice = appText("settings_command_environment.waiting_stopped_1f0e187e7") }
+          .accessibilityIdentifier("command.request.stopWaiting")
+      } else {
+        if value.pending {
+          Button(appText("settings_command_environment.wait_seconds_c52d20c0b")) { waitForChange(value) }
+            .accessibilityIdentifier("command.request.wait")
+        }
+        if value.canCancel {
+          Button(appText("settings_command_environment.cancel_task_537d17f1c"), role: .destructive) { confirmation = .cancel }
+            .accessibilityIdentifier("command.request.cancel")
+        }
+        if value.canContinue {
+          Button(appText("agent_collaboration.continue_mission_f00c443e1")) { confirmation = .resume(UUID().uuidString.lowercased()) }
+            .accessibilityIdentifier("command.request.continue")
+        }
+        if value.terminal {
+          Button(page == nil ? appText("grant.view_results_d06bc6efd") : appText("settings_command_environment.hide_results_164ddf53b")) {
+            if page == nil { loadPage([0]) } else { page = nil; offsets = [] }
+          }.accessibilityIdentifier("command.request.page")
+        }
+      }
+    }.disabled(attempt != nil && !waiting)
+  }
+
+  private func pageView(_ slice: CommandRequestRead.Page) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Button(appText("common.previous")) { loadPage(Array(offsets.dropLast())) }
+          .disabled(offsets.count < 2)
+        Text(appText("settings_command_environment.bytes_503d835cb", "\(offsets.count)", "\(slice.next)", "\(slice.total)"))
+        Button(appText("common.next")) { loadPage(offsets + [slice.next]) }
+          .disabled(slice.next >= slice.total)
+      }.disabled(attempt != nil)
+      if slice.truncated { Text(appText("settings_command_environment.original_service_retained_only_2ffadd865")) }
+      if slice.redacted { Text(appText("settings_command_environment.evidence_hidden_b267131e8")) }
+      ScrollView {
+        Text(verbatim: slice.total == 0 ? appText("settings_command_environment.result_text_d7f660d34") : slice.text)
+          .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+      }.frame(maxHeight: 220).id(slice.next)
+    }
+  }
+
+  private func invalidate() {
+    attempt = nil; result = nil; confirmation = nil; waiting = false
+    offsets = []; page = nil; notice = ""; continuationID = nil
+  }
+
+  private func loadPage(_ history: [Int]) {
+    guard let offset = history.last, let result, attempt == nil, stillCurrent() else { return }
+    let id = UUID(), target = scope
+    attempt = id
+    Task { @MainActor in
+      let slice = await Task.detached { result.page(at: offset, scope: target) }.value
+      guard attempt == id else { return }
+      attempt = nil
+      guard stillCurrent() else { invalidate(); return }
+      guard let slice, page == nil || page?.total == slice.total else {
+        page = nil; offsets = []; notice = appText("settings_command_environment.couldnt_verify_results_page_run_2190e3327")
+        return
+      }
+      notice = ""; page = slice; offsets = history
+    }
+  }
+
+  private func waitForChange(_ start: CommandRequestRead) {
+    guard attempt == nil, start.pending, stillCurrent() else { return }
+    let id = UUID(), target = scope
+    attempt = id; waiting = true; notice = ""
+    Task { @MainActor in
+      let end = await start.wait(scope: target, active: { attempt == id && stillCurrent() }) {
+        result = $0
+      }
+      guard attempt == id else { return }
+      attempt = nil; waiting = false
+      guard stillCurrent() else { invalidate(); return }
+      if end == .timeout { notice = appText("settings_command_environment.waiting_overtime_cancellation_10e1d7bd6") }
+    }
+  }
+
+  private func lookup() { perform(nil) }
+
+  private func perform(_ action: CommandRequestRead.Change?) {
+    guard attempt == nil, CommandRequestRead.valid(input), stillCurrent() else { return }
+    let id = UUID(), key = input, target = scope, previous = result
+    invalidate()
+    attempt = id
+    if case .resume(let token) = action { continuationID = token }
+    Task { @MainActor in
+      guard attempt == id else { return }
+      guard stillCurrent() else { invalidate(); return }
+      let response = await Task.detached(priority: .userInitiated) {
+        if let action { return previous?.change(action, request: key, scope: target) ?? .unavailable }
+        return CommandRequestRead.read(key, scope: target)
+      }.value
+      guard attempt == id else { return }
+      attempt = nil
+      guard stillCurrent(), input == key else { return }
+      result = response
+      if action != nil && response == .unavailable {
+        notice = appText("settings_command_environment.results_confirmed_fa3615ca7")
+      }
+    }
+  }
+}
+
+private extension CommandRequestRead.Phase {
+  var label: String {
+    switch self {
+    case .queued: appText("model_helper_history.line_up_d6f766f2a")
+    case .running: appText("agent_activity.running_1f0eb99b7")
+    case .waiting_credential: appText("settings_command_environment.waiting_proof_16dba9bcf")
+    case .waiting_approval: appText("grant.pending_approval_150fec929")
+    case .waiting_budget: appText("settings_command_environment.achieved_budget_29ab546da")
+    case .completed: appText("settings_command_environment.round_completed_01a5f7482")
+    case .failed: appText("common.failed")
+    case .cancelled: appText("agent_collaboration.canceled_a37778f17")
+    case .unknown: appText("grant.result_unknown_fb7e71452")
+    case .interrupted: appText("permission_mode_picker.interrupted_88cf2dc00")
     }
   }
 }

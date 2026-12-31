@@ -1,16 +1,16 @@
 """Recover a truncated auxiliary summary while keeping main reply length terminal."""
 import argparse
 import ctypes as C
-import http.server
 import json
 import os
-import sys
 from pathlib import Path
 import tempfile
 import threading
 import traceback
 
-from desktop_context_summary_timeout import SMALLER_LIMIT, TimeoutPeer, chunk, completion_stream
+from desktop_context_summary_timeout import (
+    SMALLER_LIMIT, ThreadServer, TimeoutPeer, check_transport, checkpoint_request, chunk, completion_stream,
+)
 from desktop_provider_context_recovery import (
     ANSWER, FILES, PROMPT, SECRET, SDK, SYSTEM, receipt_state, verify_trace, wire,
 )
@@ -19,9 +19,9 @@ from desktop_provider_context_recovery import (
 PARTIAL = "OWNED_LENGTH_TERMINATED_TEXT_MUST_NOT_ENTER_CHAT"
 
 
-def truncated_stream():
+def truncated_stream(text=PARTIAL):
     return (
-        chunk(dict(index=0, delta=dict(role="assistant", content=PARTIAL), finish_reason=None))
+        chunk(dict(index=0, delta=dict(role="assistant", content=text), finish_reason=None))
         + chunk(dict(index=0, delta={}, finish_reason="length"))
         + b"data: [DONE]\n\n"
     )
@@ -35,13 +35,10 @@ class LengthPeer(TimeoutPeer):
             assert self.headers["Authorization"] == "Bearer " + SECRET.decode()
             request_bytes = self.rfile.read(int(self.headers["Content-Length"]))
             request = json.loads(request_bytes)
-            native_summary = sys.platform == "darwin" and str(request["messages"][-1].get("content", "")).startswith("DUNLIN_CONTEXT_CHECKPOINT_V1:")
+            native_summary = checkpoint_request(request)
             assert request["stream"] is (not native_summary)
-            # The current macOS output-continuation contract retains one
-            # unfinished draft in a request-only prefix. It must never be
-            # published or trigger another tool. Prove the exact bounded
-            # no-progress continuation, rather than the obsolete no-request rule.
-            continuation = sys.platform == "darwin" and peer.case == "ordinary" and PARTIAL in json.dumps(request["messages"])
+            # 带草稿的主请求只允许一次无进展续写。空草稿保留原来的零续写断言。
+            continuation = peer.case == "ordinary" and PARTIAL in json.dumps(request["messages"])
             if continuation:
                 assert not request.get("tools") and not request.get("tool_choice")
                 assert request["messages"][:-2] == peer.main_length_messages
@@ -49,7 +46,8 @@ class LengthPeer(TimeoutPeer):
                 assert request["messages"][-1]["role"] == "user"
                 assert request["messages"][-1]["content"].startswith("Continue the preceding assistant answer")
                 assert not any(r["phase"] == "main-no-progress" for r in peer.requests)
-                peer.requests.append(dict(phase="main-no-progress",status=200,bytes=len(request_bytes),usage=None))
+                peer.requests.append(dict(phase="main-no-progress", status=200, bytes=len(request_bytes),
+                                          stream=request["stream"], usage=None))
                 response=truncated_stream()
                 self.send_response(200);self.send_header("Content-Type","text/event-stream")
                 self.send_header("Content-Length",str(len(response)));self.end_headers();self.wfile.write(response)
@@ -57,14 +55,15 @@ class LengthPeer(TimeoutPeer):
             assert PARTIAL not in json.dumps(request["messages"])
             peer.requests.append({})
             status, stage, payload = self.response(dict(request, stream=False), len(request_bytes))
-            if peer.case == "ordinary" and stage == "overflow":
+            if peer.case in ("ordinary", "empty-draft") and stage == "overflow":
                 status, stage = 200, "main-length"
-                if sys.platform == "darwin":peer.main_length_messages = request["messages"]
+                peer.main_length_messages = request["messages"]
             elif stage == "summary" and len(request_bytes) > SMALLER_LIMIT:
                 stage = "summary-length"
             truncated = stage in ("main-length", "summary-length")
             peer.requests[-1] = dict(
-                phase=stage, status=status, bytes=len(request_bytes), usage=None if truncated else payload.get("usage"))
+                phase=stage, status=status, bytes=len(request_bytes), stream=request["stream"],
+                usage=None if truncated else payload.get("usage"))
         except Exception:
             peer.errors.append(traceback.format_exc())
             self.send_error(500)
@@ -74,8 +73,10 @@ class LengthPeer(TimeoutPeer):
             # was observed for the rejected auxiliary response.
             short = dict(choices=[dict(index=0, message=dict(role="assistant", content=PARTIAL), finish_reason="length")])
             response = wire(short)
+        elif truncated:
+            response = truncated_stream("" if peer.case == "empty-draft" else PARTIAL)
         else:
-            response = truncated_stream() if truncated else wire(payload) if native_summary or status != 200 else completion_stream(payload)
+            response = wire(payload) if native_summary or status != 200 else completion_stream(payload)
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream" if status == 200 and not native_summary else "application/json")
         self.send_header("Content-Length", str(len(response)))
@@ -105,7 +106,7 @@ def run(sdk, base, case, before):
         item = work / path
         item.write_text(text)
         item.chmod(0o444)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), LengthPeer) as peer:
+    with ThreadServer(("127.0.0.1", 0), LengthPeer) as peer:
         peer.case, peer.mode, peer.requests, peer.errors = case, "recover", [], []
         peer.summarized_facts, peer.full_receipts, peer.covered = set(), [], {}
         worker = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -126,10 +127,12 @@ def run(sdk, base, case, before):
             assert not peer.errors, peer.errors
             phases = [row["phase"] for row in peer.requests]
             print(json.dumps(dict(case=case, phases=phases, bytes=[row["bytes"] for row in peer.requests],
-                                  status=result["status"], text=result["text"])), flush=True)
-            if case == "ordinary":
+                                  status=result["status"], text=result["text"], streamFlags=check_transport(peer.requests),
+                                  contract="chat-sse/summary-json/output-limit")), flush=True)
+            if case in ("ordinary", "empty-draft"):
                 expected = ["read"] * 4 + ["main-length"]
-                if sys.platform == "darwin":expected += ["main-no-progress"]
+                if case == "ordinary":
+                    expected += ["main-no-progress"]
                 assert phases == expected, phases
                 assert result["status"] == "budget" and result["text"] == "model stopped at its token limit", result
             else:
@@ -141,7 +144,7 @@ def run(sdk, base, case, before):
                     assert phases[-1] == "final" and phases[6:-1] and all(p == "summary" for p in phases[6:-1]), phases
                     assert all(row["bytes"] <= SMALLER_LIMIT for row in peer.requests[6:-1])
                     assert result["status"] == "completed" and result["text"] == ANSWER, result
-            original = receipt_state(state, peer.full_receipts, "recover") if sys.platform == "darwin" else receipt_state(state, peer.full_receipts)
+            original = receipt_state(state, peer.full_receipts, "recover")
             assert PARTIAL not in original[0] and PARTIAL not in json.dumps(result)
             verify_trace(sdk, state, peer.requests, result["status"])
             if case == "summary":
@@ -150,7 +153,7 @@ def run(sdk, base, case, before):
             reopened = sdk.lib.dc_open(os.fsencode(state))
             assert reopened
             sdk.lib.dc_close(reopened)
-            reopened_state = receipt_state(state, peer.full_receipts, "recover") if sys.platform == "darwin" else receipt_state(state, peer.full_receipts)
+            reopened_state = receipt_state(state, peer.full_receipts, "recover")
             assert reopened_state == original and len(peer.requests) == requests
             assert {item.name: item.read_text() for item in work.iterdir()} == FILES
         finally:
@@ -172,7 +175,7 @@ def main():
         function = getattr(sdk.lib, name)
         function.argtypes, function.restype = signature, C.c_void_p
     with tempfile.TemporaryDirectory(prefix="context-summary-length-", dir=args.scratch) as folder:
-        for case in ("summary", "ordinary"):
+        for case in ("summary", "ordinary", "empty-draft"):
             run(sdk, Path(folder), case, args.expect_before)
 
 

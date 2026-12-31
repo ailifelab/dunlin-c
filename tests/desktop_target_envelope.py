@@ -65,6 +65,8 @@ def main():
                LC_ALL="C.UTF-8", ASAN_OPTIONS="detect_leaks=0")
     if os.environ.get("DEVELOPER_DIR"):
         env["DEVELOPER_DIR"] = os.environ["DEVELOPER_DIR"]
+    if os.environ.get("SDKROOT"):
+        env["SDKROOT"] = os.environ["SDKROOT"]
     flags = "-O1 -g -std=c11 -Wall -Wextra -Wpedantic -UNDEBUG"
     if args.sanitize:
         flags += " -fsanitize=address,undefined -fno-omit-frame-pointer"

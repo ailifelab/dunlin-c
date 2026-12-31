@@ -10,43 +10,48 @@ private struct FollowupEditorSelection: Identifiable {
 struct QueuedMessagesView: View {
   @EnvironmentObject private var store: WorkspaceStore
   @State private var showsOverflow = false
+  @State private var refreshing: UUID?
   @State private var editor: FollowupEditorSelection?
   private let previewLimit = 3
 
   var body: some View {
-    Group {
+    VStack(alignment: .leading, spacing: 8) {
       if let chat = store.selected, store.needsFollowupAcknowledgment(chat) {
-        Button("核对上次排队") { store.resolveFollowupAcknowledgment(chat) }
+        Button(appText("queued_messages.check_last_queue_1ff1b990b")) { store.resolveFollowupAcknowledgment(chat) }
           .disabled(store.followupSubmission(for: chat) != nil)
           .buttonStyle(.borderless).font(.caption).accessibilityIdentifier("chat.followups.resolve")
       }
       if let chat = store.selected, let queue = store.selectedFollowupQueue, queue.count > 0 {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
-            Label("待发送 · \(queue.count) 条", systemImage: "list.bullet")
+            Label(appText("queued_messages.sent_464f71df4", "\(queue.count)"), systemImage: "list.bullet")
               .fontWeight(.medium)
             Spacer(minLength: 0)
-            Button("刷新") { store.readFollowups(chat) }
+            Button(appText("common.refresh")) { store.readFollowups(chat) }
               .disabled(store.isEditingFollowup(in: chat))
               .accessibilityIdentifier("chat.followups.refresh")
             if !store.selectedChatBusy && !store.selectedFollowupsChecking {
-              Button("继续发送队列", action: store.continueQueuedFollowups)
+              Button(appText("queued_messages.continue_queue_8739619a8"), action: store.continueQueuedFollowups)
                 .disabled(!store.canContinueFollowups || store.isEditingFollowup(in: chat))
                 .accessibilityIdentifier("chat.followups.continue")
             }
           }.buttonStyle(.borderless)
+          if !store.selectedChatBusy && (!store.selectedProjectReferences.isEmpty || store.reincludeSelections[chat] != nil) {
+            Text(appText("queued_messages.continuing_manually_selected_5f9a20c09"))
+              .foregroundStyle(.secondary).accessibilityIdentifier("chat.followups.references")
+          }
           if let reason = store.followupPauseReason {
             Text(reason).foregroundStyle(.secondary)
               .accessibilityIdentifier("chat.followups.awaitRecovery")
           } else if store.selectedChatBusy {
-            Text("当前回合结算后按顺序发送；遇到未决失败、停止或预算暂停时保留。")
+            Text(appText("queued_messages.send_them_sequentially_after_703326566"))
               .foregroundStyle(.secondary)
           }
           ForEach(queue.items.prefix(previewLimit)) { item in
             preview(item, chat: chat)
           }
           if queue.items.count > previewLimit {
-            DisclosureGroup("其余 \(queue.items.count - previewLimit) 条", isExpanded: $showsOverflow) {
+            DisclosureGroup(appText("queued_messages.remaining_2863523a7", "\(queue.items.count - previewLimit)"), isExpanded: $showsOverflow) {
               LazyVStack(spacing: 6) {
                 ForEach(queue.items.dropFirst(previewLimit)) { item in
                   preview(item, chat: chat)
@@ -65,8 +70,26 @@ struct QueuedMessagesView: View {
         .accessibilityIdentifier("chat.followups.pending")
       } else if !store.selectedChatBusy && !store.selectedFollowupsChecking,
                 store.selectedFollowupQueue == nil, let chat = store.selected {
-        Button("重新读取发送队列") { store.readFollowups(chat) }
+        Button(appText("queued_messages.reread_send_queue_91e100903")) { store.readFollowups(chat) }
           .buttonStyle(.borderless).font(.caption).accessibilityIdentifier("chat.followups.reload")
+      }
+    }
+    // Command 可在空队列上直接插入。只在显示聊天时核对，不主动派发或自动续跑。
+    .task(id: store.identityEpoch) {
+      guard let chat = store.selected else { return }
+      let epoch = store.identityEpoch
+      refreshing = nil
+      while !Task.isCancelled && store.selected == chat && store.identityEpoch == epoch {
+        if refreshing == nil && !store.guestLocked && !store.terminating && store.pendingIdentitySwitch == nil
+          && !store.selectedFollowupsChecking && !store.isEditingFollowup(in: chat)
+          && store.followupSubmission(for: chat) == nil && store.handle != nil {
+          let id = UUID()
+          refreshing = id
+          store.readFollowups(chat) { _ in
+            if refreshing == id { refreshing = nil }
+          }
+        }
+        do { try await Task.sleep(for: .seconds(2)) } catch { return }
       }
     }
     .sheet(item: $editor) { target in
@@ -74,7 +97,8 @@ struct QueuedMessagesView: View {
         .environmentObject(store)
     }
     .onChange(of: store.selected) { _, _ in editor = nil }
-    .onChange(of: store.identityEpoch) { _, _ in editor = nil }
+    .onChange(of: store.identityEpoch) { _, _ in editor = nil; showsOverflow = false }
+    .onChange(of: store.handle.map(ObjectIdentifier.init)) { _, _ in refreshing = nil; editor = nil }
   }
 
   private func preview(_ item: QueuedMessage, chat: String) -> some View {
@@ -86,17 +110,17 @@ struct QueuedMessagesView: View {
       if item.attachmentCount > 0 {
         Label("\(item.attachmentCount)", systemImage: "paperclip")
           .foregroundStyle(.secondary)
-          .accessibilityLabel("\(item.attachmentCount) 个附件")
+          .accessibilityLabel(appText("queued_messages.annexes_93629dda0", "\(item.attachmentCount)"))
       }
-      Button("编辑") {
+      Button(appText("agent_collaboration.edit_051836569")) {
         guard item.text != nil, item.version != nil else { return }
         editor = FollowupEditorSelection(chat: chat, epoch: store.identityEpoch, item: item)
       }
       .disabled(item.text == nil || item.version == nil || store.isEditingFollowup(in: chat))
-      .help("编辑完整待发正文，保留队列位置、附件和原回合归属。")
+      .help(appText("queued_messages.edit_full_text_08f2a4adf"))
       .accessibilityIdentifier("chat.followups.edit.\(item.id)")
-      Button("撤回") { store.withdrawFollowup(item, chat: chat) }
-        .disabled(store.isEditingFollowup(in: chat))
+      Button(appText("queued_messages.withdrawn_6b5819895")) { store.withdrawFollowup(item, chat: chat) }
+        .disabled(item.version == nil || store.isEditingFollowup(in: chat))
         .foregroundStyle(.secondary)
         .accessibilityIdentifier("chat.followups.withdraw.\(item.id)")
     }
@@ -125,8 +149,8 @@ private struct QueuedMessageEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("编辑待发消息").font(.headline)
-      Text("只修改正文，保留原队列位置和附件。消息如已送达，不会覆盖或重新发送。")
+      Text(appText("queued_messages.edit_pending_messages_2b39ba873")).font(.headline)
+      Text(appText("queued_messages.change_text_only_bed29e9b8"))
         .font(.callout).foregroundStyle(.secondary)
       TextEditor(text: $text)
         .font(.system(size: store.generalPreferences.textSize.points))
@@ -134,15 +158,15 @@ private struct QueuedMessageEditor: View {
         .disabled(saving)
         .accessibilityIdentifier("chat.followups.editor.text")
       HStack {
-        Text("\(text.utf8.count) / 65536 字节").font(.caption).foregroundStyle(.secondary)
+        Text(appText("queued_messages.bytes_f668d509d", "\(text.utf8.count)")).font(.caption).foregroundStyle(.secondary)
         Spacer()
-        if item.attachmentCount > 0 { Label("保留 \(item.attachmentCount) 个附件", systemImage: "paperclip") }
+        if item.attachmentCount > 0 { Label(appText("queued_messages.attachments_retained_c076aec78", "\(item.attachmentCount)"), systemImage: "paperclip") }
       }
       if let error { Text(error).foregroundStyle(.red).font(.callout) }
       HStack {
         Spacer()
-        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction).disabled(saving)
-        Button(saving ? "正在保存…" : "保存编辑") {
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss).keyboardShortcut(.cancelAction).disabled(saving)
+        Button(saving ? appText("remote_hosts_settings.saving_6bdb44350") : appText("queued_messages.save_edit_9244075bb")) {
           saving = true
           error = nil
           store.editFollowup(item, chat: chat, epoch: epoch, text: text) { issue in

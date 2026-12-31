@@ -1,12 +1,28 @@
 """Real fixed npm plugins, actual SDK services and owned effects (no model/key).
 This is not a replacement for C lifecycle or native rendering acceptance.
 """
-import json,os,pathlib,selectors,subprocess,sys,tempfile,time,base64
+from desktop_plugin_http import plugin_http
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+import json,os,pathlib,selectors,subprocess,sys,tempfile,time
 root=pathlib.Path.cwd();inputs=json.load(open(sys.argv[1]));results=[]
 with tempfile.TemporaryDirectory(prefix='dunlin-real-services-') as tmp:
  home=pathlib.Path(tmp);workspace=home/'workspace';workspace.mkdir();workspace=workspace.resolve();(workspace/'seed.txt').write_text('before\n');st=workspace.stat()
  context=dict(chat='owned-chat',path=str(workspace),device=str(st.st_dev),inode=str(st.st_ino),position=dict(turn=1,step=1))
- p=subprocess.Popen(['/opt/homebrew/bin/node',str(root/'hosts/node-dsh/worker.mjs'),str(root/'compat/dsh'),str(root/'build/v51/dsh-toolchain-v2')],env=dict(HOME=tmp,DSH_HOME=str(home/'dsh'),PATH='/usr/bin:/bin',DUNLIN_WORKER_NONCE='b'*64),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+ # 固定目录内容，覆盖大响应的分块读取，避免在线目录变化影响本地服务验证。
+ catalog=dict(plugins=[dict(name=item['name'],category=['tools'],url='https://github.com/'+item['repository']) for item in inputs],padding='x'*300000)
+ class Registry(BaseHTTPRequestHandler):
+  def do_GET(self):
+   payload=json.dumps(catalog).encode()
+   self.send_response(200)
+   self.send_header('Content-Type','application/json')
+   self.send_header('Content-Length',str(len(payload)))
+   self.end_headers()
+   self.wfile.write(payload)
+ server=HTTPServer(('127.0.0.1',0),Registry)
+ Thread(target=server.serve_forever,daemon=True).start()
+ registry='http://127.0.0.1:'+str(server.server_port)+'/registry'
+ p=subprocess.Popen(['/opt/homebrew/bin/node',str(root/'hosts/node-dsh/worker.mjs'),str(root/'compat/dsh'),str(root/'build/v51/dsh-toolchain-v2')],env=dict(HOME=tmp,DSH_HOME=str(home/'dsh'),PATH='/usr/bin:/bin',DUNLIN_WORKER_NONCE='b'*64,DSHM_REGISTRY_URL=registry),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
  sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ);sel.register(p.stderr,selectors.EVENT_READ);seq=0;stderr=[]
  def read():
   end=time.monotonic()+35
@@ -24,10 +40,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-real-services-') as tmp:
   return r['result']
  def command(name,args):return call('plugins.command',plugin=plugin,command=plugin+':'+name,arguments=args,nativeContext=context)
  def http(url,method='GET',body=None):
-  response=command('http',dict(url=url,method=method,body=body or {}));
-  if 'bodyHandle' in response:
-   chunks=[base64.b64decode(command('http.body',dict(id=response['bodyHandle'],offset=offset))['base64']) for offset in range(0,response['bytes'],98304)];command('http.body',dict(id=response['bodyHandle'],release=True));response['body']=json.loads(b''.join(chunks))
-  assert response['status']<400,response;return response
+  return plugin_http(command,url,method,body)
  try:
   read()
   for i,item in enumerate(inputs):
@@ -63,7 +76,15 @@ with tempfile.TemporaryDirectory(prefix='dunlin-real-services-') as tmp:
     attachment=response['body']['images'][0]['attachment'];response=http('/plugins/dsh-image-gen/storage-stats','POST',{'attachmentIds':[attachment['attachmentId']]});effects.append('actual image storage statistics')
     response=command('tool:canvas_state',{});assert 'error' not in response or not response['error'],response;effects.append('actual SDK canvas tool execution')
    elif name=='dshmarket':
-    response=http('/dsh-market/registry');effects.append('upstream registry preferences read')
+    response=http('/dsh-market/registry')
+    assert response['body']['registry']==catalog
+    effects.append('pinned local registry via chunked response')
+    if sys.platform == 'darwin':
+     catalog['padding']='x'*(17*1024*1024)
+     response=http('/dsh-market/registry')
+     assert response['gzipBytesDecoded']>16*1024*1024
+     assert response['body']['registry']==catalog
+     effects.append('17 MiB registry verified after bounded transfer')
     response=http('/dsh-market/favorite','POST',{'url':'https://github.com/zhijun-dai/Catppuccin-dsh-theme','favorited':True});effects.append('upstream favorite mutation')
    elif name=='dsh-project-manager':
     response=http('/_dsh/dsh-project-manager/group/create','POST',{'name':'Owned board'})
@@ -80,5 +101,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-real-services-') as tmp:
    if name=='dsh-project-manager':assert any(c['id']==card for c in http('/_dsh/dsh-project-manager/state')['body']['board']['cards'])
    call('plugins.deactivate',id=plugin);results.append(dict(name=name,status='pass',effects=effects));print(name,effects,flush=True)
  finally:
+  server.shutdown()
+  server.server_close()
   p.terminate();p.communicate(timeout=10)
 pathlib.Path(sys.argv[2]).write_text(json.dumps(results,indent=2)+'\n')

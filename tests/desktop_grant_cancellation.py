@@ -127,6 +127,9 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 cfg = json.dumps(dict(base_url='http://127.0.0.1:%d/v1' % server.server_port,
     model='owned-grant-control-fixture', protocol='chat', stream=False, desktop_tools='ask',
     timeout_ms=5000, task_timeout_ms=10000, tool_timeout_ms=3000)).encode()
+if sys.platform == 'darwin':
+    # 本用例逐笔核对 write_file 的授权与撤回，须显式选用声明该工具的兼容档位。
+    cfg = json.dumps(dict(json.loads(cfg), desktop_file_profile='dsh-rc3')).encode()
 def run(chat, count=1, mode='allow', target=None, token=None, stale=()):
     global current
     assert lib.dc_add_chat(store, chat.encode(), chat.encode(), os.fsencode(work))

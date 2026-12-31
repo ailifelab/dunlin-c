@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "request_tools.h"
 #include "../platform/clock.h"
 #include "../platform/tool_workers.h"
 #include "../plugins/model/protocol_internal.h"
@@ -9,6 +10,7 @@
 #include "intent.h"
 #include "profile_hash.h"
 #include "person_session.h"
+#include "dunlin/compact/input_journal.h"
 #include "dunlin/compact/tools.h"
 #include "dunlin/compact/request_prompt.h"
 #include "dunlin/compact/session.h"
@@ -57,8 +59,16 @@ struct dunlin_runtime {
     char public_session[65], storage_session[65];
     char session_owner[65];
     const char *session_issue;
+    const dunlin_input_journal_v1 *journal;
+    int input_pending;
+#ifdef __APPLE__
+    dunlin_proposal_router router;
+    void *route_context;
+#endif
     const dunlin_context_projector_v1 *projector;
     const dunlin_context_projector_v1 *context_recovery;
+    int (*image_offload)(void *, unsigned);
+    void *image_offload_user;
     const dunlin_output_continuation_v1 *output_continuation;
     const ah_tool_pipeline_v1 *tool_pipeline;
     const ah_tool_result_pipeline_v2 *result_pipeline;
@@ -415,6 +425,79 @@ static dunlin_model_status continue_output(dunlin_runtime *r,const dunlin_model_
     if(status==DUNLIN_MODEL_CANCELLED&&error&&size)snprintf(error,size,"model request cancelled");
     return status;
 }
+#ifdef __APPLE__
+/* 目录上限属于协议。仅收紧本次请求的副本，让模型看到当前会话真正可用的窗口。 */
+static struct json_object *request_tool(struct json_object *entry,unsigned budget) {
+    const char *name=function_name(entry);
+    if(!name || (strcmp(name,"exec") && strcmp(name,"shell") && strcmp(name,"host_exec")))
+        return json_object_get(entry);
+    struct json_object *params=member(member(entry,"function"),"parameters");
+    struct json_object *limit=member(member(params,"properties"),"timeout_ms");
+    if(!budget || json_object_get_int64(member(limit,"maximum"))<=budget)
+        return json_object_get(entry);
+    struct json_object *copy=NULL;
+    if(json_object_deep_copy(entry,&copy,NULL))return NULL;
+    params=member(member(copy,"function"),"parameters");
+    limit=member(member(params,"properties"),"timeout_ms");
+    if(!json_object_set_int64(member(limit,"maximum"),budget)){
+        json_object_put(copy);
+        return NULL;
+    }
+    return copy;
+}
+
+struct json_object *dunlin_request_tools(struct json_object *tools,unsigned timeout_ms) {
+    if(!json_object_is_type(tools,json_type_array))return NULL;
+    size_t count=json_object_array_length(tools);
+    struct json_object *result=json_object_new_array();
+    if(!result)return NULL;
+    for(size_t i=0;i<count;i++){
+        if(!output_push(result,request_tool(json_object_array_get_idx(tools,i),timeout_ms))){
+            json_object_put(result);
+            return NULL;
+        }
+    }
+    return result;
+}
+#endif
+/* 模型可见工具面收敛：只从发往模型的工具清单里移除可由 shell 或文件系统
+ * 完成的旧封装；会话内仍保留原检查/执行入口，用于读取旧会话与回归兼容。 */
+static int runtime_tool_hidden(const char *name){
+    static const char *const hidden[]={
+        "read","read_file","list_files","grep","glob","mkdir_workspace",
+        "write","write_file","patch_file","edit",
+        "inspect_environment","http_get","web_fetch","exec","echo","calc"};
+    /* job_* 暂时保留可见：shell 启动的后台进程尚未接入宿主统一追踪，
+     * 且 waiting_budget 暂停提示依赖 job_list 查询；待 P0-0 合并为
+     * 单一后台管理入口时再与旧测试一起迁移。 */
+    if(!name)return 0;
+    for(size_t i=0;i<sizeof hidden/sizeof *hidden;i++)if(!strcmp(name,hidden[i]))return 1;
+    return 0;
+}
+static struct json_object *model_visible_tools(struct json_object *tools){
+    if(!json_object_is_type(tools,json_type_array))return NULL;
+    size_t count=json_object_array_length(tools);
+    /* 只有 shell 可用时才隐藏可被 shell 替代的旧封装；无 shell 的配置（无工作区
+     * 普通聊天、只读/受限策略、纯工具配置）保留其唯一的文件/网络入口。 */
+    int has_shell=0,has_hidden=0;
+    for(size_t i=0;i<count;i++){
+        const char *name=function_name(json_object_array_get_idx(tools,i));
+        if(!name)continue;
+        if(!strcmp(name,"shell"))has_shell=1;
+        if(runtime_tool_hidden(name))has_hidden=1;
+    }
+    /* 无需过滤时复用原数组，避免每次请求复制工具清单。 */
+    if(!has_shell||!has_hidden)return json_object_get(tools);
+    struct json_object *out=json_object_new_array();
+    if(!out)return NULL;
+    for(size_t i=0;i<count;i++){
+        struct json_object *item=json_object_array_get_idx(tools,i);
+        const char *name=function_name(item);
+        if(name&&runtime_tool_hidden(name))continue;
+        if(json_object_array_add(out,json_object_get(item))){json_object_put(out);return NULL;}
+    }
+    return out;
+}
 static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struct json_object *history,
         struct json_object *tools,const dunlin_model_events *events,const char *required,
         struct json_object **answer,char *error,size_t size) {
@@ -434,6 +517,12 @@ static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struc
     dunlin_model_events observer=events?*events:(dunlin_model_events){0};
     if(required) observer.delta=NULL;
     dunlin_runtime *r=((const struct post_policy *)cfg->http->user)->runtime;
+    struct json_object *visible_tools=NULL;
+    if(!r->config.tool_surface_legacy){
+        visible_tools=tools?model_visible_tools(tools):NULL;
+        if(tools&&!visible_tools){if(error&&size)snprintf(error,size,"cannot allocate model tool list");if(answer)*answer=NULL;return DUNLIN_MODEL_LIMIT;}
+        if(visible_tools)tools=visible_tools;
+    }
     const dunlin_profile *profile=&r->config.active;
     dunlin_protocol_options options={.protocol=profile->protocol,.max_tokens=profile->max_tokens,
         .chat_metadata_complete=profile->chat_metadata_complete,
@@ -451,14 +540,40 @@ static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struc
     struct post_policy auxiliary_policy={.runtime=r,.auxiliary=1};
     dunlin_http_v1 auxiliary_http={limited_post,&auxiliary_policy};
     auxiliary.http=profile->protocol==DUNLIN_PROTOCOL_CHAT?&auxiliary_http:r->upstream;
+    struct json_object *request_tools=NULL;
+#ifdef __APPLE__
+    if(r->projector || r->router){
+        if(json_object_is_type(tools,json_type_array)&&json_object_array_length(tools)){
+            if(answer)*answer=NULL;
+            request_tools=dunlin_request_tools(tools,r->config.limits.tool_timeout_ms);
+            if(!request_tools){json_object_put(visible_tools);return DUNLIN_MODEL_LIMIT;}
+            tools=request_tools;
+        }
+    }
+#endif
     if(r->projector){
         dunlin_model_status status=r->projector->project(r->projector->user,&auxiliary,&options,history,tools,&observer,&projected,error,size);
         if(status!=DUNLIN_MODEL_OK||!json_object_is_type(projected,json_type_array)){
-            json_object_put(projected);if(answer)*answer=NULL;return status==DUNLIN_MODEL_OK?DUNLIN_MODEL_INVALID:status;
+            json_object_put(visible_tools);json_object_put(request_tools);json_object_put(projected);
+            if(answer)*answer=NULL;return status==DUNLIN_MODEL_OK?DUNLIN_MODEL_INVALID:status;
         }
     }
     struct json_object *view=projected?projected:history;
     dunlin_model_status rc=send_proposal(r,&request,&options,history,view,tools,&observer,answer,&partial,error,size);
+    for(int attempt=0;rc==DUNLIN_MODEL_IMAGE_OFFLOAD&&r->image_offload&&attempt<4;attempt++){
+        if(observer.cancelled&&observer.cancelled(observer.user)){rc=DUNLIN_MODEL_CANCELLED;break;}
+        if(!r->image_offload(r->image_offload_user,1))break;
+        if(observer.cancelled&&observer.cancelled(observer.user)){rc=DUNLIN_MODEL_CANCELLED;break;}
+        if(r->projector){
+            json_object_put(projected);projected=NULL;
+            dunlin_model_status reprojected=r->projector->project(r->projector->user,&auxiliary,&options,history,tools,&observer,&projected,error,size);
+            if(reprojected!=DUNLIN_MODEL_OK||!json_object_is_type(projected,json_type_array)){
+                rc=reprojected==DUNLIN_MODEL_OK?DUNLIN_MODEL_INVALID:reprojected;break;
+            }
+        }
+        view=projected?projected:history;
+        rc=send_proposal(r,&request,&options,history,view,tools,&observer,answer,&partial,error,size);
+    }
     if(rc==DUNLIN_MODEL_CONTEXT_LIMIT && r->context_recovery &&
        !(observer.cancelled&&observer.cancelled(observer.user))) {
         r->context_recovery_attempted=1;
@@ -495,9 +610,20 @@ static dunlin_model_status checked_proposal(const dunlin_model_config *cfg,struc
     }
     if(rc==DUNLIN_MODEL_LIMIT&&partial)
         rc=continue_output(r,&request,&options,history,view,&observer,partial,started,answer,error,size);
+#ifdef __APPLE__
+    /* 只规范化本次应答。强制工具契约、历史提案和已有回执保持原身份。
+     * 路由改写实际执行入口后必须同步原生续接胶囊，否则下一次请求的严格
+     * 续接校验会把正常路由误判为历史被篡改并停止本轮。 */
+    if(rc==DUNLIN_MODEL_OK && !required && r->router && answer && *answer){
+        r->router(r->route_context,*answer,tools,r->config.limits.tool_timeout_ms);
+        (void)ahp_sync_native_calls(*answer);
+    }
+#endif
     json_object_put(partial);
     json_object_put(reduced);
     json_object_put(projected);
+    json_object_put(request_tools);
+    json_object_put(visible_tools);
     return rc;
 }
 
@@ -512,17 +638,24 @@ static dunlin_model_status prompted_completion_body(const dunlin_model_config *c
         return DUNLIN_MODEL_INVALID;
     }
     dunlin_runtime *r=((const struct post_policy *)cfg->http->user)->runtime;
+    struct json_object *visible_tools=NULL;
+    if(!r->config.tool_surface_legacy){
+        visible_tools=tools?model_visible_tools(tools):NULL;
+        if(tools&&!visible_tools){*answer=NULL;if(error&&size)snprintf(error,size,"cannot allocate model tool list");return DUNLIN_MODEL_LIMIT;}
+        if(visible_tools)tools=visible_tools;
+    }
     int require=*r->first_tool && last_role(history,"user");
     int after_tools=result_prompt_applies(&r->config,history);
     struct json_object *request=NULL,*system=NULL,*followup=NULL;
     dunlin_model_status prepared=dunlin_request_prompt(r->config.system_prompt,
         require?r->first_tool:NULL,after_tools?r->config.tool_result_prompt:NULL,
         history,tools,&request,&system,&followup,error,size);
-    if(prepared!=DUNLIN_MODEL_OK){*answer=NULL;return prepared;}
+    if(prepared!=DUNLIN_MODEL_OK){*answer=NULL;json_object_put(visible_tools);return prepared;}
     if(!system){
         dunlin_model_status result=checked_proposal(cfg,request,tools,events,
             require?r->first_tool:NULL,answer,error,size);
         json_object_put(request);
+        json_object_put(visible_tools);
         return result;
     }
     const ah_limits *limits=&r->config.limits;
@@ -542,6 +675,7 @@ static dunlin_model_status prompted_completion_body(const dunlin_model_config *c
         if(error && size) snprintf(error,size,"system prompt and history exceed message or context budget");
     }
     json_object_put(request);
+    json_object_put(visible_tools);
     return result;
 }
 static dunlin_model_status prompted_completion(const dunlin_model_config *cfg,struct json_object *history,
@@ -622,6 +756,7 @@ struct profile_lease {
     dunlin_runtime *runtime;
     void *inner;
     char conversation[65], identity[65], owner[65];
+    size_t messages;
 };
 static void profile_identity(const dunlin_runtime *r,char out[65]) {
     dunlin_profile_session_id("",r->config.active_id,dunlin_profile_protocol_name(r->config.active.protocol),
@@ -637,6 +772,12 @@ static int checkpoint_owner_matches(const dunlin_runtime *r,struct json_object *
     if(!state)return 1;
     if(!json_object_object_get_ex(state,DUNLIN_SESSION_OWNER,&owner))return !*r->session_owner;
     return *r->session_owner && session_text_matches(owner,r->session_owner);
+}
+static int checkpoint_matches(const dunlin_runtime *r,struct json_object *state,
+        const char *conversation,const char *identity) {
+    return checkpoint_owner_matches(r,state) && (!state || !*conversation ||
+        (session_text_matches(member(state,DUNLIN_SESSION_PUBLIC),conversation) &&
+         session_text_matches(member(state,DUNLIN_SESSION_PROFILE),identity)));
 }
 static ah_status profile_session_open(void *data,const char *id,void **out,struct json_object **state) {
     dunlin_runtime *r=data;
@@ -655,11 +796,24 @@ static ah_status profile_session_open(void *data,const char *id,void **out,struc
     if(r->config.models || *r->session_owner) {
         strcpy(lease->conversation,r->public_session);profile_identity(r,lease->identity);
         strcpy(lease->owner,r->session_owner);
-        if(*state && (!session_text_matches(member(*state,DUNLIN_SESSION_PUBLIC),lease->conversation) ||
-           !session_text_matches(member(*state,DUNLIN_SESSION_PROFILE),lease->identity))) {
+        if(!checkpoint_matches(r,*state,lease->conversation,lease->identity)) {
             r->session_issue="model session conversation metadata is absent or mismatched; automatic migration is unsupported";
             goto mismatch;
         }
+    }
+    const dunlin_input_journal_v1 *j=r->journal;
+    if(j) {
+        struct json_object *pending=NULL;
+        if(j->open(j->user,id,*state,&pending) || (pending &&
+            (!*lease->owner || !checkpoint_matches(r,pending,lease->conversation,lease->identity) ||
+             r->storage.save(lease->inner,pending) || j->ack(j->user,id)))) {
+            json_object_put(pending);
+            r->session_issue="session input recovery required";
+            goto mismatch;
+        }
+        if(pending) {json_object_put(*state);*state=pending;}
+        struct json_object *rows=*state?member(*state,"messages"):NULL;
+        if(json_object_is_type(rows,json_type_array))lease->messages=json_object_array_length(rows);
     }
     *out=lease;return AH_DONE;
 mismatch:
@@ -684,7 +838,24 @@ static int profile_session_save(void *data,struct json_object *state) {
            !checkpoint_text(state,DUNLIN_SESSION_PROFILE,lease->identity) ||
            (*lease->owner && !checkpoint_text(state,DUNLIN_SESSION_OWNER,lease->owner)))return -1;
     }
-    return lease->runtime->storage.save(lease->inner,state);
+    dunlin_runtime *r=lease->runtime;
+    const dunlin_input_journal_v1 *j=r->journal;
+    int staged=0;
+    if(j && r->input_pending) {
+        struct json_object *rows=member(state,"messages");
+        size_t source=lease->messages+1;
+        if(!json_object_is_type(rows,json_type_array) || json_object_array_length(rows)!=source ||
+           !session_text_matches(member(json_object_array_get_idx(rows,source-1),"role"),"user") ||
+           !json_object_get_boolean(member(state,"active")))return -1;
+        staged=j->stage(j->user,r->storage_session,lease->owner,lease->conversation,state,source);
+        if(staged<0)return -1;
+        r->input_pending=0;
+    }
+    if(r->storage.save(lease->inner,state) || (staged && j->ack(j->user,r->storage_session))) {
+        if(staged)r->session_issue="session input committed; file recovery required";
+        return -1;
+    }
+    return 0;
 }
 static void profile_session_close(void *data) {
     struct profile_lease *lease=data;
@@ -795,8 +966,9 @@ dunlin_runtime *dunlin_open_with_transports(const char *file,const ah_hooks *hoo
        !ak_provide(ak_root(r->kernel),"dunlin.runtime",1,r)) goto bad;
     if(!install_list(r,r->config.plugins,0,BASE_COUNT)) goto bad;
     if(r->scopes[2] || r->config.enabled_tools) {
-        /* The command-string shell is opt-in, including on older profiles. */
-        if(!install_list(r,r->config.enabled_tools,BASE_COUNT,r->config.enabled_tools?PLUGIN_COUNT:PLUGIN_COUNT-1)) goto bad;
+        /* 默认装配全部工具（含 shell）以支持收敛后的唯一执行入口；模型可见清单
+         * 由 runtime_tool_hidden 过滤，旧封装仅保留兼容检查/执行入口。 */
+        if(!install_list(r,r->config.enabled_tools,BASE_COUNT,PLUGIN_COUNT)) goto bad;
     }
     for(unsigned i=0;i<PLUGIN_COUNT;i++)
         if(r->scopes[i] && ak_status(r->scopes[i])!=AK_ACTIVE) goto bad;
@@ -830,6 +1002,14 @@ int dunlin_require_tool(dunlin_runtime *r,const char *name) {
     r->model.config.http=&r->limited_http;
     return 1;
 }
+#ifdef __APPLE__
+int dunlin_set_proposal_router(dunlin_runtime *r,dunlin_proposal_router router,void *context){
+    if(!r||r->busy||r->model_busy)return 0;
+    r->router=router;
+    r->route_context=context;
+    return 1;
+}
+#endif
 int dunlin_set_context_projector(dunlin_runtime *r,const dunlin_context_projector_v1 *projector){
     if(!r||r->busy||r->model_busy||(projector&&!projector->project))return 0;
     r->projector=projector;return 1;
@@ -837,6 +1017,10 @@ int dunlin_set_context_projector(dunlin_runtime *r,const dunlin_context_projecto
 int dunlin_set_context_recovery(dunlin_runtime *r,const dunlin_context_projector_v1 *recovery){
     if(!r||r->busy||r->model_busy||(recovery&&!recovery->project))return 0;
     r->context_recovery=recovery;return 1;
+}
+int dunlin_set_image_offload(dunlin_runtime *r,int (*offload)(void *,unsigned),void *user){
+    if(!r||r->busy||r->model_busy)return 0;
+    r->image_offload=offload;r->image_offload_user=user;return 1;
 }
 int dunlin_set_output_continuation(dunlin_runtime *r,const dunlin_output_continuation_v1 *continuation){
     if(!r||r->busy||r->model_busy||
@@ -885,6 +1069,8 @@ int dunlin_set_tool_reservation(dunlin_runtime *r,const ah_tool_reservation_v1 *
     if(entry->abi_version!=AH_TOOL_RESERVATION_ABI||
        entry->struct_size<offsetof(dunlin_reservation_loop_v1,start)+sizeof entry->start||
        !entry->run||!entry->start)return 0;
+    if(reservation->abi_version==AH_TOOL_RESERVATION_ABI_V2&&
+       (entry->run!=builtin.run||entry->start!=builtin.start))return 0;
     r->reservation=reservation;r->reservation_loop=*entry;r->reservation_loop_identity=identity;return 1;
 }
 int dunlin_set_permission_mode(dunlin_runtime *r,dunlin_permission_mode mode) {
@@ -902,6 +1088,7 @@ int dunlin_close(dunlin_runtime *r) {
     if(!r) return AK_OK;
     if(r->busy) return AK_BUSY;
     if(r->kernel && ak_destroy(r->kernel)!=AK_OK) return AK_BUSY;
+    if(r->journal)r->journal->destroy(r->journal->user);
     if(r->config.document) json_object_put(r->config.document);
     free(r);
     return AK_OK;
@@ -983,6 +1170,16 @@ struct json_object *dunlin_models(dunlin_runtime *r) {
     }
     return result;
 }
+int dunlin_bind_input_journal_v1(dunlin_runtime *r,const dunlin_input_journal_v1 *j) {
+    if(!r || r->busy || *r->public_session || r->journal || !r->storage.ctx ||
+       ak_get(dunlin_scope(r),"sessions",1)!=&r->sessions || !j || j->abi_version!=1 ||
+       j->struct_size<sizeof *j || !j->open || !j->stage || !j->ack || !j->clean || !j->destroy)return 0;
+    r->journal=j;
+    return 1;
+}
+static int file_views_ready(const dunlin_runtime *r) {
+    return !r->journal || r->journal->clean(r->journal->user);
+}
 int dunlin_set_session_owner(dunlin_runtime *r,const char *owner) {
     if(!r || r->busy || *r->public_session || (owner && !dunlin_session_token(owner)))return 0;
     if(owner)strcpy(r->session_owner,owner);
@@ -993,7 +1190,7 @@ int dunlin_set_session_owner(dunlin_runtime *r,const char *owner) {
 dunlin_session_purge_status dunlin_preview_session_purge(dunlin_runtime *r,const char *owner,
                                                          dunlin_session_purge_preview *out) {
     if(!r || !r->storage.ctx)return DUNLIN_SESSION_PURGE_INVALID;
-    if(r->busy || *r->public_session)return DUNLIN_SESSION_PURGE_BUSY;
+    if(r->busy || *r->public_session || !file_views_ready(r))return DUNLIN_SESSION_PURGE_BUSY;
 #ifdef _WIN32
     (void)owner;(void)out;
     return DUNLIN_SESSION_PURGE_UNSUPPORTED;
@@ -1005,7 +1202,7 @@ dunlin_session_purge_status dunlin_preview_session_purge(dunlin_runtime *r,const
 dunlin_session_purge_status dunlin_apply_session_purge(dunlin_runtime *r,const char *owner,
     const char *request_id,const char *reviewed_token,dunlin_session_purge_preview *out) {
     if(!r || !r->storage.ctx)return DUNLIN_SESSION_PURGE_INVALID;
-    if(r->busy || *r->public_session)return DUNLIN_SESSION_PURGE_BUSY;
+    if(r->busy || *r->public_session || !file_views_ready(r))return DUNLIN_SESSION_PURGE_BUSY;
 #ifdef _WIN32
     (void)owner;(void)request_id;(void)reviewed_token;(void)out;
     return DUNLIN_SESSION_PURGE_UNSUPPORTED;
@@ -1036,7 +1233,7 @@ int dunlin_session_for_model(const dunlin_runtime *r,const char *conversation,ch
     return 1;
 }
 struct json_object *dunlin_conversations(dunlin_runtime *r) {
-    if(!r || r->busy || !r->storage.ctx) return NULL;
+    if(!r || r->busy || !r->storage.ctx || !file_views_ready(r)) return NULL;
     struct json_object *stored=ah_session_list(&r->storage);
     if(!stored) return NULL;
     struct json_object *visible=json_object_new_array();
@@ -1084,7 +1281,7 @@ static int projected_event(struct json_object *events,size_t sequence,const char
 }
 struct json_object *dunlin_session_events(dunlin_runtime *r,const char *conversation,
         char *error,size_t error_size) {
-    if(!r||r->busy||!r->storage.ctx) {runtime_error(error,error_size,"runtime is busy or session storage unavailable");return NULL;}
+    if(!r||r->busy||!r->storage.ctx||!file_views_ready(r)) {runtime_error(error,error_size,"runtime is busy or session storage unavailable");return NULL;}
     char id[65];
     if(!dunlin_session_for_model(r,conversation,id,sizeof id,error,error_size))return NULL;
     struct json_object *state=NULL;
@@ -1135,8 +1332,10 @@ ah_result dunlin_turn_for_model(dunlin_runtime *r,const ah_hooks *observer,const
         return (ah_result){AH_FAILED,strdup(error)};
     strcpy(r->public_session,conversation);
     r->session_issue=NULL;
+    r->input_pending=input!=NULL;
     ah_result result=dunlin_turn_with_tools(dunlin_scope(r),dunlin_limits(r),observer,r->storage_session,input,image,tools);
     if(result.status==AH_FAILED && r->session_issue) {free(result.text);result.text=strdup(r->session_issue);}
+    r->input_pending=0;
     r->public_session[0]=0;r->storage_session[0]=0;
     return result;
 }

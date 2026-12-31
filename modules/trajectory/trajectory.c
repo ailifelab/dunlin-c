@@ -23,13 +23,11 @@ struct dl_trajectory {sqlite3 *db;int enabled,capture,readonly,lock,counts_attem
 struct dl_trace_span {
     dl_trajectory *owner;char id[33];const char *secret;
     uint64_t started,model_started;unsigned attempt;int in_model,partial,first_observed;
-    char delta[65537];size_t delta_used;int delta_partial;
+    char *delta;size_t delta_used;int delta_partial;
 };
 static uint64_t monotonic(void){struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;return (uint64_t)t.tv_sec*1000+(unsigned long)t.tv_nsec/1000000;}
 static int64_t wall(void){struct timespec t;if(clock_gettime(CLOCK_REALTIME,&t))return 0;return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;}
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
-static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
+#include "../json_fields.h"
 static int sql(dl_trajectory *t,const char *s){return t&&t->db&&sqlite3_exec(t->db,s,NULL,NULL,NULL)==SQLITE_OK;}
 static sqlite3_stmt *prep(dl_trajectory *t,const char *s){sqlite3_stmt *q=NULL;return t&&t->db&&sqlite3_prepare_v2(t->db,s,-1,&q,NULL)==SQLITE_OK?q:NULL;}
 static void bind(sqlite3_stmt *q,int i,const char *v){sqlite3_bind_text(q,i,v?v:"",-1,SQLITE_TRANSIENT);}
@@ -177,7 +175,7 @@ static void flush_delta(dl_trace_span *span){
     /* The aggregation limit may cut through a model key. Drop any matching key
      * prefix at that boundary before a bounded copy can retain part of it. */
     if(span->delta_partial&&span->secret&&*span->secret){size_t k=strlen(span->secret);size_t n=k>span->delta_used?span->delta_used:k-1;for(;n;n--)if(!memcmp(span->delta+span->delta_used-n,span->secret,n)){span->delta_used-=n;break;}}
-    J *o=json_object_new_object();json_object_object_add(o,"text",json_object_new_string_len(span->delta,(int)span->delta_used));
+    J *o=json_object_new_object();json_object_object_add(o,"text",json_object_new_string_len(span->delta?span->delta:"",(int)span->delta_used));
     append(span,"model.visible_text",o,span->delta_partial);json_object_put(o);span->delta_used=0;span->delta_partial=0;
 }
 static void record_event(dl_trace_span *span,const char *type,const char *data,size_t length){
@@ -190,7 +188,11 @@ static void record_event(dl_trace_span *span,const char *type,const char *data,s
             span->first_observed=1;uint64_t now=monotonic();sqlite3_stmt *q=prep(span->owner,"UPDATE segments SET first_text=coalesce(first_text,?) WHERE id=?");if(q){sqlite3_bind_int64(q,1,(int64_t)(now-span->started));bind(q,2,span->id);}step(q);
             J *first=json_object_new_object();json_object_object_add(first,"latency_ms",json_object_new_int64((int64_t)(now-span->model_started)));append(span,"model.first_visible_text",first,0);json_object_put(first);
         }
-        if(!span->owner->capture)return;
+        if(!span->owner->capture||!length||span->delta_partial)return;
+        if(!span->delta){
+            span->delta=malloc(65536);
+            if(!span->delta){span->delta_partial=1;partial(span);return;}
+        }
         size_t n=length;if(n>65536-span->delta_used){n=65536-span->delta_used;while(n&&((unsigned char)data[n]&0xc0)==0x80)n--;span->delta_partial=1;}
         memcpy(span->delta+span->delta_used,data,n);span->delta_used+=n;return;
     }
@@ -199,9 +201,9 @@ static void record_event(dl_trace_span *span,const char *type,const char *data,s
     if(start){flush_delta(span);span->attempt++;span->in_model=1;span->first_observed=0;span->model_started=monotonic();}
     if(end)flush_delta(span);
     int detail=start||eq(type,"model.response")||eq(type,"context.model.response")||eq(type,"source.committed")||eq(type,"approval.request");
-    J *value=NULL;if(length<=8388608){struct json_tokener *tok=json_tokener_new();if(tok){value=json_tokener_parse_ex(tok,data,(int)length);if(json_tokener_get_error(tok)!=json_tokener_success){json_object_put(value);value=NULL;}json_tokener_free(tok);}}
+    J *value=NULL;if((!detail||span->owner->capture)&&length<=8388608){struct json_tokener *tok=json_tokener_new();if(tok){value=json_tokener_parse_ex(tok,data,(int)length);if(json_tokener_get_error(tok)!=json_tokener_success){json_object_put(value);value=NULL;}json_tokener_free(tok);}}
     int omitted=0;
-    if(detail&&!span->owner->capture){json_object_put(value);value=json_object_new_object();json_object_object_add(value,"omitted",json_object_new_string("detail capture disabled"));omitted=1;}
+    if(detail&&!span->owner->capture){value=json_object_new_object();json_object_object_add(value,"omitted",json_object_new_string("detail capture disabled"));omitted=1;}
     else if(!value){if(length>262144){length=262144;while(length&&((unsigned char)data[length]&0xc0)==0x80)length--;omitted=1;}value=json_object_new_string_len(data,(int)length);}
     append(span,type,value,omitted);json_object_put(value);if(end)span->in_model=0;
 }
@@ -222,7 +224,7 @@ void dl_trajectory_event(dl_trace_span *span,const char *type,const char *data,s
 void dl_trajectory_finish(dl_trace_span *span,const char *status,long long end){
     if(!span)return;flush_delta(span);
     sqlite3_stmt *q=prep(span->owner,"UPDATE segments SET status=?,duration=?,source_end=?,partial=max(partial,?),model_attempts=? WHERE id=?");
-    if(q){bind(q,1,status?status:"unknown");sqlite3_bind_int64(q,2,(int64_t)(monotonic()-span->started));sqlite3_bind_int64(q,3,end);sqlite3_bind_int(q,4,span->partial||span->in_model);sqlite3_bind_int64(q,5,span->attempt);bind(q,6,span->id);}step(q);free(span);
+    if(q){bind(q,1,status?status:"unknown");sqlite3_bind_int64(q,2,(int64_t)(monotonic()-span->started));sqlite3_bind_int64(q,3,end);sqlite3_bind_int(q,4,span->partial||span->in_model);sqlite3_bind_int64(q,5,span->attempt);bind(q,6,span->id);}step(q);free(span->delta);free(span);
 }
 int dl_trajectory_forget(dl_trajectory *t,const char *chat){if(!t||t->readonly)return 0;sqlite3_stmt *q=prep(t,"DELETE FROM segments WHERE chat=?");if(q)bind(q,1,chat);return step(q);}
 static J *status(dl_trajectory *t){J *o=json_object_new_object();json_object_object_add(o,"available",json_object_new_boolean(t!=NULL));if(!t)return o;json_object_object_add(o,"enabled",json_object_new_boolean(t->enabled));json_object_object_add(o,"capture",json_object_new_boolean(t->capture));json_object_object_add(o,"quota",json_object_new_int64(t->quota));json_object_object_add(o,"payloadBytes",json_object_new_int64(scalar(t,"SELECT used FROM settings WHERE id=1")));json_object_object_add(o,"segments",json_object_new_int64(scalar(t,"SELECT count(*) FROM segments")));return o;}
@@ -334,12 +336,35 @@ static J *segments(dl_trajectory *t,J *r){
         next=sqlite3_column_int64(q,0);json_object_array_add(a,v);}
     sqlite3_finalize(usage);sqlite3_finalize(q);if(rc!=SQLITE_DONE&&rc!=SQLITE_ROW){json_object_put(a);return reply(0,"trace_storage_error",NULL);}J *o=json_object_new_object();json_object_object_add(o,"items",a);json_object_object_add(o,"more",json_object_new_boolean(more));json_object_object_add(o,"nextCursor",json_object_new_int64(next));return reply(1,NULL,o);
 }
+/* A progress reader may not see arbitrary plugin labels or event payloads. */
+static const char *public_kind(const char *kind){
+    static const char *const names[]={
+        "model.request","model.first_visible_text","model.visible_text","model.response",
+        "model.metrics","model.request.end","context.model.request","context.model.response",
+        "context.model.end","approval.request","approval.decision","tool.start",
+        "tool.post_execute","tool.outcome_unknown","tool.finalized","tool.result",
+        "source.committed","turn.end"
+    };
+    for(size_t i=0;i<sizeof names/sizeof *names;i++)if(eq(kind,names[i]))return names[i];
+    return "other";
+}
 static J *events(dl_trajectory *t,J *r,int exporting){
     const char *chat=str(r,"chat"),*segment=str(r,"segment"),*kind=str(r,"kind"),*query=str(r,"query");
+    J *after=NULL;
+    int forward=!exporting&&json_object_object_get_ex(r,"after",&after);
+    if(forward&&(!json_object_is_type(after,json_type_int)||json_object_get_int64(after)<0||
+       json_object_get_uint64(after)>INT64_MAX||json_object_object_get_ex(r,"before",NULL)||
+       json_object_object_get_ex(r,"kind",NULL)||json_object_object_get_ex(r,"query",NULL)))
+        return reply(0,"invalid_trace_query",NULL);
     if(!segment||strlen(segment)!=32||(kind&&strlen(kind)>80)||(query&&strlen(query)>256))return reply(0,"invalid_trace_query",NULL);
-    char statement[256];snprintf(statement,sizeof statement,"SELECT partial,run,model,protocol,status,started,duration,source_start,source_end,first_text,%s FROM segments WHERE id=? AND chat=?",t->counts_attempts?"model_attempts":"NULL");
-    sqlite3_stmt *q=prep(t,statement);if(q){bind(q,1,segment);bind(q,2,chat);}int row=q?sqlite3_step(q):SQLITE_ERROR,exists=row==SQLITE_ROW,segment_partial=exists?sqlite3_column_int(q,0):0;
-    int64_t attempts=exists?usage_attempts(q,10):-1;
+    /* Page reads need the ownership check, not the private export fields. */
+    char statement[256];
+    if(exporting)snprintf(statement,sizeof statement,"SELECT partial,run,model,protocol,status,started,duration,source_start,source_end,first_text,%s FROM segments WHERE id=? AND chat=?",t->counts_attempts?"model_attempts":"NULL");
+    sqlite3_stmt *q=prep(t,exporting?statement:"SELECT 1 FROM segments WHERE id=? AND chat=?");
+    if(q){bind(q,1,segment);bind(q,2,chat);}
+    int exists=q&&sqlite3_step(q)==SQLITE_ROW;
+    int segment_partial=exporting&&exists&&sqlite3_column_int(q,0);
+    int64_t attempts=exporting&&exists?usage_attempts(q,10):-1;
     J *metadata=NULL;if(exporting&&exists){metadata=json_object_new_object();const char *keys[]={"partial","run","model","protocol","status","started","duration","sourceStart","sourceEnd","firstText"};for(int i=0;i<10;i++){if(sqlite3_column_type(q,i)==SQLITE_NULL)continue;json_object_object_add(metadata,keys[i],i==0?json_object_new_boolean(segment_partial):i>=1&&i<=4?json_object_new_string((const char*)sqlite3_column_text(q,i)):json_object_new_int64(sqlite3_column_int64(q,i)));}}
     sqlite3_finalize(q);if(!exists){json_object_put(metadata);return reply(0,"trace_not_found",NULL);}
     if(metadata){
@@ -350,13 +375,38 @@ static J *events(dl_trajectory *t,J *r,int exporting){
         sqlite3_finalize(usage);
         if(!ok){json_object_put(metadata);return reply(0,"trace_storage_error",NULL);}
     }
-    int64_t before=json_object_get_int64(get(r,"before"));if(!before||exporting)before=INT64_MAX;
-    q=prep(t,"SELECT id,kind,ms,attempt,body,partial FROM events WHERE segment=? AND id<? AND (?='' OR instr(kind,?)=1) AND (?='' OR instr(body,?)>0) ORDER BY id DESC LIMIT ?");
-    if(!q){json_object_put(metadata);return reply(0,"trace_storage_error",NULL);}bind(q,1,segment);sqlite3_bind_int64(q,2,before);bind(q,3,exporting?"":kind);bind(q,4,exporting?"":kind);bind(q,5,exporting?"":query);bind(q,6,exporting?"":query);sqlite3_bind_int(q,7,exporting?4097:51);
-    J *a=json_object_new_array();int rc,count=0,more=0;size_t used=0;int64_t next=0;
-    while((rc=sqlite3_step(q))==SQLITE_ROW){const char *raw=(const char*)sqlite3_column_text(q,4);size_t n=raw?strlen(raw):0;
-        if(count++==(exporting?4096:50)||(exporting&&used+n>8388608)){more=1;break;}used+=n;J *v=json_object_new_object();
-        json_object_object_add(v,"id",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"kind",json_object_new_string((const char*)sqlite3_column_text(q,1)));json_object_object_add(v,"ms",json_object_new_int64(sqlite3_column_int64(q,2)));json_object_object_add(v,"attempt",json_object_new_int(sqlite3_column_int(q,3)));json_object_object_add(v,"body",raw?json_tokener_parse(raw):NULL);json_object_object_add(v,"partial",json_object_new_boolean(sqlite3_column_int(q,5)));next=sqlite3_column_int64(q,0);json_object_array_add(a,v);
+    int64_t cursor=json_object_get_int64(forward?after:get(r,"before"));
+    if(!forward&&(!cursor||exporting))cursor=INT64_MAX;
+    q=prep(t,forward?
+        "SELECT id,kind,ms,attempt,NULL,partial FROM events WHERE segment=? AND id>? ORDER BY id LIMIT 51":
+        "SELECT id,kind,ms,attempt,body,partial FROM events WHERE segment=? AND id<? AND (?='' OR instr(kind,?)=1) AND (?='' OR instr(body,?)>0) ORDER BY id DESC LIMIT ?");
+    if(!q){json_object_put(metadata);return reply(0,"trace_storage_error",NULL);}
+    bind(q,1,segment);
+    sqlite3_bind_int64(q,2,cursor);
+    if(!forward){
+        bind(q,3,exporting?"":kind);bind(q,4,exporting?"":kind);
+        bind(q,5,exporting?"":query);bind(q,6,exporting?"":query);
+        sqlite3_bind_int(q,7,exporting?4097:51);
+    }
+    J *a=json_object_new_array();int rc,count=0,more=0;size_t used=0;int64_t next=forward?cursor:0;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *raw=(const char*)sqlite3_column_text(q,4);
+        size_t n=raw?strlen(raw):0;
+        if(count++==(exporting?4096:50)||(exporting&&used+n>8388608)){more=1;break;}
+        used+=n;
+        const char *label=(const char*)sqlite3_column_text(q,1);
+        J *v=json_object_new_object();
+        int64_t id=sqlite3_column_int64(q,0);
+        if(!put(v,"id",json_object_new_int64(id))||
+           !put(v,"kind",json_object_new_string(forward?public_kind(label):label))||
+           !put(v,"ms",json_object_new_int64(sqlite3_column_int64(q,2)))||
+           !put(v,"attempt",json_object_new_int(sqlite3_column_int(q,3)))||
+           !put(v,"partial",json_object_new_boolean(sqlite3_column_int(q,5)))){
+            json_object_put(v);rc=SQLITE_NOMEM;break;
+        }
+        if(!forward)json_object_object_add(v,"body",raw?json_tokener_parse(raw):NULL);
+        if(!a||json_object_array_add(a,v)){json_object_put(v);rc=SQLITE_NOMEM;break;}
+        next=id;
     }
     sqlite3_finalize(q);if(rc!=SQLITE_DONE&&rc!=SQLITE_ROW){json_object_put(a);json_object_put(metadata);return reply(0,"trace_storage_error",NULL);}J *o=json_object_new_object();json_object_object_add(o,"items",a);json_object_object_add(o,"more",json_object_new_boolean(more));json_object_object_add(o,"nextCursor",json_object_new_int64(next));if(metadata)json_object_object_add(o,"metadata",metadata);
     if(exporting){json_object_object_add(o,"format",json_object_new_string("dunlin.local-trajectory.v1"));json_object_object_add(o,"segment",json_object_new_string(segment));json_object_object_add(o,"chat",json_object_new_string(chat));json_object_object_add(o,"order",json_object_new_string("newest-first"));json_object_object_add(o,"partial",json_object_new_boolean(more||segment_partial));json_object_object_add(o,"notice",json_object_new_string("Local observed events only. Missing data is not evidence of absent effects. Known model key and structured secret fields removed; arbitrary text may still contain private data. Review before sharing."));}

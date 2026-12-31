@@ -1,5 +1,6 @@
 #include "workspace_local_command.h"
 #include "workspace_local_command_protocol.h"
+#include "../process_progress.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -140,6 +141,14 @@ static int terminal(const command_streams *streams, int status, int *exit_code) 
     if (streams->frame_bytes == dc_command_frame_size && frame_is(first, dc_command_refused) &&
         (first[4] == 126 || first[4] == 127) && WEXITSTATUS(status) == 126)
         return first[4] == 127 ? ENOENT : EACCES;
+    /* Runner 在 posix_spawn 前先发 started；启动失败时追加 refused。该组合
+     * 仍证明命令未运行，不能因为多了一帧而退化成未知效果。 */
+    if (streams->frame_bytes == 2 * dc_command_frame_size &&
+        frame_is(first, dc_command_started) &&
+        frame_is(first + dc_command_frame_size, dc_command_refused) &&
+        (first[dc_command_frame_size + 4] == 126 || first[dc_command_frame_size + 4] == 127) &&
+        WEXITSTATUS(status) == 126)
+        return first[dc_command_frame_size + 4] == 127 ? ENOENT : EACCES;
     if (streams->frame_bytes != 2 * dc_command_frame_size || !frame_is(first, dc_command_started) ||
         first[4] || !frame_is(first + dc_command_frame_size, dc_command_exited) || WEXITSTATUS(status))
         return EPROTO;
@@ -148,8 +157,9 @@ static int terminal(const command_streams *streams, int status, int *exit_code) 
 }
 
 static int await_supervisor(pid_t pid, command_pipe *grant, command_pipe *lifetime,
-    int state, int output, CFDataRef bookmark, const workspace_local_command *command, int *exit_code) {
-    uint64_t deadline = uptime_ms() + command->timeout_ms, reap_deadline = 0;
+    int state, int output, CFDataRef bookmark, const workspace_local_command *command, int *exit_code, const ah_hooks *hooks) {
+    uint64_t start = uptime_ms(), last = start;
+    uint64_t deadline = start + command->timeout_ms, reap_deadline = 0;
     const unsigned char *bytes = CFDataGetBytePtr(bookmark);
     size_t sent = 0, size = (size_t)CFDataGetLength(bookmark);
     command_streams streams = {0};
@@ -161,6 +171,7 @@ static int await_supervisor(pid_t pid, command_pipe *grant, command_pipe *lifeti
         uint64_t now = uptime_ms();
         if (!error && command->cancelled && command->cancelled(command->context)) error = ECANCELED;
         if (!error && now >= deadline) error = ETIMEDOUT;
+        if (!error) process_progress(hooks, start, now, &last, streams.output_bytes);
         if (error && !reap_deadline) {
             close_end(&lifetime->write);
             close_end(&grant->write);
@@ -207,6 +218,11 @@ static int await_supervisor(pid_t pid, command_pipe *grant, command_pipe *lifeti
 }
 
 int workspace_local_command_run(const workspace_local_command *command, int stage, int *exit_code) {
+    return workspace_local_command_run_observed(command, stage, exit_code, NULL);
+}
+
+int workspace_local_command_run_observed(const workspace_local_command *command, int stage,
+    int *exit_code, const ah_hooks *hooks) {
     if (exit_code) *exit_code = -1;
     if (!command || !exit_code || !command->supervisor || command->supervisor[0] != '/' ||
         !command->runner || command->runner[0] != '/' || !command->argv || !command->argv[0] ||
@@ -242,7 +258,7 @@ int workspace_local_command_run(const workspace_local_command *command, int stag
     close_end(&state.write);
     close_end(&output.write);
     if (!error)
-        error = await_supervisor(pid, &grant, &lifetime, state.read, output.read, bookmark, command, exit_code);
+        error = await_supervisor(pid, &grant, &lifetime, state.read, output.read, bookmark, command, exit_code, hooks);
     close_end(&grant.write);
     close_end(&lifetime.write);
     close_end(&state.read);

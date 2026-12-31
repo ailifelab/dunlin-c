@@ -28,6 +28,12 @@ typedef struct {
     const uid_t *destination_owner;
     gid_t destination_group;
     int restrict_links;
+#ifdef __APPLE__
+    int preflight;
+    const char *const *inputs;
+    int selected;
+    int (*include_name)(const char *);
+#endif
 } snapshot_copy;
 
 static int snapshot_error(int error) {
@@ -101,6 +107,9 @@ static int snapshot_file(snapshot_copy *copy, int source, int destination,
                          const char *name, const struct stat *expected) {
     if (expected->st_size < 0 || (uint64_t)expected->st_size > copy->bytes_remaining)
         return snapshot_error(EFBIG);
+#ifdef __APPLE__
+    if (copy->preflight) return charge_bytes(copy, (uint64_t)expected->st_size);
+#endif
     int input = openat(source, name, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
     if (input < 0) return -1;
     int result = check_metadata(input, expected);
@@ -130,6 +139,9 @@ static int snapshot_link(snapshot_copy *copy, int source, int destination,
     if (charge_bytes(copy, (uint64_t)size)) return -1;
     target[size] = '\0';
     if (copy->restrict_links && !workspace_snapshot_relative_link(target)) return snapshot_error(EACCES);
+#ifdef __APPLE__
+    if (copy->preflight) return 0;
+#endif
     if (symlinkat(target, destination, name)) return -1;
     return copy->destination_owner
         ? fchownat(destination, name, *copy->destination_owner, copy->destination_group, AT_SYMLINK_NOFOLLOW)
@@ -144,6 +156,15 @@ static int snapshot_entry(snapshot_copy *copy, int source, int destination,
     copy->entries_remaining--;
     struct stat entry;
     if (fstatat(source, name, &entry, AT_SYMLINK_NOFOLLOW)) return -1;
+#ifdef __APPLE__
+    int selected = copy->selected;
+    copy->selected = 0;
+    if (selected && !S_ISDIR(entry.st_mode) &&
+        (copy->inputs || !S_ISREG(entry.st_mode) || entry.st_nlink != 1))
+        return snapshot_error(ENOTSUP);
+    if (copy->include_name && (!copy->include_name(name) ||
+        (!S_ISDIR(entry.st_mode) && !(S_ISREG(entry.st_mode) && entry.st_nlink == 1)))) return 0;
+#endif
     if (entry.st_dev != device) return snapshot_error(EXDEV);
     if (copy->source_owner && (entry.st_uid != *copy->source_owner ||
         (S_ISREG(entry.st_mode) && entry.st_nlink != 1))) return snapshot_error(EACCES);
@@ -151,13 +172,25 @@ static int snapshot_entry(snapshot_copy *copy, int source, int destination,
     if (S_ISLNK(entry.st_mode)) return snapshot_link(copy, source, destination, name, &entry);
     if (!S_ISDIR(entry.st_mode)) return snapshot_error(ENOTSUP);
     for (size_t i = 0; i < copy->peer_count; ++i)
-        if (same_inode(&entry, &copy->peers[i])) return 0;
+        if (same_inode(&entry, &copy->peers[i])) {
+#ifdef __APPLE__
+            if (selected) return snapshot_error(EACCES);
+#endif
+            return 0;
+        }
     if (same_inode(&entry, &copy->staging)) return snapshot_error(EINVAL);
     if (depth == copy->limits->depth) return snapshot_error(EFBIG);
 
     int input = openat(source, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (input < 0) return -1;
     int result = check_metadata(input, &entry);
+#ifdef __APPLE__
+    if (copy->preflight) {
+        if (!result) result = snapshot_directory(copy, input, -1, depth + 1);
+        if (!result) result = check_metadata(input, &entry);
+        return close_after(input, result);
+    }
+#endif
     if (!result) result = mkdirat(destination, name, 0700);
     if (!result) {
         int output = openat(destination, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -172,6 +205,37 @@ static int snapshot_entry(snapshot_copy *copy, int source, int destination,
     return close_after(input, result);
 }
 
+#ifdef __APPLE__
+/* 只向下打开声明的路径。按第一个分量合并，共用事务的计数器和目录描述符。 */
+static int selected_directory(snapshot_copy *copy, int source, int destination,
+                              size_t depth, const struct stat *root) {
+    const char *const *paths = copy->inputs;
+    for (size_t i = 0; paths[i]; ++i) {
+        if (cancelled(copy)) return snapshot_error(ECANCELED);
+        size_t n = strcspn(paths[i], "/");
+        char name[NAME_MAX + 1];
+        memcpy(name, paths[i], n);
+        name[n] = 0;
+        const char *children[WORKSPACE_INPUT_COUNT + 1] = {0};
+        size_t count = 0;
+        int seen = 0, subtree = 0;
+        for (size_t j = 0; paths[j]; ++j) {
+            if (strncmp(paths[j], name, n) || (paths[j][n] && paths[j][n] != '/')) continue;
+            if (j < i) { seen = 1; break; }
+            if (!paths[j][n]) subtree = 1;
+            else children[count++] = paths[j] + n + 1;
+        }
+        if (seen) continue;
+        copy->inputs = subtree ? NULL : children;
+        copy->selected = 1;
+        int result = snapshot_entry(copy, source, destination, name, depth, root->st_dev);
+        copy->inputs = paths;
+        if (result) return -1;
+    }
+    return check_metadata(source, root);
+}
+#endif
+
 static int next_entry(DIR *directory, struct dirent **entry) {
     do {
         errno = 0;
@@ -183,6 +247,9 @@ static int next_entry(DIR *directory, struct dirent **entry) {
 static int snapshot_directory(snapshot_copy *copy, int source, int destination, size_t depth) {
     struct stat root;
     if (fstat(source, &root)) return -1;
+#ifdef __APPLE__
+    if (copy->inputs) return selected_directory(copy, source, destination, depth, &root);
+#endif
     int scan = openat(source, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (scan < 0) return -1;
     DIR *directory = fdopendir(scan);
@@ -262,6 +329,14 @@ static int copy_snapshot(int source, int destination, const int *peers, size_t p
         result = check_ancestry(destination, &copy.peers[i]);
         if (result) break;
     }
+#ifdef __APPLE__
+    if (!result && copy.preflight) {
+        /* 用独立的计数器预检所选工作树，超限时不留下已复制的前缀。 */
+        snapshot_copy estimate = copy;
+        result = snapshot_directory(&estimate, source, -1, 0);
+        copy.preflight = 0;
+    }
+#endif
     if (!result) result = snapshot_directory(&copy, source, destination, 0);
     int error = errno;
     free(copy.peers);
@@ -272,6 +347,37 @@ int workspace_snapshot_copy(int source, int destination, const int *peers,
                             size_t peer_count, const workspace_snapshot_limits *limits) {
     return copy_snapshot(source, destination, peers, peer_count, limits, (snapshot_copy){0});
 }
+#ifdef __APPLE__
+int workspace_snapshot_copy_inputs(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits, const char *const *inputs) {
+    for (size_t i = 0; inputs && inputs[i]; ++i) {
+        if (i >= WORKSPACE_INPUT_COUNT || strlen(inputs[i]) >= PATH_MAX) return snapshot_error(EINVAL);
+        const char *p = inputs[i];
+        for (;;) {
+            size_t n = strcspn(p, "/");
+            if (!n || n > NAME_MAX || (n == 1 && *p == '.') || (n == 2 && !memcmp(p, "..", 2)))
+                return snapshot_error(EINVAL);
+            if (!p[n]) break;
+            p += n + 1;
+        }
+    }
+    return copy_snapshot(source, destination, peers, peer_count, limits,
+        (snapshot_copy){.preflight = 1, .inputs = inputs});
+}
+
+int workspace_snapshot_copy_checked(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits) {
+    return copy_snapshot(source, destination, peers, peer_count, limits,
+        (snapshot_copy){.preflight = 1});
+}
+
+int workspace_snapshot_copy_filtered(int source, int destination, const int *peers,
+    size_t peer_count, const workspace_snapshot_limits *limits, int (*include_name)(const char *)) {
+    if (!include_name) return snapshot_error(EINVAL);
+    return copy_snapshot(source, destination, peers, peer_count, limits,
+        (snapshot_copy){.include_name = include_name});
+}
+#endif
 
 int workspace_snapshot_copy_artifacts(int source, int destination, uid_t owner,
                                       const workspace_snapshot_limits *limits) {

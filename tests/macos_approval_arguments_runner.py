@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import uuid
+from macos_language_support import language_bridge
 
 CASES = ("patch", "edit-alias", "write", "exec", "shell", "generic",
          "secrets", "malformed", "headers", "key-collision", "layout")
@@ -76,7 +77,7 @@ def main():
     executable = work / "ApprovalArgumentsTests"
     command = ["swiftc", "-swift-version", "5", "-parse-as-library", "-framework", "AppKit",
                "-module-cache-path", str(module_cache),
-               str(production), str(test), "-o", str(executable)]
+               *map(str, language_bridge(work)), str(production), str(test), "-o", str(executable)]
     if run("compile", command, 180) == 0:
         for case in args.case or CASES:
             run(case, [str(executable), case], 45)

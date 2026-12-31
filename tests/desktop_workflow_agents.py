@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise approved C Agent scheduling through the fixed DSH Workflow process."""
 import ctypes as C
+import hashlib
 import http.server
 import json
 import os
@@ -81,6 +82,8 @@ scripts = {
     'route-without-vault': "return await agent('never permitted',{provider:'remote-router'})",
     'independent-route': "return await agent('select independent model',{model:'standalone-other'})",
 }
+structured_catalog = {}
+child_counts = []
 requests, projections, approvals, events, progress, errors = [], {}, [], [], [], []
 lookups = []
 notices = []
@@ -97,6 +100,8 @@ def event(_, name, payload):
     global origin, handoff_checked
     name = name.decode()
     events.append(name)
+    if name == 'agent.children':
+        child_counts.append(json.loads(payload))
     if name == 'agent.approval':
         origin = json.loads(payload)
     if name == 'agent.workflow.progress':
@@ -122,6 +127,30 @@ def approve(_, name, payload):
     global cancel
     name, args = name.decode(), json.loads(payload)
     approvals.append((name, args, origin))
+    if sys.platform == 'darwin':
+        # 夹具只允许预先列出的固定脚本、子任务和两次明确的本地写入。
+        if name == 'workflow':
+            allowed = (args.get('script') == scripts.get(scenario) and scenario in scripts and
+                       bool(args.get('run_in_background')) == scenario.startswith('background'))
+        elif name == 'delegate_agent':
+            task = args.get('task')
+            allowed = args.get('context') == 'fresh' and (
+                task in ('two', 'write fixture', 'one', 'failed', 'denied fixture', 'never permitted',
+                         'background child', 'background crash child', 'check inherited policy',
+                         'structured retry child', 'structured prose child', 'structured terminal child',
+                         'select model', 'select provider', 'select both', 'same route', 'select independent model')
+                or task in {'count '+str(n) for n in range(8)})
+        elif name == 'write_file':
+            allowed = ((scenario in ('success', 'timeout', 'deny-effect') and args ==
+                        dict(path='workflow.txt', text='approved fixture effect', expected_sha256='new')) or
+                       (scenario == 'background-crash' and args ==
+                        dict(path='background-crash.txt', text='settled before interruption', expected_sha256='new')))
+        else:
+            allowed = (scenario == 'ask-workflow-cancel' and name == 'job_cancel' and
+                       job_reference and args == {'job_id': job_reference})
+        if not allowed:
+            errors.append('unexpected approval '+name)
+            return 0
     if scenario == 'cancel' and name == 'delegate_agent':
         cancel = True
     if scenario == 'changed-route' and name == 'delegate_agent':
@@ -206,15 +235,20 @@ class Model(http.server.BaseHTTPRequestHandler):
             assert header == ('Bearer '+fixture_key.decode() if authenticated else None), 'Unexpected credential routing'
             structured_child = first_user.startswith('structured ') and first_user.endswith(' child')
             correcting = last['role'] == 'tool' and last.get('tool_call_id') == 'owned-structured_output'
-            if correcting:
+            if correcting and sys.platform=='darwin':
+                assert last['content'].startswith('Invalid arguments.') and 'This tool did not run.' in last['content']
+                assert names == structured_catalog[first_user], names
+            elif correcting:
                 assert names == {'structured_output'}, names
             else:
                 assert ('workflow' in names) == (not scenario.startswith('disabled')), names
             assert ('structured_output' in names) == structured_child
             if structured_child:
+                if not correcting:
+                    structured_catalog[first_user] = names
                 step = next(t['function'] for t in request['tools'] if t['function']['name']=='structured_output')
                 assert step['parameters'] == schema
-                instruction = 'corrected arguments' if correcting else 'Only a successful call to that tool'
+                instruction = 'corrected arguments' if correcting and sys.platform!='darwin' else 'Only a successful call to that tool'
                 assert any(instruction in m.get('content','') for m in messages if m['role']=='system')
             if last['role'] == 'user' and content in scripts:
                 args = dict(script=scripts[content], meta=dict(name='fixture-flow', description='fixture'))
@@ -269,20 +303,52 @@ class Model(http.server.BaseHTTPRequestHandler):
             errors.append(traceback.format_exc())
             self.send_error(500)
 
+# 离线模型回调只在当前进程有效，重新执行时需由同一夹具注册。
+peer_mode = sys.platform == 'darwin' and hasattr(sdk.lib, 'set_swarm_peer_v3')
+
+
+def interrupt_owner(mode, anchor):
+    command = [sys.executable, '-B']
+    if peer_mode:
+        command += [str(Path(__file__).with_name('swarm_fixture.py')), str(Path(sys.argv[1]).parent), __file__]
+    else:
+        command += [__file__, sys.argv[1]]
+    return subprocess.run(command + sys.argv[2:4] + [mode, str(state), anchor], timeout=20)
+
+
 if len(sys.argv)>4 and sys.argv[4] in ('--crash-run','--crash-submit'):
     crash_state, crash_anchor = sys.argv[5:7]
+    if sys.platform == 'darwin':
+        scenario = 'background-crash' if sys.argv[4] == '--crash-run' else 'background-unpublished'
+    if peer_mode:
+        # 离线夹具仅登记处理器，不监听端口。
+        peer_server = http.server.HTTPServer(('127.0.0.1', 0), Model)
     writer = sdk.lib.dc_open(os.fsencode(crash_state))
     assert writer
     sdk.get(writer,'extensions.assets',path=str(assets))
     sdk.get(writer,'compat.enable',node=str(node))
     config = sdk.get(writer,'config.model',id='local',revision=sdk.get(writer,'config.list')['revision'])
-    config.update(stream=False,desktop_tools='ask')
+    config.update(stream=False, desktop_file_profile='dsh-rc3', desktop_tools='ask')
+    if sys.platform == 'darwin' and sys.argv[4]=='--crash-run':
+        # 模拟重启后的普通入口。文件范围必须来自原始已批准的提交。
+        config.pop('desktop_file_profile')
     @EVENT
     def crash_after_child(_,name,payload):
+        if sys.platform == 'darwin' and name==b'agent.approval':
+            event(None,name,payload)
         if sys.argv[4]=='--crash-submit' and name==b'tool.post_execute':
+            if peer_mode and (errors or len(requests) != 1):
+                os._exit(93)
             os._exit(92)
         if name==b'agent.workflow.progress' and any(item['type']=='agent-end' and
                 item['info']['outcome']=='completed' for item in json.loads(payload)['events']):
+            if sys.platform == 'darwin':
+                if errors or [a[0] for a in approvals] != ['delegate_agent','write_file']:
+                    os._exit(95)
+                if approvals[0][2]['job'] != crash_anchor or approvals[1][2]['job'] == crash_anchor:
+                    os._exit(96)
+            if peer_mode and (errors or not requests):
+                os._exit(94)
             os._exit(91)
     crash_hooks=Hooks(None,crash_after_child,approve,cancelled)
     sdk.take(sdk.lib.dc_agent_execute(writer,crash_anchor.encode(),wire(config),b'',C.byref(crash_hooks)))
@@ -320,13 +386,14 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         scenario, cancel = name, False
         approvals.clear()
         events.clear()
+        child_counts.clear()
         progress.clear()
         requests.clear()
         lookups.clear()
         revision = get('config.list')['revision']
         get('agents.create', id=name, project='owned', model=root_model, task=task or name, revision=revision, chat=chat)
         config = get('config.model', id=root_model, revision=revision)
-        config.update(stream=False, desktop_tools=policy)
+        config.update(stream=False, desktop_file_profile='dsh-rc3', desktop_tools=policy)
         if timeout:
             config['tool_timeout_ms'] = timeout
         params = (db, name.encode(), wire(config), b'', C.byref(hooks))
@@ -382,6 +449,8 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         assert approvals[2][2]['job'] in children and approvals[2][2]['chat']==children[approvals[2][2]['job']]['chat']
         assert (work/'workflow.txt').read_text() == 'approved fixture effect'
         assert 'agent.child.progress' in events
+        assert any(x['running']==1 for x in child_counts)
+        assert child_counts[-1]['succeeded']==2 and sum(child_counts[-1].values())==2,child_counts
         assert any(p == {'type':'phase','title':'Collect'} for p in progress), progress
         assert [p['info']['outcome'] for p in progress if p['type']=='agent-end'] == ['completed','completed']
         rows = [(g['tool'], g['status']) for g in reversed(get('grants.list', chat='agent-success'))]
@@ -472,7 +541,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         assert db
         before = len(requests)
         config = get('config.model', id='local', revision=get('config.list')['revision'])
-        config.update(stream=False, desktop_tools='ask')
+        config.update(stream=False, desktop_file_profile='dsh-rc3', desktop_tools='ask')
         again = sdk.take(sdk.lib.dc_agent_execute(db,b'timeout',wire(config),b'',C.byref(hooks)))
         assert again['status']=='failed' and len(requests)==before, (again, requests)
         assert (work/'workflow.txt').read_text() == 'approved fixture effect'
@@ -498,7 +567,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         assert pending['id'] in {j['id'] for j in get('agents.nativePending')}
         before = len(requests)
         config = get('config.model',id='local',revision=get('config.list')['revision'])
-        config.update(stream=False,desktop_tools='ask')
+        config.update(stream=False, desktop_file_profile='dsh-rc3', desktop_tools='ask')
         work_done = sdk.take(sdk.lib.dc_agent_execute(db,pending['id'].encode(),wire(config),b'',C.byref(hooks)))
         assert work_done['status']=='completed' and len(requests)==before+1,(work_done,requests,errors)
         assert json.loads(work_done['text'])['value']=='reply background child' and not errors
@@ -569,10 +638,14 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         crash_reference = json.loads(projections['background-crash'])['jobId']
         sdk.lib.dc_close(db)
         db = None
-        attempt = subprocess.run([sys.executable,'-B',__file__,sys.argv[1],sys.argv[2],sys.argv[3],
-            '--crash-run',str(state),crash['id']],check=False,timeout=20)
+        attempt = interrupt_owner('--crash-run', crash['id'])
         assert attempt.returncode==91,(attempt.returncode,requests,errors)
         assert (work/'background-crash.txt').read_text()=='settled before interruption'
+        if sys.platform == 'darwin':
+            effect = work/'background-crash.txt'
+            fingerprint = effect.stat()
+            effect_digest = hashlib.sha256(effect.read_bytes()).hexdigest()
+            assert len(list((state/'Compatibility'/'dsh').glob('workflow.*')))==1
         db = sdk.lib.dc_open(os.fsencode(state))
         assert db
         assert jobs('background-crash')[0]['state']=='interrupted'
@@ -582,18 +655,54 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         before = len(requests)
         retry = sdk.take(sdk.lib.dc_agent_execute(db,crash['id'].encode(),wire(config),b'',C.byref(hooks)))
         assert retry['status']=='failed' and len(requests)==before
+        if sys.platform == 'darwin':
+            for reopened in (1,2):
+                if reopened==2:
+                    sdk.lib.dc_close(db)
+                    db = sdk.lib.dc_open(os.fsencode(state))
+                    assert db
+                    get('extensions.assets',path=str(assets))
+                    assert get('compat.enable',node=str(node))['state']=='ready'
+                parent, = jobs('background-crash')
+                child, = jobs(crash['id'])
+                assert parent['id']==crash['id'] and parent['state']=='interrupted'
+                assert child['state']=='succeeded' and child['task']=='background crash child',child
+                for action in ('agents.nativePending','agents.dispatchPending'):
+                    assert not any(j['id'] in (crash['id'],child['id']) or j['parent']==crash['id']
+                                   for j in get(action)),action
+                for item in (parent,child):
+                    retry = sdk.take(sdk.lib.dc_agent_execute(db,item['id'].encode(),wire(config),b'',C.byref(hooks)))
+                    assert retry['status']=='failed' and len(requests)==before,retry
+                receipt, = get('tools.list',chat=child['chat'])['items']
+                detail = get('tools.detail',chat=child['chat'],id=receipt['id'])
+                assert detail['stage']=='committed' and detail['outcome']=='completed',detail
+                assert detail['name']=='write_file' and not detail['unknownEffect'] and detail['grantID']>0
+                result = json.loads(detail['result'])
+                assert result['status']=='written' and result['path']==effect.name and result['sha256']==effect_digest
+                identity = (child['id'],receipt['id'],detail['grantID'],result['operation_id'])
+                if reopened==1:
+                    committed = identity
+                assert committed==identity
+                current = effect.stat()
+                assert (current.st_ino,current.st_mtime_ns)==(fingerprint.st_ino,fingerprint.st_mtime_ns)
+                assert hashlib.sha256(effect.read_bytes()).hexdigest()==effect_digest
+                assert not list((state/'Compatibility'/'dsh').glob('workflow.*'))
+                print('PASS exit=91 reopen=%d interrupted, one committed write sha256=%s, no replay, staging cleared'
+                      % (reopened,effect_digest),flush=True)
         job_reference = crash_reference
         assert run('ask-crash-status',task='ask-workflow-status',chat='agent-background-crash')['status']=='completed'
         assert json.loads(projections['ask-crash-status'])['state']=='unknown'
+        if sys.platform == 'darwin':
+            print('PASS job_status=unknown after committed write',flush=True)
 
         scenario = 'background-unpublished'
         get('agents.create',id=scenario,project='owned',model='local',task=scenario,revision=get('config.list')['revision'])
         sdk.lib.dc_close(db)
         db = None
         before = len(requests)
-        submission = subprocess.run([sys.executable,'-B',__file__,sys.argv[1],sys.argv[2],sys.argv[3],
-            '--crash-submit',str(state),scenario],check=False,timeout=20)
-        assert submission.returncode==92 and len(requests)==before+1 and not errors
+        submission = interrupt_owner('--crash-submit', scenario)
+        # 离线请求计数在退出前由子进程核对，网络模式仍由父进程核对。
+        assert submission.returncode==92 and len(requests)==before+int(not peer_mode) and not errors
         db = sdk.lib.dc_open(os.fsencode(state))
         assert db
         unpublished, = jobs('background-unpublished')
@@ -602,6 +711,19 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model, tempfile.TemporaryDi
         get('compat.enable',node=str(node))
         assert not [j for j in get('agents.dispatchPending') if j['parent']=='background-unpublished' or
             j['chat']=='agent-background-unpublished']
+        if sys.platform == 'darwin':
+            for reopened in (1,2):
+                if reopened==2:
+                    sdk.lib.dc_close(db)
+                    db = sdk.lib.dc_open(os.fsencode(state))
+                    assert db
+                    get('extensions.assets',path=str(assets))
+                    assert get('compat.enable',node=str(node))['state']=='ready'
+                same, = jobs('background-unpublished')
+                assert same['id']==unpublished['id'] and same['state']=='cancelled' and not jobs(same['id'])
+                for op in ('agents.dispatchPending','agents.nativePending'):
+                    assert not [j for j in get(op) if j['id']==same['id'] or j['parent']=='background-unpublished']
+                print('PASS exit=92 reopen=%d cancelled, no dispatch or native pending' % reopened,flush=True)
         print('PASS owner cancellation and forced owner interruption after a committed child effect do not replay work', flush=True)
     finally:
         if db:sdk.lib.dc_close(db)

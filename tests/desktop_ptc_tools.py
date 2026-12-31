@@ -195,7 +195,10 @@ class Model(BaseHTTPRequestHandler):
                     function=dict(name='run_code',arguments=json.dumps(dict(description='Owned fixture',code=code))))])
             else:
                 if final['role']=='tool':
-                    results[scenario]=json.loads(prompt)
+                    if scenario=='sole-direct' and sys.platform=='darwin':
+                        results[scenario]=[m['content'] for m in request['messages'] if m['role']=='tool']
+                    else:
+                        results[scenario]=json.loads(prompt)
                 message=dict(role='assistant',content='fixture complete')
             body=wire(dict(choices=[dict(index=0,message=message,
                 finish_reason='tool_calls' if 'tool_calls' in message else 'stop')]))
@@ -366,7 +369,7 @@ with Server(('127.0.0.1',0),Model) as server,tempfile.TemporaryDirectory(prefix=
         output=results['ordinary']
         assert output['stopReason']=='completed' and 'input fixture' in str(output['value']['read']),output
         assert output['value']['denied']=='denied' and output['value']['invalid']=='invalid_arguments'
-        assert output['value']['shell']=='undefined' and output['value']['job']=='function',output
+        assert output['value']['shell']=='undefined' and output['value']['job']==('undefined' if sys.platform=='darwin' else 'function'),output
         assert [a[1]['path'] for a in approvals]==['denied.txt','observed.txt'],approvals
         assert (workspace/'observed.txt').read_text()=='committed nested file'
         assert not (workspace/'denied.txt').exists()
@@ -405,34 +408,53 @@ with Server(('127.0.0.1',0),Model) as server,tempfile.TemporaryDirectory(prefix=
         assert run('sole-readonly','readOnly',desktop_ptc_only=True)['status']=='completed'
         assert results['sole-readonly']['value']==['function','undefined']
         forbidden=run('sole-direct',desktop_ptc_only=True)
-        assert forbidden['status'] in ('denied','failed') and not approvals, (forbidden,approvals)
+        if sys.platform=='darwin':
+            assert forbidden['status']=='completed' and not approvals,(forbidden,approvals)
+            first,*skipped=results['sole-direct']
+            assert first.startswith('Tool not executed. Direct tool calls are disabled in PTC mode')
+            assert skipped==['not executed: preceding command failed; awaiting correction']*2,skipped
+        else:
+            assert forbidden['status'] in ('denied','failed') and not approvals, (forbidden,approvals)
         assert not (workspace/'direct.txt').exists() and not (workspace/'job-direct.txt').exists()
         direct_rows=sdk.get(db,'tools.list',chat='sole-direct')['items']
         assert all(row['stage'] not in ('executed','running') and 'executionMs' not in row for row in direct_rows),direct_rows
         print('PASS PTC-only advertising, guarded nested write, rejection of direct model calls and fail-closed engine selection',flush=True)
 
-        assert run('sole-job',desktop_ptc_only=True)['status']=='completed'
-        job=results['sole-job']['value']
-        assert [job[key] for key in ('invalid','refused','declined')]==['invalid_arguments','denied','denied'],job
-        assert job['status']['exit_code']==0 and job['page']['next_cursor']==3 and job['page']['output']=='nes',job
-        assert job['cancelled']['state'] in ('cancelling','cancelled'),job
-        first,second=job['started']['job_id'],job['cancelled']['job_id']
-        assert first != second and {row['job_id'] for row in job['list']['jobs']}=={first,second},job
-        assert approvals==[
-            ('job_start',dict(command='printf denied > job-denied.txt')),
-            ('job_start',dict(command='printf nested',foreground_wait_ms=2500)),
-            ('job_cancel',dict(job_id=first)),
-            ('job_start',dict(command='sleep 15; printf late > job-late.txt')),
-            ('job_cancel',dict(job_id=second))],approvals
-        rows=receipts('sole-job')
-        assert [row['status'] for row in rows]==['invalid_arguments','denied','completed','denied',
-            'completed','completed','completed','completed','completed'],rows
-        assert ['grantID' in row for row in rows]==[False,True,True,True,True,True,False,False,False],rows
-        assert not (workspace/'job-denied.txt').exists() and not (workspace/'job-late.txt').exists()
-        assert run('sole-job-foreign','readOnly',desktop_ptc_only=True)['status']=='completed' and not approvals
-        assert results['sole-job-foreign']['value']==dict(status='failed',list=dict(jobs=[]),
-            start='undefined',cancel='undefined'),results['sole-job-foreign']
-        print('PASS nested job adapter uses exact approvals, chat scope, bounded output and durable receipts',flush=True)
+        if sys.platform=='darwin':
+            programs['sole-job']="""
+              let blocked = false
+              try { await tools.job_start({command:'printf denied > job-denied.txt'}) }
+              catch (e) { blocked = true }
+              return {blocked, start: typeof tools.job_start, list: await tools.job_list({})}
+            """
+            assert run('sole-job',desktop_ptc_only=True)['status']=='completed'
+            assert results['sole-job']['value']==dict(blocked=True,start='undefined',list=dict(jobs=[])),results['sole-job']
+            assert not approvals and not (workspace/'job-denied.txt').exists()
+            row,=receipts('sole-job')
+            assert row['status']=='completed' and 'grantID' not in row,row
+        else:
+            assert run('sole-job',desktop_ptc_only=True)['status']=='completed'
+            job=results['sole-job']['value']
+            assert [job[key] for key in ('invalid','refused','declined')]==['invalid_arguments','denied','denied'],job
+            assert job['status']['exit_code']==0 and job['page']['next_cursor']==3 and job['page']['output']=='nes',job
+            assert job['cancelled']['state'] in ('cancelling','cancelled'),job
+            first,second=job['started']['job_id'],job['cancelled']['job_id']
+            assert first != second and {row['job_id'] for row in job['list']['jobs']}=={first,second},job
+            assert approvals==[
+                ('job_start',dict(command='printf denied > job-denied.txt')),
+                ('job_start',dict(command='printf nested',foreground_wait_ms=2500)),
+                ('job_cancel',dict(job_id=first)),
+                ('job_start',dict(command='sleep 15; printf late > job-late.txt')),
+                ('job_cancel',dict(job_id=second))],approvals
+            rows=receipts('sole-job')
+            assert [row['status'] for row in rows]==['invalid_arguments','denied','completed','denied',
+                'completed','completed','completed','completed','completed'],rows
+            assert ['grantID' in row for row in rows]==[False,True,True,True,True,True,False,False,False],rows
+            assert not (workspace/'job-denied.txt').exists() and not (workspace/'job-late.txt').exists()
+            assert run('sole-job-foreign','readOnly',desktop_ptc_only=True)['status']=='completed' and not approvals
+            assert results['sole-job-foreign']['value']==dict(status='failed',list=dict(jobs=[]),
+                start='undefined',cancel='undefined'),results['sole-job-foreign']
+            print('PASS nested job adapter uses exact approvals, chat scope, bounded output and durable receipts',flush=True)
 
         scenario='sole-host-policy'
         approvals.clear()

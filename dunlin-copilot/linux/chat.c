@@ -5,6 +5,7 @@
 #include "dunlin/context_budget.h"
 #include "dunlin/skill_draft_proposal.h"
 #include "approval.h"
+#include "../../modules/native_task_service/owner.h"
 #include "dunlin/portal_capture_linux.h"
 #include "../../modules/image_resource/gtk/screenshot.h"
 #ifdef GDK_WINDOWING_X11
@@ -28,7 +29,7 @@ typedef struct {
     GtkWidget *chat, *project_page, *tree, *title, *transcript, *messages, *entry;
     GtkWidget *permission_mode,*plan_mode,*plan_draft,*goal,*schedule,*persistent_shell,*model_picker,*live_reasoning,*live_reasoning_text;
     gboolean preedit,show_reasoning;
-    GtkWidget *progress, *progress_rows;
+    GtkWidget *progress, *progress_rows, *reload_bar, *reload_notice;
     gboolean permission_syncing;
     GtkWidget *send, *stop, *recover, *end_turn, *retry, *busy_label, *manage, *actions;
     GtkWidget *project_list, *project_name, *project_path, *project_actions;
@@ -42,13 +43,13 @@ typedef struct {
     char *reference_chat, *reference_domain, *retry_run, *retry_chat, *retry_directory;
     gboolean retry_expand_context;
     Json *projects, *chats;
-    char *draft_for, *file_dir;
+    char *draft_for, *submitted_input, *file_dir;
     guint draft_timer,goal_timer,schedule_timer;
     char *schedule_cursor,*schedule_directory;
     GHashTable *schedule_attempts;
     gint cancelled;
     guint64 generation;
-    gboolean syncing, writing_input, follow_tail;
+    gboolean syncing, writing_input, follow_tail, draft_dirty, reload_needed;
 } ChatUI;
 
 enum { KIND, ID, TITLE, COLS };
@@ -56,8 +57,9 @@ enum { REGULAR, PROJECT, ARCHIVE, CHAT };
 static const char state_key[] = "dunlin-chat-ui";
 static void render_project(ChatUI *ui);
 static void capture_owner_destroyed(GtkWidget *,ChatUI *);
-static void render_chat(ChatUI *ui);
-static void render_messages(ChatUI *ui,int64_t through);
+static gboolean render_chat(ChatUI *ui);
+static gboolean render_messages(ChatUI *ui,int64_t through);
+static gboolean refresh_chat(ChatUI *ui);
 static Json *reference_selection(ChatUI *ui);
 static void create_chat(ChatUI *ui, const char *project_id);
 
@@ -159,27 +161,82 @@ static void set_input(ChatUI *ui, const char *s) {
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(ui->entry)), s ? s : "", -1);
     ui->writing_input = FALSE;
 }
-static gboolean flush_draft(gpointer ptr) {
-    ChatUI *ui = ptr;
-    ui->draft_timer = 0;
-    if (ui->entry && ui->draft_for && *ui->draft_for && !ui->client->busy) {
-        char *s = buffer_text(ui->entry);
-        chat_prop(ui, ui->draft_for, "draft", json_object_new_string(s));
-        g_free(s);
+/* 即使读取失败也要退出运行中状态。错误与重读入口在输入区上方，不会被后续状态提示覆盖。 */
+static void clear_running(ChatUI *ui) {
+    gtk_widget_hide(ui->stop);
+    gtk_widget_hide(ui->live_reasoning);
+    gtk_label_set_text(GTK_LABEL(ui->live_reasoning_text),"");
+    gtk_label_set_text(GTK_LABEL(ui->busy_label),"");
+}
+/* 工作线程持有存储或聊天尚未读回时，旧选项不能继续作用于当前聊天。 */
+static void disable_chat_options(ChatUI *ui) {
+    GtkWidget *options[]={ui->model_picker,ui->permission_mode,ui->plan_mode,ui->plan_draft,
+                          ui->goal,ui->schedule,ui->persistent_shell};
+    for(guint i=0;i<G_N_ELEMENTS(options);i++)
+        if(options[i])gtk_widget_set_sensitive(options[i],FALSE);
+}
+static gboolean reload_error(ChatUI *ui,const char *message) {
+    copilot_status(ui->client,message);
+    if(!ui->chat||ui->client->busy)return FALSE;
+    ui->reload_needed=TRUE;
+    clear_running(ui);
+    gtk_widget_hide(ui->progress);
+    gtk_widget_hide(ui->recover);
+    gtk_widget_hide(ui->end_turn);
+    gtk_widget_hide(ui->retry);
+    gtk_widget_set_sensitive(ui->send,FALSE);
+    disable_chat_options(ui);
+    gtk_widget_set_sensitive(ui->workspace_change,FALSE);
+    gtk_widget_set_sensitive(ui->workspace_clear,FALSE);
+    gtk_widget_set_sensitive(ui->manage,FALSE);
+    gtk_widget_set_sensitive(ui->entry,ui->draft_dirty);
+    gtk_label_set_text(GTK_LABEL(ui->reload_notice),message);
+    gtk_widget_show(ui->reload_bar);
+    return FALSE;
+}
+static void reload_clicked(GtkButton *button,ChatUI *ui) {
+    (void)button;
+    LinuxClient *c=ui->client;
+    if(c->busy||c->closing||c->pending_identity||c->native_dispatching)return;
+    if(refresh_chat(ui))copilot_status(c,"对话已重新加载。");
+}
+/* 定时器只负责延迟，不代表已写入。保存失败后仍由原聊天的输入框持有草稿。 */
+static gboolean save_input(ChatUI *ui) {
+    if(ui->draft_timer){
+        g_source_remove(ui->draft_timer);
+        ui->draft_timer=0;
     }
+    if(!ui->draft_dirty)return TRUE;
+    if(ui->client->busy)return FALSE;
+    /* 其他入口可能已切换选中项。保存只认正在显示的原会话和身份，不把草稿写到新目标。 */
+    if(!ui->draft_for||!*ui->draft_for||g_strcmp0(ui->draft_for,ui->reference_chat)||
+       g_strcmp0(ui->reference_domain,ui->client->data_dir))
+        return reload_error(ui,"草稿所属对话已变化，请先保留输入并重新加载。");
+    g_autofree char *s=buffer_text(ui->entry);
+    if(!chat_prop(ui,ui->draft_for,"draft",json_object_new_string(s)))
+        return reload_error(ui,"草稿尚未保存，输入仍在本窗口。请重新加载以重试保存。");
+    ui->draft_dirty=FALSE;
+    return TRUE;
+}
+static gboolean flush_draft(gpointer ptr) {
+    ChatUI *ui=ptr;
+    ui->draft_timer=0;
+    save_input(ui);
     return G_SOURCE_REMOVE;
 }
-void copilot_chat_flush(LinuxClient *client) {
+gboolean copilot_chat_try_flush(LinuxClient *client) {
     ChatUI *ui = g_object_get_data(G_OBJECT(client->window), state_key);
-    if (ui && ui->draft_timer) {
-        g_source_remove(ui->draft_timer);
-        flush_draft(ui);
-    }
+    return !ui||save_input(ui);
+}
+void copilot_chat_flush(LinuxClient *client) {
+    copilot_chat_try_flush(client);
 }
 static void draft_changed(GtkTextBuffer *b, ChatUI *ui) {
     (void)b;
     if (ui->writing_input || ui->client->busy || !ui->draft_for || !*ui->draft_for)
         return;
+    g_clear_pointer(&ui->submitted_input,g_free);
+    ui->draft_dirty=TRUE;
     if (ui->draft_timer)
         g_source_remove(ui->draft_timer);
     ui->draft_timer = g_timeout_add(250, flush_draft, ui);
@@ -208,6 +265,7 @@ static void release_ui(gpointer p) {
     g_free(ui->queue_revision);
     g_clear_object(&ui->rows);g_clear_object(&ui->archive_rows);
     g_free(ui->draft_for);
+    g_free(ui->submitted_input);
     g_free(ui->file_dir);
     g_free(ui);
 }
@@ -1190,9 +1248,10 @@ static void render_progress(ChatUI *ui,int64_t through){
     json_object_put(reply);
 }
 static void continue_observed_task(GtkButton *button,ChatUI *ui){
- (void)button;if(ui->client->busy)return;char *draft=buffer_text(ui->entry);
+ (void)button;if(ui->client->busy||ui->reload_needed)return;char *draft=buffer_text(ui->entry);
  if(draft&&*draft){g_free(draft);copilot_status(ui->client,"草稿中已有内容，请先保存或发送，现有内容未改动。");return;}g_free(draft);
  set_input(ui,"请依据前面已经实际完成的工具结果，继续尚未完成的部分。不要重做已经完成的操作。如果当前工具缺少必要的宿主授权能力，请明确说明阻碍和可行下一步，不要绕过限制或声称已经完成。");
+ draft_changed(NULL,ui);
  gtk_widget_grab_focus(ui->entry);
 }
 static void turn_feedback_card(ChatUI *ui,Json *row){
@@ -1204,7 +1263,7 @@ static void turn_feedback_card(ChatUI *ui,Json *row){
  GtkWidget *detail=ui_button(box,"查看技术详情",G_CALLBACK(presentation_tool_detail),ui);g_object_set_data_full(G_OBJECT(detail),"presentation.title",g_strdup("本轮诊断"),g_free);g_object_set_data_full(G_OBJECT(detail),"presentation.summary",g_strdup(str(row,"text")),g_free);g_object_set_data_full(G_OBJECT(detail),"presentation.result",g_strdup(str(row,"detail")),g_free);
  gtk_box_pack_start(GTK_BOX(ui->messages),frame,FALSE,FALSE,0);
 }
-static void render_messages(ChatUI *ui, int64_t through) {
+static gboolean render_messages(ChatUI *ui, int64_t through) {
     render_progress(ui,through);
     Json *r = request("chat.messages");
     put(r, "chat", ui->client->chat_id);
@@ -1212,48 +1271,63 @@ static void render_messages(ChatUI *ui, int64_t through) {
         json_object_object_add(r, "through", json_object_new_int64(through));
     Json *reply = take_json(dc_read_view(ui->client->data_dir, json_object_to_json_string(r)));
     json_object_put(r);
-    if (!flag(reply, "ok")) {
+    Json *a=get(reply,"data");
+    if (!flag(reply, "ok")||!json_object_is_type(a,json_type_array)) {
         json_object_put(reply);
-        return;
+        return through<0?reload_error(ui,"无法读取对话消息。请重新加载，已提交的请求不会重发。"):FALSE;
     }
-    ui_clear(ui->messages);
-    Json *a = get(reply, "data"),*tool_query=request("tools.list");put(tool_query,"chat",ui->client->chat_id);Json *tool_rows=ui_call(ui->client,UI_READ,tool_query);
     Json *outcome_query=request("chat.outcomes");put(outcome_query,"chat",ui->client->chat_id);if(through>=0)json_object_object_add(outcome_query,"through",json_object_new_int64(through));Json *outcomes=take_json(dc_read_view(ui->client->data_dir,json_object_to_json_string(outcome_query)));json_object_put(outcome_query);Json *outcome_rows=get(outcomes,"data");
-    size_t next_outcome=0,outcome_count=json_object_is_type(outcome_rows,json_type_array)?json_object_array_length(outcome_rows):0;
-    if (json_object_is_type(a, json_type_array))
-        for (size_t i = 0; i < (size_t)json_object_array_length(a); i++) {
-            Json *m = json_object_array_get_idx(a, i);
-            int64_t sequence=json_object_get_int64(get(m,"sequence"));
-            while(next_outcome<outcome_count&&json_object_get_int64(get(json_object_array_get_idx(outcome_rows,next_outcome),"through"))<sequence)turn_feedback_card(ui,json_object_array_get_idx(outcome_rows,next_outcome++));
-            if(!strcmp(str(m,"role"),"assistant")&&ui->show_reasoning&&(*str(m,"reasoning")||flag(m,"reasoningUnavailable")))gtk_box_pack_start(GTK_BOX(ui->messages),reasoning_view(str(m,"reasoning"),str(m,"reasoningKind"),flag(m,"reasoningUnavailable")),FALSE,FALSE,0);
-            if(!strcmp(str(m,"role"),"tool")&&!get(m,"attachment"))presentation_tool_card(ui,m,get(tool_rows,"items"));
-            else add_bubble(ui, str(m, "role"), str(m, "content"), str(m, "modelName"), get(m, "attachment"),m);
-            while(next_outcome<outcome_count&&json_object_get_int64(get(json_object_array_get_idx(outcome_rows,next_outcome),"through"))==sequence)turn_feedback_card(ui,json_object_array_get_idx(outcome_rows,next_outcome++));
-        }
+    if(!flag(outcomes,"ok")||!json_object_is_type(outcome_rows,json_type_array)){
+        json_object_put(outcomes);json_object_put(reply);
+        return through<0?reload_error(ui,"无法读取本轮结果。请重新加载对话。"):FALSE;
+    }
+    /* 同一聊天只有在消息和执行结果均可用时才替换旧画面。 */
+    Json *tool_query=request("tools.list");put(tool_query,"chat",ui->client->chat_id);Json *tool_rows=ui_call(ui->client,UI_READ,tool_query);
+    ui_clear(ui->messages);
+    size_t next_outcome=0,outcome_count=json_object_array_length(outcome_rows);
+    for (size_t i = 0; i < (size_t)json_object_array_length(a); i++) {
+        Json *m = json_object_array_get_idx(a, i);
+        int64_t sequence=json_object_get_int64(get(m,"sequence"));
+        while(next_outcome<outcome_count&&json_object_get_int64(get(json_object_array_get_idx(outcome_rows,next_outcome),"through"))<sequence)turn_feedback_card(ui,json_object_array_get_idx(outcome_rows,next_outcome++));
+        if(!strcmp(str(m,"role"),"assistant")&&ui->show_reasoning&&(*str(m,"reasoning")||flag(m,"reasoningUnavailable")))gtk_box_pack_start(GTK_BOX(ui->messages),reasoning_view(str(m,"reasoning"),str(m,"reasoningKind"),flag(m,"reasoningUnavailable")),FALSE,FALSE,0);
+        if(!strcmp(str(m,"role"),"tool")&&!get(m,"attachment"))presentation_tool_card(ui,m,get(tool_rows,"items"));
+        else add_bubble(ui, str(m, "role"), str(m, "content"), str(m, "modelName"), get(m, "attachment"),m);
+        while(next_outcome<outcome_count&&json_object_get_int64(get(json_object_array_get_idx(outcome_rows,next_outcome),"through"))==sequence)turn_feedback_card(ui,json_object_array_get_idx(outcome_rows,next_outcome++));
+    }
     /* A final assistant tool-call proposal may be absent from the public message
      * DTO. Its terminal outcome still belongs after the committed prefix. */
     while(next_outcome<outcome_count)turn_feedback_card(ui,json_object_array_get_idx(outcome_rows,next_outcome++));
-    if(through<0&&json_object_is_type(a,json_type_array)&&json_object_array_length(a))
+    if(through<0&&json_object_array_length(a))
         render_skill_suggestion(ui,json_object_array_get_idx(a,json_object_array_length(a)-1));
-    if (!json_object_is_type(a, json_type_array) || !json_object_array_length(a))
+    if (!json_object_array_length(a)&&!outcome_count)
         gtk_box_pack_start(GTK_BOX(ui->messages), ui_label("今天想一起做什么？"), FALSE, FALSE, 0);
     gtk_widget_show_all(ui->messages);
     json_object_put(outcomes);json_object_put(tool_rows);json_object_put(reply);
+    return TRUE;
 }
-static void select_chat(ChatUI *ui, const char *id) {
+static gboolean select_chat(ChatUI *ui, const char *id) {
     if (ui->client->busy)
-        return;
+        return FALSE;
     Json *row = lookup(ui->chats, id);
-    if (!row)
-        return;
-    copilot_chat_flush(ui->client);
+    if (!row||!save_input(ui))
+        return FALSE;
     ui->follow_tail = TRUE;
     replace(&ui->client->chat_id, id);
     replace(&ui->client->project_id, str(row, "project"));
     replace(&ui->file_dir, "");
     replace(&ui->client->model_id, str(row, "model"));
     copilot_show(ui->client, "chat");
-    render_chat(ui);
+    return render_chat(ui)&&!g_strcmp0(ui->client->chat_id,str(row,"id"));
+}
+gboolean copilot_chat_open(LinuxClient *client,const char *id) {
+    if(!client->window||!id||!*id||client->closing||client->pending_identity||
+       client->transition||client->busy||client->native_dispatching)return FALSE;
+    ChatUI *ui=g_object_get_data(G_OBJECT(client->window),state_key);
+    /* 插件请求刚刷新过宿主。刷新失败时不能用上一次的列表继续，也不能替用户重试草稿。 */
+    if(!ui||!ui->chat||ui->reload_needed||g_strcmp0(ui->reference_domain,client->data_dir))return FALSE;
+    if(!select_chat(ui,id))return FALSE;
+    render_project(ui);
+    return TRUE;
 }
 static void row_pressed(GtkTreeSelection *sel, ChatUI *ui) {
     GtkTreeModel *model;
@@ -1263,8 +1337,10 @@ static void row_pressed(GtkTreeSelection *sel, ChatUI *ui) {
     if (ui->syncing || ui->client->busy || !gtk_tree_selection_get_selected(sel, &model, &iter))
         return;
     gtk_tree_model_get(model, &iter, KIND, &kind, ID, &id, -1);
-    if (kind == CHAT)
-        select_chat(ui, id);
+    if (kind == CHAT) {
+        if(!select_chat(ui,id)&&g_strcmp0(id,ui->client->chat_id))
+            gtk_tree_selection_unselect_all(sel);
+    }
     else if (kind == PROJECT) {
         replace(&ui->client->project_id, id);
         replace(&ui->file_dir, "");
@@ -1441,8 +1517,14 @@ static void plan_changed(GtkToggleButton *button,ChatUI *ui){
 static void permission_changed(GtkComboBox *combo,ChatUI *ui){
     if(ui->permission_syncing||ui->client->busy||!ui->client->chat_id)return;
     const char *mode=gtk_combo_box_get_active_id(combo);if(!mode)return;
-    Json *r=request("permissions.set");put(r,"chat",ui->client->chat_id);put(r,"mode",mode);
-    Json *reply=call(ui,r,NULL);if(!reply)copilot_status(ui->client,"权限无法保存；请先结束活动回合。");json_object_put(reply);
+    Json *r=request("permissions.select");put(r,"chat",ui->client->chat_id);put(r,"mode",mode);
+    Json *reply=call(ui,r,NULL);
+    if(!reply)copilot_status(ui->client,"权限未能保存，请在回合结束后重试。");
+    else{
+        copilot_settings_chat_state(ui->client,TRUE);
+        copilot_status(ui->client,"已保存当前聊天的权限，新建聊天也会使用此选择。");
+    }
+    json_object_put(reply);
     render_chat(ui);
 }
 static void sync_shell_preference(ChatUI *ui,Json *chat){
@@ -1468,12 +1550,28 @@ static void persistent_shell_changed(GtkToggleButton *toggle,ChatUI *ui){
     json_object_put(result);
     sync_shell_preference(ui,lookup(ui->chats,ui->client->chat_id));
 }
-static void render_chat(ChatUI *ui) {
-    if (!ui->chat || ui->client->busy)
-        return;
+void copilot_chat_sync_model_caption(LinuxClient *client,Json *registry) {
+    ChatUI *ui=client->window?g_object_get_data(G_OBJECT(client->window),state_key):NULL;
+    if(!ui||!ui->model_picker||g_strcmp0(ui->reference_domain,client->data_dir)||
+       g_strcmp0(ui->reference_chat,client->chat_id))return;
+    Json *row=lookup(ui->chats,client->chat_id);
+    Json *model=lookup(get(registry,"models"),row?str(row,"model"):client->model_id);
+    Json *provider=lookup(get(registry,"providers"),str(model,"providerID"));
+    g_autofree gchar *caption=provider?g_strdup_printf("%s · %s",str(provider,"name"),str(model,"name")):
+        g_strdup(model?str(model,"name"):"选择模型");
+    gtk_widget_set_tooltip_text(ui->model_picker,model?caption:"选择聊天模型。还没有可选模型时，直接打开相应设置。");
+    gtk_button_set_label(GTK_BUTTON(ui->model_picker),caption);
+    GtkWidget *label=gtk_bin_get_child(GTK_BIN(ui->model_picker));
+    gtk_label_set_ellipsize(GTK_LABEL(label),PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label),32);
+}
+static gboolean render_chat(ChatUI *ui) {
+    if (!ui->chat || ui->client->busy || !save_input(ui))
+        return FALSE;
     Json *c = lookup(ui->chats, ui->client->chat_id);
-    if (g_strcmp0(ui->reference_chat, ui->client->chat_id) ||
-        g_strcmp0(ui->reference_domain, ui->client->data_dir)) {
+    gboolean changed=g_strcmp0(ui->reference_chat,ui->client->chat_id)||
+                     g_strcmp0(ui->reference_domain,ui->client->data_dir);
+    if (changed) {
         g_hash_table_remove_all(ui->references);
         g_free(ui->reference_chat);
         g_free(ui->reference_domain);
@@ -1485,20 +1583,36 @@ static void render_chat(ChatUI *ui) {
     gtk_widget_set_sensitive(ui->pending_box, TRUE);
     render_attachment(ui, c);
     gtk_label_set_text(GTK_LABEL(ui->title), c ? str(c, "title") : "普通聊天");
-    ui_clear(ui->messages);
+    /* 目标改变时先隔离原会话。原会话重读失败时仍保留其消息和输入。 */
+    if(changed||!c){
+        g_clear_pointer(&ui->submitted_input,g_free);
+        ui_clear(ui->messages);
+        set_input(ui,"");
+    }
     gtk_widget_hide(ui->progress);
-    set_input(ui, "");
     replace(&ui->draft_for, c ? str(c, "id") : "");
-    if(ui->model_picker && c){
-        Json *registry=call(ui,request("config.list"),NULL),*model=lookup(get(registry,"models"),ui->client->model_id),*provider=lookup(get(registry,"providers"),str(model,"providerID"));
-        gchar *caption=provider?g_strdup_printf("%s · %s",str(provider,"name"),str(model,"name")):g_strdup(model?str(model,"name"):"选择模型");
-        gtk_button_set_label(GTK_BUTTON(ui->model_picker),caption);g_free(caption);json_object_put(registry);
+    if(ui->model_picker){
+        Json *registry=call(ui,request("config.list"),NULL);
+        copilot_chat_sync_model_caption(ui->client,registry);
+        gtk_widget_set_sensitive(ui->model_picker,!flag(c,"active"));
+        json_object_put(registry);
     }
     if(ui->permission_mode){
-        ui->permission_syncing=TRUE;Json *r=request("permissions.get");put(r,"chat",c?str(c,"id"):"");Json *permission=c?call(ui,r,NULL):NULL;if(!c)json_object_put(r);
-        gtk_combo_box_set_active_id(GTK_COMBO_BOX(ui->permission_mode),permission?str(permission,"mode"):"request");
-        gtk_widget_set_sensitive(ui->permission_mode,c&&!ui->client->busy&&!flag(c,"active")&&permission);
-        json_object_put(permission);ui->permission_syncing=FALSE;
+        Json *permission=NULL;
+        if(c){
+            Json *r=request("permissions.get");
+            put(r,"chat",str(c,"id"));
+            permission=call(ui,r,NULL);
+        }
+        /* 读取失败不代表逐次批准。清除上一个聊天的显示，重读成功后才允许发送。 */
+        ui->permission_syncing=TRUE;
+        GtkComboBox *picker=GTK_COMBO_BOX(ui->permission_mode);
+        gboolean known=gtk_combo_box_set_active_id(picker,c?str(permission,"mode"):"request");
+        if(!known)gtk_combo_box_set_active(picker,-1);
+        gtk_widget_set_sensitive(ui->permission_mode,c&&known&&!flag(c,"active"));
+        ui->permission_syncing=FALSE;
+        json_object_put(permission);
+        if(c&&!known)return reload_error(ui,"无法读取当前聊天权限。请重新加载对话后再发送。");
     }
     if(ui->plan_mode){
         ui->permission_syncing=TRUE;
@@ -1517,9 +1631,23 @@ static void render_chat(ChatUI *ui) {
         Json *r = request("chats.metadata");
         put(r, "id", str(c, "id"));
         Json *meta = call(ui, r, NULL);
-        set_input(ui, str(meta, "draft"));
+        if(!json_object_is_type(get(meta,"draft"),json_type_string)){
+            json_object_put(meta);
+            return reload_error(ui,"无法读取对话草稿。请重新加载后再输入。");
+        }
+        /* 存储通常已在提交消息时清掉对应原文。若期间已另存新草稿，绝不能再覆盖。 */
+        const char *draft=str(meta,"draft");
+        if(*draft&&!g_strcmp0(ui->submitted_input,draft)){
+            if(!chat_prop(ui,str(c,"id"),"draft",json_object_new_string(""))){
+                json_object_put(meta);
+                return reload_error(ui,"本次输入已提交，清理原草稿失败。请重新加载，不要重复发送。");
+            }
+            draft="";
+        }
+        set_input(ui,draft);
+        g_clear_pointer(&ui->submitted_input,g_free);
         json_object_put(meta);
-        render_messages(ui, -1);
+        if(!render_messages(ui,-1))return FALSE;
     } else {
         gtk_box_pack_start(GTK_BOX(ui->messages), ui_label("新建聊天，或从左侧打开一段对话。"), FALSE,
                            FALSE, 0);
@@ -1541,40 +1669,39 @@ static void render_chat(ChatUI *ui) {
                                           !g_strcmp0(ui->retry_directory, ui->client->data_dir));
     gtk_widget_set_visible(ui->recover, active);
     gtk_widget_set_visible(ui->end_turn, active);
-    gtk_widget_set_visible(ui->stop, FALSE);
-    gtk_label_set_text(GTK_LABEL(ui->live_reasoning_text),"");gtk_widget_hide(ui->live_reasoning);
+    ui->reload_needed=FALSE;
+    gtk_widget_hide(ui->reload_bar);
+    clear_running(ui);
     gtk_label_set_text(GTK_LABEL(ui->busy_label), active            ? "上次回合未结束，请先检查恢复状态。"
                                                   : c && !available ? "原工作目录已不可用。可以继续文字聊天，文件工具已关闭。"
                                                                     : "");
     gtk_widget_show_all(ui->messages);
+    return TRUE;
 }
-void copilot_chat_refresh(LinuxClient *client) {
-    ChatUI *ui = state(client);
+static gboolean refresh_chat(ChatUI *ui) {
+    LinuxClient *client=ui->client;
+    copilot_settings_chat_state(client,FALSE);
     ui->show_reasoning=copilot_pref_enabled(client,"show-reasoning");
     if(ui->live_reasoning)gtk_widget_set_visible(ui->live_reasoning,ui->show_reasoning&&*gtk_label_get_text(GTK_LABEL(ui->live_reasoning_text)));
     if (client->busy) {
-        if(ui->permission_mode)gtk_widget_set_sensitive(ui->permission_mode,FALSE);
-        if(ui->plan_mode)gtk_widget_set_sensitive(ui->plan_mode,FALSE);
-        if(ui->plan_draft)gtk_widget_set_sensitive(ui->plan_draft,FALSE);
-        if(ui->goal)gtk_widget_set_sensitive(ui->goal,FALSE);
-        if(ui->schedule)gtk_widget_set_sensitive(ui->schedule,FALSE);
-        if(ui->persistent_shell)gtk_widget_set_sensitive(ui->persistent_shell,FALSE);
-        return;
+        disable_chat_options(ui);
+        return FALSE;
     }
-    copilot_chat_flush(client);
+    if(!save_input(ui))return FALSE;
     gboolean ok = FALSE;
     Json *projects = call(ui, request("projects.list"), &ok);
     if (!ok || !json_object_is_type(projects, json_type_array)) {
         json_object_put(projects);
-        return;
+        return reload_error(ui,"无法读取项目列表。请重新加载对话，已提交的请求不会重发。");
     }
     g_mutex_lock(&client->lock);
     Json *chats = take_json(dc_chats(client->store));
     g_mutex_unlock(&client->lock);
-    if (!json_object_is_type(chats, json_type_array)) {
+    if (!json_object_is_type(chats, json_type_array)||
+        (client->chat_id&&*client->chat_id&&!lookup(chats,client->chat_id))) {
         json_object_put(chats);
         json_object_put(projects);
-        return;
+        return reload_error(ui,"无法读取聊天列表。请重新加载对话，已提交的请求不会重发。");
     }
     json_object_put(ui->projects);
     ui->projects = projects;
@@ -1595,13 +1722,18 @@ void copilot_chat_refresh(LinuxClient *client) {
         if(ui->archive_rows){gtk_tree_store_clear(ui->archive_rows);for(size_t i=0;i<json_object_array_length(chats);i++){Json *item=json_object_array_get_idx(chats,i);if(flag(item,"archived")){GtkTreeIter row;gtk_tree_store_append(ui->archive_rows,&row,NULL);gtk_tree_store_set(ui->archive_rows,&row,KIND,CHAT,ID,str(item,"id"),TITLE,str(item,"title"),-1);}}}
         ui->syncing = FALSE;
     }
-    render_chat(ui);
+    gboolean ready=render_chat(ui);
     render_project(ui);
+    return ready;
+}
+void copilot_chat_refresh(LinuxClient *client) {
+    refresh_chat(state(client));
 }
 typedef struct {
     ChatUI *ui;
     char *id, *model_config, *credential, *input, *draft_attachment, *retry_run, *native_task;
     gboolean terminal_review,prepare_knowledge;
+    gint grant_stopped;
     char *goal_id,*next_goal;
     int64_t goal_revision,next_revision,schedule_decision;
     char *phase,*active_call;
@@ -1705,8 +1837,7 @@ static gboolean poll_run(gpointer context) {
     r->changed = FALSE;
     g_mutex_unlock(&r->progress_lock);
     if (changed) {
-        if (through > r->rendered) {
-            render_messages(r->ui, through);
+        if (through > r->rendered && render_messages(r->ui, through)) {
             r->rendered = through;
         }
         if(active_call){Json *q=request("tools.list");put(q,"chat",r->id);Json *rows=ui_call(r->ui->client,UI_READ,q),*items=get(rows,"items");for(size_t i=0;i<(json_object_is_type(items,json_type_array)?json_object_array_length(items):0);i++){Json *v=json_object_array_get_idx(items,i);if(!strcmp(str(v,"callID"),active_call)){char *summary=dc_agent_action_summary(str(v,"name"),str(v,"arguments"),str(v,"result"),!strcmp(str(v,"stage"),"unknown")?"unknown":str(v,"outcome"));if(summary){char *notice=g_strdup_printf("%s\n%s",stream,summary);g_free(stream);stream=notice;dc_free(summary);}break;}}json_object_put(rows);}
@@ -1718,9 +1849,14 @@ static gboolean poll_run(gpointer context) {
     g_free(reasoning);gtk_widget_set_visible(r->ui->live_reasoning,r->ui->show_reasoning&&*gtk_label_get_text(GTK_LABEL(r->ui->live_reasoning_text)));
     return G_SOURCE_CONTINUE;
 }
+/* 只通知本轮，GTK 对话框和终端审批均通过 cancel_run 轮询。 */
+static void stop_chat_grant(void *context) {
+    ChatRun *run=context;
+    g_atomic_int_set(&run->grant_stopped,1);
+}
 static int cancel_run(void *context) {
     ChatRun *run=context;
-    return g_atomic_int_get(&run->ui->cancelled) ||
+    return g_atomic_int_get(&run->grant_stopped) || g_atomic_int_get(&run->ui->cancelled) ||
         (run->native_task && dc_native_service_cancelled(run->ui->client->native_service,run->native_task));
 }
 static int approve(void *context, const char *tool, const char *args) {
@@ -1748,12 +1884,20 @@ static gboolean finish_run(gpointer context) {
     LinuxClient *c = ui->client;
     g_source_remove(r->timer);
     c->busy = FALSE;
+    if(r->native_task)g_atomic_int_set(&c->native_finishing,0);
     if (!r->goal_id && !r->schedule_decision && !r->native_task && (r->committed || !strcmp(str(r->result, "status"), "completed"))) {
         copilot_settings_consume_sources(c, r->id);
         g_hash_table_remove_all(ui->references);
     }
-    if (r->committed && !r->native_task)
-        chat_prop(ui, r->id, "draft", json_object_new_string(""));
+    /* 只收起本次确认提交的输入。恢复、定时或外部回合不能清掉用户另存的草稿。 */
+    if (r->committed && r->input && !r->native_task && !g_strcmp0(ui->draft_for,r->id)) {
+        g_autofree char *current=buffer_text(ui->entry);
+        if(!g_strcmp0(current,r->input)){
+            set_input(ui,"");
+            g_free(ui->submitted_input);
+            ui->submitted_input=g_steal_pointer(&r->input);
+        }
+    }
     if (!r->schedule_decision&&(!g_strcmp0(ui->retry_chat, r->id) || *str(r->result, "retryRun"))) {
         g_clear_pointer(&ui->retry_run, g_free);
         g_clear_pointer(&ui->retry_chat, g_free);
@@ -1768,12 +1912,15 @@ static gboolean finish_run(gpointer context) {
         gtk_button_set_label(GTK_BUTTON(ui->retry), ui->retry_expand_context ?
                              "使用模型上限继续本轮" : "重试未答复的回合");
     }
-    copilot_chat_refresh(c);
+    clear_running(ui);
+    gboolean ready=refresh_chat(ui);
     gtk_widget_set_sensitive(ui->tree, TRUE);
     gtk_widget_set_sensitive(ui->actions, TRUE);
     if (ui->project_page)
         gtk_widget_set_sensitive(ui->project_page, TRUE);
-    if(r->schedule_decision&&g_strcmp0(r->id,c->chat_id))
+    if(!ready)
+        copilot_status(c,gtk_label_get_text(GTK_LABEL(ui->reload_notice)));
+    else if(r->schedule_decision&&g_strcmp0(r->id,c->chat_id))
         copilot_status(c,!strcmp(str(r->result,"status"),"completed")?"原聊天已收到定时提醒。":"定时提醒已让出执行。");
     else if(r->goal_id&&!strcmp(str(r->result,"status"),"busy"))
         copilot_status(c,"目标续轮已让出当前聊天。");
@@ -1790,7 +1937,7 @@ static gboolean finish_run(gpointer context) {
             copilot_status(c,summary?summary:"Request did not complete; saved tool results are retained.");
         dc_free(summary);
     }
-    if(!r->next_goal&&!strcmp(str(r->result,"status"),"completed")&&c->application&&copilot_pref_enabled(c,"completion-notice")&&!gtk_window_is_active(c->window)&&(!c->settings_window||!gtk_window_is_active(c->settings_window))&&!c->closing&&!c->pending_identity){
+    if(ready&&!r->next_goal&&!strcmp(str(r->result,"status"),"completed")&&c->application&&copilot_pref_enabled(c,"completion-notice")&&!gtk_window_is_active(c->window)&&(!c->settings_window||!gtk_window_is_active(c->settings_window))&&!c->closing&&!c->pending_identity){
         GNotification *notification=g_notification_new("Dunlin Copilot");g_notification_set_body(notification,"本轮已完成，可返回查看模型答复与执行摘要。");g_application_send_notification(G_APPLICATION(c->application),r->id,notification);g_object_unref(notification);
     }
     if(r->next_goal&&!g_atomic_int_get(&ui->cancelled)&&!c->closing&&!c->pending_identity){
@@ -1814,13 +1961,23 @@ static gboolean finish_run(gpointer context) {
     g_free(r);
     return G_SOURCE_REMOVE;
 }
+static void release_chat_secret(char *secret) {
+    if(!secret)return;
+    for(volatile char *p=secret;*p;p++)*p=0;
+    g_free(secret);
+}
 static gpointer work_run(gpointer context) {
     ChatRun *r = context;
     dc_hooks hooks = {r, event, approve, cancel_run};
     LinuxClient *c = r->ui->client;
     char *knowledge=r->prepare_knowledge?copilot_local_prepare_turn(c,r->id,r->input,&hooks):NULL;
     g_mutex_lock(&c->lock);
-    if (r->prepare_knowledge&&cancel_run(r)) {
+    dc_owner_root *root=dc_owner_execution_begin(c->store,stop_chat_grant,r);
+    if (!root) {
+        r->result=json_object_new_object();
+        put(r->result,"status","failed");
+        put(r->result,"text","无法建立本轮授权取消控制，尚未执行。");
+    } else if (r->prepare_knowledge&&cancel_run(r)) {
         r->result=json_object_new_object();
         put(r->result,"status","cancelled");
     } else if (r->native_task && !dc_native_service_progress(c->native_service, r->native_task, "running")) {
@@ -1842,30 +1999,34 @@ static gpointer work_run(gpointer context) {
     else
         r->result = take_json(copilot_run_message(c,r->id,r->model_config,r->input,&hooks,
                                                  r->credential,r->draft_attachment,&r->committed,cancel_run(r)?NULL:knowledge));
+    dc_owner_execution_end(c->store,root);
     dc_free(knowledge);
     if(!r->native_task&&!r->retry_run&&(r->goal_id||r->committed)&&
-       !strcmp(str(r->result,"status"),"completed")&&!g_atomic_int_get(&r->ui->cancelled))
+       !strcmp(str(r->result,"status"),"completed")&&!cancel_run(r))
         r->next_goal=dc_goal_next(c->store,r->id,&r->next_revision);
     if(r->native_task){
         const char *status=str(r->result,"status");
         const char *state=!strcmp(status,"round_paused")?"waiting_budget":
             (!strcmp(status,"completed")||!strcmp(status,"cancelled")||!strcmp(status,"unknown"))?status:"failed";
-        char *text=!strcmp(status,"completed")?g_strdup(str(r->result,"text")):g_strdup_printf("Native turn status: %s",status);
+        char *text=!strcmp(status,"completed")?g_strdup(str(r->result,"text")):
+            get(r->result,"turnInputError")?
+            g_strdup("Turn selection unavailable. Preview project files again and check original text and model context."):
+            g_strdup_printf("Native turn status: %s",status);
         gboolean redacted=FALSE;
         if(r->credential&&*r->credential&&strstr(text,r->credential)){
             char **parts=g_strsplit(text,r->credential,-1);g_free(text);
             text=g_strjoinv("[credential redacted]",parts);g_strfreev(parts);redacted=TRUE;
         }
-        dc_native_service_finish(c->native_service,r->native_task,state,text,strlen(text),redacted);
+        /* 先标记收尾再向命令端发布结果。此时关闭窗口仍须等 finish_run，不再询问中止已完成的任务。 */
+        g_atomic_int_set(&c->native_finishing,1);
+        dc_native_service_finish_with_diagnostic(c->native_service,r->native_task,state,text,strlen(text),
+                                                 redacted,str(r->result,"turnDiagnostic"));
         g_free(text);
     }
     if (r->credential) {
         if (!strcmp(str(r->result,"error"),"account_token_expired")) copilot_deepseek_reject(c,r->credential);
-        volatile char *p = r->credential;
-        size_t n = strlen(r->credential);
-        while (n--)
-            *p++ = 0;
-        g_free(r->credential);
+        release_chat_secret(r->credential);
+        r->credential=NULL;
     }
     (void)dc_index_pending(c->store, 16);
     g_mutex_unlock(&c->lock);
@@ -1884,7 +2045,8 @@ static gboolean expand_retry_context(Json *settings) {
         .overhead_reserve = json_object_get_uint64(get(policy, "reserve")),
     };
     dc_context_range range;
-    if (dc_context_budget(&caps, &range) != DC_CONTEXT_VALID || range.selected >= range.maximum)
+    if (dc_context_budget_with_input_limit(&caps,json_object_get_uint64(get(policy,"inputLimit")),&range)
+        != DC_CONTEXT_VALID || range.selected >= range.maximum)
         return FALSE;
     json_object_object_add(policy, "selectedLimit", json_object_new_uint64(range.maximum));
     return TRUE;
@@ -1893,15 +2055,20 @@ static gboolean expand_retry_context(Json *settings) {
 static void start_run_goal(ChatUI *ui, gboolean resume, const char *retry, Json *native,
                           const char *goal_id,int64_t goal_revision,const char *scheduled,int64_t decision) {
     LinuxClient *c = ui->client;
-    const char *chat=scheduled?scheduled:c->chat_id;
+    const char *chat=scheduled?scheduled:native?str(native,"chat_id"):c->chat_id;
     Json *row = lookup(ui->chats, chat);
     if (c->busy || !row || resume != flag(row, "active"))
         return;
+    if(native&&g_strcmp0(chat,c->chat_id))return;
+    if((ui->reload_needed&&!scheduled&&!goal_id)||!save_input(ui))return;
     cancel_goal_wake(ui);
     if (!*str(row, "model") || (!scheduled&&g_strcmp0(c->model_id, str(row, "model")))) {
-        if(scheduled)return;
-        copilot_status(c, "请先在设置中为当前聊天选择模型。");
-        copilot_show(c, "settings");
+        if(scheduled||native||goal_id)return;
+        if(resume||retry){
+            copilot_status(c,"当前聊天的模型配置已变化。请先检查原模型设置，再恢复或重试。");
+            return;
+        }
+        copilot_model_picker_open(GTK_BUTTON(ui->model_picker),c);
         return;
     }
     if (!workspace_ready(row) && (scheduled || native || goal_id)) return;
@@ -1919,19 +2086,19 @@ static void start_run_goal(ChatUI *ui, gboolean resume, const char *retry, Json 
     char *secret = NULL, *config = scheduled?copilot_model_config_for_id(c,str(row,"model"),&secret):
         copilot_model_config(c, &secret);
     Json *settings = config ? json_tokener_parse(config) : NULL;
+    if(config&&!settings&&!scheduled)copilot_status(c,"无法读取模型配置，请检查模型参数后重试。");
     g_free(config);
     if((native||scheduled) && (c->closing||c->pending_identity||c->busy)){
-        json_object_put(settings);g_free(secret);g_free(message);return;
+        json_object_put(settings);release_chat_secret(secret);g_free(message);return;
     }
     if (!settings) {
-        g_free(secret);
+        release_chat_secret(secret);
         g_free(message);
-        if(!scheduled)copilot_status(c, "请在设置中检查当前模型及凭据。");
         return;
     }
     if (retry && ui->retry_expand_context && !expand_retry_context(settings)) {
         json_object_put(settings);
-        g_free(secret);
+        release_chat_secret(secret);
         copilot_status(c, "当前模型没有可扩展的上下文空间。请检查模型设置。");
         return;
     }
@@ -1943,9 +2110,13 @@ static void start_run_goal(ChatUI *ui, gboolean resume, const char *retry, Json 
        (project&&!native&&!scheduled&&strcmp(str(project,"policy"),"noTools")&&copilot_pref_enabled(c,"project-ptc-only")))
         json_object_object_add(settings,"desktop_ptc_only",json_object_new_boolean(1));
     if(native&&get(native,"followup_basis"))put(settings,"desktop_followup_basis",str(native,"followup_basis"));
+    if(native&&get(native,"delivery"))put(settings,"desktop_delivery",str(native,"delivery"));
+    if(native&&get(native,"turn_input"))put(settings,"desktop_turn_input",str(native,"turn_input"));
     if(native&&flag(native,"persistent_shell"))json_object_object_add(settings,"desktop_persistent_shell",json_object_new_boolean(1));
     if(native&&!strcmp(str(native,"approval"),"terminal"))json_object_object_add(settings,"desktop_terminal_review",json_object_new_boolean(1));
     if(native)json_object_object_add(settings,"desktop_native_round_budget",json_object_new_boolean(1));
+    if(native&&!strcmp(str(native,"origin"),"command"))
+        json_object_object_add(settings,"desktop_command_input",json_object_new_boolean(1));
     if(project&&message&&!resume&&!retry&&!native&&!goal_id&&!scheduled&&
        !flag(settings,"desktop_ptc_only")&&copilot_pref_enabled(c,"project-inbox-auto-turn"))
         put(settings,"desktop_inbox_profile","dsh-rc3");
@@ -1961,7 +2132,9 @@ static void start_run_goal(ChatUI *ui, gboolean resume, const char *retry, Json 
     r->goal_revision=goal_revision;
     r->schedule_decision=decision;
     r->native_task = native?g_strdup(str(native,"id")):NULL;
-    r->terminal_review=native&&!strcmp(str(native,"approval"),"terminal");
+    /* 已保存模式只把仍需人工决定的动作发到终端，不覆盖当前会话权限。 */
+    r->terminal_review=native&&(!strcmp(str(native,"approval"),"terminal")||
+                                !strcmp(str(native,"approval"),"saved"));
     r->prepare_knowledge=message&&!resume&&!retry&&!native&&!goal_id&&!scheduled&&
         flag(get(settings,"desktop_knowledge"),"rag");
     r->draft_attachment = resume || retry || native || goal_id || scheduled ? NULL : g_strdup(ui->pending_attachment);
@@ -1971,14 +2144,9 @@ static void start_run_goal(ChatUI *ui, gboolean resume, const char *retry, Json 
     r->stream = g_string_new(NULL);
     r->public_reasoning=g_string_new(NULL);
     g_mutex_init(&r->progress_lock);
-    copilot_chat_flush(c);
     c->busy = TRUE;
-    gtk_widget_set_sensitive(ui->permission_mode,FALSE);
-    gtk_widget_set_sensitive(ui->plan_mode,FALSE);
-    gtk_widget_set_sensitive(ui->plan_draft,FALSE);
-    gtk_widget_set_sensitive(ui->goal,FALSE);
-    gtk_widget_set_sensitive(ui->schedule,FALSE);
-    gtk_widget_set_sensitive(ui->persistent_shell,FALSE);
+    copilot_settings_chat_state(c,FALSE);
+    disable_chat_options(ui);
     g_atomic_int_set(&ui->cancelled, 0);
     gtk_widget_set_sensitive(ui->tree, FALSE);
     gtk_widget_set_sensitive(ui->actions, FALSE);
@@ -2221,10 +2389,10 @@ static void create_chat(ChatUI *ui, const char *project_id) {
         copilot_status(c, "项目路径不可用。");
         return;
     }
-    copilot_chat_flush(c);
+    if(!save_input(ui))return;
     char *id = g_uuid_string_random();
     g_mutex_lock(&c->lock);
-    gboolean ok = dc_add_chat(c->store, id, p ? "项目聊天" : "新聊天", p ? str(p, "path") : "");
+    gboolean ok = dc_add_chat_with_local_default(c->store, id, p ? "项目聊天" : "新聊天", p ? str(p, "path") : "");
     g_mutex_unlock(&c->lock);
     if (ok) {
         gchar *preferred = copilot_settings_default_model(c);
@@ -2233,8 +2401,7 @@ static void create_chat(ChatUI *ui, const char *project_id) {
         const char *model = project_visible ? str(p,"model") : preferred;
         chat_prop(ui, id, "model", json_object_new_string(model ? model : ""));
         json_object_put(registry);g_free(preferred);
-        copilot_chat_refresh(c);
-        select_chat(ui, id);
+        if(refresh_chat(ui))select_chat(ui,id);
     } else
         copilot_status(c, "创建聊天失败，请确认目录仍可用。");
     g_free(id);
@@ -2245,24 +2412,138 @@ static void ordinary_new(GtkButton *b, ChatUI *ui) {
 }
 /* The service thread only admits durable requests. Dispatch, model selection
  * and credential access remain on this native owner's existing execution path. */
+typedef struct {
+    LinuxClient *client;
+    gint64 revision;
+    Json *projects;
+    Json *observed;
+    gint64 check_after;
+    gboolean retrying;
+} NativePoll;
+
+static void native_poll_free(gpointer data) {
+    NativePoll *poll=data;
+    json_object_put(poll->projects);
+    json_object_put(poll->observed);
+    g_free(poll);
+}
+
+/* 逐字段投影后才编码，特别是不能把模型私有提示和项目路径计入在线目录。 */
+static gboolean native_catalog_rows(Json *catalog,const char *key,Json *source,const char *const *fields) {
+    if(!json_object_is_type(source,json_type_array))return FALSE;
+    Json *rows=json_object_new_array();
+    if(!rows||json_object_object_add(catalog,key,rows)){json_object_put(rows);return FALSE;}
+    for(size_t i=0;i<(size_t)json_object_array_length(source);i++){
+        Json *item=json_object_array_get_idx(source,i);
+        if(!json_object_is_type(item,json_type_object))return FALSE;
+        Json *row=json_object_new_object();
+        if(!row||json_object_array_add(rows,row)){json_object_put(row);return FALSE;}
+        for(size_t f=0;fields[f];f++){
+            const char *name=fields[f];
+            Json *value=get(item,name);
+            if(!value)continue;
+            if(!json_object_is_type(value,!strcmp(name,"available")?json_type_boolean:json_type_string))return FALSE;
+            if(!strcmp(name,"providerID")&&!json_object_get_string_len(value))continue;
+            Json *owned=json_object_get(value);
+            if(json_object_object_add(row,name,owned)){json_object_put(owned);return FALSE;}
+        }
+    }
+    return TRUE;
+}
+
+static const char *const native_project_fields[]={"id","name","available",NULL};
+static gboolean same_native_projects(Json *view,Json *projects) {
+    if(!json_object_is_type(view,json_type_array)||!json_object_is_type(projects,json_type_array)||
+       json_object_array_length(view)!=json_object_array_length(projects))return FALSE;
+    for(size_t i=0;i<(size_t)json_object_array_length(view);i++){
+        Json *left=json_object_array_get_idx(view,i),*right=json_object_array_get_idx(projects,i);
+        for(size_t k=0;native_project_fields[k];k++){
+            const char *key=native_project_fields[k];
+            if(!json_object_equal(get(left,key),get(right,key)))return FALSE;
+        }
+    }
+    return TRUE;
+}
+static gboolean native_publish(NativePoll *poll,Json *registry,Json *projects) {
+    static const char *const providers[]={"id","name","routeID",NULL};
+    static const char *const models[]={"id","name","providerID","model",NULL};
+    Json *revision=get(registry,"revision");
+    gboolean valid=json_object_is_type(revision,json_type_int)&&json_object_get_int64(revision)>=0;
+    Json *catalog=valid?json_object_new_object():NULL;
+    valid=catalog&&native_catalog_rows(catalog,"projects",projects,native_project_fields);
+    /* 配置版本只覆盖供应商和模型。项目可单独改名或失效，定时器只保留其公开行。 */
+    if(valid&&poll->projects&&poll->revision==json_object_get_int64(revision)&&
+       json_object_equal(poll->projects,get(catalog,"projects"))){
+        json_object_put(catalog);
+        return TRUE;
+    }
+    valid=valid&&native_catalog_rows(catalog,"providers",get(registry,"providers"),providers)&&
+        native_catalog_rows(catalog,"models",get(registry,"models"),models);
+    const char *wire=valid?json_object_to_json_string_ext(catalog,JSON_C_TO_STRING_PLAIN):NULL;
+    /* 本地读取或投影失败也提交空指针，撤销旧目录。只有成功发布才能命中下次缓存。 */
+    gboolean published=dc_native_service_catalog(poll->client->native_service,wire,wire!=NULL)&&wire;
+    json_object_put(poll->projects);
+    poll->projects=published?json_object_get(get(catalog,"projects")):NULL;
+    if(published)poll->revision=json_object_get_int64(revision);
+    json_object_put(catalog);
+    return published;
+}
+
+/* 空闲轮询只看配置版本和界面已有的项目摘要。外部移走目录不会改变版本，
+ * 所以还需定期核对项目，且实际取任务时始终以本次读取的配置和目录为准。
+ * 两份缓存只持有公开字段，不延长私有模型配置、项目路径和指令的借用期。 */
+static gboolean native_refresh_catalog(NativePoll *poll,ChatUI *ui,Json **registry,Json **projects) {
+    Json *stamp=call(ui,request("config.revision"),NULL),*version=get(stamp,"revision");
+    gint64 latest=json_object_is_type(version,json_type_int)?json_object_get_int64(version):-1;
+    json_object_put(stamp);
+    if(latest<0){poll->retrying=FALSE;return native_publish(poll,NULL,NULL);}
+    gboolean unchanged=poll->projects&&poll->revision==latest;
+    gint64 now=g_get_monotonic_time();
+    gboolean same=poll->revision==latest&&same_native_projects(poll->observed,ui->projects);
+    gboolean retry=poll->retrying&&same;
+    /* 第一次发布失败后立即重试一次。反复被拒绝时不再每 150 毫秒读取完整配置。
+     * 失败不会保留上次已发布的项目，等待期也不允许从旧目录接收新任务。 */
+    if(retry&&now<poll->check_after)return FALSE;
+    if(unchanged&&same&&now<poll->check_after)return TRUE;
+    *projects=call(ui,request("projects.list"),NULL);
+    if(!json_object_is_type(*projects,json_type_array)){poll->retrying=FALSE;return native_publish(poll,NULL,NULL);}
+    gboolean ready=TRUE;
+    if(!unchanged||!same_native_projects(poll->projects,*projects)){
+        *registry=call(ui,request("config.list"),NULL);
+        ready=native_publish(poll,*registry,*projects);
+        if(!ready)poll->revision=latest;
+    }
+    Json *seen=json_object_new_object();
+    gboolean ok=seen&&native_catalog_rows(seen,"projects",ui->projects,native_project_fields);
+    json_object_put(poll->observed);
+    poll->observed=ok?json_object_get(get(seen,"projects")):NULL;
+    json_object_put(seen);
+    poll->retrying=!ready;
+    poll->check_after=(ready||retry)?now+2*G_USEC_PER_SEC:now;
+    return ready;
+}
+
 static gboolean native_tick(gpointer context) {
-    LinuxClient *c=context;
+    NativePoll *poll=context;
+    LinuxClient *c=poll->client;
     if(!c->native_service||!c->window||c->busy||c->closing||c->pending_identity||c->native_dispatching)
         return G_SOURCE_CONTINUE;
     ChatUI *ui=state(c);
     if(ui->capture)return G_SOURCE_CONTINUE;
     c->native_dispatching=TRUE;
-    Json *registry=call(ui,request("config.list"),NULL);
-    Json *catalog=json_object_new_object();
-    json_object_object_add(catalog,"providers",json_object_get(get(registry,"providers")));
-    json_object_object_add(catalog,"models",json_object_get(get(registry,"models")));
-    json_object_object_add(catalog,"projects",json_object_get(ui->projects));
-    dc_native_service_catalog(c->native_service,json_object_to_json_string(catalog),registry!=NULL);
-    json_object_put(catalog);
-    char *raw=dc_native_service_take(c->native_service);
+    Json *registry=NULL,*projects=NULL;
+    char *raw=native_refresh_catalog(poll,ui,&registry,&projects)?dc_native_service_take(c->native_service):NULL;
     Json *work=raw?take_json(raw):NULL;
-    if(!work){json_object_put(registry);c->native_dispatching=FALSE;return G_SOURCE_CONTINUE;}
+    if(!work){json_object_put(projects);json_object_put(registry);c->native_dispatching=FALSE;return G_SOURCE_CONTINUE;}
     const char *task=str(work,"id");
+    if(!projects)projects=call(ui,request("projects.list"),NULL);
+    if(!registry)registry=call(ui,request("config.list"),NULL);
+    if(!native_publish(poll,registry,projects)){
+        const char *why="Native catalog unavailable";
+        dc_native_service_finish(c->native_service,task,"failed",why,strlen(why),0);
+        json_object_put(projects);json_object_put(registry);json_object_put(work);
+        c->native_dispatching=FALSE;return G_SOURCE_CONTINUE;
+    }
     gboolean continuing=!strcmp(str(work,"operation"),"continue");
     gboolean followup=!strcmp(str(work,"operation"),"followup");
     const char *model=str(work,continuing?"bound_model_id":"model_id");
@@ -2280,45 +2561,68 @@ static gboolean native_tick(gpointer context) {
     }
     char *preferred=NULL;
     if(!continuing&&!followup&&!*model){preferred=copilot_settings_default_model(c);model=preferred?preferred:"";}
-    Json *profile=lookup(get(registry,"models"),model),*p=lookup(ui->projects,project);
+    Json *profile=lookup(get(registry,"models"),model),*p=lookup(projects,project);
     gboolean ask=!strcmp(str(work,"tools"),"ask");
     if(!error&&(!profile||(*project&&(!p||!flag(p,"available")))||(!p&&!strcmp(str(work,"ptc_only"),"true"))||
        (ask&&((p&&!strcmp(str(p,"policy"),"noTools"))||(!p&&strcmp(str(work,"origin"),"command"))))))
         error="Registered model or project unavailable";
     char *chat=NULL;
+    if(!error&&!save_input(ui))error="Current draft could not be saved; review in GUI";
     if(!error&&(continuing||followup)){
-        Json *row=lookup(ui->chats,str(work,followup?"target_chat_id":"chat_id"));
-        if(!row||strcmp(str(row,"model"),model)||strcmp(str(row,"project"),project)||continuing!=flag(row,"active"))
-            error="Bound native chat unavailable; review in GUI";
-        else chat=g_strdup(str(row,"id"));
+        chat=g_strdup(str(work,followup?"target_chat_id":"chat_id"));
     }else if(!error){
-        copilot_chat_flush(c);
         char *directory=p?g_strdup(str(p,"path")):g_build_filename(c->data_dir,"Chat Workspace",NULL);
         chat=g_uuid_string_random();
         g_mutex_lock(&c->lock);
-        gboolean added=(p||g_mkdir_with_parents(directory,0700)==0)&&dc_add_chat(c->store,chat,"外部任务",directory);
+        gboolean added=(p||g_mkdir_with_parents(directory,0700)==0)&&dc_add_chat_with_request_mode(c->store,chat,"外部任务",directory);
         g_mutex_unlock(&c->lock);
         g_free(directory);
         if(!added||!chat_prop(ui,chat,"model",json_object_new_string(model)))error="Native chat creation failed";
-        copilot_chat_refresh(c);
+    }
+    /* 任务绑定必须以本次读取为准。刷新或选择失败时禁止沿用窗口原先选中的聊天。 */
+    if(!error&&!refresh_chat(ui))error="Could not refresh conversations; reload in GUI";
+    if(!error){
+        Json *row=lookup(ui->chats,chat);
+        if(!row||strcmp(str(row,"model"),model)||strcmp(str(row,"project"),project)||
+           continuing!=flag(row,"active")||!select_chat(ui,chat))
+            error="Bound native chat unavailable; review in GUI";
     }
     if(!error && !dc_native_service_bind(c->native_service,task,chat,model,project))
         error="Native durable task binding failed";
     if(!error){
-        select_chat(ui,chat);
+        put(work,"chat_id",chat);
         dc_native_service_progress(c->native_service,task,"waiting_credential");
         start_run(ui,continuing,NULL,work);
         if(!c->busy)error="Native run was not admitted; review model and credentials in GUI";
     }
     if(error)dc_native_service_finish(c->native_service,task,"failed",error,strlen(error),0);
-    g_free(preferred);g_free(chat);json_object_put(binding);json_object_put(work);json_object_put(registry);c->native_dispatching=FALSE;
+    g_free(preferred);g_free(chat);json_object_put(binding);json_object_put(work);
+    json_object_put(projects);json_object_put(registry);c->native_dispatching=FALSE;
     return G_SOURCE_CONTINUE;
+}
+/* 只在 GTK 主线程读取当前聊天和界面状态。任务占用写连接时直接拒绝，不能推迟到下一轮。 */
+static gboolean native_owner_tick(gpointer context){
+    NativePoll *poll=context;
+    LinuxClient *c=poll->client;
+    ChatUI *ui=c->window?state(c):NULL;
+    gboolean idle=ui&&c->chat_id&&!ui->capture&&!c->busy&&!c->closing&&!c->transition&&
+        !c->pending_identity&&!c->native_dispatching&&!c->approval&&!g_atomic_int_get(&c->native_finishing);
+    gboolean locked=idle&&g_mutex_trylock(&c->lock);
+    int cleared=dc_owner_shell_poll(c->native_service,c->store,c->identity_id,locked?c->chat_id:"");
+    if(locked)g_mutex_unlock(&c->lock);
+    if(cleared)sync_shell_preference(ui,lookup(ui->chats,c->chat_id));
+    return native_tick(context);
 }
 void copilot_native_start(LinuxClient *c) {
     if(c->native_service)return;
     c->native_service=dc_native_service_open_modes(c->data_dir,c->enable_mcp,1);
+    if(c->native_service&&!dc_native_service_set_inbox(c->native_service,c->store,dc_desktop_command_inbox)){
+        dc_native_service_close(c->native_service);c->native_service=NULL;
+    }
     if(!c->native_service){copilot_status(c,"无法启动本机 Command 服务，请检查身份目录权限与服务占用。");return;}
-    c->native_timer=g_timeout_add(150,native_tick,c);
+    NativePoll *poll=g_new0(NativePoll,1);
+    poll->client=c;
+    c->native_timer=g_timeout_add_full(G_PRIORITY_DEFAULT,150,native_owner_tick,poll,native_poll_free);
 }
 void copilot_native_stop(LinuxClient *c) {
     if(c->native_timer){g_source_remove(c->native_timer);c->native_timer=0;}
@@ -2354,7 +2658,7 @@ static void rebind(ChatUI *ui, gboolean clear) {
     if (!row || c->busy || flag(row, "active") ||
         (clear && (*str(row, "project") || !*str(row, "workspace"))))
         return;
-    copilot_chat_flush(c);
+    if(!save_input(ui))return;
     g_autofree char *id = g_strdup(c->chat_id);
     g_autoptr(GtkWindow) owner = g_object_ref(c->window);
     g_autofree char *path = clear ? g_strdup("") :
@@ -2444,7 +2748,7 @@ static void chat_manage(GtkButton *b, ChatUI *ui) {
     if (answer == 4 && ui_confirm(ui->client, "删除这段聊天及其缓存？",
                                   "对话、工具记录与检索缓存将清理。项目文件保留。", "删除并清理") &&
         chat_dialog_current(c, owner, id)) {
-        copilot_chat_flush(c);
+        if(!save_input(ui)){g_free(title);return;}
         g_mutex_lock(&c->lock);
         int ok = dc_delete_chat(c->store, c->chat_id);
         g_mutex_unlock(&c->lock);
@@ -2862,7 +3166,7 @@ static void context_activate(GtkMenuItem *item,ChatUI *ui){
  }else if(!strcmp(op,"rename")){char *title=ui_prompt(c,"重命名聊天",str(row,"title"),FALSE);if(title){g_mutex_lock(&c->lock);int ok=dc_rename_chat(c->store,id,title);g_mutex_unlock(&c->lock);if(!ok)copilot_status(c,"名称无效或聊天正在使用。");g_free(title);copilot_chat_refresh(c);}}
  else if(!strcmp(op,"pinned")||!strcmp(op,"archived")) {chat_prop(ui,id,op,json_object_new_boolean(!flag(row,op)));copilot_chat_refresh(c);}
  else if(!strcmp(op,"move")){chat_prop(ui,id,"project",json_object_new_string(arg?arg:""));copilot_chat_refresh(c);}
- else if(!strcmp(op,"delete")&&ui_confirm(c,"删除聊天？","删除正文与本机记录；项目文件保留。","删除聊天")){copilot_chat_flush(c);g_mutex_lock(&c->lock);int ok=dc_delete_chat(c->store,id);g_mutex_unlock(&c->lock);if(ok&&!g_strcmp0(c->chat_id,id)){replace(&c->chat_id,"");replace(&ui->draft_for,"");}if(!ok)copilot_status(c,"聊天无法删除，请先处理未完成回合。");copilot_chat_refresh(c);}
+ else if(!strcmp(op,"delete")&&ui_confirm(c,"删除聊天？","删除正文与本机记录；项目文件保留。","删除聊天")){if(!save_input(ui))return;g_mutex_lock(&c->lock);int ok=dc_delete_chat(c->store,id);g_mutex_unlock(&c->lock);if(ok&&!g_strcmp0(c->chat_id,id)){replace(&c->chat_id,"");replace(&ui->draft_for,"");}if(!ok)copilot_status(c,"聊天无法删除，请先处理未完成回合。");copilot_chat_refresh(c);}
 }
 static GtkWidget *context_item(GtkWidget *menu,ChatUI *ui,const char *title,const char *id,const char *op,const char *arg){
  GtkWidget *item=gtk_menu_item_new_with_label(title);gtk_menu_shell_append(GTK_MENU_SHELL(menu),item);g_object_set_data_full(G_OBJECT(item),"directory",g_strdup(ui->client->data_dir),g_free);g_object_set_data_full(G_OBJECT(item),"id",g_strdup(id),g_free);g_object_set_data_full(G_OBJECT(item),"op",g_strdup(op),g_free);g_object_set_data_full(G_OBJECT(item),"arg",g_strdup(arg),g_free);gtk_widget_set_sensitive(item,!ui->client->busy);g_signal_connect(item,"activate",G_CALLBACK(context_activate),ui);return item;
@@ -2900,6 +3204,79 @@ static gboolean section_hover(GtkWidget *source,GdkEventCrossing *e,gpointer raw
 }
 static gboolean section_focus(GtkWidget *button,GdkEventFocus *e,gpointer header){
     (void)button;GtkWidget *actions=g_object_get_data(G_OBJECT(header),"actions");gboolean hovered=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(header),"hovering"));gtk_widget_set_opacity(actions,e->in||hovered?1.0:0.0);return FALSE;
+}
+/* 面向普通用户的上下文数量缩写：1.2k / 65.5k / 1.0M，便于信息窗阅读。 */
+static gchar *context_short(int64_t value){
+    if(value>=1000000){
+        char buf[32];snprintf(buf,sizeof buf,"%.1f",(double)value/1000000.0);
+        size_t n=strlen(buf);if(n>2&&!strcmp(buf+n-2,".0"))buf[n-2]=0;
+        return g_strdup_printf("%sM",buf);
+    }
+    if(value>=1000){
+        char buf[32];snprintf(buf,sizeof buf,"%.1f",(double)value/1000.0);
+        size_t n=strlen(buf);if(n>2&&!strcmp(buf+n-2,".0"))buf[n-2]=0;
+        return g_strdup_printf("%sk",buf);
+    }
+    return g_strdup_printf("%" G_GINT64_FORMAT,(gint64)value);
+}
+static void context_usage_clicked(GtkButton *button,ChatUI *ui){
+    (void)button;
+    if(!ui->client->chat_id||!*ui->client->chat_id){
+        ui_detail(ui->client,"上下文占用","请先选择或开始一个对话。");return;
+    }
+    Json *q=request("context.usage");put(q,"chat",ui->client->chat_id);
+    Json *data=ui_call(ui->client,UI_READ,q);
+    if(!data)return;
+    GString *text=g_string_new(NULL);
+    if(!flag(data,"available")){
+        const char *reason=str(data,"reason");
+        g_string_append(text,reason&&*reason?reason:"当前对话暂不可计量。");
+    }else{
+        gchar *window=context_short(json_object_get_int64(get(data,"window")));
+        g_string_append_printf(text,"当前窗口：%s tokens\n",window);
+        g_free(window);
+        Json *maximum=get(data,"maximum"),*w=get(data,"window");
+        if(json_object_is_type(maximum,json_type_int)&&json_object_is_type(w,json_type_int)&&
+           json_object_get_int64(maximum)!=json_object_get_int64(w)){
+            gchar *m=context_short(json_object_get_int64(maximum));
+            g_string_append_printf(text,"模型最大窗口：%s tokens\n",m);g_free(m);
+        }
+        if(json_object_is_type(get(data,"usedTokens"),json_type_int)){
+            int64_t used=json_object_get_int64(get(data,"usedTokens"));
+            gchar *u=context_short(used);
+            g_string_append_printf(text,"当前占用（最近一次请求输入）：%s tokens\n",u);g_free(u);
+            if(json_object_is_type(get(data,"usedPercent"),json_type_int))
+                g_string_append_printf(text,"占比：%.1f%%\n",
+                    (double)json_object_get_int64(get(data,"usedPercent"))/100.0);
+            if(json_object_is_type(get(data,"remainingTokens"),json_type_int)){
+                gchar *r=context_short(json_object_get_int64(get(data,"remainingTokens")));
+                g_string_append_printf(text,"剩余：%s tokens\n",r);g_free(r);
+            }
+        }else g_string_append(text,"当前占用（最近一次请求输入）：尚无请求用量\n");
+        if(json_object_is_type(get(data,"compaction"),json_type_object)&&flag(get(data,"compaction"),"active")){
+            Json *c=get(data,"compaction");
+            int64_t tokens=json_object_is_type(get(c,"tokens"),json_type_int)?json_object_get_int64(get(c,"tokens")):0;
+            int64_t messages=json_object_is_type(get(c,"sourceMessages"),json_type_int)?json_object_get_int64(get(c,"sourceMessages")):0;
+            gchar *t=context_short(tokens);
+            if(messages>0)g_string_append_printf(text,"历史压缩：%s tokens（压缩 %" G_GINT64_FORMAT " 条消息）\n",t,(gint64)messages);
+            else g_string_append_printf(text,"历史压缩：%s tokens\n",t);
+            g_free(t);
+        }else g_string_append(text,"历史压缩：无\n");
+        if(json_object_is_type(get(data,"fullTokens"),json_type_int)){
+            gchar *f=context_short(json_object_get_int64(get(data,"fullTokens")));
+            g_string_append_printf(text,"完整会话：%s tokens\n",f);g_free(f);
+        }
+        const char *keys[]={"outputReserve","overheadReserve","inputBudget"};
+        const char *labels[]={"输出预留","协议预留","可用输入预算"};
+        for(size_t i=0;i<3;i++)if(json_object_is_type(get(data,keys[i]),json_type_int)){
+            gchar *v=context_short(json_object_get_int64(get(data,keys[i])));
+            g_string_append_printf(text,"%s：%s tokens\n",labels[i],v);g_free(v);
+        }
+        g_string_append(text,"\n用量来自服务商最近一次请求统计；草稿与尚未发送的内容不计入。窗口按模型设置计算。");
+    }
+    ui_detail(ui->client,"上下文占用",text->str);
+    g_string_free(text,TRUE);
+    json_object_put(data);
 }
 GtkWidget *copilot_chat_new(LinuxClient *client) {
     ChatUI *ui = state(client);
@@ -2950,7 +3327,6 @@ GtkWidget *copilot_chat_new(LinuxClient *client) {
     gtk_box_pack_start(GTK_BOX(body), bar, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), ui->title, TRUE, TRUE, 0);
     ui->model_picker=gtk_button_new_with_label("选择模型");atk_object_set_name(gtk_widget_get_accessible(ui->model_picker),"切换模型…");
-    GtkWidget *model_caption=gtk_bin_get_child(GTK_BIN(ui->model_picker));gtk_label_set_ellipsize(GTK_LABEL(model_caption),PANGO_ELLIPSIZE_END);gtk_label_set_max_width_chars(GTK_LABEL(model_caption),38);
     g_signal_connect(ui->model_picker,"clicked",G_CALLBACK(copilot_model_picker_open),client);
     ui_button(bar, "工具记录", G_CALLBACK(go_tools), ui);
     ui->manage = ui_button(bar, "对话设置…", G_CALLBACK(chat_manage), ui);
@@ -2974,6 +3350,17 @@ GtkWidget *copilot_chat_new(LinuxClient *client) {
     g_signal_connect(position, "value-changed", G_CALLBACK(track_scroll), ui);
     g_signal_connect(position, "changed", G_CALLBACK(scroll_new_messages), ui);
     gtk_box_pack_start(GTK_BOX(body), ui->transcript, TRUE, TRUE, 0);
+    ui->reload_bar=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);
+    ui->reload_notice=ui_label("");
+    gtk_label_set_line_wrap(GTK_LABEL(ui->reload_notice),TRUE);
+    gtk_box_pack_start(GTK_BOX(ui->reload_bar),ui->reload_notice,TRUE,TRUE,0);
+    GtkWidget *reload=ui_button(ui->reload_bar,"重新加载对话",G_CALLBACK(reload_clicked),ui);
+    gtk_widget_set_tooltip_text(reload,"重试保存未写入的草稿并读取对话，不重新发送消息或执行工具。");
+    set_margins(ui->reload_bar,8);
+    gtk_box_pack_start(GTK_BOX(body),ui->reload_bar,FALSE,FALSE,0);
+    gtk_widget_show_all(ui->reload_bar);
+    gtk_widget_set_no_show_all(ui->reload_bar,TRUE);
+    gtk_widget_hide(ui->reload_bar);
     ui->progress=gtk_expander_new("任务进度");gtk_expander_set_expanded(GTK_EXPANDER(ui->progress),TRUE);gtk_widget_set_no_show_all(ui->progress,TRUE);
     ui->progress_rows=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);set_margins(ui->progress_rows,8);
     GtkWidget *progress_scroll=gtk_scrolled_window_new(NULL,NULL);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(progress_scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(progress_scroll),180);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(progress_scroll),TRUE);
@@ -3013,6 +3400,10 @@ GtkWidget *copilot_chat_new(LinuxClient *client) {
     gtk_box_pack_start(GTK_BOX(addbar), ui->add_menu, FALSE, FALSE, 0);
     ui->workspace_change = ui_button(addbar, "设置工作区…", G_CALLBACK(workspace_change), ui);
     ui->workspace_clear = ui_button(addbar, "清除工作区…", G_CALLBACK(workspace_clear), ui);
+    GtkWidget *context_button=ui_button(addbar,"上下文",G_CALLBACK(context_usage_clicked),ui);
+    gtk_widget_set_name(context_button,"context.info");
+    atk_object_set_name(gtk_widget_get_accessible(context_button),"上下文占用");
+    gtk_widget_set_tooltip_text(context_button,"查看当前对话上下文窗口与最近一次请求用量。");
     gtk_widget_set_no_show_all(ui->workspace_change, TRUE);
     gtk_widget_set_no_show_all(ui->workspace_clear, TRUE);
     gtk_widget_hide(ui->workspace_change);
@@ -3047,7 +3438,7 @@ GtkWidget *copilot_chat_new(LinuxClient *client) {
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui->permission_mode),"request","请求批准");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui->permission_mode),"agent","帮我批准");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(ui->permission_mode),"full-access","完全访问");
-    gtk_widget_set_tooltip_text(ui->permission_mode,"只读直接执行；帮我批准自动允许工作区文件修改；完全访问跳过普通审批，保留系统保护。");
+    gtk_widget_set_tooltip_text(ui->permission_mode,"更改当前聊天和新聊天的权限。帮我批准允许工作区内的常规读写，完全访问跳过普通审批，保留系统保护。可在通用设置中恢复新聊天默认值。");
     gtk_box_pack_start(GTK_BOX(sendbar),ui->permission_mode,FALSE,FALSE,0);
     g_signal_connect(ui->permission_mode,"changed",G_CALLBACK(permission_changed),ui);
     ui->plan_mode=gtk_toggle_button_new_with_label("计划模式");

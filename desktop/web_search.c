@@ -97,18 +97,24 @@ static void collect_retired(dc_store *store)
     }
 }
 
+int dc_web_search_valid_key(const char *key)
+{
+    if (!key || !*key)
+        return 0;
+    for (size_t i = 0; key[i]; ++i)
+        if (i >= 4096 || (unsigned char)key[i] < 33 || (unsigned char)key[i] > 126)
+            return 0;
+    return 1;
+}
+
 dc_web_search_save_status dc_web_search_save_settings(dc_store *store, int64_t expected,
                                                       const char *secret)
 {
     if (!store || !store->web_search_vault.save || !sqlite3_get_autocommit(store->db) ||
         expected < 0 || expected == INT64_MAX)
         return DC_WEB_SEARCH_FAILED;
-    size_t size = secret ? strlen(secret) : 0;
-    if (secret && (!size || size > 4096))
+    if (secret && !dc_web_search_valid_key(secret))
         return DC_WEB_SEARCH_FAILED;
-    for (size_t i = 0; i < size; i++)
-        if ((unsigned char)secret[i] < 33 || (unsigned char)secret[i] > 126)
-            return DC_WEB_SEARCH_FAILED;
 
     dc_web_search_settings previous;
     if (!dc_web_search_get_settings(store, &previous))
@@ -150,7 +156,7 @@ static int load_setting(void *raw, const char *identity, int64_t revision, char 
     dc_store *store = raw;
     dc_web_search_settings current;
     if (strcmp(store->directory, identity) || !dc_web_search_get_settings(store, &current) ||
-        !current.enabled || current.revision != revision)
+        current.enabled != 1 || current.revision != revision)
         return 0;
     char binding[96];
     reference(identity, revision, binding);
@@ -180,6 +186,20 @@ static void release_secret(char *secret)
     for (size_t i = 0, n = strlen(secret); i < n; i++)
         p[i] = 0;
     free(secret);
+}
+
+int dc_web_search_check_credential(dc_store *store, int64_t expected)
+{
+    if (!store || !store->web_search_vault.load || expected <= 0)
+        return 0;
+    /* 只检查本地配置绑定。回合临时注入的搜索宿主不能代表已保存的密钥。 */
+    char *secret = NULL;
+    int ok = load_setting(store, store->directory, expected, &secret) &&
+             dc_web_search_valid_key(secret);
+    release_secret(secret);
+    dc_web_search_settings after;
+    return ok && dc_web_search_get_settings(store, &after) &&
+           after.enabled == 1 && after.revision == expected;
 }
 
 static ah_status reply(char **out, ah_status status, const char *message)
@@ -286,8 +306,13 @@ ah_status dc_web_search_call(const dc_web_search_context *context, struct json_o
     *out = NULL;
     if (!context || !dl_web_queries_parse(args, &queries))
         return reply(out, AH_INVALID_ARGUMENTS, "web_search requires one to four nonblank queries");
+#ifdef __APPLE__
+    const ah_status before_dispatch = AH_TOOL_TIMEOUT_BEFORE_EFFECT;
+#else
+    const ah_status before_dispatch = AH_TIMEOUT;
+#endif
     if (!timeout)
-        return reply(out, AH_TIMEOUT, "web_search timed out");
+        return reply(out, before_dispatch, "web_search timed out");
     if (!cap)
         return reply(out, AH_BUDGET, "web_search result metadata exceeds output limit");
     if (hooks && hooks->cancelled && hooks->cancelled(hooks->user))
@@ -312,7 +337,7 @@ ah_status dc_web_search_call(const dc_web_search_context *context, struct json_o
     }
     if (current - started >= timeout) {
         release_secret(secret);
-        return reply(out, AH_TIMEOUT, "web_search timed out");
+        return reply(out, before_dispatch, "web_search timed out");
     }
     if (!loaded || !secret || !*secret) {
         release_secret(secret);

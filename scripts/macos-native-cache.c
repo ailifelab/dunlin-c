@@ -53,8 +53,14 @@ static bool verify_key(sqlite3 *db, const char *manifest, const struct key_field
     while (ok && (step = sqlite3_step(query)) == SQLITE_ROW) {
         size_t i = 0;
         while (i < n && !column_matches(query, 0, fields[i].name)) ++i;
-        ok = i < n && !(matched & (1U << i)) && column_matches(query, 2, "text") &&
-             column_matches(query, 1, fields[i].value);
+        ok = i < n && !(matched & (1U << i)) && column_matches(query, 2, "text");
+        if (ok && !column_matches(query, 1, fields[i].value)) {
+            /* Only print trusted inputs. The manifest may be corrupt. */
+            fprintf(stderr, "error: Native dependency cache %s mismatch (expected %s). "
+                    "See dunlin-copilot/macos/README.md for cache recovery.\n",
+                    fields[i].name, fields[i].value);
+            ok = false;
+        }
         if (ok) matched |= 1U << i;
     }
     sqlite3_finalize(query);

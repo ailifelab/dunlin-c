@@ -1,9 +1,25 @@
 #ifndef DUNLIN_GRANT_CANCELLATION_H
 #define DUNLIN_GRANT_CANCELLATION_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* A borrowed UTF-8 status of exactly length bytes, excluding a terminator.
+ * Pure, thread-safe. Active means cancellation may be requested. It never
+ * authorizes a dispatch. Unknown or malformed status returns 0. */
+int dl_grant_is_active(const char *status, size_t length);
+
+/* One caller-owned cursor per descending grant scan, initially zero.
+ * Accepts positive tool IDs or platform sequences. On failure returns 0
+ * without advancing. Serialize access. Platform IDs still need deduplication. */
+static inline int dl_grant_page_advance(int64_t *cursor, int64_t sequence)
+{
+    if (!cursor || sequence <= 0 || (*cursor && sequence >= *cursor)) return 0;
+    *cursor = sequence;
+    return 1;
+}
 
 typedef struct dl_grant_cancellation dl_grant_cancellation;
 typedef struct dl_grant_registration dl_grant_registration;

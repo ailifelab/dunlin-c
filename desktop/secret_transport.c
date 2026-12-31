@@ -5,6 +5,7 @@
 #include "dunlin/deepseek_account.h"
 #include "dunlin/plan_account.h"
 #include "dunlin/compact/json.h"
+#include <curl/curl.h>
 #include <json-c/json.h>
 #include <sqlite3.h>
 #include <stdio.h>
@@ -62,12 +63,26 @@ static int retry_delay(void *user,dunlin_model_status status,unsigned index,unsi
   (status==DUNLIN_MODEL_RATE_LIMIT&&facts->failure==DUNLIN_HTTP_FAILURE_RATE_LIMIT)||
   (status==DUNLIN_MODEL_TIMEOUT&&facts->failure==DUNLIN_HTTP_FAILURE_TIMEOUT)||
   (status==DUNLIN_MODEL_TRANSPORT&&facts->failure==DUNLIN_HTTP_FAILURE_TRANSPORT);
+ int allowed=dl_provider_retry_allows(policy,status);
+#ifdef __APPLE__
+ /* 有已提交的未完成清单时，仅重试未产出可见内容的主模型步骤。原有的 429、
+  * 超时、单发、账户续期及显式策略路径不在此扩展之内。 */
+ if(eligible&&!allowed&&(status==DUNLIN_MODEL_EMPTY_RESPONSE||status==DUNLIN_MODEL_HTTP||
+    status==DUNLIN_MODEL_TRANSPORT)&&index<=2&&facts->base.attempts&&
+    !transport->single_post_instruction&&!transport->rejected&&transport->observe&&
+    transport->unfinished_task&&transport->unfinished_task(transport->observe_user)){
+  rate=*policy;
+  rate.max_delay_ms=10000;
+  policy=&rate;
+  allowed=1;
+ }
+#endif
  if(policy->until_deadline){
   /* Loop only offers model failures here. A rejected local transport or
    * established authentication handoff still needs its original owner. */
   if(!facts->base.attempts||transport->rejected||facts->failure==DUNLIN_HTTP_FAILURE_CERTIFICATE||
      facts->failure==DUNLIN_HTTP_FAILURE_CANCELLED)return 0;
- }else if(!eligible||!dl_provider_retry_allows(policy,status)||index>policy->max_retries||
+ }else if(!eligible||!allowed||index>policy->max_retries||
            facts->retry_after_ms>policy->max_delay_ms)return 0;
  if(facts->retry_after_ms&&facts->retry_after_ms<=policy->max_delay_ms){
   *delay=(unsigned)facts->retry_after_ms;return 1;
@@ -134,6 +149,18 @@ static dunlin_http_result transport_post(dc_secret_transport *t,const dunlin_htt
 #endif
   dunlin_curl_post_observed_v2(r,status,&t->observation);
  if(t->observe&&t->observation.base.attempts)t->observe(t->observe_user,&t->observation);
+ /* http2.c 的 receive 主动拒收非成功正文，curl 会报写入中止。
+  * 仅此情形和正常返回可采信状态码。超时、断流或取消不能触发续期或清除登录。 */
+ if(*status==401||*status==403){
+  int discarded=result==DUNLIN_HTTP_FAILED&&t->observation.failure==DUNLIN_HTTP_FAILURE_AUTH&&
+   t->observation.base.http_status==*status&&t->observation.base.curl_code==CURLE_WRITE_ERROR;
+  int context_limited=result==DUNLIN_HTTP_CONTEXT_LIMIT&&t->observation.failure==DUNLIN_HTTP_FAILURE_AUTH&&
+   t->observation.base.http_status==*status;
+  if(result!=DUNLIN_HTTP_OK&&!discarded&&!context_limited)*status=0;
+  else if(r->request.cancelled&&r->request.cancelled(r->request.user)){
+   *status=0;result=DUNLIN_HTTP_ABORTED;
+  }
+ }
  return result;
 }
 static void drop_renewed(dc_secret_transport *t){
@@ -177,12 +204,6 @@ static dunlin_http_result kimi_post(dc_secret_transport *t,dunlin_http_request_v
  if(t->renewed_secret)r->request.bearer=t->renewed_secret;
  dunlin_http_result result=transport_post(t,r,status);
  if(*status!=401)return result;
- if(result==DUNLIN_HTTP_ABORTED||result==DUNLIN_HTTP_EXPIRED
-#ifdef __APPLE__
-    ||result==DUNLIN_HTTP_FIRST_BYTE_TIMEOUT||result==DUNLIN_HTTP_IDLE_TIMEOUT
-#endif
-    ){*status=0;return result;}
- if(r->request.cancelled&&r->request.cancelled(r->request.user)){*status=0;return DUNLIN_HTTP_ABORTED;}
  t->rejected=1;
  if(!t->kimi_account)return result;
  uint64_t elapsed=monotonic_ms()-start;
@@ -220,22 +241,22 @@ static dunlin_http_result kimi_post(dc_secret_transport *t,dunlin_http_request_v
  *status=0;
  reset_observation(t);
  result=transport_post(t,r,status);
- t->rejected=*status==401&&result!=DUNLIN_HTTP_ABORTED&&result!=DUNLIN_HTTP_EXPIRED
-#ifdef __APPLE__
-     &&result!=DUNLIN_HTTP_FIRST_BYTE_TIMEOUT&&result!=DUNLIN_HTTP_IDLE_TIMEOUT
-#endif
-     ;
- if(*status==401&&!t->rejected)*status=0;
+ t->rejected=*status==401;
  return result;
 expired:
  t->rejected=0;*status=0;
  return DUNLIN_HTTP_EXPIRED;
 }
+static dunlin_http_result post2(void *,const dunlin_http_request_v2 *,long *);
 static dunlin_http_result post(void *ctx,const dunlin_http_request *r,long *status){
  dc_secret_transport *t=ctx;reset_observation(t);
  if(!r||!status||!target(t,r->url)||t->header==3||!plan_request(t,r))return DUNLIN_HTTP_FAILED;
  dunlin_http_request request=*r;request.bearer=t->secret&&*t->secret?t->secret:NULL;
  dunlin_http_request_v2 native={.request=request,.accept=request.stream?"text/event-stream":"application/json"};
+#ifdef __APPLE__
+ /* Chat 使用 v1 入口，套餐身份和请求头必须与原生协议共用同一套注入逻辑。 */
+ if(t->plan)return post2(ctx,&native,status);
+#endif
  return kimi_post(t,&native,status);
 }
 static dunlin_http_result post2(void *ctx,const dunlin_http_request_v2 *r,long *status){
@@ -244,7 +265,7 @@ static dunlin_http_result post2(void *ctx,const dunlin_http_request_v2 *r,long *
  dunlin_http_request_v2 request=*r;dunlin_http_header headers[18];for(size_t i=0;i<r->header_count;i++)headers[i]=r->headers[i];
  request.request.bearer=NULL;
  if(t->secret&&*t->secret){if(t->header){headers[request.header_count++]=(dunlin_http_header){t->header==1?"x-goog-api-key":t->header==3?"x-dsh-auth-token":"x-api-key",t->secret};request.headers=headers;}else request.request.bearer=t->secret;}
- if(t->plan){headers[request.header_count++]=(dunlin_http_header){"User-Agent","dunlin-copilot/0.3.1-dev"};request.headers=headers;}
+ if(t->plan){headers[request.header_count++]=(dunlin_http_header){"User-Agent","dunlin-copilot/0.4.1"};request.headers=headers;}
  if(t->header==3){headers[request.header_count++]=(dunlin_http_header){"User-Agent",DUNLIN_DEEPSEEK_USER_AGENT};request.headers=headers;}
  dunlin_http_result result=kimi_post(t,&request,status);if(t->header==3&&*status==401)t->rejected=1;return result;
 }

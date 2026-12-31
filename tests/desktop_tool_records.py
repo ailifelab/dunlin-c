@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-tool-records-') as tmp:
  for chat in ['normal','denied','live','unknown','audit-fault','fact-fault','other','crash',
               'parallel-ok','parallel-denied','parallel-resume','parallel-abandon','parallel-effect-kill']:
   assert lib.dc_add_chat(db,chat.encode(),chat.encode(),str(work).encode())
- config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture-A',protocol='chat',stream=False,desktop_tools='ask')
+ config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture-A',protocol='chat',stream=False,desktop_tools='ask',desktop_file_profile='dsh-rc3')
  def run(prompt,chat='normal',model='fixture-A'):
   return value(lib.dc_run(db,chat.encode(),json.dumps(dict(config,model=model)).encode(),prompt.encode(),C.byref(hooks)))
  def rows(chat='normal',**kw):return read('tools.list',chat=chat,**kw)['data']['items']
@@ -121,16 +121,20 @@ with tempfile.TemporaryDirectory(prefix='dunlin-tool-records-') as tmp:
  before=len(requests)
  failed=run('failed-command')
  command=detail(rows()[0])
- assert command['stage']=='committed',command
  if sys.platform=='darwin':
-  # No configured guest: execution is denied, then the settled observation is
-  # returned to the model under the frozen recoverable-tool-failure contract.
-  search='macOS workspace execution requires a configured Dunlin guest'
-  assert failed=={'status':'completed','text':'Tool failed; task incomplete. Actual observation: '+search} and len(requests)==before+2,failed
-  assert command['outcome']==command['execution']['status']=='denied',command
-  assert command['result']==command['execution']['output']==search,command
-  print('PASS unconfigured macOS guest refuses execution, commits denial and sends the settled observation to the model')
+  # fab87bb makes the desktop preflight authoritative. No dispatch means
+  # no invented execution, grant or duration, even for a failed observation.
+  search='Command executor unavailable'
+  expected='Tool not executed. Command executor unavailable. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用 Continue without this tool.'
+  assert command['stage']=='not_executed' and command['result']==expected,command
+  assert command['resultSequence']==command['sourceSequence']+1 and not command['unknownEffect']
+  assert not {'grantID','grantStatus','execution','outcome'}.intersection(command),command
+  assert failed=={'status':'completed','text':'Tool failed; task incomplete. Actual observation: '+expected}
+  assert len(requests)==before+2 and requests[-1]['messages'][-1]['tool_call_id']==command['callID']
+  assert requests[-1]['messages'][-1]['content']==expected
+  print('PASS unavailable macOS executor paired before dispatch without a grant or execution')
  else:
+  assert command['stage']=='committed',command
   assert failed['status']=='completed' and failed['text'].startswith('Tool failed; task incomplete.'),failed
   assert command['outcome']==command['execution']['status']=='execution_failed',command
   refusal='Forbidden: trusted namespace write isolation unavailable'

@@ -138,6 +138,9 @@ def main(sdk_path):
                 offered_revision = revision
                 config = sdk.get(db,'config.model',id='parent',revision=revision)
                 config.update(stream=False,desktop_tools='ask',max_tokens=96)
+                if sys.platform == 'darwin':
+                    # 跨模型路由必须保留父任务明确选用的文件工具，但不能继承父批准。
+                    config['desktop_file_profile'] = 'dsh-rc3'
                 outcome = sdk.take(run(db,mode.encode(),wire(config),b'parent-test-token',C.byref(hooks),C.byref(vault)))
                 assert not errors, errors
                 if mode=='page':
@@ -166,6 +169,13 @@ def main(sdk_path):
                     assert children[0]['state']==('failed' if mode=='effect' else 'succeeded'),children
                     expected = ['delegate_agent','write_file'] if mode=='effect' else ['delegate_agent']
                     assert [name for name,_ in approvals]==expected
+                    if sys.platform == 'darwin' and mode == 'effect':
+                        assert 'write_file' in {t['function']['name'] for t in body['tools']}
+                        assert approvals[1][1] == dict(path='blocked.txt', text='owned', expected_sha256='new')
+                        grant, = sdk.get(db, 'grants.list', chat=children[0]['chat'])
+                        assert grant['tool'] == 'write_file' and not grant['allowed']
+                        assert json.loads(grant['arguments']) == approvals[1][1]
+                        assert grant['execution']['stage'] == 'denied' and '任务未完成' in outcome['text']
                 else:
                     assert len(requests)==2 and not children, (mode,len(requests),children)
                     expected = {'missing':['missing-ref'],'changed-vault':['child-ref']}.get(mode,[])

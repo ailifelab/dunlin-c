@@ -20,5 +20,7 @@ enum {
     dc_command_refused = 4
 };
 #define DC_COMMAND_PERSISTENT_SHELL "--dunlin-persistent-shell"
+/* 命令预检与签名执行器共用固定的搜索范围，不继承调用者的 PATH。 */
+#define DC_COMMAND_SEARCH_PATH "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 #endif

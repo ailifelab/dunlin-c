@@ -1,11 +1,12 @@
 #define _XOPEN_SOURCE 700
+#include "../../desktop/store_sql.h"
 #include "../../desktop/skills.h"
 #include "../../desktop/catalog.h"
 #include "../../desktop/session_outcomes.h"
 #include "dunlin/content_hash.h"
 #include "dunlin/compact/agent.h"
 #include "dunlin/compact/json.h"
-#include "dunlin/catalog_plan.h"
+#include "dunlin/skill_dependencies.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -16,12 +17,8 @@
 #include <stdio.h>
 #include <string.h>
 typedef struct json_object J;
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
-static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;return sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK?q:NULL;}
-static void bind(sqlite3_stmt *q,int i,const char *v){sqlite3_bind_text(q,i,v?v:"",-1,SQLITE_TRANSIENT);}
-static int sql(dc_store *s,const char *v){return sqlite3_exec(s->db,v,NULL,NULL,NULL)==SQLITE_OK;}
-static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;}
+#include "../json_fields.h"
+#include "../content/file_manifest.h"
 static J *reply(int ok,const char *error,J *data){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(o,"error",json_object_new_string(error));if(data)json_object_object_add(o,"data",data);return o;}
 static int valid(const char *p,size_t cap){return p&&*p&&strlen(p)<=cap&&ah_utf8_text(p,strlen(p));}
 int dc_skills_schema(dc_store *s){int created=sql(s,"CREATE TABLE IF NOT EXISTS skill_versions(source TEXT NOT NULL,package TEXT NOT NULL,version TEXT NOT NULL,digest TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,body TEXT NOT NULL,resources TEXT NOT NULL,local_path TEXT NOT NULL DEFAULT '',quarantined INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source,package,version));CREATE TABLE IF NOT EXISTS skill_bindings(scope TEXT NOT NULL,scope_id TEXT NOT NULL,source TEXT NOT NULL,package TEXT NOT NULL,mode TEXT NOT NULL,version TEXT NOT NULL DEFAULT '',PRIMARY KEY(scope,scope_id,source,package));CREATE TABLE IF NOT EXISTS skill_faults(source TEXT,package TEXT,version TEXT,phase TEXT,error TEXT,created INTEGER DEFAULT(unixepoch()));"
@@ -54,11 +51,11 @@ static int scan(snapshot *s,int dir,const char *prefix,int depth){
   size_t len=0;int fd=openat(dir,e->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);char *data=fd>=0?read_fd(fd,1048576,&len):NULL;if(fd>=0)close(fd);if(!data||s->total+len>8388608){free(data);ok=0;break;}
   char digest[65];dc_sha256(data,len,digest);ok=blob(s->store,digest,data,len);s->total+=len;
   if(!strcmp(path,"SKILL.md")){if(!ah_utf8_text(data,len)||len>32768)ok=0;else s->body=strdup(data);}
-  free(data);J *row=json_object_new_object();json_object_object_add(row,"path",json_object_new_string(path));json_object_object_add(row,"digest",json_object_new_string(digest));json_object_object_add(row,"size",json_object_new_int64((int64_t)len));json_object_array_add(s->resources,row);
+  free(data);
+  if(ok)ok=file_manifest_add(s->resources,path,digest,len);
  }
  closedir(d);return ok;
 }
-static int compare(const void *a,const void *b){J *x=*(J *const*)a,*y=*(J *const*)b;return strcmp(str(x,"path"),str(y,"path"));}
 /* A deliberately data-only frontmatter subset. No YAML includes/tags/code. */
 static char *metadata(const char *body,const char *key){
  if(strncmp(body,"---\n",4)&&strncmp(body,"---\r\n",5))return NULL;const char *p=strchr(body,'\n')+1;
@@ -67,10 +64,12 @@ static char *metadata(const char *body,const char *key){
 }
 static J *import_as(dc_store *s,J *request,const char *verified_source,const char *verified_package,const char *verified_version){
  const char *path=str(request,"path");if(!path||strlen(path)>=PATH_MAX)return reply(0,"invalid_path",NULL);char canonical[PATH_MAX];if(!realpath(path,canonical))return reply(0,"unreadable_skill_directory",NULL);
- int fd=open(canonical,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return reply(0,"unreadable_skill_directory",NULL);snapshot snap={.store=s,.resources=json_object_new_array()};int ok=scan(&snap,fd,"",0);close(fd);
+ int fd=open(canonical,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return reply(0,"unreadable_skill_directory",NULL);snapshot snap={.store=s,.resources=json_object_new_array()};int ok=snap.resources&&scan(&snap,fd,"",0);close(fd);
  if(!ok||!snap.body){free(snap.body);json_object_put(snap.resources);return reply(0,"unsafe_or_oversized_skill_snapshot",NULL);}
- size_t n=json_object_array_length(snap.resources);J **rows=calloc(n?n:1,sizeof *rows);if(!rows){free(snap.body);json_object_put(snap.resources);return NULL;}for(size_t i=0;i<n;i++)rows[i]=json_object_array_get_idx(snap.resources,i);qsort(rows,n,sizeof *rows,compare);J *resources=json_object_new_array();for(size_t i=0;i<n;i++)json_object_array_add(resources,json_object_get(rows[i]));free(rows);json_object_put(snap.resources);
- const char *raw=json_object_to_json_string_ext(resources,JSON_C_TO_STRING_PLAIN);char digest[65],path_hash[65],source[256];dc_sha256(raw,strlen(raw),digest);dc_sha256(canonical,strlen(canonical),path_hash);snprintf(source,sizeof source,"local:%s",path_hash);
+ J *resources=snap.resources;
+ const char *raw=file_manifest_encode(resources);
+ if(!raw){free(snap.body);json_object_put(resources);return NULL;}
+ char digest[65],path_hash[65],source[256];dc_sha256(raw,strlen(raw),digest);dc_sha256(canonical,strlen(canonical),path_hash);snprintf(source,sizeof source,"local:%s",path_hash);
  char *name=metadata(snap.body,"name"),*description=metadata(snap.body,"description"),*version=metadata(snap.body,"version");if(!name)name=strdup(strrchr(canonical,'/')+1);if(!description)description=strdup("");if(!version){char v[64];snprintf(v,sizeof v,"0.0.0+%.16s",digest);version=strdup(v);}
  if(verified_version&&strcmp(version,verified_version)){free(name);free(description);free(version);free(snap.body);json_object_put(resources);return reply(0,"skill_version_mismatch",NULL);}
  if(verified_source)snprintf(source,sizeof source,"%s",verified_source);
@@ -95,11 +94,13 @@ static int apply(dc_store *s,J *item,const char *scope,const char *id){
  sqlite3_stmt *q=prep(s,"SELECT mode,version FROM skill_bindings WHERE scope=? AND scope_id=? AND source=? AND package=?");if(!q)return 0;bind(q,1,scope);bind(q,2,id);bind(q,3,str(item,"source"));bind(q,4,str(item,"package"));int rc=sqlite3_step(q);if(rc==SQLITE_ROW){const char *mode=(const char*)sqlite3_column_text(q,0),*version=(const char*)sqlite3_column_text(q,1);if(strcmp(mode,"inherit")){json_object_object_add(item,"enabled",json_object_new_boolean(!strcmp(mode,"enable")));json_object_object_add(item,"origin",json_object_new_string(scope));if(*version)json_object_object_add(item,"version",json_object_new_string(version));}}
  sqlite3_finalize(q);return rc==SQLITE_ROW||rc==SQLITE_DONE;
 }
-#include "dependencies.inc"
+static J *load_skill_pins(void *user,const char *source,const char *package,const char *version){
+ return dc_catalog_skill_dependencies(user,source,package,version);
+}
 int dc_skills_snapshot_allowed(dc_store *s,J *snapshot){
  if(!json_object_is_type(snapshot,json_type_array)||json_object_array_length(snapshot)>256)return 0;
  for(size_t i=0;i<json_object_array_length(snapshot);i++){J *v=json_object_array_get_idx(snapshot,i),*selected=get(v,"selected");const char *source=str(v,"source"),*package=str(v,"package"),*version=str(selected,"version"),*digest=str(selected,"digest");if(!source||!package||!version||!digest||!str(selected,"body")||!json_object_is_type(get(selected,"resources"),json_type_array))return 0;sqlite3_stmt *q=prep(s,"SELECT digest FROM skill_versions WHERE source=? AND package=? AND version=? AND quarantined=0");if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);}int valid=q&&sqlite3_step(q)==SQLITE_ROW&&!strcmp((const char*)sqlite3_column_text(q,0),digest);sqlite3_finalize(q);if(!valid)return 0;}
- return skill_dependencies(s,snapshot,1);
+ return dl_skill_dependencies(snapshot,1,load_skill_pins,s);
 }
 J *dc_skills_resolve(dc_store *s,const char *project,const char *chat){
  sqlite3_stmt *q=prep(s,"SELECT source,package FROM skill_versions GROUP BY source,package ORDER BY package,source");if(!q)return NULL;J *a=json_object_new_array();int rc;
@@ -109,7 +110,7 @@ J *dc_skills_resolve(dc_store *s,const char *project,const char *chat){
   const char *selected=str(v,"version");J *chosen=NULL;for(size_t i=0;i<json_object_array_length(all);i++){J *item=json_object_array_get_idx(all,i);if(!strcmp(str(item,"version"),selected))chosen=item;}
   int denied=!chosen||json_object_get_boolean(get(chosen,"quarantined"));json_object_object_add(v,"blocked",json_object_new_boolean(denied));if(denied)json_object_object_add(v,"enabled",json_object_new_boolean(0));json_object_object_add(v,"selected",chosen?json_object_get(chosen):NULL);json_object_object_add(v,"versions",all);json_object_array_add(a,v);
  }
- sqlite3_finalize(q);if(rc!=SQLITE_DONE||!skill_dependencies(s,a,0)){json_object_put(a);return NULL;}return a;
+ sqlite3_finalize(q);if(rc!=SQLITE_DONE||!dl_skill_dependencies(a,0,load_skill_pins,s)){json_object_put(a);return NULL;}return a;
 }
 static J *set_binding(dc_store *s,const char *scope,const char *id,const char *source,const char *package,const char *mode,const char *version){
  if(!valid(source,256)||!valid(package,128)||!mode||(strcmp(mode,"inherit")&&strcmp(mode,"enable")&&strcmp(mode,"disable"))||(!strcmp(mode,"enable")&&!valid(version,128)))return reply(0,"invalid_binding",NULL);
@@ -168,12 +169,7 @@ J *dc_skills_request(dc_store *s,J *r){
  return reply(0,"unsupported_operation",NULL);
 }
 char *dc_skill_resource(const char *directory,J *resolved,J *arguments,size_t cap){
- const char *source=str(arguments,"source"),*package=str(arguments,"package"),*path=str(arguments,"path");if(!directory||!source||!package||!path)return NULL;
- J *resource=NULL;
- for(size_t i=0;resolved&&i<json_object_array_length(resolved);i++){
-  J *v=json_object_array_get_idx(resolved,i);if(!json_object_get_boolean(get(v,"enabled"))||strcmp(source,str(v,"source"))||strcmp(package,str(v,"package")))continue;
-  J *resources=get(get(v,"selected"),"resources");for(size_t n=0;resources&&n<json_object_array_length(resources);n++){J *r=json_object_array_get_idx(resources,n);if(!strcmp(path,str(r,"path")))resource=r;}
- }
- if(!resource)return NULL;const char *digest=str(resource,"digest");if(!digest||strlen(digest)!=64||strspn(digest,"0123456789abcdef")!=64)return NULL;
+ const char *digest=dl_skill_resource_digest(resolved,arguments);
+ if(!directory||!digest)return NULL;
  char dirpath[PATH_MAX];snprintf(dirpath,sizeof dirpath,"%s/skill-blobs",directory);int dir=open(dirpath,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(dir<0)return NULL;int fd=openat(dir,digest,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);close(dir);size_t len=0;char *p=fd>=0?read_fd(fd,cap,&len):NULL;if(fd>=0)close(fd);if(!p)return NULL;char hash[65];dc_sha256(p,len,hash);if(strcmp(hash,digest)||!ah_utf8_text(p,len)){free(p);return NULL;}return p;
 }

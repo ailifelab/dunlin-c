@@ -99,6 +99,13 @@ class ArchivePeer(http.server.BaseHTTPRequestHandler):
             stated_total = len(body) + (1 if mode == 'wrong-total' else 0)
             content_range = 'bytes {}-{}/{}'.format(stated_start, len(body)-1, stated_total)
             self.send_header('Content-Range', content_range)
+            if mode == 'duplicate-etag':
+                self.send_header('eTAG', etag)
+            if mode == 'encoded-range':
+                self.send_header('Content-Encoding', 'gzip')
+            if mode == 'duplicate-encoding':
+                self.send_header('Content-Encoding', 'identity')
+                self.send_header('content-encoding', 'identity')
             if mode == 'duplicate-range':
                 self.send_header('Content-Range', content_range)
         else:
@@ -145,6 +152,9 @@ def verify_ranges(peer, workspace, entries, url):
         ('wrong-offset', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
         ('wrong-total', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
         ('duplicate-range', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
+        ('duplicate-etag', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
+        ('encoded-range', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
+        ('duplicate-encoding', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
         ('wrong-validator', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
         ('unsatisfiable', 'drop', [('bytes=97-', '"owned-archive"'), (None, None)]),
         ('temporary-unavailable', 'drop', [('bytes=97-', '"owned-archive"'), ('bytes=97-', '"owned-archive"')]),

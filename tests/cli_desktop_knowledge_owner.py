@@ -34,7 +34,7 @@ class Peer(Fixture):
             assert all('OWNED_READ_ONLY_SOURCE' in row['content'] for row in receipts)
             if len(receipts) < 16:
                 tool = dict(index=0, id=f'owned-read-{len(receipts)}', type='function',
-                            function=dict(name='read_file', arguments='{"path":"source.txt"}'))
+                            function=dict(name='shell', arguments='{"command":"printf OWNED_READ_ONLY_SOURCE"}'))
                 message = dict(role='assistant', content=None, tool_calls=[tool])
                 finish = 'tool_calls'
         choice = dict(index=0, finish_reason=finish)
@@ -74,7 +74,14 @@ def exercise(root, peer, cli, mode):
         profile = dict(id='profile', providerID='provider', name='Owned model',
                        endpoint=endpoint, model='wire', authentication='none', protocolName='chat',
                        maxOutput=256, contextLimit=65536, contextBudget=8192)
-        call(store, workspace, 'config.save', revision=0, providers=[provider], models=[profile])
+        profiles = [profile]
+        if mode == 'enabled':
+            # 普通对话保留原 8192 配额。带工具的提醒和长回合需要容纳工具定义与已提交回执。
+            # 仅预算用例显式限制轮数。默认回合应连续完成第 17 次模型请求。
+            tools = dict(profile, id='open', name='Owned tools', model='wire-open', contextBudget=65536)
+            profiles.extend([tools, dict(tools, id='limited', name='Owned limited', model='wire-limited',
+                                         maxRounds=16)])
+        call(store, workspace, 'config.save', revision=0, providers=[provider], models=profiles)
         config = call(store, vector, 'local.configure', enabled=True, port=peer.server_port, ipv6=False,
                       wireModel='owned-embeddings', requiresBearer=mode in ('protected', 'vault'),
                       version='r1', dimensions=2)
@@ -93,7 +100,7 @@ def exercise(root, peer, cli, mode):
             call(store, workspace, 'projects.create', id='project', name='Owned project',
                  path=str(work), model='profile', policy='ask', instructions='', context=[])
             assert sdk.dc_add_chat(store, b'due-chat', b'Due', os.fsencode(work))
-            call(store, workspace, 'chats.update', id='due-chat', field='model', value='profile')
+            call(store, workspace, 'chats.update', id='due-chat', field='model', value='open')
             call(store, workspace, 'schedule.create', chat='due-chat', title='check',
                  prompt='Inspect the beacon', timing=dict(kind='after', seconds=1))
     finally:
@@ -168,7 +175,7 @@ def exercise(root, peer, cli, mode):
         if mode == 'enabled':
             before = len(peer.turns)
             continuation = 'Continue checking the beacon'
-            paused = command('--terminal-approval', 'start', 'route', 'wire', 'owned-budget',
+            paused = command('--terminal-approval', 'start', 'route', 'wire-limited', 'owned-budget',
                              continuation, 'project')['id']
             assert settled(paused, budget=True)['state'] == 'waiting_budget'
             assert len(peer.turns) == before + 16
@@ -178,6 +185,21 @@ def exercise(root, peer, cli, mode):
             assert len(peer.turns) == before + 17 and len(peer.embeddings) == 4
             resumed = [row['content'] for row in peer.turns[-1]['messages'] if row['role'] == 'user'][-1]
             assert {ref['id'] for ref in json.loads(resumed.splitlines()[-1])['references']} == expected
+            assert all(item['model'] == 'wire-limited' for item in peer.turns[before:])
+            expected_calls = [f'owned-read-{index}' for index in range(16)]
+            assert [row['tool_call_id'] for row in peer.turns[-1]['messages']
+                    if row['role'] == 'tool'] == expected_calls
+
+            before = len(peer.turns)
+            unbounded = command('--terminal-approval', 'start', 'route', 'wire-open', 'owned-open',
+                                continuation, 'project')['id']
+            assert settled(unbounded, budget=True)['state'] == 'completed'
+            assert len(peer.turns) == before + 17 and len(peer.embeddings) == 5
+            assert peer.embeddings[-1][1]['input'] == continuation
+            assert all(item['model'] == 'wire-open' for item in peer.turns[before:])
+            assert [row['tool_call_id'] for row in peer.turns[-1]['messages']
+                    if row['role'] == 'tool'] == expected_calls
+            print('PASS explicit 16-round pause and one continuation, default 17-round completion, no replay')
 
             before = len(peer.turns)
             peer.hold = True

@@ -2,6 +2,7 @@
 #include "dunlin/agent_presentation.h"
 #include <json-c/json.h>
 #include "dunlin/compact/agent.h"
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -148,9 +149,9 @@ static void running_command_target(char *out,size_t size,const char *tool,struct
   if(used>=3&&!strcmp(out+used-3,"…"))break;
  }
 }
-static int macos_guest_missing(const char *detail){
- return !strcmp(detail,"macOS workspace execution requires a configured Dunlin guest")||
-        !strcmp(detail,"macOS background commands require a configured Dunlin workspace guest");
+static int macos_executor_missing(const char *detail){
+ return !strcmp(detail,"macOS workspace execution requires an authenticated local executor")||
+        !strcmp(detail,"macOS background command execution is unavailable");
 }
 static int macos_local_signature_failed(const char *detail){
  return !strcmp(detail,"Local project command helper failed code signature validation");
@@ -215,7 +216,10 @@ static const char *failure_reason(struct json_object *value,const char *result,i
  return why;
 }
 char *dc_agent_action_summary(const char *tool,const char *arguments,const char *result,const char *outcome){
- if(!tool)tool="";if(!arguments)arguments="{}";if(!result)result="";if(!outcome)outcome="";
+ if(!tool)tool="";
+ if(!arguments)arguments="{}";
+ if(!result)result="";
+ if(!outcome)outcome="";
  if(strlen(tool)>1024||strlen(outcome)>64||strlen(arguments)>262144||strlen(result)>1048576||!ah_utf8_text(tool,strlen(tool))||!ah_utf8_text(arguments,strlen(arguments))||!ah_utf8_text(result,strlen(result))||!ah_utf8_text(outcome,strlen(outcome)))return NULL;
  struct json_object *args=strlen(arguments)<=262144?json_tokener_parse(arguments):NULL,*value=strlen(result)<=1048576?json_tokener_parse(result):NULL;
  const char *target=text(args,"path");if(!*target)target=text(args,"file_path");if(!*target)target=text(value,"path");if(!*target)target=script_purpose(text(args,"command"));if(!*target)target=text(args,"url");
@@ -231,7 +235,7 @@ char *dc_agent_action_summary(const char *tool,const char *arguments,const char 
  if(mutation&&!strcmp(outcome,"completed")&&!strcmp(text(value,"status"),"unchanged"))state="内容已一致，未修改";
  if(!strcmp(outcome,"blocked")){
   if(macos_local_signature_failed(result))state="本机命令组件签名校验失败，命令未运行";
-  else state=macos_guest_missing(result)?"命令未运行，尚未配置独立的 macOS 虚拟机":"工具调用受阻";
+  else state=macos_executor_missing(result)?"命令未运行，当前环境不支持此命令":"工具调用受阻";
  }
  char bounded[257];
  if(!strcmp(outcome,"running")&&(!strcmp(tool,"exec")||!strcmp(tool,"shell")))
@@ -279,6 +283,77 @@ char *dc_agent_host_contract(const char *language,int confined,int admin,int ses
  const char *desktop=session?"":"The command environment can omit DISPLAY, session D-Bus and desktop variables. Their absence inside the tool does not establish that the actual machine lacks a desktop or is simulated. ";
  size_t n=strlen(reply)+strlen(scope)+strlen(privilege)+strlen(desktop)+1;char *out=malloc(n);if(out)snprintf(out,n,"%s%s%s%s",reply,scope,privilege,desktop);return out;
 }
+int dc_agent_balance_amount(const char *s,size_t n,char *out,size_t cap){
+    if(!s||!n||n>64||(out&&cap<68))return -1;
+    size_t start=s[0]=='-',dot=n;
+    bool nonzero=false;
+    for(size_t i=start;i<n;i++){
+        if(s[i]=='.'&&dot==n){dot=i;continue;}
+        if(s[i]<'0'||s[i]>'9')return -1;
+        if(s[i]!='0')nonzero=true;
+    }
+    if(dot==start||dot+1==n)return -1;
+    if(out){
+        size_t whole=dot-start;
+        memcpy(out+start,s+start,whole);
+        out[dot]='.';
+        out[dot+1]=dot+1<n?s[dot+1]:'0';
+        out[dot+2]=dot+2<n?s[dot+2]:'0';
+        out[dot+3]=0;
+        bool carry=dot+3<n&&s[dot+3]>='5',rounded=false;
+        for(size_t i=dot+3;i>start;){
+            if(--i==dot)continue;
+            if(carry){carry=out[i]=='9';out[i]=carry?'0':(char)(out[i]+1);}
+            if(out[i]!='0')rounded=true;
+        }
+        if(carry){memmove(out+start+1,out+start,whole+4);out[start]='1';}
+        if(start){
+            if(carry||rounded)out[0]='-';
+            else memmove(out,out+1,whole+4);
+        }
+    }
+    return !start&&nonzero;
+}
+
+dc_agent_window dc_agent_quota_window(const char *name,size_t n,double percent,
+                                      ptrdiff_t minutes,bool zero_count){
+    dc_agent_window w={0};
+    if(!name||!(percent>=0&&percent<=100))return w;
+#define WINDOW(key) (n==sizeof(key)-1&&!memcmp(name,key,n))
+    if(WINDOW("timed")){
+        if(minutes<1||minutes>525600)return w;
+        w.long_window=minutes>=10080;
+    }else if(WINDOW("7d")||WINDOW("30d")||WINDOW("month")||WINDOW("monthCode")||
+             WINDOW("monthTotal")||WINDOW("plan"))w.long_window=true;
+    else if(!WINDOW("5h")&&!WINDOW("1h")&&!WINDOW("1d"))return w;
+#undef WINDOW
+    w.valid=true;
+    w.empty=percent==0||zero_count;
+    return w;
+}
+
+dc_agent_quota_decision dc_agent_quota_recheck(dc_agent_quota_sample s){
+    static const unsigned delays[]={30,60,120,240,480,900};
+    dc_agent_quota_decision d={.check_at=s.now+900,.unavailable=true};
+    if(!isfinite(s.now)||!isfinite(s.earliest_reset)||!isfinite(s.retry_after)||
+       s.attempts<0||s.retry_depth<0)return d;
+    ptrdiff_t step=s.attempts<5?s.attempts:5;
+    d.attempts=step+1;
+    step+=s.retry_depth<5-step?s.retry_depth:5-step;
+    d.check_at=s.earliest_reset>s.now?s.earliest_reset:s.now+delays[step];
+    if(s.retry_after>d.check_at)d.check_at=s.retry_after;
+    d.unavailable=!s.complete||(s.needs_plan&&!s.blocked&&!s.long_window);
+    d.ready=s.attempts>0&&!d.unavailable&&!s.blocked&&s.earliest_reset<=s.now&&s.retry_after<=s.now;
+    return d;
+}
+
+dc_agent_limit_reason dc_agent_rate_limit(const char *detail,size_t length){
+ static const char quota[]="model HTTP 429 (quota exhausted)";
+ static const char rate[]="model HTTP 429 (rate limited)";
+ if(detail && length==sizeof quota-1 && !memcmp(detail,quota,length))return DC_AGENT_QUOTA_EXHAUSTED;
+ if(detail && length==sizeof rate-1 && !memcmp(detail,rate,length))return DC_AGENT_RATE_LIMITED;
+ return DC_AGENT_NO_RATE_LIMIT;
+}
 int dc_agent_output_token_limit(int status,const char *detail){
  return status==AH_BUDGET&&detail&&(!strcmp(detail,"model stopped at its token limit")||
         !strcmp(detail,"Messages response was truncated")||!strcmp(detail,"Responses output token limit reached")||
@@ -286,25 +361,59 @@ int dc_agent_output_token_limit(int status,const char *detail){
         !strcmp(detail,"Gemini stopped at its token limit"));
 }
 char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_observations *o){
- if(!detail)detail="";if(strlen(detail)>1048576||!ah_utf8_text(detail,strlen(detail)))return NULL;
- int guest_missing=status==AH_DENIED&&macos_guest_missing(detail);
+ if(!detail)detail="";
+ size_t detail_length=strlen(detail);
+ if(detail_length>1048576||!ah_utf8_text(detail,detail_length))return NULL;
+#ifdef __APPLE__
+ /* 仅在回执完整且确实没有工具动作时，才可省略执行摘要和防重放提示。 */
+ if(status==AH_FAILED&&o&&o->records_complete&&!o->executed&&!o->failed&&!o->not_executed&&
+    !o->denied&&!o->unknown&&!o->last_action&&!o->administrator_blocked&&
+    (!strcmp(detail,"Responses snapshot changed opaque reasoning state")||
+     !strcmp(detail,"Responses final reasoning changed completed state")))
+  return strdup("模型返回的推理状态前后不一致，回复未保存。本轮没有执行工具，请重试或切换模型。");
+#endif
+ int executor_missing=status==AH_DENIED&&macos_executor_missing(detail);
  int signature_failed=status==AH_DENIED&&macos_local_signature_failed(detail);
- int permission_denied=status==AH_DENIED&&!guest_missing&&
+ int permission_denied=status==AH_DENIED&&!executor_missing&&
      (o?o->denied!=0:!strcmp(detail,"permission denied"));
  const char *reason=status==AH_UNKNOWN?"有操作可能已经发生，但结果尚未确认。请先核对，避免重复执行。":status==AH_DENIED?"工具调用受阻，本轮未完成。":status==AH_CANCELLED?"本轮已停止，未继续执行剩余事项。":status==AH_TIMEOUT?"等待模型或工具超时，本轮未完成。":status==AH_BUDGET?"本轮达到执行预算，剩余事项尚未完成。":status==AH_BUSY?"当前回合尚未结束，需要先处理已有状态。":status==AH_DONE?"本轮已结束，以下仅为系统收据摘要。":"本轮未完成，请结合已保存的执行结果继续处理。";
- if(guest_missing)reason="命令未运行，尚未配置独立的 macOS 虚拟机，本轮未完成。";
+ if(executor_missing)reason="命令未运行，当前环境不支持此命令，本轮未完成。";
  else if(signature_failed)reason="本机命令组件签名校验失败，命令未运行。";
  else if(permission_denied)reason="需要授权的操作没有获得批准，本轮未完成。";
+#ifdef __APPLE__
+ else if(status==AH_BUDGET&&(!strcmp(detail,"无法确认当前回合所需的模型续接历史，已保留原始记录。")||
+          !strcmp(detail,"已保存的模型请求视图与当前续接历史不匹配，已保留原始记录。")))
+  reason="续接历史校验失败，本轮已停止。原始记录已保留。";
+#endif
  else if(dc_agent_output_token_limit(status,detail))reason="模型达到本次输出上限，本轮回复未完成。";
+ else if(status==AH_FAILED&&!strcmp(detail,"model emitted an invalid tool call"))
+  reason="模型生成的工具调用格式无效，该次调用未执行。";
+ else if(status==AH_FAILED&&!strcmp(detail,"model emitted an incomplete tool call"))
+  reason="模型生成的工具调用不完整，该次调用未执行。";
  else if(!strcmp(detail,"tool correction interrupted; retry already consumed"))reason="模型修正请求中断，本轮尚有剩余事项。";
  else if(strstr(detail,"model connection or TLS"))reason="与模型的连接中断，未能完成本轮任务和最终回复。";
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
  else if(strstr(detail,"HTTP 429 (quota exhausted)"))reason="服务商报告额度已用尽或余额不足，请核对账户后继续。";
 #endif
  else if(strstr(detail,"HTTP 429"))reason="服务商暂时限制了请求，本轮未完成。";
  else if(strstr(detail,"HTTP 401")||strstr(detail,"HTTP 403"))reason="服务商未接受此请求，需要核对账号权限或模型可用性。";
  else if(status==AH_FAILED&&strstr(detail,"exec.executable must be an absolute path"))reason="命令的程序路径必须是绝对路径，相关命令未执行。";
  else if(strstr(detail,"Invalid arguments")||strstr(detail,"invalid arguments"))reason="工具参数没有通过检查，相关操作未执行。";
+#ifdef __APPLE__
+ /* 网络失败原文不作为答复，仅保留经过格式检查的三位状态码。
+  * 先前的账号与配额指引仍保留，不把传输失败说成工具执行失败。 */
+ char service[288];
+ int interrupted=status==AH_FAILED&&!strcmp(detail,"model connection or TLS transfer failed");
+ if(status==AH_FAILED&&detail_length>=16&&!strncmp(detail,"model HTTP ",11)&&
+    (detail[11]=='4'||detail[11]=='5')&&strspn(detail+11,"0123456789")==3&&
+    detail[14]==' '&&detail[15]=='('){
+  int specific=!strncmp(detail+11,"401",3)||!strncmp(detail+11,"403",3)||!strncmp(detail+11,"429",3);
+  snprintf(service,sizeof service,"本轮未完成。模型服务返回 HTTP %.3s。%s",detail+11,
+           specific?reason:detail[11]=='5'?"请在服务恢复后继续。":"请核对当前模型和请求配置。");
+  reason=service;
+  interrupted=1;
+ }
+#endif
  char counts[256]="",last[320]="";
  if(o){
   if(o->records_complete){
@@ -316,9 +425,15 @@ char *dc_agent_run_summary(int status,const char *detail,const dc_agent_run_obse
   if(o->last_action&&ah_utf8_text(o->last_action,strlen(o->last_action))){char bounded[257];short_text(bounded,sizeof bounded,o->last_action);snprintf(last,sizeof last,"\n最近一步：%s",bounded);}
  }
  const char *blocked=o&&o->administrator_blocked?"\n工具输出报告：管理员提权被命令沙箱阻止。系统安装部分需要单独的宿主授权入口，尚不能据此认定已经安装。":"";
- const char *next=status==AH_UNKNOWN||(o&&o->unknown)?"\n下一步：先检查可能已发生的操作，不要重新发送相同执行。":signature_failed?"\n请重新构建或安装完整的 Dunlin Copilot，再发起所需命令。":permission_denied?"\n下一步：核对未获授权的具体操作，再决定是否重新发起。":guest_missing?"\n下一步：查看目录可直接使用工作区文件工具。独立环境的配置入口是设置中的「命令运行环境」。":"\n下一步：依据已有结果继续尚未完成的部分；已执行结果不需要丢弃或从头重做。";
+ const char *next=status==AH_UNKNOWN||(o&&o->unknown)?"\n下一步：先检查可能已发生的操作，不要重新发送相同执行。":signature_failed?"\n请重新构建或安装包含已签名命令组件的完整应用，再发起所需命令。":permission_denied?"\n下一步：核对未获授权的具体操作，再决定是否重新发起。":executor_missing?"\n下一步：查看目录可直接使用工作区文件工具。请在设置中的「命令执行环境」检查本机组件。":"\n下一步：依据已有结果继续尚未完成的部分；已执行结果不需要丢弃或从头重做。";
+#ifdef __APPLE__
+ if(interrupted&&o&&o->records_complete&&o->executed&&!o->unknown)
+  next="\n请先核对已保存的工具结果和文件变更，只继续剩余事项，不要重复执行已完成的操作。";
+ if(status==AH_TIMEOUT&&o&&o->records_complete&&!o->executed&&!o->unknown&&!o->denied)
+  next="\n尚未取得工具结果。请核对时限后再继续。";
+#endif
  size_t n=strlen(reason)+strlen(counts)+strlen(last)+strlen(blocked)+strlen(next)+1;char *out=malloc(n);if(out)snprintf(out,n,"%s%s%s%s%s",reason,counts,last,blocked,next);return out;
 }
 const char *dc_agent_feedback_prompt(void){return "Use the host's preferred reply language unless the user explicitly requests another language. Keep simple answers brief and avoid rigid status templates. For substantial work, maintain todo_write when available and explain concrete actions before meaningful tool groups. If a command fails, inspect its actual error and check available alternatives. Complete independent parts of the request even when another part is blocked. Respect the advertised host capabilities: do not repeatedly probe a privilege or desktop adapter that is explicitly unavailable. "
- "After a substantial task, start your final reply with a short plain-language conclusion: what you actually did, what result you verified, and what is still unfinished or blocked. Give the requested key findings or values in prose so the reader can understand the outcome without opening details. If there are no remaining items you know of, say so briefly when reporting completion; do not imply that tool success proves the user's goal. Put any JSON result in a separate fenced json block after the conclusion. Tool JSON and command logs are not a final answer; leave raw receipts to the host. Respect an explicit request for a machine-only response or another output format. "
+ "Never end while safe actionable checklist items remain. Keep completed items in todo_write. If blocked, explain the specific missing decision or evidence. After a substantial task, start your final reply with a short plain-language conclusion: what you actually did, what result you verified, and what is still unfinished or blocked. Give the requested key findings or values in prose so the reader can understand the outcome without opening details. If there are no remaining items you know of, say so briefly when reporting completion; do not imply that tool success proves the user's goal. Put any JSON result in a separate fenced json block after the conclusion. Tool JSON and command logs are not a final answer; leave raw receipts to the host. Respect an explicit request for a machine-only response or another output format. "
  "Never invent execution, verification or success. Never expose private chain-of-thought. This contract grants no permissions and cannot override policies or explicit user instructions.";}

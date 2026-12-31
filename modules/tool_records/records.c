@@ -1,10 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../../desktop/tool_records.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "../../desktop/authorization_v2.h"
 #endif
 #include "../../desktop/ptc.h"
-#include "../../desktop/tool_origin.h"
+#include "dunlin/tool_origin.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/agent_presentation.h"
 #include "dunlin/content_hash.h"
@@ -14,10 +14,8 @@
 #include <stdio.h>
 #include <stdint.h>
 
+#include "../json_fields.h"
 typedef struct json_object J;
-static J *get(J *o,const char *key){J *v=NULL;if(o)json_object_object_get_ex(o,key,&v);return v;}
-static const char *str(J *o,const char *key){J *v=get(o,key);if(!json_object_is_type(v,json_type_string))return NULL;const char *p=json_object_get_string(v);return strlen(p)==(size_t)json_object_get_string_len(v)?p:NULL;}
-static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
 static int valid(const char *s,size_t n){return s&&*s&&strlen(s)<=n&&ah_utf8_text(s,strlen(s));}
 static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;return sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK?q:NULL;}
 static void bind(sqlite3_stmt *q,int n,const char *v){sqlite3_bind_text(q,n,v?v:"",-1,SQLITE_TRANSIENT);}
@@ -262,7 +260,7 @@ char *dc_tool_records_running_summary(dc_tool_record_run *r,const char *id,size_
  json_object_put(payload);
  return encoded;
 }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 int dc_tool_records_serial_before(const dc_tool_record_run *r,size_t message_count){
  const dc_tool_record_call *call=r?r->serial:NULL;
  return !call||call->proposal<0||(uint64_t)call->proposal<message_count;
@@ -431,7 +429,7 @@ J *dc_tool_records_request(dc_store *s,J *r){
  if(eq(op,"tools.detail")){
   J *id=get(r,"id");if(!json_object_is_type(id,json_type_int)||json_object_get_int64(id)<=0)return fail("invalid_tool_record_query");char query[1024];snprintf(query,sizeof query,"%s WHERE chat=? AND id=?",selection);sqlite3_stmt *q=prep(s,query);if(q){bind(q,1,chat);sqlite3_bind_int64(q,2,json_object_get_int64(id));}J *v=q&&sqlite3_step(q)==SQLITE_ROW?row(q,1):NULL;sqlite3_finalize(q);if(!v)return fail("tool_record_not_found");
   add_execution_detail(s,v,json_object_get_int64(id));
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
   J *grant=get(v,"grantID");
   if(!grant)grant=get(v,"grantId");
   if(grant)dc_authorization_audit_read(s,json_object_get_int64(grant),v);

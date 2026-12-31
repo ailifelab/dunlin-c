@@ -25,14 +25,14 @@ run(['sh',ROOT/'scripts/build-macos-project-command.sh',helper,'-',stage/'superv
 run(['codesign','--force','--sign','-','--options','runtime','--timestamp=none','--entitlements',ROOT/'dunlin-copilot/macos/Configuration/ProjectCommandRunner.entitlements',helper])
 flags=['cc','-D_DARWIN_C_SOURCE','-std=c11','-Wall','-Wextra','-Werror','-I'+str(ROOT/'include')]
 if '--sanitize' in sys.argv:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-g']
-run(flags+[ROOT/'tests/macos_persistent_shell.c',ROOT/'modules/persistent_shell/session.c',ROOT/'dunlin-compact/platform/macos/workspace_local_command.c',ROOT/'dunlin-compact/platform/macos/workspace_local_bundle.c','-framework','CoreFoundation','-framework','Security','-o',mac/'shell-host'])
+run(flags+[ROOT/'tests/macos_persistent_shell.c',ROOT/'modules/persistent_shell/session.c',ROOT/'dunlin-compact/platform/macos/workspace_local_command.c',ROOT/'dunlin-compact/platform/macos/workspace_local_bundle.c',ROOT/'dunlin-compact/platform/macos/workspace_runner_bundle.c','-framework','CoreFoundation','-framework','Security','-o',mac/'shell-host'])
 run(['codesign','--force','--sign','-','--options','runtime','--timestamp=none',app])
 run(['codesign','--verify','--strict','--deep',app])
 workspace=stage/'project';workspace.mkdir()
 run([mac/'shell-host',workspace])
 
 shutil.copy2(mac/'shell-host',stage/'lowlevel-host')
-run(flags+['-Wl,-undefined,dynamic_lookup,-dead_strip','-I'+str(ROOT/'desktop'),'-I'+str(ROOT/'build/native-deps/macos26/include'),ROOT/'tests/macos_persistent_shell_desktop.c',ROOT/'desktop/persistent_shell.c',ROOT/'desktop/background_jobs.c',ROOT/'modules/grants/broker.c',ROOT/'modules/content/hash.c',ROOT/'dunlin-compact/plugins/text.c',ROOT/'dunlin-compact/runtime/json.c',ROOT/'dunlin-compact/runtime/runtime.c',ROOT/'modules/persistent_shell/session.c',ROOT/'dunlin-compact/platform/macos/workspace_local_command.c',ROOT/'dunlin-compact/platform/macos/workspace_local_bundle.c',ROOT/'build/native-deps/macos26/lib/libjson-c.a','-lsqlite3','-framework','CoreFoundation','-framework','Security','-o',mac/'shell-host'])
+run(flags+['-Wl,-undefined,dynamic_lookup,-dead_strip','-I'+str(ROOT/'desktop'),'-I'+str(ROOT/'build/native-deps/macos26/include'),ROOT/'tests/macos_persistent_shell_desktop.c',ROOT/'desktop/persistent_shell.c',ROOT/'desktop/background_jobs.c',ROOT/'modules/grants/broker.c',ROOT/'modules/grants/cancellation.c',ROOT/'modules/content/hash.c',ROOT/'dunlin-compact/plugins/text.c',ROOT/'dunlin-compact/runtime/json.c',ROOT/'dunlin-compact/runtime/runtime.c',ROOT/'modules/persistent_shell/session.c',ROOT/'dunlin-compact/platform/macos/workspace_local_command.c',ROOT/'dunlin-compact/platform/macos/workspace_local_bundle.c',ROOT/'dunlin-compact/platform/macos/workspace_runner_bundle.c',ROOT/'build/native-deps/macos26/lib/libjson-c.a','-lsqlite3','-framework','CoreFoundation','-framework','Security','-o',mac/'shell-host'])
 run(['codesign','--force','--sign','-','--options','runtime','--timestamp=none',app])
 run(['codesign','--verify','--strict','--deep',app])
 run([mac/'shell-host',workspace])

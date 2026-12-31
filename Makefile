@@ -7,19 +7,28 @@ CFLAGS += -std=c11 -Wall -Wextra -Wpedantic
 DESKTOP_CFLAGS = -D_POSIX_C_SOURCE=200809L $(shell pkg-config --cflags json-c libcurl)
 DESKTOP_LIBS = $(shell pkg-config --libs json-c libcurl) -lm -pthread
 ifeq ($(shell uname -s),Darwin)
-JSON_C_PREFIX ?= /opt/homebrew/opt/json-c
+# Resolve only on first use. Kernel-only targets and explicit SDK builds
+# must not probe or bootstrap macOS development libraries.
+ifeq ($(origin JSON_C_PREFIX),undefined)
+define JSON_C_PREFIX
+$(eval JSON_C_PREFIX := $$(shell sh scripts/macos-json-prefix.sh))$(if $(JSON_C_PREFIX),$(JSON_C_PREFIX),$(error macOS json-c selection failed))
+endef
+MACOS_JSON_INPUTS = Makefile scripts/macos-json-prefix.sh scripts/macos-json-release.c $(wildcard build/native-deps/macos26/manifest.json build/native-deps/macos26/lib/libjson-c.a)
+endif
 DESKTOP_CFLAGS = -D_DARWIN_C_SOURCE -I$(JSON_C_PREFIX)/include
 DESKTOP_LIBS = $(JSON_C_PREFIX)/lib/libjson-c.a -lcurl -lm -framework Security -framework CoreFoundation
-MACOS_AUTHORIZATION_SOURCES = desktop/authorization_v2.c
-MACOS_GUEST_SOURCES = $(addprefix dunlin-compact/platform/macos/,workspace_guest_command.c workspace_local_command.c workspace_local_bundle.c \
-	workspace_guest_publication.c workspace_commit.c \
-	workspace_guest_host_execute.c workspace_guest_host_route.c workspace_guest_host_launch.c workspace_guest_operation.c \
-	workspace_guest_settlement.c workspace_publish.c workspace_receipt.c workspace_runner_bundle.c workspace_runner_stage.c)
+MACOS_COMMAND_SOURCES = $(addprefix dunlin-compact/platform/macos/,workspace_local_command.c workspace_local_bundle.c \
+	workspace_local_publication.c workspace_commit.c \
+	workspace_local_execute.c workspace_local_operation.c \
+	workspace_publish.c workspace_receipt.c workspace_runner_bundle.c)
 endif
 KERNEL = $(patsubst %.c,$(BUILD)/%.o,$(wildcard dunlin-compact/kernel/*.c))
 PLUGIN_SOURCES = $(wildcard dunlin-compact/plugins/*.c dunlin-compact/plugins/agent/*.c dunlin-compact/plugins/model/*.c)
-DESKTOP = $(patsubst %.c,$(BUILD)/%.o,$(wildcard dunlin-compact/platform/*.c dunlin-compact/runtime/*.c) $(PLUGIN_SOURCES) $(MACOS_GUEST_SOURCES) modules/tool_batch/scheduler.c)
+DESKTOP = $(patsubst %.c,$(BUILD)/%.o,$(wildcard dunlin-compact/platform/*.c dunlin-compact/runtime/*.c) $(PLUGIN_SOURCES) $(MACOS_COMMAND_SOURCES) modules/tool_batch/scheduler.c)
 CLI_SOURCES = $(filter-out dunlin-command/src/windows_main.c,$(wildcard dunlin-command/src/*.c)) modules/terminal_display/display.c
+ifeq ($(shell uname -s),Darwin)
+CLI_SOURCES += modules/desktop_language/macos.c
+endif
 CLI = $(patsubst %.c,$(BUILD)/%.o,$(CLI_SOURCES))
 LIBEDIT_LIBS ?= -ledit
 CLI_LIBS = $(LIBEDIT_LIBS)
@@ -30,13 +39,17 @@ $(BUILD)/dunlin-command/src/desktop_providers.o: CPPFLAGS += -DDUNLIN_CLI_DESKTO
 $(BUILD)/dunlin-command/src/desktop_owner.o: CPPFLAGS += -DDUNLIN_CLI_DESKTOP_SDK
 ifneq ($(strip $(DESKTOP_OWNER_SECRET_LIBS)),)
 CLI += $(BUILD)/dunlin-copilot/linux/native_vault.o
-$(BUILD)/dunlin-command/src/desktop_owner.o $(BUILD)/dunlin-copilot/linux/native_vault.o: CPPFLAGS += -DDUNLIN_OWNER_SECRET_SERVICE $(DESKTOP_OWNER_SECRET_CFLAGS)
+$(BUILD)/dunlin-command/src/desktop_owner.o $(BUILD)/dunlin-command/src/desktop_providers.o $(BUILD)/dunlin-copilot/linux/native_vault.o: CPPFLAGS += -DDUNLIN_OWNER_SECRET_SERVICE $(DESKTOP_OWNER_SECRET_CFLAGS)
 CLI_LIBS += $(DESKTOP_OWNER_SECRET_LIBS)
 endif
 ifeq ($(shell uname -s),Darwin)
 DESKTOP_SDK_LIBRARY ?= libdunlin-desktop.dylib
 CLI += $(BUILD)/dunlin-command/src/desktop_owner_macos.o
-CLI_LIBS += $(DESKTOP_SDK)/$(DESKTOP_SDK_LIBRARY) -framework LocalAuthentication -framework Foundation
+CLI_LIBS += $(DESKTOP_SDK)/$(DESKTOP_SDK_LIBRARY) -framework LocalAuthentication -framework Foundation -framework CoreServices
+# Command 的远程配置读取直接调用 SQLite。独立 SDK 不继承 Xcode 的完整链接参数。
+ifeq ($(filter -lsqlite3,$(DESKTOP_LIBS)),)
+CLI_LIBS += -lsqlite3
+endif
 ifeq ($(suffix $(DESKTOP_SDK_LIBRARY)),.a)
 CLI_STATIC_SDK = $(DESKTOP_SDK)/$(DESKTOP_SDK_LIBRARY)
 CLI_LINK_LIBS = $(CLI_LIBS) $(DESKTOP_LIBS)
@@ -215,6 +228,12 @@ model-capabilities: $(BUILD)/libdunlin-model-capabilities.a
 $(BUILD)/libdunlin-model-capabilities.a: $(BUILD)/modules/context/model_capabilities.o $(BUILD)/modules/content/hash.o
 	$(AR) rcs $@ $^
 MODEL_CAPABILITIES_JSON_LIB = $(if $(filter Darwin,$(shell uname -s)),$(JSON_C_PREFIX)/lib/libjson-c.a,$(shell pkg-config --libs json-c))
+$(BUILD)/tool-result-pruner-test: tests/tool_result_pruner.c modules/context/tool_result_pruner.c include/dunlin/compact/tool_result_pruner.h
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG tests/tool_result_pruner.c modules/context/tool_result_pruner.c -o $@
+.PHONY: test-tool-result-pruner
+test-tool-result-pruner: $(BUILD)/tool-result-pruner-test
+	$(BUILD)/tool-result-pruner-test
 $(BUILD)/model-capabilities-test: tests/model_capabilities.c modules/context/model_capabilities.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/model_capabilities.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) $(filter %.c,$^) $(MODEL_CAPABILITIES_JSON_LIB) -o $@
@@ -224,7 +243,7 @@ test-agent-contracts: test-model-capabilities
 
 # Bounded broker pages and read-only platform RPC; no app SDK or native UI.
 .PHONY: test-grant-pages
-$(BUILD)/grant-pages-test: $(MACOS_AUTHORIZATION_SOURCES) tests/grant_pages.c modules/grants/leases.c desktop/platform_grants.c desktop/reader.c desktop/identity_access.inc modules/grants/broker.c modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h
+$(BUILD)/grant-pages-test: desktop/authorization_v2.c desktop/authorization_v2.h dunlin-compact/plugins/text.c desktop/extensions.h desktop/media_records.h tests/grant_pages.c modules/json_fields.h modules/grants/leases.c desktop/platform_grants.c desktop/reader.c desktop/identity_access.inc modules/grants/broker.c modules/grants/cancellation.c include/dunlin/grant_cancellation.h modules/content/hash.c dunlin-compact/runtime/json.c include/dunlin/grant_broker.h include/dunlin/compact/json.h desktop/platform_grants.h desktop/internal.h desktop/store_sql.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DESKTOP_CFLAGS) -DDL_GRANT_PAGE_READER_TEST $(filter %.c,$^) -lsqlite3 $(DESKTOP_LIBS) -o $@
 test-grant-pages: $(BUILD)/grant-pages-test
@@ -263,7 +282,7 @@ install-identity: identity
 	install -m 644 "$(BUILD)/libdunlin-identity.a" "$(DESTDIR)$(PREFIX)/lib/libdunlin-identity.a"
 $(BUILD)/libdunlin-identity.a: $(IDENTITY_OBJECTS)
 	$(AR) rcs $@ $^
-$(BUILD)/identity-sdk/%.o: %.c
+$(BUILD)/identity-sdk/%.o: %.c $(MACOS_JSON_INPUTS)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(IDENTITY_CPPFLAGS) $(CFLAGS) -fPIC -MMD -MP -c $< -o $@
 -include $(IDENTITY_OBJECTS:.o=.d)
@@ -289,7 +308,14 @@ $(BUILD)/graph-sdk/%.o: %.c
 $(BUILD)/dunlin-compact/kernel/%.o: dunlin-compact/kernel/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
-$(BUILD)/%.o: %.c
+ifeq ($(shell uname -s),Darwin)
+$(BUILD)/dunlin-command/src/%.o: CPPFLAGS += -DDUNLIN_CLI_LANGUAGES
+$(BUILD)/language/dunlin_languages.inc: scripts/compile-macos-languages.py catalogs/languages/command.inc $(wildcard catalogs/languages/*.json)
+	python3 -B $< "$@"
+$(BUILD)/modules/desktop_language/macos.o: CPPFLAGS += -I$(BUILD)/language
+$(BUILD)/modules/desktop_language/macos.o: $(BUILD)/language/dunlin_languages.inc
+endif
+$(BUILD)/%.o: %.c $(MACOS_JSON_INPUTS)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/dunlin-command/src/desktop_owner_macos.o: dunlin-command/src/desktop_owner_macos.m include/dunlin/native_vault_macos.h include/dunlin/account_credentials.h
@@ -298,8 +324,15 @@ $(BUILD)/dunlin-command/src/desktop_owner_macos.o: dunlin-command/src/desktop_ow
 $(BUILD)/libdunlin-kernel.a: $(KERNEL)
 	$(AR) rcs $@ $^
 $(BUILD)/libdunlin.a: $(DESKTOP)
+ifeq ($(shell uname -s),Darwin)
+	# 增量构建也只收录当前清单，避免旧成员继续链接。
+	rm -f "$@.next"
+	$(AR) rcs "$@.next" $^
+	mv -f "$@.next" "$@"
+else
 	$(AR) rcs $@ $^
-$(BUILD)/dunlin: $(CLI) $(ARCHIVES) $(CLI_STATIC_SDK)
+endif
+$(BUILD)/dunlin: $(CLI) $(ARCHIVES) $(CLI_STATIC_SDK) $(MACOS_JSON_INPUTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(CLI) $(ARCHIVES) $(CLI_LINK_LIBS) -o $@
 $(BUILD)/kernel-test: $(BUILD)/tests/kernel.o $(BUILD)/libdunlin-kernel.a
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
@@ -310,10 +343,44 @@ test-kernel: $(BUILD)/kernel-test
 	$(BUILD)/kernel-test --trace > $(BUILD)/kernel.trace
 	diff -u tests/cordis/expected.trace $(BUILD)/kernel.trace
 check: test-agent-suite
-test: all test-kernel test-agent test-embed $(BUILD)/model-test
+test: all test-kernel test-agent test-embed $(BUILD)/model-test test-cli-integration
 	$(BUILD)/model-test
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/launcher.py
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/cli.py $(BUILD)/dunlin
+
+.PHONY: test-cli-integration test-posix-cli test-intent-unit test-cli-view
+$(BUILD)/cli-view-test: $(BUILD)/tests/cli_view.o $(BUILD)/dunlin-command/src/view.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+test-cli-view: $(BUILD)/cli-view-test
+	$(BUILD)/cli-view-test
+test-cli-integration: test-cli-view
+
+test-intent-unit: $(BUILD)/intent-test
+	$(BUILD)/intent-test
+
+.PHONY: test-intent-progress test-shell-live-ui
+test-intent-progress: test-intent-unit
+
+# 独立命令行缺少签名宿主时验证拒绝和进度，真实执行由完整客户端验收。
+ifeq ($(shell uname -s),Darwin)
+.PHONY: test-mac-standalone
+test-mac-standalone: all
+	LC_ALL=C.UTF-8 python3 -B tests/mac_command_no_guest.py $(BUILD)/dunlin
+
+test-cli-integration: test-mac-standalone test-intent-unit
+	LC_ALL=C.UTF-8 python3 -B tests/mac_model_e2e.py $(BUILD)/dunlin
+
+test-intent-progress test-shell-live-ui: test-mac-standalone
+else
+test-cli-integration: test-posix-cli
+test-intent-progress: all
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/intent_progress.py $(BUILD)/dunlin
+
+test-shell-live-ui: all
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/shell_live_ui.py $(BUILD)/dunlin
+endif
+
+test-posix-cli: all test-intent-progress test-shell-live-ui
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/model_e2e.py $(BUILD)/dunlin
 $(BUILD)/platform-random-test: $(BUILD)/tests/platform_random.o $(BUILD)/dunlin-compact/platform/random.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
@@ -368,7 +435,7 @@ $(BUILD)/embed-test: $(BUILD)/tests/embed.o $(ARCHIVES)
 test-embed: $(BUILD)/embed-test
 	$(BUILD)/embed-test
 
-$(BUILD)/cli-policy-test: $(BUILD)/tests/cli_policy.o $(BUILD)/dunlin-command/src/policy.o $(BUILD)/dunlin-command/src/live.o $(BUILD)/dunlin-command/src/tools_live.o $(ARCHIVES)
+$(BUILD)/cli-policy-test: $(BUILD)/tests/cli_policy.o $(BUILD)/dunlin-command/src/policy.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) $(CLI_LIBS) -o $@
 .PHONY: test-cli-policy
 test-cli-policy: $(BUILD)/cli-policy-test
@@ -443,6 +510,20 @@ test-runtime-profiles: $(BUILD)/runtime-profiles-test $(BUILD)/runtime-profiles-
 # Both hosts require an explicit private scratch root; never run in user CWD.
 ifneq ($(OS),Windows_NT)
 .PHONY: test-agent-reservation test-runtime-reservation
+# 仅在故障回归目标中插入磁盘延迟、编解码和线程创建失败，正式归档保持原样。
+$(BUILD)/barrier-session.o: dunlin-compact/platform/session.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Dfsync=agent_barrier_fsync -Djson_object_to_json_string_ext=agent_barrier_encode -MMD -MP -c $< -o $@
+$(BUILD)/barrier-loop.o: dunlin-compact/plugins/agent/loop.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Dpthread_create=agent_barrier_create -MMD -MP -c $< -o $@
+-include $(BUILD)/barrier-session.d $(BUILD)/barrier-loop.d
+$(BUILD)/agent-parallel-barrier-test: $(BUILD)/tests/agent_parallel_barrier.o $(BUILD)/barrier-session.o $(BUILD)/barrier-loop.o $(ARCHIVES)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -pthread -o $@
+.PHONY: test-agent-parallel-barrier
+test-agent-parallel-barrier: $(BUILD)/agent-parallel-barrier-test
+	$(BUILD)/agent-parallel-barrier-test
+test-agent-contracts: test-agent-parallel-barrier
 $(BUILD)/agent-reservation-test: tests/agent_reservation.c $(ARCHIVES) include/dunlin/compact/agent_reservation.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(LDFLAGS) $(filter %.c %.o %.a,$^) $(DESKTOP_LIBS) -pthread -o $@
@@ -458,13 +539,28 @@ test-runtime-reservation: $(BUILD)/runtime-reservation-test
 	trap 'rm -r -- "$$data"' EXIT; chmod 700 "$$data"; mkdir -m 700 "$$data/work"; \
 	$(abspath $(BUILD))/runtime-reservation-test "$$data"
 test-agent-contracts: test-agent-reservation test-runtime-reservation
+ifneq ($(filter Darwin Linux,$(shell uname -s)),)
+.PHONY: test-local-action
+$(BUILD)/local-action-test: tests/embedded_agent/local_action.c hosts/agent-sdk/capabilities.c \
+		modules/extensions/tool_catalog.c modules/extensions/tool_origin.c modules/grants/approval.c \
+		$(ARCHIVES) include/dunlin/compact/local_action.h include/dunlin/agent_sdk.h \
+		include/dunlin/tool_catalog.h include/dunlin/approval.h
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -UNDEBUG $(LDFLAGS) $(filter %.c %.o %.a,$^) $(DESKTOP_LIBS) -pthread -o $@
+test-local-action: $(BUILD)/local-action-test
+	@data=$$(mktemp -d "$(abspath $(BUILD))/local-action.XXXXXX") || exit 1; \
+	trap 'rm -r -- "$$data"' EXIT; cd "$$data" && "$(abspath $(BUILD))/local-action-test"
+test-agent-contracts: test-local-action
+endif
 endif
 test-protocol: all $(BUILD)/protocol-test
 	$(BUILD)/protocol-test
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/protocol_e2e.py $(BUILD)/dunlin
-test-shell-profiles: all
+# A running command pins the workspace registry. The heartbeat fixture
+# holds it for 11 s, longer than the 8 s prompt deadline for a new workspace.
+# Run the same PTY recipe after the suite's prerequisites, even under -j.
+test-agent-suite: test test-agent-contracts test-runtime-profiles test-protocol test-headers test-embedded
+test-shell-profiles test-agent-suite: all
 	LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 python3 tests/shell_profiles.py $(BUILD)/dunlin
-test-agent-suite: test test-agent-contracts test-runtime-profiles test-protocol test-shell-profiles test-headers test-embedded
 test: test-fixture
 .PHONY: test-fixture
 test-fixture:
@@ -474,21 +570,13 @@ test-fixture:
 
 $(BUILD)/intent-test: $(BUILD)/tests/intent_unit.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
-.PHONY: test-intent-progress
-test-intent-progress: all $(BUILD)/intent-test
-	$(BUILD)/intent-test
-	PYTHONDONTWRITEBYTECODE=1 python3 tests/intent_progress.py $(BUILD)/dunlin
-test: test-intent-progress
-
-.PHONY: test-shell-live-ui
-test-shell-live-ui: all
-	PYTHONDONTWRITEBYTECODE=1 python3 tests/shell_live_ui.py $(BUILD)/dunlin
-test: test-shell-live-ui
 
 # Private Loop allocation/ownership regression; production build has no hooks.
-$(BUILD)/dunlin-compact/plugins/agent/loop_faults.o: dunlin-compact/plugins/agent/loop.c
+-include $(BUILD)/dunlin-compact/plugins/agent/loop_faults.d
+# 故障注入宏由本文件给出，修改拦截点后必须重编旧缓存。
+$(BUILD)/dunlin-compact/plugins/agent/loop_faults.o: dunlin-compact/plugins/agent/loop.c dunlin-compact/plugins/agent/local_action.inc Makefile
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Djson_object_new_object=dunlin_loop_test_object -Djson_object_new_array=dunlin_loop_test_array -Djson_object_new_string=dunlin_loop_test_string -Djson_object_new_int=dunlin_loop_test_int -Djson_object_new_boolean=dunlin_loop_test_bool -Djson_object_object_add=dunlin_loop_test_add -Djson_object_array_add=dunlin_loop_test_push -MMD -MP -c $< -o $@
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) -Djson_object_new_object=dunlin_loop_test_object -Djson_object_new_array=dunlin_loop_test_array -Djson_object_new_string=dunlin_loop_test_string -Djson_object_new_string_len=dunlin_loop_test_string_len -Djson_object_new_int=dunlin_loop_test_int -Djson_object_new_boolean=dunlin_loop_test_bool -Djson_object_object_add=dunlin_loop_test_add -Djson_object_array_add=dunlin_loop_test_push -MMD -MP -c $< -o $@
 $(BUILD)/loop-alloc-test: $(BUILD)/tests/loop_alloc.o $(BUILD)/dunlin-compact/plugins/agent/loop_faults.o $(ARCHIVES)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(DESKTOP_LIBS) -o $@
 .PHONY: test-loop-alloc
@@ -510,9 +598,15 @@ test-agent-contracts: test-session-list-alloc
 # model credentials; the running native GUI must own the descriptor.
 .PHONY: mcp-server
 mcp-server: $(BUILD)/dunlin-mcp
-$(BUILD)/dunlin-mcp: dunlin-command/src/mcp/main.c dunlin-compact/runtime/json.c modules/local_transport/socket.c include/dunlin/compact/json.h include/dunlin/local_transport.h
+ifeq ($(shell uname -s),Darwin)
+MCP_LANGUAGE_OBJECT := $(BUILD)/modules/desktop_language/macos.o
+MCP_LANGUAGE_FLAGS := -DDUNLIN_CLI_LANGUAGES -framework CoreFoundation
+$(BUILD)/dunlin-mcp: $(MCP_LANGUAGE_OBJECT) dunlin-command/src/language_macos.inc
+endif
+$(BUILD)/dunlin-mcp: dunlin-command/src/language.h catalogs/languages/command.inc
+$(BUILD)/dunlin-mcp: $(MACOS_JSON_INPUTS) dunlin-command/src/mcp/main.c dunlin-compact/runtime/json.c modules/local_transport/socket.c include/dunlin/compact/json.h include/dunlin/local_transport.h
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) $(LDFLAGS) dunlin-command/src/mcp/main.c dunlin-compact/runtime/json.c modules/local_transport/socket.c $(if $(filter Darwin,$(shell uname -s)),$(JSON_C_PREFIX)/lib/libjson-c.a,$(shell pkg-config --libs json-c)) -o $@
+	$(CC) $(CPPFLAGS) $(DESKTOP_CFLAGS) $(CFLAGS) $(LDFLAGS) $(MCP_LANGUAGE_FLAGS) dunlin-command/src/mcp/main.c dunlin-compact/runtime/json.c modules/local_transport/socket.c $(MCP_LANGUAGE_OBJECT) $(if $(filter Darwin,$(shell uname -s)),$(JSON_C_PREFIX)/lib/libjson-c.a,$(shell pkg-config --libs json-c)) -o $@
 
 # Optional shared task progress contract, exercised by an app-independent C host.
 $(BUILD)/agent-progress-test: $(BUILD)/tests/agent_progress.o $(BUILD)/modules/agent_progress/progress.o $(ARCHIVES)

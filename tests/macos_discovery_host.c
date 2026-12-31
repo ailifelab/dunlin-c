@@ -5,7 +5,7 @@
 #include "macos_authorization_v2_host.c"
 #undef main
 #include "macos_discovery.h"
-#include "workspace_guest.h"
+#include "workspace_commands.h"
 #include "../dunlin-compact/platform/clock.h"
 #include <assert.h>
 #include <spawn.h>
@@ -34,7 +34,7 @@ static J *action(const char *program,const char *path){J *o=json_object_new_obje
 int main(int argc,char **argv){
  if(argc<2||strcmp(argv[1],"--component"))return fixture_runtime_main(argc,argv);
  assert(argc==5);const char *root=argv[2],*state=argv[3];dc_store *store=dc_open(state);assert(store);ah_tool_service project={0},tools={0};assert(dc_project_tools_open(&project,root,"ask"));assert(dc_project_tools_bound_reads(&project,root));
- dc_workspace_guest_route route={.project=&project,.local_state=state};dc_project_tools_probes(&project,&route,dc_workspace_local_probe,NULL);dc_project_discovery_runner(&project,dc_workspace_local_discovery);
+ dc_workspace_local_route route={.project=&project,.local_state=state};dc_project_tools_probes(&project,&route,dc_workspace_local_probe,NULL);dc_project_discovery_runner(&project,dc_workspace_local_discovery);
  dc_file_history_run turn={.store=store,.chat="owned",.run="fixture"};dc_discovery_catalog *catalog=dc_discovery_catalog_open();assert(catalog);dc_discovery_run run={.base=&project,.project=&project,.turn=&turn,.root=root,.catalog=catalog,.now_ms=fake_clock};assert(dc_discovery_tools(&run,&tools));
  int children;J *args=query(NULL),*v=invoke(&tools,"capabilities",args,AH_DONE,&children);assert(!children&&!strcmp(str(v,"layer"),"L0"));assert(json_object_get_int(get(v,"probeStarts"))==0);json_object_put(args);json_object_put(v);
  args=query("arch");v=invoke(&tools,"capabilities",args,AH_DONE,&children);assert(!children&&!strcmp(str(v,"state"),"declared"));json_object_put(args);json_object_put(v);

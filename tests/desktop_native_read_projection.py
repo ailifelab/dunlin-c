@@ -130,7 +130,10 @@ def main():
                         if args.tamper_limit:
                             run_id, raw = db.execute("SELECT id,snapshot FROM run_records WHERE chat='owned' ORDER BY started DESC LIMIT 1").fetchone()
                             frozen = json.loads(raw)
-                            assert frozen["max_messages"] == 4096
+                            if args.media:
+                                assert frozen["max_messages"] == 4096
+                            else:
+                                assert "max_messages" not in frozen
                             frozen["max_messages"] = 2048
                             db.execute("UPDATE run_records SET snapshot=? WHERE id=?", (json.dumps(frozen), run_id))
                     owner = sdk.dc_open(bytes(state)); assert owner
@@ -165,7 +168,9 @@ def main():
             print("PASS unexpected implicit frozen message limit refused before transport; settled observations unchanged")
             return
         assert result["status"] == "completed", (result, len(requests))
-        assert len(requests) == len(calls) + 1 + args.cold and len(events) == (0 if args.cold else 1)
+        assert len(requests) == len(calls) + 1 + args.cold
+        # 冷启后仍有九次工具调用，超过桌面每段八轮的上限。
+        assert events == [{"segment": 2, "reason": "round_slice"}], events
         if args.cold: assert requests[3] == requests[4]
         assert not approvals
         assert [r[0] for r in records] == [c[0] for c in calls]

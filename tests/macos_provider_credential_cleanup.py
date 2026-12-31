@@ -10,6 +10,7 @@ out = Path(sys.argv[1]).resolve()
 assert out.is_dir()
 registry = (source / 'Settings/ConfigRegistryStore.swift').read_text()
 credentials = (source / 'Platform/CredentialAndCallbacks.swift').read_text()
+availability = registry[registry.index('  var managingConfigurationAvailable:'):registry.index('  func providerInUse(')]
 remove = registry[registry.index('  func deleteConfiguration('):registry.index('  func applyModelCapabilities(')]
 purge = credentials[credentials.index('func deleteProviderCredential('):credentials.index('func migrateCredentialForCommand(')]
 fixture = r'''
@@ -39,7 +40,23 @@ class NSAlert {
 class WorkspaceStore {
   var profiles: [ModelProfile] = [], providers: [ProviderProfile] = []
   var configurationReady = true, busy = false, configSaving = false, checkingConnection = false
+  var hasChatRuns = false, creatingChat = false, switchingModel = false
+  var workspaceTransitioning = false, terminating = false, configurationWaitingForAdmission = false
   var identityEpoch = 1, configRevision = 1, saveOK = true
+  // 只提供合成身份和工作区，保留生产代码选择工作队列和检查引用的流程。
+  struct Identity { let id = "fixture-owner" }
+  var currentIdentity: Identity? = Identity()
+  var configurationWorker: String? = "fixture-config", handle: String? = "fixture-workspace"
+  let configurationQueue = DispatchQueue(label: "fixture.config")
+  let queue = DispatchQueue(label: "fixture.workspace")
+  var activeModelIDs: Set<String> = [], runningCredentialReferences: Set<String> = []
+  var retainedReferences: Set<String>? = []
+  func modelInUse(_ id: String) -> Bool { activeModelIDs.contains(id) }
+  func credentialRetained(_ worker: String, principal: String, reference: String) -> Bool? {
+    dispatchPrecondition(condition: .onQueue(configurationWorker == nil ? queue : configurationQueue))
+    precondition(worker == (configurationWorker ?? handle) && principal == currentIdentity?.id)
+    return retainedReferences?.contains(reference)
+  }
   func saveConfiguration(models: [ModelProfile], providers: [ProviderProfile],
                          completion: (Bool, String) -> Void) {
     if saveOK { profiles = models; self.providers = providers }
@@ -52,8 +69,8 @@ var legacy: Set<String> = [], shared: Set<String> = []
 var group: String? = "fixture.group"
 var purgeFailure = false
 var trace: [String] = []
-func withDataModelVault<T>(allowInteraction: Bool, _ call: (inout Vault, String?) -> T) -> T {
-  var options = Vault(interactive: allowInteraction)
+func withDataModelVault<T>(_ call: (inout Vault, String?) -> T) -> T {
+  var options = Vault(interactive: false)
   return call(&options, group)
 }
 func dc_macos_vault_delete_migrated(_ vault: inout Vault, _ group: String?, _ key: String) -> Int {
@@ -94,9 +111,27 @@ func reset(_ providers: [ProviderProfile] = [provider]) -> WorkspaceStore {
 func require(_ condition: Bool, _ message: String) {
   guard condition else { print("FAIL \(message)"); exit(1) }
 }
+func settle(_ store: WorkspaceStore) {
+  // 配置保存替身同步回执，删除及主队列反馈异步完成。在两条串行队列尾部各放一个标记，
+  // 确保检查取消和共享引用时，也不会把尚未执行的删除误当作没有副作用。
+  let pending = DispatchGroup()
+  for queue in [store.queue, store.configurationQueue] {
+    pending.enter()
+    queue.async { DispatchQueue.main.async { pending.leave() } }
+  }
+  let deadline = DispatchTime.now() + 5
+  while pending.wait(timeout: .now()) == .timedOut {
+    require(DispatchTime.now() < deadline, "cleanup queues did not settle")
+    RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+  }
+}
 func removeProvider(_ store: WorkspaceStore, _ assertResult: (Bool, String) -> Void) {
   var reply: (Bool, String)?
-  store.deleteConfiguration(provider: provider) { reply = ($0, $1) }
+  store.deleteConfiguration(provider: provider) {
+    require(reply == nil, "duplicate provider completion")
+    reply = ($0, $1)
+  }
+  settle(store)
   guard let reply else { require(false, "missing completion"); return }
   assertResult(reply.0, reply.1)
 }
@@ -125,6 +160,7 @@ let cancelled = reset()
 NSAlert.response = .cancel
 var completed = false
 cancelled.deleteConfiguration(provider: provider) { _, _ in completed = true }
+settle(cancelled)
 require(!completed && trace.isEmpty && cancelled.providers.count == 1,
         "dismissed confirmation must leave configuration and credentials intact")
 let incomplete = reset()
@@ -140,14 +176,19 @@ removeProvider(legacyOnly) { ok, message in
 }
 let standalone = reset([])
 standalone.profiles = [unbound]
+var standaloneCompleted = false
 standalone.deleteConfiguration(model: unbound) { ok, message in
+  require(!standaloneCompleted, "duplicate standalone completion")
+  standaloneCompleted = true
   require(ok && message.isEmpty && !legacy.contains(unbound.keychainID) && legacy == shared,
           "standalone model deletion must clear both copies")
 }
+settle(standalone)
+require(standaloneCompleted, "missing standalone completion")
 print("PASS production config removal cleans both copies, protects shared references and reports failure")
 '''
 generated = out / 'provider-cleanup.swift'
-generated.write_text(fixture + purge + '\nextension WorkspaceStore {\n' + remove + '}\n' + main)
+generated.write_text(fixture + purge + '\nextension WorkspaceStore {\n' + availability + remove + '}\n' + main)
 binary = out / 'provider-cleanup'
 subprocess.run(['swiftc', '-swift-version', '5', '-warnings-as-errors', str(generated), '-o', str(binary)], check=True)
 subprocess.run([str(binary)], check=True)

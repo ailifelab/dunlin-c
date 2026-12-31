@@ -94,6 +94,12 @@ def scenario(sdk, root, server, kind, linked):
     def selected():
         return dict(sdk.get(store, "config.model", id="model", revision=registry()["revision"]), stream=False)
 
+    # 两个产品的维护请求必须绑定当前宿主、确切路由与版本，不能被普通查询当成授权。
+    def maintenance(**changes):
+        fields = dict(principal="local", section="providers" if linked else "models",
+                      id="provider" if linked else "model", reference="old-reference", revision=1)
+        return request("config.credentialMaintenance", **dict(fields, **changes))
+
     def rotate(endpoint_suffix="/original"):
         url = endpoint + endpoint_suffix
         new = dict(credentialID="new-reference", credentialRevision=2, endpoint=url)
@@ -124,6 +130,12 @@ def scenario(sdk, root, server, kind, linked):
         assert denied.get("error") == "configuration_active_route", denied.get("error")
 
     sdk.get(store, "config.save", revision=0, models=[profile], providers=providers)
+    assert maintenance()["ok"]
+    for changes in [dict(principal="other"), dict(section="unrelated"), dict(id="wrong"),
+                    dict(reference="wrong"), dict(revision=0), dict(revision="1")]:
+        assert not maintenance(**changes)["ok"]
+    if linked:
+        assert not maintenance(section="models", id="model")["ok"]
     assert sdk.lib.dc_add_chat(store, b"chat", b"Owned fixture", b"")
     sdk.get(store, "chats.update", id="chat", field="model", value="model")
     server.observed.clear()
@@ -139,7 +151,9 @@ def scenario(sdk, root, server, kind, linked):
         thread.start()
         try:
             assert server.entered.wait(6)
+            assert maintenance().get("error") == "credential_retained_or_unavailable"
             rotate("/updated")
+            assert not maintenance()["ok"]
             pin()
             no_deletion()
         finally:
@@ -160,6 +174,7 @@ def scenario(sdk, root, server, kind, linked):
             server.release.set()
         store = sdk.lib.dc_open(os.fsencode(state))
         assert store
+        assert maintenance().get("error") == "credential_retained_or_unavailable"
         rotate()
         prior = pin()
         no_deletion()
@@ -276,6 +291,47 @@ def inbox(sdk, root, server, available):
           "PASS unavailable rotated inbox credential leaves the input pending", flush=True)
 
 
+def rotation_receipts(sdk, tmp):
+    # 只向隔离 C 存储提交合成引用，不打开任何平台密钥库。
+    for label in ("model", "linked", "prior-alias", "current-alias", "legacy", "unmarked", "wrong-route", "other-key"):
+        state = tmp / ("rotation-" + label)
+        state.mkdir(mode=0o700)
+        store = sdk.lib.dc_open(os.fsencode(state))
+        assert store and sdk.lib.dc_bind_identity(store, b"local")
+        try:
+            old = "ck" + "1" * 32 if label != "legacy" else "older-reference"
+            new = "ck" + "2" * 32
+            current = dict(endpoint="https://example.invalid/v1", protocolName="chat", authentication="bearer",
+                           credentialID=old, credentialRevision=1)
+            provider = dict(current, id="p", name="provider")
+            model = dict(current, id="m", name="first", model="wire", maxOutput=256)
+            extra = dict(model, id="x", name="other", model="other")
+            linked = label == "linked"
+            if linked:
+                model["providerID"] = "p"
+            sdk.get(store, "config.save", revision=0, models=[model, extra] if label == "prior-alias" else [model],
+                    providers=[provider] if linked else [])
+            rotation = dict(id="p" if linked else "m", section="providers" if linked else "models", replacement=new)
+            if label == "wrong-route":
+                rotation["id"] = "x"
+            if label == "other-key":
+                rotation["replacement"] = "unrelated"
+            for row in (provider, model):
+                row.update(credentialID=new, credentialRevision=2)
+            fields = dict(providers=[provider] if linked else [],
+                          models=[model, extra] if label == "current-alias" else [model])
+            if label != "unmarked":
+                fields["credentialRotation"] = rotation
+            failed = sdk.request(store, "config.save", revision=0, **fields)
+            assert not failed["ok"] and "retiredCredential" not in str(failed)
+            saved = sdk.get(store, "config.save", revision=1, **fields)
+            assert saved.get("retiredCredential") == (old if label in ("model", "linked") else None), label
+            assert "retiredCredential" not in sdk.get(store, "config.list")
+        finally:
+            sdk.lib.dc_close(store)
+    print("PASS 一次性轮换回执，独立与关联连接、失败提交、新旧别名、隐式授权和错误绑定保护", flush=True)
+
+
 def main():
     sdk_path = Path(sys.argv[1]).resolve()
     sdk = SDK(sdk_path)
@@ -293,8 +349,10 @@ def main():
         server_thread = Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
+            rotation_receipts(sdk, Path(tmp))
             for kind, linked in [("live", True), ("live", False), ("reopen", False), ("retry", True)]:
                 scenario(sdk, Path(tmp), server, kind, linked)
+            print("PASS 维护操作核对归属、版本、主从连接、运行中的回合和冷恢复", flush=True)
             for available in (True, False):
                 inbox(sdk, Path(tmp), server, available)
         finally:

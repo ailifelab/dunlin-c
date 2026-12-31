@@ -19,9 +19,9 @@ struct ModelCapabilityRecord: Codable, Hashable, Sendable {
 
   var sourceDescription: String {
     switch source.kind {
-    case "service_reported": return "当前服务的目录观察；属于服务声明，尚非部署实测或精确 token 计量。"
-    case "deployment_confirmed": return "用户确认的部署设置；与服务报告和实测能力分别记录。"
-    default: return "未经核验的能力声明，不能作为已确认的服务能力。"
+    case "service_reported": return appText("model_capability_record.catalogue_observation_services_5b9a654ab")
+    case "deployment_confirmed": return appText("model_capability_record.user_identified_deployment_set_ea44ec72e")
+    default: return appText("model_capability_record.unverified_declarations_capabi_18399a3f2")
     }
   }
 }

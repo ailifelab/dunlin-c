@@ -23,9 +23,11 @@ GUEST_ASSETS = Path("opt/dunlin/recovery-assets")
 ASSET_PREFIXES = ("hosts/node-dsh/", "compat/dsh/", "toolchain/")
 BOOTSTRAP = Path("dunlin-compact/platform/macos/worker_guest_python_bootstrap.c")
 INIT = Path("dunlin-compact/platform/macos/worker_guest_init.sh")
+INSTALLER = Path("scripts/macos-workspace-helper-seal.sh")
 BUILD_SOURCES = (
     BOOTSTRAP, INIT, BOOTSTRAP.with_name("worker_guest_transport.h"),
     Path("dunlin-compact/platform/script_seccomp.h"),
+    Path("include/dunlin/hooks.h"),
     Path("include/dunlin/plugin_port.h"), Path("include/dunlin/desktop.h"),
     Path("include/dunlin/worker_resources.h"), Path("include/dunlin/deepseek_account.h"),
     Path("include/dunlin/plan_account.h"), Path("include/dunlin/agent_presentation.h"),
@@ -167,6 +169,19 @@ def build_bootstrap(stage, overlay):
     return hashes
 
 
+def append_overlay(ramdisk, overlay, destination):
+    # 输入可能是旧版签名资源。先复用封存器校正已知旧镜像，再紧接一个 gzip 成员。
+    # 四字节对齐只用于成员内部的 cpio 记录，压缩流之间不能插入零字节。
+    subprocess.run(["/bin/sh", ROOT / INSTALLER, "--install-ramdisk", ramdisk, destination],
+                   check=True)
+    with destination.open("ab") as stream:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as archive:
+            pack(archive, overlay)
+    if destination.stat().st_size > MAX_IMAGE:
+        raise ValueError("recovery image exceeds the worker signing image limit")
+    subprocess.run(["/usr/bin/gzip", "-t", destination], check=True)
+
+
 def build(index, index_sha, assets, assets_sha, output):
     if output.exists() or output.is_symlink():
         raise ValueError("output must be a new directory")
@@ -185,13 +200,7 @@ def build(index, index_sha, assets, assets_sha, output):
         kernel = base / WORKER.image_names[0]
         ramdisk = base / WORKER.image_names[1]
         shutil.copyfile(kernel, result / "kernel")
-        with (result / "initramfs.gz").open("wb") as stream, ramdisk.open("rb") as original:
-            shutil.copyfileobj(original, stream)
-            stream.write(b"\0" * (-stream.tell() % 4))
-            with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as archive:
-                pack(archive, overlay)
-        if (result / "initramfs.gz").stat().st_size > MAX_IMAGE:
-            raise ValueError("recovery image exceeds the worker signing image limit")
+        append_overlay(ramdisk, overlay, result / "initramfs.gz")
         receipt = {
             "architecture": "linux/arm64",
             "base_candidate_index_sha256": index_sha,
@@ -207,6 +216,10 @@ def build(index, index_sha, assets, assets_sha, output):
             "recipe": {
                 str(Path(__file__).resolve().relative_to(ROOT)): digest(Path(__file__)),
                 "scripts/worker-guest/initramfs.py": digest(ROOT / "scripts/worker-guest/initramfs.py"),
+                str(INSTALLER): digest(ROOT / INSTALLER),
+                str(INSTALLER.with_suffix(".c")): digest(ROOT / INSTALLER.with_suffix(".c")),
+                str(BOOTSTRAP.with_name("worker_guest_layout.h")):
+                    digest(ROOT / BOOTSTRAP.with_name("worker_guest_layout.h")),
                 "zlib": zlib.ZLIB_RUNTIME_VERSION,
             },
             "outputs": {name: digest(result / name) for name in ("kernel", "initramfs.gz")},

@@ -2,6 +2,7 @@
 #define main dunlin_existing_contracts_main
 #include "agent_contracts.c"
 #include "dunlin/compact/json.h"
+#include "dunlin/compact/local_action.h"
 #undef main
 static size_t attempt,fail_at;static int triggered;
 #ifdef DUNLIN_LOOP_COMPARE_FAULTS
@@ -93,6 +94,7 @@ static int fail(void){if(++attempt==fail_at){triggered=1;return 1;}return 0;}
 J *dunlin_loop_test_object(void){return fail()?NULL:json_object_new_object();}
 J *dunlin_loop_test_array(void){return fail()?NULL:json_object_new_array();}
 J *dunlin_loop_test_string(const char *s){return fail()?NULL:json_object_new_string(s);}
+J *dunlin_loop_test_string_len(const char *s,int n){return fail()?NULL:json_object_new_string_len(s,n);}
 J *dunlin_loop_test_int(int value){return fail()?NULL:json_object_new_int(value);}
 J *dunlin_loop_test_bool(json_bool value){return fail()?NULL:json_object_new_boolean(value);}
 int dunlin_loop_test_add(J *o,const char *k,J *v){return fail()?-1:json_object_object_add(o,k,v);}
@@ -140,6 +142,58 @@ static size_t once(size_t failure,int write){
  if(pending){CHECK(!f.writes || outcome==AH_UNKNOWN);unsigned calls=f.calls,requests=f.requests;result=dunlin_turn(ak_root(f.kernel),&f.limits,&f.observer,"fault",NULL);CHECK(result.status==AH_UNKNOWN && calls==f.calls && requests==f.requests);free(result.text);}
  script(&f,hello,1);turn(&f,"recovery","hello",AH_DONE,"observed 7");end_fixture(&f);return total;
 }
+#if defined(__APPLE__) || defined(__linux__)
+/* 复用原来的磁盘会话、本人审批和批准效果断言，逐个打断本机提案的构造与结算。 */
+static int local_valid(void *user,const char *owner,const char *chat,const char *id,
+                       const char *name,const char *args) {
+ return user&&equal(owner,"alice")&&equal(chat,"fault")&&equal(id,"put-1")&&
+     equal(name,"put")&&equal(args,"{\"value\":7}");
+}
+static ah_status local_prepare(void *user,const ah_tool_reservation_view_v1 *v,
+                               void **ticket,char *error,size_t n) {
+ (void)error;(void)n;
+ CHECK(v->approval&&v->effect&&!v->parallel);
+ *ticket=user;
+ return AH_DONE;
+}
+static void local_returned(void *user,void *ticket,const ah_tool_reservation_return_v1 *v) {
+ CHECK(user==ticket&&v->status==AH_DONE);
+}
+static void local_finish(void *user,void *ticket,const ah_tool_reservation_finish_v1 *v) {
+ CHECK(user==ticket);
+ if(!((fixture *)user)->writes)CHECK(v->disposition==AH_RESERVATION_NOT_DISPATCHED);
+ else CHECK(v->disposition==(v->loop_status==AH_DONE?
+     AH_RESERVATION_PAIRED_COMMITTED:AH_RESERVATION_DISPATCHED_UNPAIRED));
+}
+static size_t local_fault(size_t failure) {
+ fixture f;begin_fixture(&f,"local action allocation fault");
+ f.limits.tool_timeout_ms=100;
+ ah_agent agent={NULL,NULL,&f.tools,&f.sessions.service,{&f,cancelled,approve,observe,now},f.limits};
+ ah_tool_reservation_v2 window={{AH_TOOL_RESERVATION_ABI_V2,sizeof window,&f,
+     local_prepare,local_returned,local_finish},AH_RESERVE_EFFECT_WINDOW};
+ ah_approved_effects_v1 effects={&f,operation_entropy,execute_approved};
+ ah_local_action_v1 local={AH_LOCAL_ACTION_ABI_V1,sizeof local,&agent,&window,&effects,local_valid};
+ const char args[]="{\"value\":7}";
+ attempt=triggered=0;fail_at=failure;
+ ah_result r=ah_local_action_run_v1(&local,"alice","fault","put-1","put",args,sizeof args-1);
+ size_t total=attempt;fail_at=0;
+ CHECK(!!failure==!!triggered&&!f.requests&&f.writes<=1&&f.effect_dispatches==f.writes);
+ CHECK(r.status==(!failure?AH_DONE:f.writes?AH_UNKNOWN:AH_FAILED));
+ free(r.text);
+ restart_app(&f);
+ char id[65],operation[65];
+ ah_status pending=ah_local_action_pending_v1(&f.disk,"alice","fault",id,operation);
+ CHECK(pending==(failure&&f.writes?AH_UNKNOWN:AH_DONE));
+ if(f.writes) {
+  if(failure)CHECK(equal(id,"put-1")&&equal(operation,f.saved_operation));
+  r=ah_local_action_run_v1(&local,"alice","fault","put-1","put",args,sizeof args-1);
+  CHECK(r.status==(failure?AH_UNKNOWN:AH_BUSY)&&f.writes==1&&f.approvals==1);
+  free(r.text);
+ }
+ end_fixture(&f);
+ return total;
+}
+#endif
 int main(void){
 #ifdef DUNLIN_LOOP_COMPARE_FAULTS
  const char *which=getenv("DUNLIN_LOOP_HEAP_CASE");
@@ -155,5 +209,10 @@ int main(void){
  for(size_t i=1;i<=continued;i++)once(i,3);
  for(size_t i=1;i<=stopped;i++)once(i,4);
  for(size_t i=1;i<=invalid;i++)once(i,5);
+#if defined(__APPLE__) || defined(__linux__)
+ size_t actions=local_fault(0);
+ for(size_t i=1;i<=actions;i++)local_fault(i);
+ printf("PASS local action JSON allocation faults at %zu positions, no replay after reopen\n",actions);
+#endif
  printf("PASS Loop JSON fault injection: %zu greeting + %zu effect + %zu repair + %zu continued + %zu repeated-stop + %zu invalid positions; no crash, closed leases, tracked kernel frees, recovery and durable unknown non-replay\n",hello,write,repair,continued,stopped,invalid);return 0;
 }

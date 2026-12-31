@@ -4,6 +4,9 @@
 #include "dunlin/compact/json.h"
 #include "dunlin/content_hash.h"
 #include <json-c/json.h>
+#ifdef __APPLE__
+#include "../provider_catalog/token_fields.h"
+#endif
 #include <curl/curl.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -90,7 +93,7 @@ static J *http(dc_plan_account *a,const char *method,const char *url,const char 
    if(a->deadline<=current)return NULL;
    timeout=(long)(a->deadline-current);
   }
-  CURL *c=curl_easy_init();if(!c)return NULL;struct curl_slist *h=NULL;Transfer t={a,NULL,0};h=curl_slist_append(h,"Accept: application/json");h=curl_slist_append(h,"User-Agent: dunlin-copilot/0.3.1-dev");char credential[16420]={0};
+  CURL *c=curl_easy_init();if(!c)return NULL;struct curl_slist *h=NULL;Transfer t={a,NULL,0};h=curl_slist_append(h,"Accept: application/json");h=curl_slist_append(h,"User-Agent: dunlin-copilot/0.4.1");char credential[16420]={0};
   if(body)h=curl_slist_append(h,"Content-Type: application/x-www-form-urlencoded");
   if(bearer){snprintf(credential,sizeof credential,"Authorization: Bearer %s",bearer);h=curl_slist_append(h,credential);}
   curl_easy_setopt(c,CURLOPT_URL,url);curl_easy_setopt(c,CURLOPT_HTTPHEADER,h);curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(c,CURLOPT_SSL_VERIFYHOST,2L);curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT_MS,5000L);curl_easy_setopt(c,CURLOPT_TIMEOUT_MS,timeout);curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,receive);curl_easy_setopt(c,CURLOPT_WRITEDATA,&t);curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,progress);curl_easy_setopt(c,CURLOPT_XFERINFODATA,&t);
@@ -136,18 +139,47 @@ static int token_save(dc_plan_account *a,J *token,J *previous,int refresh){
  const char *id=str(token,"id_token");char *sub=NULL;if(!a->kimi&&(!refresh||id)){sub=verify_identity(a,id,a->client,refresh?NULL:a->nonce);if(!sub||(refresh&&!eq(sub,str(previous,"subject")))){free(sub);return 0;}}
  char generation[44];if(!refresh&&!random_url(generation)){free(sub);return 0;}J *bundle=json_object_new_object();field(bundle,"generation",refresh?str(previous,"generation"):generation);field(bundle,"access_token",access);field(bundle,"refresh_token",refresh_token?refresh_token:str(previous,"refresh_token"));field(bundle,"scope",str(token,"scope")?str(token,"scope"):refresh?str(previous,"scope"):"");field(bundle,"client_id",a->kimi?KIMI_CLIENT:a->client);json_object_object_add(bundle,"expires_at",json_object_new_int64((int64_t)time(NULL)+seconds));
  if(!a->kimi){field(bundle,"id_token",id?id:str(previous,"id_token"));field(bundle,"subject",sub?sub:str(previous,"subject"));}
- int ok=!cancelled(a)&&save(a,a->key,bundle);free(sub);json_object_put(bundle);return ok;
+ /* 远端续期期间另一宿主可能已切换登录或续期。同代次也必须确认令牌未变。 */
+ int unchanged=1;
+ if(refresh){
+  J *current=load(a,a->key);
+  unchanged=current&&json_object_equal(current,previous);
+  json_object_put(current);
+ }
+ int ok=unchanged&&!cancelled(a)&&save(a,a->key,bundle);free(sub);json_object_put(bundle);return ok;
 }
-static J *resolve_bundle(dc_plan_account *a,const char *ref,const char *rejected){
+static J *resolve_bundle(dc_plan_account *a,const char *ref,const char *rejected,int allow_refresh){
  J *bundle=load(a,a->key);if(!valid_bundle(bundle)||!enabled(a,bundle)){json_object_put(bundle);return NULL;}
- if(ref){char *expected=reference(a,bundle);int same=expected&&eq(expected,ref);free(expected);if(!same){json_object_put(bundle);return NULL;}}
+ if(ref){char *expected=reference(a,bundle);int same=expected&&eq(expected,ref);free(expected);if(!same){json_object_put(bundle);a->error="account_selection_changed";return NULL;}}
  int64_t expiry=json_object_get_int64(get(bundle,"expires_at"));
  if((!rejected||!eq(rejected,str(bundle,"access_token")))&&expiry>(int64_t)time(NULL)+60)return bundle;
+ if(!allow_refresh){json_object_put(bundle);a->error="plan_renewal_required";return NULL;}
  if(!text(str(bundle,"refresh_token"),8000)){json_object_put(bundle);a->error="plan_sign_in_required";return NULL;}
  J *formdata=json_object_new_object();field(formdata,"grant_type","refresh_token");field(formdata,"refresh_token",str(bundle,"refresh_token"));field(formdata,"client_id",str(bundle,"client_id"));if(!a->kimi)field(formdata,"resource",RESOURCE);long status=0;J *token=post(a,a->kimi?KIMI "/api/oauth/token":OPENAI "/api/accounts/oauth/token",formdata,&status);json_object_put(formdata);
- char *old_client=a->client;a->client=a->kimi?NULL:strdup(str(bundle,"client_id")?str(bundle,"client_id"):"");int ok=status==200&&!atomic_load(&a->cancelled)&&token_save(a,token,bundle,1);free(a->client);a->client=old_client;json_object_put(token);json_object_put(bundle);if(!ok){a->error="plan_refresh_failed";return NULL;}bundle=load(a,a->key);if(!valid_bundle(bundle)||!enabled(a,bundle)){json_object_put(bundle);return NULL;}return bundle;
+ char *old_client=a->client;
+ a->client=a->kimi?NULL:strdup(str(bundle,"client_id")?str(bundle,"client_id"):"");
+ int ok=status==200&&!atomic_load(&a->cancelled)&&token_save(a,token,bundle,1);
+ free(a->client);a->client=old_client;
+ /* 回读必须对应本次续期。尤其是 401 后的重试，不得把新登录的令牌交给旧请求。 */
+ J *saved=ok?load(a,a->key):NULL;
+ ok=valid_bundle(saved)&&enabled(a,saved)&&eq(str(saved,"generation"),str(bundle,"generation"))&&
+    eq(str(saved,"access_token"),str(token,"access_token"));
+ json_object_put(token);json_object_put(bundle);
+ if(!ok){json_object_put(saved);a->error="plan_refresh_failed";return NULL;}
+ return saved;
 }
-static J *resolved_bundle(dc_plan_account *a){return resolve_bundle(a,NULL,NULL);}
+/* 旧宿主可继续查询当前账号。指定代次后，目录和续期共用锁内同一次读到的凭据，
+ * 自动检查即便跨过到期前 60 秒的边界也不得静默续期。 */
+static J *catalog_bundle(dc_plan_account *a,J *request){
+ J *value=NULL;
+ const char *ref=str(request,"credentialID");
+ int bound=json_object_object_get_ex(request,"credentialID",&value);
+ int specified=json_object_object_get_ex(request,"allowRefresh",&value);
+ if((bound&&!text(ref,256))||(specified&&(!bound||!json_object_is_type(value,json_type_boolean)))){
+  a->error="invalid_plan_request";return NULL;
+ }
+ return resolve_bundle(a,ref,NULL,!specified||json_object_get_boolean(value));
+}
 static char *state(dc_plan_account *a)
 {
     J *bundle = load(a, a->key), *data = json_object_new_object(), *reply = json_object_new_object();
@@ -290,12 +322,18 @@ static void add_token_limit(J *model,J *row,const char *name,const char *const *
  }
 }
 static void model_token_capabilities(J *model,J *row){
+#ifdef __APPLE__
+ add_token_limit(model,row,"contextLimit",dc_window_keys,513,4194304);
+ add_token_limit(model,row,"inputLimit",dc_input_keys,1,4194304);
+ add_token_limit(model,row,"outputLimit",dc_output_keys,1,65536);
+#else
  static const char *const context[]={"context_window","context_length","max_context_size",NULL};
  static const char *const input[]={"inputTokenLimit","input_token_limit","max_input_tokens",NULL};
  static const char *const output[]={"max_output_tokens","output_token_limit","outputTokenLimit",NULL};
  add_token_limit(model,row,"contextLimit",context,513,4194304);
  add_token_limit(model,row,"inputLimit",input,1,4194304);
  add_token_limit(model,row,"outputLimit",output,1,65536);
+#endif
 }
 char *dc_plan_account_request(dc_plan_account *a,const char *raw){
  if(!a||!raw||strlen(raw)>1024)return fail("invalid_plan_request");J *j=dunlin_json_parse(raw,strlen(raw));const char *op=str(j,"op");if(!op){json_object_put(j);return fail("invalid_plan_request");}if(flock(a->lock,LOCK_EX|LOCK_NB)){json_object_put(j);return fail("plan_account_busy");}char *reply=NULL;
@@ -305,8 +343,31 @@ char *dc_plan_account_request(dc_plan_account *a,const char *raw){
  else if(eq(op,"poll")){poll_login(a);reply=state(a);}
  else if(eq(op,"cancel")){atomic_store(&a->cancelled,1);clear(a);a->phase="cancelled";a->error=NULL;reply=state(a);}
  else if(eq(op,"logout")){atomic_store(&a->cancelled,1);clear(a);int ok=a->vault.save(a->vault.user,a->key,NULL);a->phase=ok?"idle":"failed";a->error=ok?NULL:"plan_storage_unavailable";reply=state(a);}
+#ifdef __APPLE__
+ /* 账号已登录但尚未登记为模型连接时，也可在本身份的账号锁内续期。
+  * 必须指明界面看到的这一代登录。仅返回登录状态，不解析或返回模型用密钥。 */
+ else if(eq(op,"renew")){
+  const char *ref=str(j,"credentialID");
+  if(!text(ref,256)||json_object_object_length(j)!=2)reply=fail("invalid_plan_request");
+  else if(eq(a->phase,"waiting-browser"))reply=fail("plan_account_busy");
+  else{
+   atomic_store(&a->cancelled,0);
+   const char *previous_error=a->error;
+   a->error=NULL;
+   J *bundle=resolve_bundle(a,ref,NULL,1);
+   if(bundle)reply=state(a);
+   else reply=fail(a->storage_error?"plan_storage_unavailable":a->error?a->error:"plan_sign_in_required");
+   json_object_put(bundle);
+   a->error=previous_error;
+  }
+ }
+#endif
  else if(eq(op,"models")){
-  atomic_store(&a->cancelled,0);J *bundle=resolved_bundle(a);if(!bundle)reply=fail(a->error?a->error:"plan_sign_in_required");
+  atomic_store(&a->cancelled,0);
+  const char *previous_error=a->error;
+  a->error=NULL;
+  J *bundle=catalog_bundle(a,j);
+  if(!bundle)reply=fail(a->storage_error?"plan_storage_unavailable":a->error?a->error:"plan_sign_in_required");
   else{long status=0;J *listed=http(a,"GET",a->kimi?"https://api.kimi.com/coding/v1/models":RESOURCE "/models",str(bundle,"access_token"),NULL,&status),*rows=get(listed,a->kimi?"data":"models"),*result=json_object_new_object(),*models=json_object_new_array();int valid=status==200&&json_object_is_type(rows,json_type_array)&&json_object_array_length(rows)<=1000;
    for(size_t i=0;valid&&i<json_object_array_length(rows);i++){J *row=json_object_array_get_idx(rows,i);const char *id=str(row,a->kimi?"id":"slug");if(!a->kimi&&!eq(str(row,"visibility"),"list"))continue;if(!text(id,512)||strstr(id,str(bundle,"access_token")))continue;int duplicate=0;for(size_t k=0;k<json_object_array_length(models);k++)if(eq(str(json_object_array_get_idx(models,k),"id"),id))duplicate=1;if(duplicate)continue;
     J *m=json_object_new_object();field(m,"id",id);const char *name=str(row,"display_name");if(!name)name=str(row,"name");field(m,"name",name&&strlen(name)<=256&&!strstr(name,str(bundle,"access_token"))?name:id);
@@ -319,8 +380,15 @@ char *dc_plan_account_request(dc_plan_account *a,const char *raw){
     }
     json_object_array_add(models,m);
    }
-   json_object_object_add(result,"ok",json_object_new_boolean(valid));if(valid)json_object_object_add(result,"models",json_object_get(models));else field(result,"error","plan_models_unavailable");reply=encoded(result);json_object_put(models);json_object_put(listed);json_object_put(bundle);
+   json_object_object_add(result,"ok",json_object_new_boolean(valid));
+   if(valid)json_object_object_add(result,"models",json_object_get(models));
+   else{
+    field(result,"error","plan_models_unavailable");
+    if(status>=100&&status<=599)json_object_object_add(result,"httpStatus",json_object_new_int64(status));
+   }
+   reply=encoded(result);json_object_put(models);json_object_put(listed);json_object_put(bundle);
   }
+  a->error=previous_error;
  }else reply=fail("invalid_plan_request");
  flock(a->lock,LOCK_UN);json_object_put(j);return reply;
 }
@@ -343,7 +411,7 @@ static int lock_for_resolution(dc_plan_account *a)
 }
 
 char *dc_plan_account_resolve(dc_plan_account *a,const char *ref){
- if(!a||!ref||!lock_for_resolution(a))return NULL;atomic_store(&a->cancelled,0);a->storage_error=0;a->error=NULL;J *bundle=resolve_bundle(a,ref,NULL);char *expected=reference(a,bundle),*token=expected&&eq(expected,ref)?strdup(str(bundle,"access_token")):NULL;free(expected);json_object_put(bundle);flock(a->lock,LOCK_UN);return token;
+ if(!a||!ref||!lock_for_resolution(a))return NULL;atomic_store(&a->cancelled,0);a->storage_error=0;a->error=NULL;J *bundle=resolve_bundle(a,ref,NULL,1);char *expected=reference(a,bundle),*token=expected&&eq(expected,ref)?strdup(str(bundle,"access_token")):NULL;free(expected);json_object_put(bundle);flock(a->lock,LOCK_UN);return token;
 }
 char *dc_plan_account_renew_rejected(dc_plan_account *a,const char *ref,const char *rejected,
                                      long timeout_ms,int (*check_cancel)(void *),void *user)
@@ -354,9 +422,13 @@ char *dc_plan_account_renew_rejected(dc_plan_account *a,const char *ref,const ch
     uint64_t saved_deadline=a->deadline;
     a->deadline=now()+(uint64_t)timeout_ms;
     a->renew_cancelled=check_cancel;a->renew_user=user;
-    J *bundle=cancelled(a)?NULL:resolve_bundle(a,ref,rejected);
+    J *bundle=cancelled(a)?NULL:resolve_bundle(a,ref,rejected,1);
     const char *access=str(bundle,"access_token");
     char *token=access&&!eq(access,rejected)&&!cancelled(a)?strdup(access):NULL;
+    /* 同一宿主可复用句柄。恢复成功后只清除与凭据解析相关的旧错误，
+     * 保留独立浏览器登录流程报告的失败。 */
+    if(token&&(eq(a->error,"plan_refresh_failed")||eq(a->error,"plan_sign_in_required")||
+               eq(a->error,"account_selection_changed")))a->error=NULL;
     a->renew_cancelled=NULL;a->renew_user=NULL;a->deadline=saved_deadline;
     json_object_put(bundle);
     flock(a->lock,LOCK_UN);

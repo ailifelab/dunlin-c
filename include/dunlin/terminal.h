@@ -2,6 +2,9 @@
 #define DUNLIN_TERMINAL_H
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 /* Desktop host primitive. No model, UI, configuration or plugin dependency. */
 typedef struct dl_terminal_pool dl_terminal_pool;
 typedef struct {
@@ -26,4 +29,7 @@ int dl_terminal_forget_chat(dl_terminal_pool *,const char *chat);
 void dl_terminal_detach(dl_terminal_pool *,const char *owner,const char *chat,const char *id,const char *lease);
 void dl_terminal_release_surface(dl_terminal_pool *,const char *owner,const char *lease);
 void dl_terminal_close_owner(dl_terminal_pool *,const char *owner_prefix);
+#ifdef __cplusplus
+}
+#endif
 #endif

@@ -34,9 +34,13 @@ EXPLICIT_LIMITS = dict(task_timeout_ms=0, max_output_bytes=65536,
                        max_context_bytes=1572864, max_message_bytes=524288)
 CASES = {
     "default": ("completed", 9, [8]),
+    "explicit": ("completed", 9, [8]),
     "long": ("completed", 25, [8, 16, 24]),
     "hard-cap": ("budget", 8, []),
-    "deadline": ("timeout", 9, [8]),
+    # 2f25d1c reserves the effect window before asking for approval.
+    "deadline": ("budget", 8, []),
+    "deadline-read": ("timeout", 9, [8]),
+    "deadline-write": ("timeout", 9, [8]),
     "cancel": ("cancelled", 8, [8]),
     "media-batch": ("completed", 9, [8]),
 }
@@ -124,6 +128,10 @@ def check(sdk, root, mode):
     for n in range(1, 8):
         (project / f"source-{n}.txt").write_text(f"owned input {n}\n", encoding="utf-8")
     calls = CALLS.copy()
+    deadline = mode in ("deadline", "deadline-read", "deadline-write")
+    if mode == "deadline-read":
+        (project / "source-8.txt").write_text("owned input 8\n", encoding="utf-8")
+        calls[-1] = ("read-8", "read_file", {"path": "source-8.txt"})
     if mode == "long":
         for n in range(9, 25):
             filename = f"source-{n}.txt"
@@ -145,7 +153,7 @@ def check(sdk, root, mode):
 
     peer_model = AnthropicBatch if mode == "media-batch" else Model
     with ThreadingHTTPServer(("127.0.0.1", 0), peer_model) as server:
-        server.requests, server.deadline, server.calls = [], mode == "deadline", calls
+        server.requests, server.deadline, server.calls = [], deadline, calls
         server.batches = batches
         peer = Thread(target=server.serve_forever, daemon=True)
         peer.start()
@@ -187,8 +195,14 @@ def check(sdk, root, mode):
                             desktop_tools="ask", timeout_ms=10000)
             if mode == "hard-cap":
                 settings["max_rounds"] = 8
-            if mode == "deadline":
+            if mode == "explicit":
+                settings["task_timeout_ms"] = 1200000
+            if deadline:
                 settings["task_timeout_ms"] = 4000
+            if mode == "deadline-write":
+                # Explicit host reservation fits after the first delayed response.
+                # Keep both delays and the original turn deadline unchanged.
+                settings["tool_timeout_ms"] = 500
             if mode == "long":
                 settings.update(EXPLICIT_LIMITS)
             if mode == "media-batch":
@@ -223,11 +237,20 @@ def check(sdk, root, mode):
     ], continuations
     if expected_status == "completed":
         assert result["text"] == FINAL, result
-    assert reviews == [("write_file", WRITE)], reviews
+    executed = calls
+    if mode in ("deadline", "deadline-read"):
+        assert reviews == [] and not (project / WRITE["path"]).exists()
+        if mode == "deadline":
+            assert result["text"].startswith("turn_budget_reserved:"), result
+            executed = calls[:-1]
+        else:
+            assert elapsed >= 4 and result["text"] == "timeout", result
+    else:
+        assert reviews == [("write_file", WRITE)], reviews
+        assert (project / WRITE["path"]).read_bytes() == WRITE["text"].encode()
     assert [detail for event, detail, _ in events if event == "tool.pre_execute"] == [
-        call_id for call_id, _, _ in calls
+        call_id for call_id, _, _ in executed
     ]
-    assert (project / WRITE["path"]).read_bytes() == WRITE["text"].encode()
 
     for position, request in enumerate(requests):
         messages = request["messages"]
@@ -260,7 +283,8 @@ def check(sdk, root, mode):
         parallel = [row["tool_call_id"] for row in checkpoint["messages"]
                     if "_dunlin_execution_attempt" in row]
         assert parallel == ["read-1", "parallel-read"], parallel
-    limits = dict(task_timeout_ms=4000 if mode == "deadline" else 1200000,
+    # 2f25d1c removed the implicit 20-minute cap on new macOS tasks.
+    limits = dict(task_timeout_ms=4000 if deadline else (1200000 if mode == "explicit" else 0),
                   max_output_bytes=128 * 1024, max_context_bytes=2 * 1024 * 1024,
                   max_message_bytes=1024 * 1024)
     if mode == "long":
@@ -271,6 +295,15 @@ def check(sdk, root, mode):
     assert [m["tool_call_id"] for m in checkpoint["messages"] if m["role"] == "tool"] == [
         call_id for call_id, _, _ in calls
     ]
+    if mode == "deadline-write":
+        assert effective["tool_timeout_ms"] == 500
+        assert elapsed >= 4 and result["text"] == "timeout", result
+        assert checkpoint["active"] is False and checkpoint["status"] == 7
+    if mode in ("deadline", "deadline-read"):
+        assert writes == [] and checkpoint["active"] is False
+        assert checkpoint["status"] == (4 if mode == "deadline" else 7)
+        print(f"PASS {mode}: {len(executed)} reads, no approvals or writes, {expected_status}")
+        return
     assert writes == [(run, "owned-write", "owned-project", WRITE["path"], "applied",
                        sha256(WRITE["text"].encode()).hexdigest())], writes
     print(f"PASS {mode}: run {run}, effective limits {limits}, one original input, "

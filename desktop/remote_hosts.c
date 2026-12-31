@@ -1,6 +1,7 @@
 #ifdef __APPLE__
 #include "remote_hosts.h"
 #include "remote_ssh.h"
+#include "dunlin/process_jobs.h"
 #include <string.h>
 #include <stdlib.h>
 typedef struct json_object J;
@@ -30,6 +31,34 @@ J *dc_remote_hosts_snapshot(sqlite3 *db){
  while((rc=sqlite3_step(q))==SQLITE_ROW){if(json_object_array_length(v)>=128){json_object_put(v);v=NULL;break;}json_object_array_add(v,row(q));}
  sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(v);return NULL;}return v;
 }
+/* 与聊天删除共用本机任务登记的判定。取消中直到工作线程结算仍登记为运行中。
+ * 持写事务时不反向获取任务锁，避免阻塞持锁写回的工作线程。仅持独占租约的
+ * 登记维护连接没有任务宿主，不能把上次退出遗留的运行标记当成当前任务。 */
+static const char *removal_conflict(dc_store *s,const char *name,int64_t revision){
+ static const char unavailable[]="remote host usage unavailable";
+ sqlite3_stmt *q=NULL;
+ const char *sql="SELECT j.state FROM ssh_broker_audit a JOIN process_jobs j "
+                 "ON j.scope=a.chat AND j.id=a.id "
+                 "WHERE a.target=? AND a.target_revision=? AND a.state='admitted'";
+ if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return unavailable;
+ const char *error=unavailable;
+ if(sqlite3_bind_text(q,1,name,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+    sqlite3_bind_int64(q,2,revision)==SQLITE_OK){
+  int rc;
+  while((rc=sqlite3_step(q))==SQLITE_ROW){
+   sqlite3_int64 state=sqlite3_column_int64(q,0);
+   if(sqlite3_column_type(q,0)!=SQLITE_INTEGER||state<DL_JOB_RUNNING||state>DL_JOB_UNKNOWN)break;
+   if(state==DL_JOB_RUNNING||state==DL_JOB_CANCELLING){
+    if(!s->background_jobs&&s->lock>=0)continue;
+    if(s->background_jobs)error="remote host in use";
+    break;
+   }
+  }
+  if(rc==SQLITE_DONE)error=NULL;
+ }
+ sqlite3_finalize(q);
+ return error;
+}
 J *dc_remote_hosts_request(dc_store *s,J *request){
  if(!dc_remote_hosts_schema(s->db))return reply(0,"remote host storage unavailable",NULL);
  const char *op=str(request,"op");if(!op)return reply(0,"invalid remote host operation",NULL);
@@ -49,7 +78,12 @@ J *dc_remote_hosts_request(dc_store *s,J *request){
  }
  if(actual!=expected){sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);return reply(0,"remote host changed; reload before saving",NULL);}
  sqlite3_stmt *q=NULL;int ok=1;
- if(remove){ok=sqlite3_prepare_v2(s->db,"DELETE FROM remote_hosts WHERE name=?",-1,&q,NULL)==SQLITE_OK;if(ok)sqlite3_bind_text(q,1,name,-1,SQLITE_TRANSIENT);}
+ if(remove){
+  const char *conflict=removal_conflict(s,name,actual);
+  if(conflict){sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);return reply(0,conflict,NULL);}
+  ok=sqlite3_prepare_v2(s->db,"DELETE FROM remote_hosts WHERE name=? AND revision=?",-1,&q,NULL)==SQLITE_OK&&
+     sqlite3_bind_text(q,1,name,-1,SQLITE_TRANSIENT)==SQLITE_OK&&sqlite3_bind_int64(q,2,actual)==SQLITE_OK;
+ }
  else{
   ok=sqlite3_exec(s->db,"INSERT INTO remote_host_versions DEFAULT VALUES",NULL,NULL,NULL)==SQLITE_OK;sqlite3_int64 revision=sqlite3_last_insert_rowid(s->db);
   if(ok)ok=sqlite3_prepare_v2(s->db,"INSERT INTO remote_hosts VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET host=excluded.host,port=excluded.port,user=excluded.user,identity=excluded.identity,known_hosts=excluded.known_hosts,revision=excluded.revision",-1,&q,NULL)==SQLITE_OK;

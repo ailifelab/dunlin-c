@@ -55,7 +55,8 @@ def add_chat(sdk, db, work, chat, title=None):
 def run(sdk, db, peer, chat, prompt):
     settings = wire(dict(base_url=profile(peer)['endpoint'], model='owned', protocol='chat',
                          stream=False, desktop_tools='ask', desktop_auth='none',
-                         desktop_native_round_budget=prompt == 'pause'))
+                         desktop_native_round_budget=prompt == 'pause',
+                         **({'max_rounds': 1} if prompt == 'pause' else {})))
     return sdk.take(sdk.lib.dc_run(db, chat.encode(), settings, prompt.encode(), None))['status']
 
 

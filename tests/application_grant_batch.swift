@@ -21,6 +21,8 @@ private final class Fixture {
   var pendingToolReads: [() -> Void] = []
   var failReads = false
   var delayToolRead = false
+  var toolPage: ((Int64) -> [StoredGrant])?
+  var platformPage: ((Int64) -> PlatformGrantPage)?
   var malformedCursor = false
   var cancel: (Int64) -> Bool = { _ in true }
   var toolReads = 0
@@ -33,6 +35,7 @@ private final class Fixture {
         let deliver = {
           if self.failReads { reply(.failure(.init(message: "owned storage fault"))); return }
           if let exact { reply(.success(self.tools[exact.id].map { [$0] } ?? [])) }
+          else if let page = self.toolPage { reply(.success(page(before))) }
           else { reply(.success(Array(self.tools.values.filter { before == 0 || $0.id < before }.sorted { $0.id > $1.id }.prefix(200)))) }
         }
         if self.delayToolRead { self.pendingToolReads.append(deliver) } else { deliver() }
@@ -40,6 +43,7 @@ private final class Fixture {
       platforms: { before, exact, reply in
         if self.failReads { reply(.failure(.init(message: "owned storage fault"))); return }
         if let exact { reply(.success(PlatformGrantPage(items: self.platforms[exact].map { [$0] } ?? [], nextCursor: nil))) }
+        else if let page = self.platformPage { reply(.success(page(before))) }
         else {
           let all = self.platforms.values.filter { before == 0 || $0.sequence! < before }.sorted { $0.sequence! > $1.sequence! }
           let page = Array(all.prefix(200))
@@ -62,6 +66,7 @@ private final class Fixture {
   static func main() {
     mainQueueDelivery()
     completeSnapshotAndCancel()
+    invalidPages()
     actualCancellationAndSettlement()
     stopAndEndWait()
     staleOwnerAndStorage()
@@ -99,6 +104,27 @@ private final class Fixture {
     b.invalidate(); b.confirm(); f.drain(); precondition(f.requests.isEmpty)
     let bad = Fixture(); let p = platform(1); bad.platforms[p.id] = p; bad.malformedCursor = true
     let invalid = bad.make(); invalid.prepare(); precondition(invalid.phase == .failed && bad.requests.isEmpty)
+  }
+
+  private static func invalidPages() {
+    for ids: [Int64] in [[0], [-1], [1, 1], [2, 3], [201], [202]] {
+      let f = Fixture()
+      f.toolPage = { before in
+        (before == 0 ? Array((Int64(201)...400).reversed()) : ids).map { tool($0) }
+      }
+      let b = f.make(); b.prepare(); f.drain(); b.confirm()
+      precondition(b.phase == .failed && f.requests.isEmpty && f.toolReads == 2)
+    }
+    let f = Fixture()
+    f.platformPage = { before in
+      let row = PlatformGrant(id: "same", chat: "owned", protocolName: "oauth-revocation", scope: "owned-account",
+        state: "active", started: 100, expires: 200, revoked: 0, generation: 0, sequence: before == 0 ? 2 : 1)
+      return PlatformGrantPage(items: [row], nextCursor: before == 0 ? 2 : nil)
+    }
+    let b = f.make(); b.prepare(); f.drain(); b.confirm()
+    precondition(b.phase == .failed && f.requests.isEmpty)
+    precondition(b.summary == "已结算 0 / 1 项 · 待核对 0 项 · 未执行 0 项")
+    print("PASS invalid tool order, repeated boundary, duplicate platform ID with descending sequence")
   }
 
   private static func actualCancellationAndSettlement() {
@@ -178,8 +204,36 @@ private final class Fixture {
     f.pendingRevokes.removeFirst()(true); f.drain()
     precondition(recovery.phase == .done && recovery.results.count == 1 && recovery.results[0].disposition == .settled)
     precondition(b.results.count == 3)
+    precondition(b.results.map(\.disposition) == [.settled, .needsReview, .settled] && !b.results[0].retryable)
+    guard case .platform(let latest) = b.results[0].target else { preconditionFailure("授权类型改变") }
+    precondition(latest.generation == 2 && latest.state == "revoked")
     let unknownRecovery = b.recovery(for: b.results[1].target)
     precondition(unknownRecovery.phase == .failed && f.requests.count == 4)
+
+    // 结束等待或读取失败都没有确认撤销结果，上层不能继续提供此前版本的重试入口。
+    for interrupted in [true, false] {
+      let h = Fixture()
+      h.platforms["lease-7"] = platform(7)
+      let parent = h.make(); parent.prepare(); parent.confirm()
+      h.platforms["lease-7"] = platform(7, state: "retry", generation: 1)
+      h.pendingRevokes.removeFirst()(false); h.drain()
+      let target = parent.results[0].target
+      h.platforms["lease-7"] = platform(7, state: "retry", generation: 2)
+      precondition(parent.recovery(for: target).phase == .failed && h.requests.count == 1)
+      h.platforms["lease-7"] = platform(7, state: "retry", generation: 1)
+      let child = parent.recovery(for: target)
+      precondition(child.phase == .review)
+      child.confirm()
+      if interrupted { child.stopRemaining(); child.endWaiting() } else { h.failReads = true }
+      let delivery = h.pendingRevokes.removeFirst()
+      delivery(false); delivery(true); h.drain()
+      h.failReads = false
+      precondition(child.phase == .done && parent.results.count == 1 && h.requests.count == 2)
+      precondition(!parent.results[0].retryable && parent.results[0].disposition == .needsReview)
+      precondition(parent.results[0].message == child.results[0].message)
+      precondition(parent.recovery(for: target).phase == .failed && h.requests.count == 2)
+    }
+    print("PASS 同步最新撤销回执，过期、结束等待、读取失败及重复回调均不重放")
   }
 
   private static func pendingAndUnknown() {

@@ -1,4 +1,5 @@
 #include "workspace_local_bundle.h"
+#include "workspace_runner_bundle.h"
 
 #include <Security/Security.h>
 #include <stdbool.h>
@@ -18,7 +19,7 @@ int workspace_local_bundle_available(void) {
     return workspace_local_bundle_resolve(&paths);
 }
 
-static bool authenticated_path(char location[PATH_MAX]) {
+static bool authenticated_path(char location[PATH_MAX], bool command) {
     SecCodeRef running = NULL;
     SecStaticCodeRef bundle = NULL;
     CFURLRef url = NULL;
@@ -26,10 +27,20 @@ static bool authenticated_path(char location[PATH_MAX]) {
     bool valid = SecCodeCopySelf(kSecCSDefaultFlags, &running) == errSecSuccess &&
         SecCodeCheckValidity(running, kSecCSDefaultFlags, NULL) == errSecSuccess &&
         SecCodeCopyStaticCode(running, kSecCSDefaultFlags, &bundle) == errSecSuccess &&
-        SecCodeCopyPath(bundle, kSecCSDefaultFlags, &url) == errSecSuccess &&
-        CFURLGetFileSystemRepresentation(url, true, (UInt8 *)location, PATH_MAX) &&
-        realpath(location, resolved) && !strcmp(location, resolved) &&
         SecStaticCodeCheckValidity(bundle, kSecCSStrictValidate | kSecCSCheckNestedCode, NULL) == errSecSuccess;
+    /* 内嵌命令必须验证执行文件和整个所属客户端。沿用既有的双签名、安装位置及团队核验，
+     * 禁止从命令行参数、环境变量或未验证的父目录推断助手位置。 */
+    SecStaticCodeRef parent = NULL;
+    if (valid && command) {
+        parent = dunlin_copy_copilot_command_bundle(running, bundle, true);
+        if (!parent) parent = dunlin_copy_copilot_command_bundle(running, bundle, false);
+        valid = parent != NULL;
+    }
+    valid = valid &&
+        SecCodeCopyPath(parent ? parent : bundle, kSecCSDefaultFlags, &url) == errSecSuccess &&
+        CFURLGetFileSystemRepresentation(url, true, (UInt8 *)location, PATH_MAX) &&
+        realpath(location, resolved) && !strcmp(location, resolved);
+    if (parent) CFRelease(parent);
     if (url) CFRelease(url);
     if (bundle) CFRelease(bundle);
     if (running) CFRelease(running);
@@ -62,11 +73,11 @@ int workspace_local_bundle_resolve_with_reason(workspace_local_bundle *paths, co
     if (reason) *reason = "helper_unavailable";
     if (!paths) return 0;
     memset(paths, 0, sizeof *paths);
-    if (!supported_host()) {
-        if (reason) *reason = "unsupported_host";
+    bool command = !supported_host();
+    if (!authenticated_path(enclosing, command)) {
+        if (command && reason) *reason = "unsupported_host";
         return 0;
     }
-    if (!authenticated_path(enclosing)) return 0;
     int size = snprintf(app, sizeof app, "%s/Contents/Helpers/Dunlin Project Command.app", enclosing);
     if (size < 0 || (size_t)size >= sizeof app ||
         !authenticated_member(app, CFSTR("identifier \"org.dunlin.desktop.project-command\""), true)) return 0;

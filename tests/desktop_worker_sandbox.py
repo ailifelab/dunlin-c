@@ -162,9 +162,14 @@ with tempfile.TemporaryDirectory(prefix='dunlin-macos-worker-sandbox-') as direc
             worker, error = start()
         finally:
             os.close(outside_fd)
-    available = sys.platform == 'darwin' or '--available' in sys.argv[3:]
+    # worker_sandbox.h provides only an optional native Linux adapter.
+    # Darwin's separate VM contract is exercised by desktop_extension_sandbox.
+    # --available always requires a successful launch, even on other platforms.
+    assert sys.argv[3:] in ([], ['--available']), sys.argv[3:]
+    available = '--available' in sys.argv[3:]
     if not available:
         assert not worker and error == 'worker_os_sandbox_unavailable', (worker, error)
+        assert not any(home.iterdir()) and owned.read_text() == 'outside canary'
         print('PASS current platform has no OS sandbox adapter and refuses explicit grade')
         sys.exit(0)
     assert worker and not error, error

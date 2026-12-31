@@ -4,6 +4,9 @@ import SwiftUI
 // NSTextInputClient remains responsible for marked text and candidate selection.
 // Return is intercepted before interpretation only when no IME composition exists.
 private final class ChatInputTextView: NSTextView {
+  var placeholder = "" {
+    didSet { if placeholder != oldValue { needsDisplay = true } }
+  }
   var sendKey: ChatSendKey = .returnKey
   var canSubmit = false
   var submit: () -> Void = {}
@@ -15,7 +18,7 @@ private final class ChatInputTextView: NSTextView {
     guard string.isEmpty, !hasMarkedText(), let font else { return }
     let origin = textContainerOrigin
     let padding = textContainer?.lineFragmentPadding ?? 0
-    ("输入消息…" as NSString).draw(
+    (placeholder as NSString).draw(
       at: NSPoint(x: origin.x + padding, y: origin.y),
       withAttributes: [.font: font, .foregroundColor: NSColor.placeholderTextColor])
   }
@@ -86,6 +89,7 @@ private final class ChatInputScrollView: NSScrollView {
   }
 }
 struct ComposerTextView: NSViewRepresentable {
+  @EnvironmentObject private var store: WorkspaceStore
   @Binding var text: String
   let sendKey: ChatSendKey
   let textSize: Double
@@ -96,10 +100,28 @@ struct ComposerTextView: NSViewRepresentable {
   var unsupportedImage: () -> Void = {}
   var dropFiles: ([NSItemProvider]) -> Bool = { _ in false }
   final class Coordinator: NSObject, NSTextViewDelegate {
+    struct Owner: Equatable {
+      let epoch: Int64
+      let chat: String?
+      let generation: UUID
+
+      @MainActor init(_ store: WorkspaceStore) {
+        epoch = store.identityEpoch
+        chat = store.selected
+        // 会话切换时同步更新，能识别在同一次视图刷新前切走又切回的情况。
+        generation = store.fileDropGeneration
+      }
+    }
     var parent: ComposerTextView
+    var owner: Owner?
+    let history = UndoManager()
     init(_ parent: ComposerTextView) { self.parent = parent }
+    func undoManager(for view: NSTextView) -> UndoManager? { history }
+    @MainActor func accepts(_ source: Owner) -> Bool {
+      parent.enabled && source == owner && source == Owner(parent.store)
+    }
     func textDidChange(_ notification: Notification) {
-      guard let editor = notification.object as? NSTextView else { return }
+      guard let owner, accepts(owner), let editor = notification.object as? NSTextView else { return }
       editor.needsDisplay = true
       parent.text = editor.string
     }
@@ -131,7 +153,6 @@ struct ComposerTextView: NSViewRepresentable {
     editor.allowsUndo = true
     editor.delegate = context.coordinator
     editor.setAccessibilityIdentifier("chat.input")
-    editor.setAccessibilityLabel("输入消息")
     scroll.documentView = editor
     update(editor, context: context)
     return scroll
@@ -156,27 +177,64 @@ struct ComposerTextView: NSViewRepresentable {
     guard let editor = scroll.documentView as? ChatInputTextView else { return }
     update(editor, context: context)
   }
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    coordinator.owner = nil
+    (scroll.documentView as? NSTextView)?.delegate = nil
+    coordinator.history.removeAllActions()
+  }
   private func update(_ editor: ChatInputTextView, context: Context) {
-    context.coordinator.parent = self
+    // 切换语言只重绘占位文案，不替换编辑器或中断当前输入法组合。
+    _ = context.environment.locale
+    editor.placeholder = appText("composer_text.input_message_2156709a7")
+    editor.setAccessibilityLabel(appText("composer_text.input_message_a41045264"))
+    let coordinator = context.coordinator
+    let owner = Coordinator.Owner(store)
+    let changed = coordinator.owner != owner
+    if changed {
+      // Binding 始终指向当前草稿。先隔离旧会话输入法回调，再装入新草稿。
+      editor.delegate = nil
+      if editor.hasMarkedText() {
+        editor.inputContext?.discardMarkedText()
+        editor.unmarkText()
+      }
+    }
+    coordinator.parent = self
+    coordinator.owner = owner
     editor.sendKey = sendKey
     editor.canSubmit = enabled && canSubmit
-    editor.submit = submit
-    editor.pastePNG = pastePNG
-    editor.unsupportedImage = unsupportedImage
-    editor.dropFiles = dropFiles
+    editor.submit = { [weak coordinator] in
+      guard let coordinator, coordinator.accepts(owner), coordinator.parent.canSubmit else { return }
+      coordinator.parent.submit()
+    }
+    editor.pastePNG = { [weak coordinator] data in
+      guard let coordinator, coordinator.accepts(owner) else { return }
+      coordinator.parent.pastePNG(data)
+    }
+    editor.unsupportedImage = { [weak coordinator] in
+      guard let coordinator, coordinator.accepts(owner) else { return }
+      coordinator.parent.unsupportedImage()
+    }
+    editor.dropFiles = { [weak coordinator] files in
+      guard let coordinator, coordinator.accepts(owner) else { return false }
+      return coordinator.parent.dropFiles(files)
+    }
+    let hint = sendKey.hint + appText("composer_text.drag_input_box_b9d091a24")
+    editor.toolTip = hint
+    editor.setAccessibilityHelp(hint)
     editor.isEditable = enabled
     editor.isSelectable = true
     editor.font = .systemFont(ofSize: textSize)
     editor.textColor = .labelColor
-    if editor.string != text && !editor.hasMarkedText() {
+    if changed || (editor.string != text && !editor.hasMarkedText()) {
       let selection = editor.selectedRange()
       editor.string = text
       editor.needsDisplay = true
       let length = (text as NSString).length
-      let location = min(selection.location, length)
+      let location = changed ? length : min(selection.location, length)
       editor.setSelectedRange(
         NSRange(location: location, length: min(selection.length, length - location)))
-      editor.undoManager?.removeAllActions()
+      coordinator.history.removeAllActions()
     }
+    if changed { editor.delegate = coordinator }
   }
 }

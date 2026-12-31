@@ -24,9 +24,16 @@ typedef struct {
 
 /* The service borrows the run and its inputs for this turn only. */
 int dc_background_tools(dc_background_tool_run *, ah_tool_service *);
+#ifdef __linux__
+/* 仅供确认为未绑定目录的普通聊天，借用期同上，只允许查询本聊天已有的作业。 */
+int dc_background_query_tools(dc_background_tool_run *,ah_tool_service *);
+#endif
 #ifdef __APPLE__
 /* Existing job queries/cancel only; never authorizes local job_start. */
 int dc_background_inspection_tools(dc_background_tool_run *,ah_tool_service *);
+/* 同步借用已启动的任务和当前回合。成功时交付自有结果页，超时仍沿用同一任务。 */
+ah_status dc_background_wait_page(struct dc_background_jobs *,const char *,const char *,
+    const ah_hooks *,unsigned,size_t,struct json_object **);
 #endif
 int dc_background_tool_known(const char *);
 int dc_background_tool_effect(const char *);

@@ -40,7 +40,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         finish = 'stop'
         if (last['content'] or '').startswith('DUNLIN_CONTEXT_CHECKPOINT_V1:'):
             summaries.append(request)
-            if 'Extract evidence from the supplied tool receipts' in last['content']:
+            if sys.platform == 'darwin' and 'Return ONLY JSON' in last['content'] and mode == 'local-auto':
+                assert not request.get('tools')
+                assert [row['tool_call_id'] for row in messages if row['role']=='tool'] == [f'read-{i}' for i in range(1,6)]
+                message['content'] = json.dumps({'facts':[{'label':'ok','value':'1'}]})
+            elif 'Extract evidence from the supplied tool receipts' in last['content']:
                 if mode != 'local-auto':
                     self.send_error(503)
                     return
@@ -51,9 +55,15 @@ class Model(http.server.BaseHTTPRequestHandler):
         elif any(row['role'] == 'user' and row['content'] == PROMPT for row in messages):
             transcript.append(request)
             reads = sum(row['role'] == 'tool' for row in messages)
-            if mode == 'local-auto' and len(transcript) == len(FILES) + 1:
+            if mode in ('local-auto', 'hard-auto') and len(transcript) == len(FILES) + 1:
                 assert reads == 1 and last['tool_call_id'] == 'read-6'
-                assert any('Verified earlier project states' in (row['content'] or '') for row in messages)
+                if sys.platform == 'darwin':
+                    summary, = [row['content'] for row in messages if 'Derived summary of earlier tool receipts' in (row['content'] or '')]
+                    source_range = 'Sources [5,15)' if mode == 'hard-auto' else 'Sources [1,11)'
+                    assert source_range in summary and 'originalSourceQuotations' in summary
+                    assert 'operations settled, never replay' in summary
+                else:
+                    assert any('Verified earlier project states' in (row['content'] or '') for row in messages)
                 message['content'] = '六份文件核对完成。'
             elif reads < len(FILES):
                 message['content'] = None
@@ -112,7 +122,8 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
             }
             if post_read_limit:
                 config['max_output_bytes'] = 65536
-            if mode == 'local-disabled':
+            # 硬上限用例验证禁用恢复时的停止，默认恢复由 hard-auto 核对原始回执。
+            if mode == 'local-disabled' or (sys.platform == 'darwin' and mode in ('resume', 'ceiling', 'hard')):
                 config['desktop_context_recovery'] = False
             try:
                 seed = dict(config)
@@ -169,7 +180,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
                 assert outcome['status'] == 'budget' and 'retryRun' not in outcome and 'contextRetry' not in outcome, outcome
                 assert len(transcript) == len(FILES)
                 print('PASS the deployment ceiling blocked expansion after six complete reads.')
-            elif mode == 'local-auto':
+            elif mode in ('local-auto', 'hard-auto'):
                 assert outcome['status'] == 'completed' and outcome['text'] == '六份文件核对完成。', outcome
                 assert summaries and len(transcript) == len(FILES) + 1
                 latest = transcript[-1]['messages']

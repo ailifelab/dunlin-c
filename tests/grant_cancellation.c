@@ -25,6 +25,12 @@ static void *request(void *raw) {
     return NULL;
 }
 int main(void) {
+    assert(dl_grant_is_active("awaiting", 8));
+    assert(dl_grant_is_active("issued_once", 11));
+    assert(!dl_grant_is_active(NULL, 8));
+    assert(!dl_grant_is_active("issued_once\0old", 15));
+    assert(!dl_grant_is_active("awaiting_more", 13));
+    assert(!dl_grant_is_active("revoked", 7));
     assert(!dl_grant_cancellation_requested(NULL));
     assert(!dl_grant_cancellation_request(NULL, 1));
     assert(!dl_grant_cancellation_begin(NULL, 1));

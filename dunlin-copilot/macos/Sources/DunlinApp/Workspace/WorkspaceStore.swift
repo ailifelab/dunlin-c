@@ -40,6 +40,10 @@ final class NativeLivePermissions: @unchecked Sendable {
     guard let control = dc_live_permissions_open() else { return nil }
     raw = control
   }
+  init?(directory: URL, chat: String) {
+    guard let control = dc_live_permissions_open_for_chat(directory.path, chat) else { return nil }
+    raw = control
+  }
   deinit { dc_live_permissions_close(raw) }
 }
 
@@ -78,6 +82,7 @@ struct LivePermissionSelection {
   var quotaSnapshot: ProviderUsageSnapshot?
   var refreshQuotaAfterRun: ModelProfile?
   var activity: [String] = []
+  var childSummary: String?
   var runningTools: [ActiveToolSummary] = []
   var compacting = false
   var approval: ToolApprovalPanel?
@@ -167,14 +172,14 @@ private struct ChatRunIssue {
       && recovery.model == profileID &&
       (canSendMessage || (savedAction && selectedChatReadyToSend && !selectedChatBusy))
   }
-  func authorizeAndSend() {
+  func retryAfterCredentialFailure() {
     guard canRecoverCredential, !selectedChatBusy else { return }
     if let failedTurn, failedTurn.chat == selected {
-      run(input: nil, retry: failedTurn.run, expandContext: failedTurn.expandContext, allowCredentialInteraction: true)
+      run(input: nil, retry: failedTurn.run, expandContext: failedTurn.expandContext)
     } else if let selected, let goal = chatRunIssues[selected]?.credentialGoal {
-      run(input: nil, allowCredentialInteraction: true, goal: goal)
+      run(input: nil, goal: goal)
     } else {
-      run(input: draft, allowCredentialInteraction: true)
+      run(input: draft)
     }
   }
   func clearCredentialFailure(chat: String, model: String) {
@@ -202,7 +207,10 @@ private struct ChatRunIssue {
   @Published private(set) var activeToolSummary: ActiveToolSummary?
   private var chatRuns: [String: ChatRun] = [:]
   var imageQuestion: DockerImageQuestion? { selected.flatMap { chatRuns[$0]?.imageQuestion } }
-  @Published private(set) var quittingChats = false
+  @Published private(set) var quittingChats = false {
+    // 聊天可能还在同一条队列上等执行器，不能等聊天结算后才唤醒下载。
+    didSet { if quittingChats { cancelPausedDownloads() } }
+  }
   @Published private var launchRestarts: [ChatRestart] = []
   private var restartsLoaded = false
   @Published private var providerLimits = ProviderQuotaLimits()
@@ -214,14 +222,14 @@ private struct ChatRunIssue {
   }
 
   var hasCurrentQuotaOutcome: Bool {
-    turnOutcomes.contains { $0.isRateLimit && $0.retryRun != nil && !$0.changedModel(profileID) }
+    turnOutcomes.contains { $0.limitView(profileID).current }
   }
 
   private func saveLimits(_ updated: ProviderQuotaLimits) {
     guard updated != providerLimits else { return }
     providerLimits = updated
     do { try updated.save(directory) }
-    catch { self.error = "无法保存本地额度记录，可手动重试。" }
+    catch { self.error = appText("workspace.could_save_local_amount_5a0bc36bb") }
   }
 
   private func expireLimits() {
@@ -298,13 +306,13 @@ private struct ChatRunIssue {
       try ChatRestart(identity: identity, chat: run.chat, profile: run.profile,
         credentialRevision: run.credentialRevision, workspaceRevision: run.workspaceRevision,
         run: token, exiting: exiting).save(in: directory)
-    } catch { self.error = "无法保存自动恢复信息，请重新打开聊天后手动继续。" }
+    } catch { self.error = appText("workspace.couldnt_save_automatic_recovery_details_99ec744d3") }
   }
 
   private func forgetRun(_ chat: String) {
     launchRestarts.removeAll { $0.chat == chat }
     do { try ChatRestart.clear(in: directory, chat: chat) }
-    catch { self.error = "无法清除任务恢复标记，请检查工作空间权限。" }
+    catch { self.error = appText("workspace.couldnt_clear_recovery_marker_check_3373a4db5") }
   }
 
   func pauseChatsForQuit() -> Bool {
@@ -333,7 +341,7 @@ private struct ChatRunIssue {
     guard var wait = launchRestarts.first(where: { $0.chat == selected && $0.run == outcome.retryRun })?.quota
     else { return nil }
     if wait.automatic == false {
-      guard let current = selectedQuotaLimit else { return nil }
+      guard let current = selectedQuotaLimit else { return wait.pauseReceipt == nil ? nil : wait }
       wait.blocked = current.blocked
       wait.resetDates = current.resetDates
       wait.retryAfter = current.retryAfter
@@ -341,9 +349,68 @@ private struct ChatRunIssue {
     return wait
   }
 
+  private func currentQuotaTicket(_ ticket: ChatRestart, outcome: AgentTurnOutcome) -> Bool {
+    guard ticket.identity == currentIdentity?.id, ticket.run == outcome.retryRun,
+          let row = chats.first(where: { $0.id == ticket.chat }),
+          row.model == ticket.profile, row.workspaceRevision == ticket.workspaceRevision,
+          let model = profiles.first(where: { $0.id == ticket.profile }),
+          ticket.credentialRevision == model.credentialRevision,
+          ticket.quota?.route == QuotaRecovery.routeKey(model) else { return false }
+    return ticket.permits(outcome, active: row.active)
+  }
+
+  func pauseQuotaFromCommand(_ request: QuotaPauseRequest) {
+    guard request.epoch == identityEpoch, request.identity == currentIdentity?.id,
+          !quittingChats, !isChatRunning(request.chat) else { return }
+    // 读取完成后重新核对身份、运行和票据。不能让旧请求暂停重开的聊天。
+    let owner = handle
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    readLocalView(["op":"chat.outcomes", "chat":request.chat], as: [AgentTurnOutcome].self) { reply in
+      guard ContinuousClock.now < deadline, self.handle === owner, owner != nil,
+            request.epoch == self.identityEpoch, request.identity == self.currentIdentity?.id,
+            self.pendingIdentitySwitch == nil, !self.workspaceTransitioning, !self.guestLocked,
+            !self.terminating, !self.quittingChats, !self.isChatRunning(request.chat),
+            reply.ok, let outcome = reply.data?.last,
+            let ticket = self.launchRestarts.first(where: { $0.chat == request.chat }),
+            self.currentQuotaTicket(ticket, outcome: outcome) else { return }
+      do { try request.apply(to: &self.launchRestarts, in: self.directory) }
+      catch { self.error = appText("workspace.couldnt_save_quota_pause_check_606ca6b87") }
+    }
+  }
+
+  func pauseQuotaContinuation(_ outcome: AgentTurnOutcome, expected: QuotaRecovery) {
+    guard let chat = selected, pendingIdentitySwitch == nil, !workspaceTransitioning, !guestLocked,
+          !terminating, !quittingChats, !isChatRunning(chat),
+          let index = launchRestarts.firstIndex(where: { $0.chat == chat }) else { return }
+    let ticket = launchRestarts[index]
+    guard ticket.quota == expected, currentQuotaTicket(ticket, outcome: outcome) else {
+      error = appText("workspace.level_waiting_704382ea5")
+      return
+    }
+    do {
+      let receipt = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      guard let paused = try ticket.pausingQuota(in: directory, receipt: receipt) else {
+        error = appText("workspace.volume_review_record_807780d07")
+        return
+      }
+      launchRestarts[index] = paused
+    } catch { self.error = appText("workspace.could_save_pause_931e6a60f") }
+  }
+
+  // 明确结束等待才清理记录。取消旧窗口中的等待不能影响同一聊天后来的任务。
   func pauseQuotaWait(_ outcome: AgentTurnOutcome) {
-    guard let chat = selected, quotaWait(for: outcome) != nil else { return }
-    forgetRun(chat)
+    guard let chat = selected, pendingIdentitySwitch == nil, !workspaceTransitioning, !guestLocked,
+          !terminating, !quittingChats, !isChatRunning(chat), quotaWait(for: outcome) != nil,
+          let ticket = launchRestarts.first(where: { $0.chat == chat }),
+          ticket.identity == currentIdentity?.id, ticket.run == outcome.retryRun else { return }
+    guard ChatRestart.read(in: directory, chat: chat) == ticket else {
+      error = appText("workspace.amount_pending_change_5eaab709a")
+      return
+    }
+    do {
+      try ChatRestart.clear(in: directory, chat: chat)
+      launchRestarts.removeAll { $0 == ticket }
+    } catch { self.error = appText("workspace.could_clear_amount_c88e07370") }
   }
 
   private func enqueueQuota(_ ticket: ChatRestart) {
@@ -353,7 +420,7 @@ private struct ChatRunIssue {
       launchRestarts.append(ticket)
     } catch {
       forgetRun(ticket.chat)
-      self.error = "无法保存额度复查时间，请手动继续。"
+      self.error = appText("workspace.couldnt_save_next_quota_check_6f06bb9c5")
     }
   }
 
@@ -362,6 +429,8 @@ private struct ChatRunIssue {
     var wait = QuotaRecovery(route: QuotaRecovery.routeKey(model), checkAt: .now)
     wait.automatic = supportsQuotaRead(model)
     wait.retryAfter = run.retryAfter
+    // 首次 429 还没有缓存，也要从第一张票据起遵守服务商的等待期限。
+    if let deadline = wait.retryAfter { wait.checkAt = max(wait.checkAt, deadline) }
     wait.needsPlanEvidence = QuotaRecovery.isPlan(model)
     if let previous { wait.retryDepth = min(previous.retryDepth + 1, 5) }
     if let snapshot = run.quotaSnapshot,
@@ -471,6 +540,22 @@ private struct ChatRunIssue {
   }
   var chatStreamRunID: UUID? { selected.flatMap { chatRuns[$0]?.id } }
 
+  func pendingReviewID(for chat: String) -> UUID? {
+    guard pendingIdentitySwitch == nil, !terminating,
+          let run = chatRuns[chat], run.epoch == identityEpoch,
+          let panel = run.approval, !run.callbacks.isCancelled() else { return nil }
+    return panel.presentationID
+  }
+
+  var selectedReviewID: UUID? { selected.flatMap { pendingReviewID(for: $0) } }
+
+  func showPendingRequest(_ id: UUID) {
+    // 查看只恢复现有窗口。身份、请求或所选聊天发生变化时旧按钮不再生效。
+    guard route == "chat", conversationPage == "chat", let chat = selected,
+          pendingReviewID(for: chat) == id else { return }
+    chatRuns[chat]?.approval?.showPendingRequest()
+  }
+
   var currentRunCheckpoint: String? {
     guard route == "chat", conversationPage == "chat", pendingIdentitySwitch == nil, !terminating,
           let chat = selected, let run = chatRuns[chat], run.foreground, run.epoch == identityEpoch,
@@ -489,11 +574,14 @@ private struct ChatRunIssue {
     return LivePermissionSelection(chat: chat, epoch: run.epoch, run: run.id, mode: String(cString: mode))
   }
 
-  func switchLivePermissions(_ mode: String, for target: LivePermissionSelection) {
+  func currentPermissionControl(_ target: LivePermissionSelection) -> NativeLivePermissions? {
     guard let current = livePermissionSelection, current.chat == target.chat,
-          current.epoch == target.epoch, current.run == target.run,
-          let control = chatRuns[target.chat]?.livePermissions
-    else { return }
+          current.epoch == target.epoch, current.run == target.run else { return nil }
+    return chatRuns[target.chat]?.livePermissions
+  }
+
+  func switchLivePermissions(_ mode: String, for target: LivePermissionSelection) {
+    guard let control = currentPermissionControl(target) else { return }
     if dc_live_permissions_set(control.raw, mode) != 0 {
       rememberDefaultPermission(mode)
       objectWillChange.send()
@@ -508,6 +596,7 @@ private struct ChatRunIssue {
     liveModelName = run?.model
     rateWait = run?.rateWait
     activity = run?.activity ?? []
+    if currentChildren != run?.childSummary { currentChildren = run?.childSummary }
     let currentTool = run?.runningTools.last
     if activeToolSummary != currentTool { activeToolSummary = currentTool }
     compactingChat = run?.compacting == true ? run?.chat : nil
@@ -527,6 +616,7 @@ private struct ChatRunIssue {
   }
   func resetRunIssues() {
     chatRunIssues.removeAll()
+    workerChildren.removeAll()
     agentWorkflowActivity.removeAll()
   }
   func publishWorkflowStop(_ notice: String, chat: String) {
@@ -535,12 +625,15 @@ private struct ChatRunIssue {
     chatRunIssues[chat] = issue
     if selected == chat { publishRunIssue() }
   }
+  @Published var agentLimits: AgentLimits?
   @Published var agentJobs: [AgentJob] = []
   var agentRequestID = UUID()
   var agentProgressReadAt = Date.distantPast
   @Published var agentHasOlderJobs = false
   @Published var agentQueueRunning = false
   var agentQueueProject = ""
+  @Published private(set) var currentChildren: String?
+  @Published var workerChildren: [String: String] = [:]
   @Published var agentWorkflowActivity: [String: String] = [:]
   @Published var agentLiveText:[String:String] = [:]
   @Published var agentLiveTruncated:Set<String> = []
@@ -554,9 +647,30 @@ private struct ChatRunIssue {
   var agentWorkerProjects:[String:String] = [:]
   @Published var terminating = false {
     didSet {
-      if terminating { localIndexWorker?.cancel(); cancelLocalQuery() }
+      if terminating {
+        cancelPausedDownloads()
+        localIndexWorker?.cancel()
+        cancelLocalQuery()
+      }
     }
   }
+  // 设置页和商店都能发起下载。按控制器身份弱登记，退出只取消仍在等用户恢复的下载。
+  private struct PausedDownload { weak var controller: Callbacks? }
+  private var pausedDownloads: [PausedDownload] = []
+
+  func setCompatibilityDownloadPaused(_ paused: Bool, for controller: Callbacks) -> Bool {
+    let shouldPause = paused && !quittingChats && !terminating && !controller.isCancelled()
+    pausedDownloads.removeAll { $0.controller == nil || $0.controller === controller }
+    if shouldPause { pausedDownloads.append(PausedDownload(controller: controller)) }
+    controller.setDownloadPaused(shouldPause)
+    return shouldPause
+  }
+
+  private func cancelPausedDownloads() {
+    for download in pausedDownloads { download.controller?.cancel() }
+    pausedDownloads.removeAll()
+  }
+
   var nativeAgentReading = false
   var nativeAgentFailures:Set<String> = []
   var nativeAgentEpoch:Int64 = -1
@@ -570,7 +684,7 @@ private struct ChatRunIssue {
   @Published var mediaVisible = false
   @Published var mediaVideo = false
   @Published var mediaPreview: Data?
-  @Published var mediaStatus = "准备通话"
+  @Published var mediaStatus = appText("identity.get_ready_speak_e44e55dc3")
   @Published var mediaError = ""
   @Published var mediaCallID: String?
   @Published var mediaStarted: Date?
@@ -603,13 +717,8 @@ private struct ChatRunIssue {
   @Published var failedTurn: (chat:String, run:String, expandContext:Bool)?
   @Published var error = ""
   @Published private(set) var workspaceStartupError: String?
-  static let commandEnvironmentUnavailable = "命令执行环境不可用，命令未运行。请打开“设置 → 命令执行环境”查看状态和启用方式。"
-  static let commandEnvironmentSignatureUnavailable = "本机命令组件签名校验失败，命令未运行。请打开“设置 → 命令执行环境”查看。"
-  @Published var commandEnvironmentLoaded = false
-  private(set) var activeCommandTemplatePath: String?
-  @Published private(set) var commandTemplateNeedsRestart = false
-  @Published private(set) var commandTemplateError = ""
-  @Published private(set) var commandTemplate: URL?
+  static var commandEnvironmentUnavailable: String { appText("workspace.command_execution_environment_07ba85799") }
+  static var commandEnvironmentSignatureUnavailable: String { appText("workspace.local_command_component_signat_37f1924e6") }
   @Published var activity: [String] = []
   @Published private(set) var rateWait: ModelRateWait?
   @Published private var reportedUsage: [String: ReportedUsage] = [:]
@@ -619,6 +728,8 @@ private struct ChatRunIssue {
     return receipt
   }
   @Published var projects: [ProjectRecord] = []
+  // 只在项目列表读取期间记住较新的收展操作，不跨身份保留，也不长期遮盖外部变更。
+  var pendingProjectList: (request: UUID, expansion: [String: Bool])?
   @Published var route = "chat"
   @Published var selectedProject: String?
   @Published var editingProject: ProjectRecord?
@@ -693,8 +804,16 @@ private struct ChatRunIssue {
   @Published var installedThemes: [InstalledTheme] = []
   @Published var pluginPresentations: [PluginPresentation] = []
   @Published var showReasoning = false
-  @Published var generalPreferences = GeneralPreferences()
-  @Published var notificationStatus = ""
+  @Published var generalPreferences = GeneralPreferences() {
+    didSet {
+      if generalPreferences.language != oldValue.language {
+        AppLanguage.shared.apply(generalPreferences.language)
+        updateReplyLanguage(handle)
+        updateReplyLanguage(configurationWorker)
+      }
+    }
+  }
+  @Published var notificationStatusKey = ""
   @Published var notificationPending = false
   var notificationRequestID = UUID()
   @Published var contextPreferences = ContextPreferences()
@@ -715,13 +834,17 @@ private struct ChatRunIssue {
   var receiptRequestID = UUID()
   var grantRequestID = UUID()
   @Published var settingsSection = "通用"
+  // 仅供窗口间一次性定位，不写入偏好或跨身份恢复。
+  @Published var effortEditorRequest: (model: String, epoch: Int64)?
 
   func showSettings(_ section: String, using openSettings: OpenSettingsAction) {
     settingsSection = section
     openSettings()
   }
 
-  @Published var connectionStatus = ""
+  // 根据导入回执显示结果，不从已翻译的提示文字推断操作类型。
+  @Published var importedModelCount: Int?
+  @Published var connectionStatus = "" { didSet { importedModelCount = nil } }
   @Published var checkingConnection = false
   @Published var connectionTests: [ProviderConnectionTest] = []
   @Published var modelIssues: [ModelConfigIssue] = []
@@ -734,11 +857,19 @@ private struct ChatRunIssue {
   var localIndexWorker: LocalIndexWorker?
   var localQueryWorker: LocalIndexWorker?
   var localIndexNextTick = DispatchTime.now()
+  @Published var guestLocked = false
+  @Published var guestTarget: DesktopIdentity?
+  @Published var guestLines: [GuestLine] = []
+  @Published var guestPending = false
+  @Published var guestError = ""
+  var guestOwner: NativeStoreReference?
+  var guestWorker: NativeStoreReference?
   @Published var identities: [DesktopIdentity] = []
   var identityCatalog: NativeIdentityReference?
   var identityEpoch: Int64 = 0 {
     didSet {
       if oldValue != identityEpoch {
+        pendingProjectList = nil
         cancelGoalWake()
         preparedSelection = nil
         scanningSchedule = false
@@ -753,6 +884,8 @@ private struct ChatRunIssue {
         deferredChatChanges.removeAll()
         persistentBashScope = nil
         persistentBashRequest = UUID()
+        pendingShellRead?.item.cancel()
+        pendingShellRead = nil
         persistentBashSaving = false
         persistentBashPreference = nil
         persistentBashLoading = false
@@ -769,7 +902,6 @@ private struct ChatRunIssue {
         launchRestarts.removeAll()
         restartsLoaded = false
         rateWait = nil
-        commandTemplateError = ""
       }
     }
   }
@@ -798,6 +930,8 @@ private struct ChatRunIssue {
   private var persistentBashScope: (chat: String, epoch: Int64)?
   private var persistentBashRequest = UUID()
   private var persistentBashSaving = false
+  private let shellReadQueue = DispatchQueue(label: "org.dunlin.desktop.shell-preference", qos: .utility)
+  private var pendingShellRead: (id: UUID, item: DispatchWorkItem)?
   @Published var futureChatPermissions: [String: FutureChatPermission] = [:]
   @Published var deferredChatChanges: [String: DeferredChatChanges] = [:]
   var deferredChatChangesDidResolve: ((String, Int64) -> Void)?
@@ -858,15 +992,15 @@ private struct ChatRunIssue {
   }
 
   var sendMessageHelp: String {
-    guard selectedChatBusy else { return "发送输入框中的消息。" }
-    if let chat = selected, needsFollowupAcknowledgment(chat) { return "请先核对上次排队的回执；草稿已保留。" }
-    if let chat = selected, followupSubmission(for: chat) != nil { return "正在保存待发消息，请等待排队回执。" }
-    if selectedChatStopping { return "正在停止当前回合；草稿保留，停止后可重新发送。" }
+    guard selectedChatBusy else { return appText("workspace.sends_message_5092843d6") }
+    if let chat = selected, needsFollowupAcknowledgment(chat) { return appText("workspace.check_last_queuing_2c3df688d") }
+    if let chat = selected, followupSubmission(for: chat) != nil { return appText("workspace.delete_folder_79ef6d846") }
+    if selectedChatStopping { return appText("workspace.stopping_round_drafts_d723b7b53") }
     if attachmentInteraction || !attachmentsLoaded || attachmentQueueRevision == nil {
-      return "正在核对待发附件，完成后可排队发送；输入框文字会保留。"
+      return appText("workspace.appends_being_processed_3c277c4ea")
     }
-    if draft.utf8.count > 65536 { return "待发消息超过 65536 字节，请缩短正文后排队发送。" }
-    return "保存到当前聊天的发送队列；本轮结算后按顺序发送，不打断正在执行的操作。"
+    if draft.utf8.count > 65536 { return appText("workspace.sent_more_b7050ca23") }
+    return appText("workspace.saves_queue_24915debb")
   }
 
   func steerMessage() {
@@ -875,28 +1009,35 @@ private struct ChatRunIssue {
   }
 
   var followupsAwaitRecovery: Bool {
+    awaitingTurnRecovery(reviewedBudget: false)
+  }
+
+  // 仅目标确认页可带入共享层核对过的预算终止记录。排队消息仍需单独恢复。
+  func awaitingTurnRecovery(reviewedBudget: Bool) -> Bool {
     guard let chat = selectedChat else { return false }
-    return chat.active || ["budget_exhausted", "budget", "round_paused", "unknown"].contains(chat.lastStatus ?? "")
+    let status = chat.lastStatus ?? ""
+    return chat.active || ["round_paused", "unknown"].contains(status)
+      || (!reviewedBudget && ["budget_exhausted", "budget"].contains(status))
       || (failedTurn?.chat == chat.id && chatRunIssues[chat.id]?.settledFollowupFailure != true)
       || needsUnknownEffectReview
   }
 
   var followupPauseReason: String? {
     guard !selectedChatBusy, let chat = selectedChat else { return nil }
-    if needsUnknownEffectReview { return "上一轮效果尚未确认，队列已保留。请先核对工具记录并恢复原回合，避免重复执行。" }
+    if needsUnknownEffectReview { return appText("workspace.queued_check_tool_08939ee23") }
     if followupsAwaitRecovery {
       if ["budget_exhausted", "budget"].contains(chat.lastStatus ?? "") {
-        return "上一轮因预算暂停，队列已保留。请先调整预算或继续原回合，再发送队列。"
+        return appText("workspace.queue_retained_e9039aa31")
       }
-      if chat.lastStatus == "round_paused" { return "上一轮达到本段轮次上限，队列已保留。请先继续当前任务。" }
-      return "上一轮尚待恢复，队列已保留。请先处理会话中的重试或恢复操作；已完成的工具不会重放。"
+      if chat.lastStatus == "round_paused" { return appText("workspace.previous_round_reached_cf015aab6") }
+      return appText("workspace.previous_round_yet_64a321e4a")
     }
     if let issue = chatRunIssues[chat.id]?.message, !issue.isEmpty {
-      return issue + " 队列已保留，可继续发送队列。"
+      return appText("workspace.queue_reserved_2f307cc06")
     }
-    if chat.lastStatus == "cancelled" { return "上一轮已停止，队列已保留。仅在你点击继续发送队列后恢复发送。" }
+    if chat.lastStatus == "cancelled" { return appText("workspace.last_round_3565a96e0") }
     if ["failed", "timeout", "denied"].contains(chat.lastStatus ?? "") {
-      return "上一轮未完成，队列已保留。核对已有结果后，可继续发送队列。"
+      return appText("workspace.previous_round_74b976a53")
     }
     return nil
   }
@@ -910,8 +1051,26 @@ private struct ChatRunIssue {
 
   func continueQueuedFollowups() {
     guard canContinueFollowups, let chat = selected, let head = selectedFollowupQueue?.head else { return }
-    run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
+    run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head, includeSelections: true))
   }
+  // 读取终端偏好会在 C 层核验整个签名包。先排在已提交的写入之后，再交给独立只读连接。
+  // 快速切换时最多核验一次并等待最后一次请求，不并发扫描资源，不缓存可用性结论。
+  func scheduleShellRead(_ item: DispatchWorkItem) {
+    let id = UUID()
+    pendingShellRead?.item.cancel()
+    pendingShellRead = (id, item)
+    // 只把请求编号交给写入队列，待派发项的替换、取消和释放都留在主线程。
+    queue.async { [self] in
+      DispatchQueue.main.async { [self] in
+        guard let pending = pendingShellRead, pending.id == id else { return }
+        pending.item.notify(queue: .main) {
+          if self.pendingShellRead?.id == id { self.pendingShellRead = nil }
+        }
+        shellReadQueue.async(execute: pending.item)
+      }
+    }
+  }
+
   var selectedPersistentBashPreference: PersistentBashPreference? {
     guard persistentBashScope?.chat == selected, persistentBashScope?.epoch == identityEpoch else { return nil }
     return persistentBashPreference
@@ -949,7 +1108,7 @@ private struct ChatRunIssue {
     persistentBashScope = (chat, epoch)
     persistentBashLoading = true
     if !keepError { persistentBashError = nil }
-    workspaceRequest(["op": "permissions.shell.get", "chat": chat], as: PersistentBashPreference.self) { reply in
+    readLocalView(["op": "permissions.shell.get", "chat": chat], as: PersistentBashPreference.self) { reply in
       guard self.selected == chat, self.identityEpoch == epoch, self.handle === handle,
             self.persistentBashRequest == request else { return }
       self.persistentBashLoading = false
@@ -993,11 +1152,11 @@ private struct ChatRunIssue {
 
   private func persistentBashFailure(_ code: String?) -> String {
     switch code {
-    case "active_turn": return "当前回合尚未结束，不能更改持久 Bash。请先处理原回合，再重试。"
-    case "persistent_shell_busy": return "持久 Bash 仍在使用，设置未保存。请等待本聊天的命令结束。"
-    case "persistent_shell_unavailable": return "当前命令环境不支持持久 Bash，设置未保存。"
-    case "chat_missing": return "聊天已变化，无法读取或保存持久 Bash 设置。"
-    default: return "无法确认持久 Bash 设置，请核对已保存的状态后重试。"
+    case "active_turn": return appText("workspace.round_510d64b0f")
+    case "persistent_shell_busy": return appText("workspace.enduring_bash_still_f12278e66")
+    case "persistent_shell_unavailable": return appText("workspace.command_environment_does_438a85a56")
+    case "chat_missing": return appText("workspace.chat_changed_read_fda08e97d")
+    default: return appText("workspace.unable_confirm_lasting_bash_0c8a61c31")
     }
   }
 
@@ -1017,72 +1176,35 @@ private struct ChatRunIssue {
       project.device = chat.workspaceDevice ?? ""
       project.inode = chat.workspaceInode ?? ""
       project.available = available
-      project.availability = chat.workspaceAvailability ?? "工作区状态尚未确认"
+      project.availability = chat.workspaceAvailability ?? appText("workspace.workspace_status_confirmed_c76165f5b")
     }
     return project
   }
   let queue = DispatchQueue(label: "org.dunlin.desktop.runtime", qos: .utility)
   let agentMailQueue = DispatchQueue(label: "org.dunlin.desktop.agent-mail", qos: .userInitiated)
   let draftQueue = DispatchQueue(label: "org.dunlin.desktop.chat-drafts", qos: .userInitiated)
-  var handle: NativeStoreReference?
+  private func updateReplyLanguage(_ reference: NativeStoreReference?) {
+    guard let reference else { return }
+    _ = dc_set_reply_language(reference.raw, AppLanguage.shared.code)
+  }
+  var handle: NativeStoreReference? {
+    didSet { updateReplyLanguage(handle) }
+  }
   let configurationQueue = DispatchQueue(label: "org.dunlin.desktop.configuration", qos: .utility)
-  var configurationWorker: NativeStoreReference?
+  var configurationWorker: NativeStoreReference? {
+    didSet { updateReplyLanguage(configurationWorker) }
+  }
   private var openingDesktop = false
   var inboundMCP: NativeMCPHost?
   var mcpReviewAlert: ToolApprovalPanel? {
-    chatRuns.values.first(where: { $0.remoteTask != nil })?.approval
+    currentMCPRun?.approval
       ?? selected.flatMap { chatRuns[$0]?.approval }
   }
-  var runMCPTaskID: String? { chatRuns.values.compactMap(\.remoteTask).first }
+  private var currentMCPRun: ChatRun? {
+    chatRuns.values.first { $0.remoteTask != nil && $0.epoch == identityEpoch }
+  }
+  var runMCPTaskID: String? { currentMCPRun?.remoteTask }
   var directory: URL
-  private var commandTemplatePreference: URL {
-    rootDirectory.appendingPathComponent("command-environment-path")
-  }
-
-  private nonisolated static func discoverCommandTemplate(default directory: URL, preference: URL) -> URL? {
-    if let saved = try? String(contentsOf: preference, encoding: .utf8),
-       saved.hasPrefix("/") {
-      return URL(fileURLWithPath: saved, isDirectory: true)
-    }
-    // An interrupted install can leave a marker after losing the files needed by the guest cloner.
-    let files = ["installed", "disk.img", "auxiliary.img", "hardware-model", "machine-identifier"]
-    let complete = files.allSatisfy { name in
-      let file = directory.appendingPathComponent(name)
-      guard let values = try? file.resourceValues(forKeys: [
-        .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
-      ]) else { return false }
-      return values.isRegularFile == true && values.isSymbolicLink == false && (values.fileSize ?? 0) > 0
-    }
-    return complete ? directory : nil
-  }
-
-  func chooseCommandTemplate() {
-    guard handle != nil else { return }
-    let epoch = identityEpoch
-    let panel = NSOpenPanel()
-    panel.title = "选择已准备好的 macOS 虚拟机目录"
-    panel.prompt = "使用此目录"
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.directoryURL = commandTemplate?.deletingLastPathComponent()
-    guard panel.runModal() == .OK, let directory = panel.url, identityEpoch == epoch else { return }
-    let template = directory.resolvingSymlinksInPath()
-    do {
-      let marker = template.appendingPathComponent("installed")
-      let values = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-      guard values.isRegularFile == true, values.isSymbolicLink != true else {
-        commandTemplateError = "这个目录缺少 macOS 安装记录。请选择 Dunlin 安装器完成安装的目录。"
-        return
-      }
-      try Data(template.path.utf8).write(to: commandTemplatePreference, options: .atomic)
-      commandTemplate = template
-      commandTemplateNeedsRestart = true
-      commandTemplateError = ""
-    } catch {
-      commandTemplateError = "无法登记该目录。请确认 macOS 已安装完成，且应用可以写入本地设置。"
-    }
-  }
-
   let rootDirectory: URL
   init() {
     NativeCommandSearchPath.install()
@@ -1110,7 +1232,8 @@ private struct ChatRunIssue {
         else { self.followupChecks.removeValue(forKey: chat) }
       }
     }
-    openDesktop()
+    guestLocked = FileManager.default.fileExists(atPath: guestLock.path)
+    if !guestLocked { openDesktop() }
   }
 
   func retryWorkspaceLoad() {
@@ -1118,18 +1241,18 @@ private struct ChatRunIssue {
   }
 
   private func openDesktop() {
-    guard handle == nil, !openingDesktop else { return }
+    guard !guestLocked, handle == nil, !openingDesktop else { return }
     do {
       try FileManager.default.createDirectory(
         at: rootDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
     } catch {
-      workspaceStartupError = "无法准备本地工作空间：\(error.localizedDescription)"
+      workspaceStartupError = appText("workspace.prepare_local_workspace_795688d20", "\(error.localizedDescription)")
       return
     }
     guard let pointer = dc_identity_open(rootDirectory.path) else {
-      workspaceStartupError = "身份目录无法打开。请关闭正在使用同一目录的客户端，再重试。"
+      workspaceStartupError = appText("workspace.couldnt_open_identity_folder_close_61d843e0f")
       return
     }
     let catalog = NativeIdentityReference(raw: pointer)
@@ -1137,41 +1260,35 @@ private struct ChatRunIssue {
       dc_identity_request(catalog.raw, "{\"op\":\"list\"}"),
       as: WorkspaceReply<[DesktopIdentity]>.self
     ), result.ok, let rows = result.data else {
-      workspaceStartupError = "无法读取本地身份列表，请检查后重试。"
+      workspaceStartupError = appText("workspace.couldnt_read_local_identities_check_81b1b44f3")
       return
     }
     let selectedIdentities = rows.filter(\.selected)
-    guard selectedIdentities.count == 1, let current = selectedIdentities.first else {
-      workspaceStartupError = "无法确定当前本地身份，请检查后重试。"
+    guard selectedIdentities.count == 1, let current = selectedIdentities.first, current.kind != "guest" else {
+      workspaceStartupError = appText("workspace.check_try_again_845c649d4")
       return
     }
     openingDesktop = true
     workspaceStartupError = nil
     let selectedDirectory = URL(fileURLWithPath: current.directory, isDirectory: true)
-    let defaultTemplate = rootDirectory.appendingPathComponent("workspace-guest-template", isDirectory: true)
-    let templatePreference = commandTemplatePreference
     let principal = current.id
     queue.async {
-      let template = Self.discoverCommandTemplate(default: defaultTemplate, preference: templatePreference)
-      var commandEnvironmentLoaded = false
       let h = dc_open(selectedDirectory.path).flatMap { raw -> NativeStoreReference? in
         guard dc_bind_identity(raw, principal) != 0 else {
           dc_close(raw)
           return nil
         }
         _ = dc_configure_platform_grants(raw, Bundle.main.bundleIdentifier ?? "org.dunlin.copilot")
-        commandEnvironmentLoaded = template.map { dc_configure_workspace_guest(raw, $0.path) != 0 } ?? false
         configureMCPVault(raw)
         configureWebSearchVault(raw)
         return NativeStoreReference(raw: raw)
       }
-      let templateOpened = commandEnvironmentLoaded
       let registry = h.flatMap { self.loadConfiguration($0) }
       let configurationWorker = h.flatMap { dc_open_agent_worker($0.raw) }.map { NativeStoreReference(raw: $0) }
       DispatchQueue.main.async {
         self.openingDesktop = false
         guard let h else {
-          self.workspaceStartupError = "无法打开本地数据。请确认没有另一份 Dunlin C 正在运行。"
+          self.workspaceStartupError = appText("workspace.couldnt_open_local_data_check_767c04696")
           return
         }
         self.directory = selectedDirectory
@@ -1179,16 +1296,13 @@ private struct ChatRunIssue {
         self.identityCatalog = catalog
         self.identities = rows
         self.restoreDesktopSettings()
-        self.commandTemplate = template
-        self.activeCommandTemplatePath = template?.path
-        self.commandTemplateNeedsRestart = false
-        self.commandEnvironmentLoaded = templateOpened
+        self.loadAgentLimits()
         self.handle = h
         self.configurationWorker = configurationWorker
         if let registry {
           self.acceptConfiguration(registry)
         } else {
-          self.error = "模型配置无法载入，原始设置保留。请先检查本地配置。"
+          self.error = appText("workspace.model_configuration_af3106ec6")
         }
         self.registerMemorySubjects()
         self.configureExtensionAssets()
@@ -1206,9 +1320,11 @@ private struct ChatRunIssue {
   }
 
   private func restoreDesktopSettings() {
-    guard let data = try? Data(contentsOf: directory.appendingPathComponent("settings.json")),
-      let saved = try? JSONDecoder().decode(DesktopSettings.self, from: data)
-    else { return }
+    guard let saved = decode(dc_read_macos_preferences(directory.path, 0), as: DesktopSettings.self)
+    else {
+      error = appText("workspace.couldnt_safely_read_identitys_settings_22e5b918a")
+      return
+    }
     profileID = saved.profileID
     defaultProfileID = saved.defaultProfileID ?? saved.profileID
     theme = saved.theme
@@ -1225,7 +1341,7 @@ private struct ChatRunIssue {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard let self else { return }
-        guard !self.quittingChats, !self.terminating else { continue }
+        guard !self.guestLocked, !self.quittingChats, !self.terminating else { continue }
         self.expireLimits()
         self.restoreNextChat()
         self.pollScheduledWake()
@@ -1243,13 +1359,42 @@ private struct ChatRunIssue {
   func saveSettings() {
     guard handle != nil else { return }
     do {
+      // 退出、切换身份和修改外观也会保存。原文件不可读时不能把缺省值写回去。
+      guard decode(dc_read_macos_preferences(directory.path, 0), as: DesktopSettings.self) != nil else {
+        error = appText("workspace.read_identity_6f9e5a885")
+        return
+      }
       let settings = DesktopSettings(
         profileID: profileID, theme: theme,
         showReasoning: showReasoning, context: contextPreferences,
         defaultProfileID: defaultProfileID, knowledge: knowledgePreferences,
         general: generalPreferences, media: mediaPreferences,settingsSection:settingsSection)
       let file = directory.appendingPathComponent("settings.json")
-      try JSONEncoder().encode(settings).write(to: file, options: .atomic)
+      let encoded = try JSONEncoder().encode(settings)
+      guard encoded.count <= 65536,
+        let known = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+      else {
+        error = appText("workspace.sets_more_kib_f2907eb4b")
+        return
+      }
+      // 保留 C 侧或后续版本写入的未知字段（如 hostExecDockerHost），
+      // 只替换本模型认识的顶层设置键，避免整份重写时静默丢配置。
+      var merged: [String: Any] = [:]
+      if let existing = try? Data(contentsOf: file),
+        let current = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+        merged = current
+      }
+      for key in ["profileID", "theme", "showReasoning", "context", "defaultProfileID",
+                  "knowledge", "general", "media", "settingsSection"] {
+        merged.removeValue(forKey: key)
+      }
+      for (key, value) in known { merged[key] = value }
+      let data = try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys])
+      guard data.count <= 65536 else {
+        error = appText("workspace.sets_more_kib_f2907eb4b")
+        return
+      }
+      try data.write(to: file, options: .atomic)
       try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     } catch { self.error = error.localizedDescription }
   }
@@ -1269,7 +1414,7 @@ private struct ChatRunIssue {
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch else { return }
         guard let rows else {
-          self.error = "聊天目录暂时不可读，原数据保留。"
+          self.error = appText("workspace.chat_directory_readable_db21bfec2")
           completion?(false)
           return
         }
@@ -1323,12 +1468,13 @@ private struct ChatRunIssue {
         self.loadTaskProgress(chat: id)
         self.loadTurnOutcomes(chat: id)
       } else {
-        self.error = "聊天记录暂时不可读，原始数据保留。请先核对恢复状态。"
+        self.error = appText("workspace.chat_records_temporarily_unrea_034465139")
         self.messageReadError = self.error
       }
     }
   }
-  func newChat(workspace: String = "", modelOverride:String? = nil, completion:((String?) -> Void)? = nil) {
+  func newChat(workspace: String = "", modelOverride:String? = nil, fromExternalTask: Bool = false,
+               completion:((String?) -> Void)? = nil) {
     guard canNavigateChats, pendingIdentitySwitch == nil, !terminating,
           !creatingChat, !switchingModel, !workspaceTransitioning, !attachmentInteraction, let h = handle
     else { completion?(nil); return }
@@ -1339,12 +1485,17 @@ private struct ChatRunIssue {
       } ?? defaultProfileID
     let id = UUID().uuidString
     if !workspace.isEmpty, let p = projects.first(where: { $0.path == workspace }), !p.available {
-      error = "项目目录不可用，请在项目属性中重新关联。"
+      error = appText("workspace.project_directory_8453edcab")
+      completion?(nil)
       return
     }
     creatingChat = true
     queue.async {
-      let ok = dc_add_chat(h.raw, id, workspace.isEmpty ? "新聊天" : "项目聊天", workspace)
+      let title = workspace.isEmpty ? appText("common.new_chat") : appText("workspace.item_chat_dc089a9cb")
+      // 外部新任务没有用户在本地选择的权限。创建时就固定逐次审批，避免继承其他聊天的默认值。
+      let ok = fromExternalTask
+        ? dc_add_chat_with_request_mode(h.raw, id, title, workspace)
+        : dc_add_chat(h.raw, id, title, workspace)
       var modelSaved = false
       if ok != 0,
         let data = try? JSONSerialization.data(withJSONObject: [
@@ -1366,10 +1517,10 @@ private struct ChatRunIssue {
           self.messages = []
           self.reload()
           self.reloadProjects()
-          if !saved { self.error = "聊天已创建，但默认模型未保存，请重新选择模型。" }
+          if !saved { self.error = appText("workspace.chat_created_but_a8b56184e") }
           completion?(saved ? id : nil)
         } else {
-          self.error = "创建聊天失败"
+          self.error = appText("workspace.failed_create_chat_a2e5764a2")
           completion?(nil)
         }
       }
@@ -1397,10 +1548,15 @@ private struct ChatRunIssue {
 
   func forgetRemovedProjectChats(_ ids: [String]) {
     let removed = Set(ids)
-    let changes = directory.appendingPathComponent("changes")
-    queue.async {
-      for id in ids {
-        try? FileManager.default.removeItem(at: changes.appendingPathComponent(id + ".json"))
+    if let handle, let principal = currentIdentity?.id, !removed.isEmpty {
+      let epoch = identityEpoch
+      queue.async {
+        let pending = removed.filter { dc_clear_removed_chat_cache(handle.raw, principal, $0) != DC_CHAT_REMOVED }
+        if !pending.isEmpty {
+          DispatchQueue.main.async {
+            if self.identityEpoch == epoch { self.error = appText("chat_batch.cache_pending", "\(pending.count)") }
+          }
+        }
       }
     }
     forgetDeletedChats(removed)
@@ -1423,20 +1579,31 @@ private struct ChatRunIssue {
     }
   }
 
-  func deleteReviewedChats(_ reviewed: [Chat], preserveMemories: Bool = false, completion: @escaping (Int) -> Void) {
-    guard !workspaceTransitioning, !creatingChat, !attachmentInteraction, let h = handle
+  func deleteReviewedChats(_ reviewed: [Chat], preserveMemories: Bool = false,
+                           reviews: [String: String], stoppedSchedule: Bool = false, stoppedTurn: Bool = false,
+                           completion: @escaping (Int) -> Void) {
+    // 归档子集即使只剩一个也不能推导出用户已确认清理中断的回合。
+    guard !workspaceTransitioning, !creatingChat, !attachmentInteraction, let h = handle,
+          let principal = currentIdentity?.id,
+          !(stoppedSchedule && stoppedTurn),
+          !(stoppedSchedule || stoppedTurn) || (reviewed.count == 1 && reviews[reviewed[0].id] != nil)
     else { completion(0); return }
     let epoch = identityEpoch
-    let dataDirectory = directory
-    let ids = Set(reviewed.map(\.id)).intersection(chats.map(\.id))
-      .filter { chatRuns[$0] == nil }
+    let current = Set(chats.map(\.id))
+    let ids = Set(reviewed.map(\.id)).intersection(current).filter { chatRuns[$0] == nil }
+    guard !ids.isEmpty else { completion(0); return }
     deletingChats = true
     queue.async {
-      let removed = Set(ids.filter { dc_delete_chat_preserving_memories(h.raw, $0, preserveMemories ? 1 : 0) != 0 })
-      for id in removed {
-        try? FileManager.default.removeItem(at: dataDirectory.appendingPathComponent("changes").appendingPathComponent(id + ".json"))
-      }
-      DispatchQueue.main.async {
+      var pending = 0, unknown = 0
+      let removed = Set(ids.filter { id in
+        guard let stamp = reviews[id] else { return false }
+        let outcome = dc_commit_reviewed_chat(h.raw, principal, id, preserveMemories ? 1 : 0, stamp,
+                                              stoppedTurn ? 2 : stoppedSchedule ? 1 : 0)
+        if outcome == DC_CHAT_CACHE_PENDING { pending += 1 }
+        if outcome == DC_CHAT_REMOVAL_UNKNOWN { unknown += 1 }
+        return outcome == DC_CHAT_REMOVED || outcome == DC_CHAT_CACHE_PENDING
+      })
+      DispatchQueue.main.async { [pending, unknown] in
         self.deletingChats = false
         guard self.identityEpoch == epoch else { return }
         self.forgetDeletedChats(removed)
@@ -1444,6 +1611,10 @@ private struct ChatRunIssue {
         self.reloadProjects()
         self.reloadGrants()
         completion(removed.count)
+        var issues = [String]()
+        if pending > 0 { issues.append(appText("chat_batch.cache_pending", "\(pending)")) }
+        if unknown > 0 { issues.append(appText("chat_batch.unknown", "\(unknown)")) }
+        if !issues.isEmpty { self.error = issues.joined(separator: "\n") }
       }
     }
   }
@@ -1460,7 +1631,7 @@ private struct ChatRunIssue {
       } else if more < 0 {
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else { return }
-          self.indexWarning = "本地索引整理未完成；原始聊天已保留，可在聊天检索设置中查看和重试。"
+          self.indexWarning = appText("workspace.local_indexing_complete_afcf3f837")
           self.reloadIndexStatus()
         }
       } else {
@@ -1501,12 +1672,13 @@ private struct ChatRunIssue {
           && self.search == query && self.searchProject == project && self.searchDays == days {
           self.hits = rows ?? []
           self.searchedQuery = query
-          self.searchFailure = rows == nil ? "本地索引暂不可用，请到检索设置检查整理状态。" : nil
+          self.searchFailure = rows == nil ? appText("workspace.local_indexes_available_9bc40ce55") : nil
         }
       }
     }
   }
   func send() {
+    guard !guestLocked else { return }
     guard canSendMessage else { return }
     if selectedChatBusy, let chat = selected {
       enqueueFollowup(chat)
@@ -1514,7 +1686,7 @@ private struct ChatRunIssue {
     }
     if let chat = selected, let objective = GoalComposerRequest.objective(in: draft) {
       guard pendingAttachment == nil, queuedAttachments.isEmpty else {
-        error = "请先移除待发附件，再使用 /goal。"
+        error = appText("workspace.remove_attachments_before_4b17b263f")
         return
       }
       goalComposerRequest = GoalComposerRequest(chat: chat, epoch: identityEpoch, objective: objective,
@@ -1579,7 +1751,7 @@ private struct ChatRunIssue {
                       "sequence": sequence, "sourceHash": hash], as: NoData.self) { result in
       guard result.ok else {
         self.creatingChat = false
-        self.error = "无法编辑这条消息，请刷新聊天或先结束未决回合。"
+        self.error = appText("workspace.couldnt_edit_message_refresh_chat_0ec80c941")
         return
       }
       self.drafts[child] = message.content
@@ -1590,11 +1762,11 @@ private struct ChatRunIssue {
     }
   }
   func run(input: String?, agent: AgentJob? = nil, retry:String? = nil, remote:NativeMCPRun? = nil,
-           expandContext:Bool = false, allowCredentialInteraction:Bool = false,
+           expandContext:Bool = false,
            goal: GoalContinuation? = nil, goalChat: String? = nil, scheduled: ScheduledWake? = nil,
            followup: ChatFollowupTarget? = nil, restart: ChatRestart? = nil) {
     let foreground = agent == nil && remote == nil && scheduled == nil
-    guard !quittingChats, (foreground ? canNavigateChats : !busy), !switchingModel, !checkingConnection,
+    guard !guestLocked, !quittingChats, (foreground ? canNavigateChats : !busy), !switchingModel, !checkingConnection,
       !configSaving, configurationReady, !workspaceTransitioning, pendingIdentitySwitch == nil,
       !terminating, !creatingChat, let owner = handle,
       let id = restart?.chat ?? scheduled?.chat ?? followup?.chat ?? goalChat ?? selected, chatRuns[id] == nil, followupChecks[id] == nil,
@@ -1607,15 +1779,28 @@ private struct ChatRunIssue {
     let backgroundSchedule = scheduled != nil && selected != id
     cancelGoalWake(chat: id)
     if runRow?.unsupportedCheckpoint == true {
-      error = "此回合使用不再支持的存档格式，请新建聊天；原记录可查看或删除。"
+      error = appText("workspace.round_uses_archive_beaf703b4")
       return
     }
     if p.hasContextBudgetConflict {
-      error = "模型上下文预算、输出预留或输入上限不匹配，请在模型设置中调整。"
+      error = appText("workspace.model_context_budgets_output_p_697371d06")
       return
     }
-    if scheduled == nil && reincludeSelections[id] != nil && p.contextRange == nil {
-      error = "请先配置当前模型的上下文预算，以便核对所选原文能否放入请求。"
+    // 自动排队、后台任务及恢复不能代用正在编辑的下一轮选择。
+    let useSelection = foreground && goal == nil && restart == nil && retry == nil &&
+      selected == id && input != nil && (followup?.includeSelections ?? true)
+    let sourceSelection = useSelection ? reincludeSelections[id] : nil
+    if sourceSelection != nil && p.contextRange == nil {
+      error = appText("workspace.configure_context_budget_07725398f")
+      return
+    }
+    // 发送和执行之间可能等待检索。先固定本条消息的缺省权限，失败时保留用户草稿。
+    let visibleGoal = goal != nil && selected == id && input == nil && route == "chat" && conversationPage == "chat"
+    let needsLivePermissions = foreground && retry == nil && (runRow?.active == false || followup != nil)
+      && (visibleGoal || (goal == nil && input != nil))
+    let livePermissions = needsLivePermissions ? NativeLivePermissions(directory: directory, chat: id) : nil
+    if needsLivePermissions && livePermissions == nil {
+      error = appText("workspace.couldnt_read_tool_permissions_run_e1d1968fc")
       return
     }
     if restart == nil && scheduled == nil && followup == nil && selected == id {
@@ -1631,9 +1816,6 @@ private struct ChatRunIssue {
       _ = input
     }
     activeAgentID = agent?.id
-    let visibleGoal = goal != nil && selected == id && input == nil && route == "chat" && conversationPage == "chat"
-    let livePermissions = foreground && retry == nil && (runRow?.active == false || followup != nil) &&
-      (visibleGoal || (goal == nil && input != nil)) ? NativeLivePermissions() : nil
     let nextPermission = foreground && input != nil && retry == nil ? futurePermission(for: id) : nil
     let run = ChatRun(chat: id, profile: p, row: runRow, remoteTask: remote?.task, foreground: foreground, scheduled: scheduled != nil,
                       epoch: identityEpoch, livePermissions: livePermissions,
@@ -1710,7 +1892,7 @@ private struct ChatRunIssue {
             })?["model"] as? String
         } else if name == "tool.start" {
           if !run.runningTools.contains(where: { $0.callID == text }) {
-            run.runningTools.append(ActiveToolSummary(callID: text, summary: "正在执行工具…"))
+            run.runningTools.append(ActiveToolSummary(callID: text, summary: appText("workspace.executing_tools_1e3efa0ac")))
           }
         } else if name == "tool.running_summary" {
           guard let tool = try? JSONDecoder().decode(ActiveToolSummary.self, from: Data(text.utf8)) else { return }
@@ -1719,6 +1901,11 @@ private struct ChatRunIssue {
         } else if ActiveToolSummary.exitEvents.contains(name) {
           run.runningTools.removeAll { $0.callID == text }
           if let label = agentActivityLabel(for: name, payload: text) { run.activity.append(label) }
+        } else if name == "agent.children" || name == "agent.children.states" {
+          guard let summary = childAgentSummary(text) else { return }
+          run.childSummary = summary
+          // 状态事件不携带任务正文。仅在协作页可见时，按当前身份重新读取任务与失败分类。
+          if name == "agent.children.states", self.route == "agents" { self.reloadAgentJobs() }
         } else if name == "agent.child.progress" {
           if Date().timeIntervalSince(self.agentProgressReadAt)>0.5 {
             self.agentProgressReadAt = Date();self.reloadAgentJobs()
@@ -1746,7 +1933,7 @@ private struct ChatRunIssue {
             ["op": "chat.messages", "chat": id, "through": commit.through], as: [Message].self
           ) { reply in
             guard self.chatRuns[id]?.id == uiRun, reply.ok, let rows = reply.data,
-              let settle = run.cursor.apply(ticket)
+              let settle = run.cursor.applySnapshot(ticket)
             else { return }
             if settle {
               run.live = ""
@@ -1774,7 +1961,7 @@ private struct ChatRunIssue {
       if box.isCancelled() || (remote != nil && tool == "temporary_path_access") { return 0 }
       let review = dc_current_command_review().map { String(cString: $0) }
       let risk = dc_current_approval_risk().map { String(cString: $0) }
-      if let remote, remote.terminalReview {
+      if let remote, remote.terminalReview || remote.reviewExceptionsInTerminal {
         guard remote.service.beginReview(remote.task,tool:tool,arguments:args) else { return 0 }
         dc_approval_waiting_for_user()
         var value = remote.service.pollReview(remote.task,cancelled:box.isCancelled())
@@ -1792,22 +1979,17 @@ private struct ChatRunIssue {
         defer { dc_free(raw) }
         return LocalDockerImage.inventory(String(cString: raw))
       }()
-      let decision = DispatchSemaphore(value:0)
-      var answer:Int32 = 0
-      var waitingForUser = false
+      guard let decision = NativeApproval() else {
+        if let remote { remote.service.phase(remote.task,"running") }
+        return 0
+      }
       DispatchQueue.main.async {
         guard !box.isCancelled(), self.identityEpoch == runEpoch,
-              let run = self.chatRuns[id], run.id == uiRun else { decision.signal(); return }
-        self.reviewTool(tool, args, inventory: inventory, risk: risk, review: review, run: run, willPresent: {
-          waitingForUser = true
-          decision.signal()
-        }) { value in answer=value;decision.signal() }
+              let run = self.chatRuns[id], run.id == uiRun else { decision.cancel(); return }
+        self.reviewTool(tool, args, inventory: inventory, risk: risk, review: review, run: run,
+                        willPresent: decision.present, completion: decision.finish)
       }
-      decision.wait()
-      if waitingForUser {
-        dc_approval_waiting_for_user()
-        decision.wait()
-      }
+      let answer = decision.wait(box)
       if let remote { remote.service.phase(remote.task,"running") }
       return box.isCancelled() ? 0 : answer
     }
@@ -1834,7 +2016,7 @@ private struct ChatRunIssue {
     let runProject = projects.first { $0.id == runRow?.project }
     let selfRunTools = remote.map { $0.tools == "ask" ? "ask" : "noTools" } ?? (runProject?.policy ?? "ask")
     let explicitReferences =
-      restart == nil && isProject && remote == nil && goal == nil && scheduled == nil && followup == nil
+      useSelection && isProject
       ? selectedProjectReferences.keys.sorted().map {
         ["path": $0, "sha256": selectedProjectReferences[$0]!]
       } : []
@@ -1842,8 +2024,7 @@ private struct ChatRunIssue {
     let ptcOnly = remote?.ptcOnly == true || (
       projectTurn && generalPreferences.projectPTCOnly && remote == nil && scheduled == nil && selfRunTools != "noTools")
     let autoInbox = generalPreferences.projectInboxAutoTurn && projectTurn && input != nil
-      && agent == nil && retry == nil && remote == nil && goal == nil && scheduled == nil && !ptcOnly && followup == nil
-    let sourceSelection = remote == nil && goal == nil && scheduled == nil && followup == nil ? reincludeSelections[id] : nil
+      && useSelection && !ptcOnly
     let contextPolicy = contextPreferences
     let knowledgePolicy = knowledgePreferences
     let configurationRevision = configRevision
@@ -1869,11 +2050,17 @@ private struct ChatRunIssue {
         DispatchQueue.main.async {
           self.finishRunAdmission(id: id, runID: uiRun, input: input,
             restoreDraft: followup == nil,
-            issue: ChatRunIssue(message: "无法建立本次工具调用的取消控制，尚未执行操作，请重试。"))
+            issue: ChatRunIssue(message: appText("workspace.unable_create_cancellation_d8382b116")))
         }
         return
       }
       defer { _ = dc_set_approval_audit_provider(h.raw, nil) }
+      // 服务线程只唤醒匹配的执行根，解除绑定后才释放回调。
+      let ownerRoot = dc_owner_root_attach(h.raw, { context in
+        guard let context else { return }
+        Unmanaged<Callbacks>.fromOpaque(context).takeUnretainedValue().cancel()
+      }, Unmanaged.passUnretained(box).toOpaque())
+      defer { withExtendedLifetime((box, h)) { dc_owner_root_detach(ownerRoot) } }
       // The run may clear the submitted draft only after its queued save.
       pendingDrafts.sync {}
       let mapped = self.coreModelSettings(h, id: p.id, revision: configurationRevision)
@@ -1903,7 +2090,7 @@ private struct ChatRunIssue {
       }
       if let remote { remote.service.phase(remote.task,"waiting_credential") }
       let credential = box.isCancelled() ? .success("")
-        : modelCredential(p, directory: credentialDirectory, allowInteraction: allowCredentialInteraction,
+        : modelCredential(p, directory: credentialDirectory, allowInteraction: false,
                           admittedTurn: admittedTurn)
       guard case .success(let secret) = credential else {
         if let remote { remote.service.finish(remote.task,state:"failed",text:"Native credential authorization required") }
@@ -1913,7 +2100,7 @@ private struct ChatRunIssue {
             var failure = ChatRunIssue(message: error.localizedDescription)
             failure.turnCredentialIssue = admittedTurn != nil
             if admittedTurn != nil, case .missing = error {
-              failure.message = "原回合的 API 密钥已不可用，未发送恢复请求。恢复原钥匙串条目后可继续本轮。"
+              failure.message = appText("workspace.api_key_00297b5a6")
             }
             if agent == nil && remote == nil {
               failure.credential = (runEpoch, id, p.id)
@@ -1944,7 +2131,13 @@ private struct ChatRunIssue {
       }
       if let queueRevision { settings["desktop_attachment_queue"] = queueRevision }
       if let basis = remote?.followupBasis { settings["desktop_followup_basis"] = basis }
-      if remote?.terminalReview == true { settings["desktop_terminal_review"] = true }
+      if let delivery = remote?.delivery { settings["desktop_delivery"] = delivery }
+      if let selection = remote?.turnInput { settings["desktop_turn_input"] = selection }
+      if remote?.commandInput == true { settings["desktop_command_input"] = true }
+      if remote?.terminalReview == true {
+        settings["desktop_terminal_review"] = true
+        if remote?.persistentShell == true { settings["desktop_persistent_shell"] = true }
+      }
       if remote != nil { settings["desktop_native_round_budget"] = true }
       if let turnTimeoutSeconds, settings["task_timeout_ms"] == nil {
         let milliseconds = turnTimeoutSeconds * 1_000
@@ -1965,7 +2158,7 @@ private struct ChatRunIssue {
         ]
       }
       let budget = p.contextRange
-      if budget != nil || p.knownInputLimit != nil {
+      if budget != nil || p.knownInputLimit != nil || (contextPolicy.automatic && !p.hasKnownContextWindow) {
         if p.maxOutput > 0, let budget { settings["max_tokens"] = Int(budget.output) }
         var policy = contextPolicy.request(for:p, budget:budget)
         if expandContext, let budget { policy["selectedLimit"] = Int(budget.maximum) }
@@ -1984,16 +2177,14 @@ private struct ChatRunIssue {
       let raw: UnsafeMutablePointer<CChar>? = withExtendedLifetime(livePermissions) {
         if checkpointFailed || box.isCancelled() { return nil }
         if let task = agent { return dc_agent_execute(h.raw, task.id, json, secret, &observer) }
-        let renewalReference = allowCredentialInteraction && p.authentication == "kimi-account"
-          ? p.keychainID : nil
         if let retry {
-          return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
+          return withAgentModelVault { vault in
             dc_retry_chat_turn_with_vault(h.raw, id, json, retry, &observer, secret, &vault)
           }
         }
         if let goal {
           return withLocalEmbeddingVault(directory: credentialDirectory) { vault in
-            dc_goal_continue_with_live_permissions(h.raw, id, json, goal.id, goal.revision,
+            dc_chat_worker_continue_goal_with_live_permissions(h.raw, id, json, goal.id, goal.revision,
             &observer, secret, &vault, livePermissions?.raw)
           }
         }
@@ -2008,7 +2199,7 @@ private struct ChatRunIssue {
               dc_run_native_message_with_knowledge(h.raw,id,json,text,&observer,secret,&inputCommitted,&embedding)
             }
           }
-          return withAgentModelVault(authorizedKimiReference: renewalReference) { vault in
+          return withAgentModelVault { vault in
             if let followup {
               return dc_run_chat_followup(h.raw, id, p.id, followup.item.id, json, text,
                 &observer, secret, &inputCommitted, &vault, prepared, livePermissions?.raw)
@@ -2060,11 +2251,12 @@ private struct ChatRunIssue {
           (result["status"] == "failed" && result["followupTerminal"] == "settled")
         let drainID = foreground && safeTerminal && !box.isCancelled() ? UUID() : nil
         if let drainID { self.followupChecks[id] = drainID }
+        let limitReason = AgentTurnOutcome.limitReason(result["text"])
         if run.restartOnQuit, result["status"] == "cancelled", let token = result["retryRun"] {
           self.rememberRun(run, token: token, exiting: true)
         } else if run.restartable, !run.callbacks.isCancelled(), result["status"] == "failed",
                   let token = result["retryRun"],
-                  result["text"] == "model HTTP 429 (quota exhausted)" || result["text"] == "model HTTP 429 (rate limited)" {
+                  limitReason != DC_AGENT_NO_RATE_LIMIT {
           self.waitForQuota(run, token: token, model: p, previous: restart?.quota)
         } else if run.restartable {
           self.forgetRun(id)
@@ -2089,38 +2281,44 @@ private struct ChatRunIssue {
           case "denied":
             switch result["text"] {
             case "permission denied":
-              issue.message = "本次工具请求未获授权。已完成的操作保留，可在工具记录中查看。"
+              issue.message = appText("workspace.tool_request_8b81dc787")
             case "Local project command helper failed code signature validation":
               issue.message = Self.commandEnvironmentSignatureUnavailable
-            case "macOS workspace execution requires a configured Dunlin guest",
-                 "macOS background commands require a configured Dunlin workspace guest":
+            case "macOS workspace execution requires an authenticated local executor",
+                 "macOS background command execution is unavailable":
               issue.message = Self.commandEnvironmentUnavailable
             case let reason?:
-              issue.message = "工具调用被阻止。" + reason
+              issue.message = appText("workspace.tool_call_stopped_ae5843243") + reason
             case nil:
-              issue.message = "工具调用被阻止。可在工具记录中核对授权决定和执行结果。"
+              issue.message = appText("workspace.tool_call_blocked_32214bc46")
             }
           case "busy": issue.message = agentBusyMessage(result["text"])
           case "unknown":
             issue.unknownEffect = true
-            issue.message = "执行结果尚未确认，请先核对工具记录，避免重复执行。"
-          case "failed" where result["text"] == "model HTTP 429 (quota exhausted)":
-            issue.message = "服务商报告额度已用尽或余额不足。请在模型面板核对额度后继续。"
-          case "failed" where result["text"] == "model HTTP 429 (rate limited)":
-            issue.message = "服务商暂时限流。已完成的工具结果已保存，可稍后继续本轮。"
-          case "timeout": issue.message = "请求超时。已完成的操作保留，请查看工具记录。"
+            issue.message = appText("workspace.implementation_results_yet_acc4c502e")
+          case "failed" where limitReason == DC_AGENT_QUOTA_EXHAUSTED:
+            issue.message = appText("workspace.service_provider_reports_8d2583612")
+          case "failed" where limitReason == DC_AGENT_RATE_LIMITED:
+            issue.message = appText("workspace.service_provider_temporarily_6c63b1a65")
+          case "timeout": issue.message = appText("workspace.request_timeout_completed_oper_cec8c14a5")
           case "budget" where outputLimit:
-            issue.message = "模型达到本次输出上限，可以继续本轮。"
+            issue.message = appText("workspace.model_reaches_847c42872")
           case "budget" where result["text"] == "model context window exceeded":
-            issue.message = "本轮内容超过服务端的模型上下文上限。已完成的操作保留，可在工具记录中查看。"
-          case "round_paused": issue.message = "已达到本段模型轮次上限。可继续当前任务，已完成的工具结果会保留。"
-          case "cancelled": issue.message = issue.compactionFailed ? "已取消整理，原始聊天保留。" : "本次请求已停止，聊天与已完成的操作保留。"
-          default: issue.message = "请求未完成：" + (result["text"] ?? "请检查连接后重试")
+            issue.message = appText("workspace.contents_round_539963048")
+          case "round_paused": issue.message = appText("workspace.maximum_number_models_857b41ced")
+          case "cancelled": issue.message = issue.compactionFailed ? appText("workspace.canceled_original_chat_reserve_4783af3ed") : appText("workspace.request_stopped_5a62a4b1a")
+          default: issue.message = ModelConnectionFeedback.chat(result,
+            authentication: admittedTurn?.authentication ?? p.authentication)
+            ?? (appText("workspace.request_completed_2b749830e") + (result["text"].map(appLabel) ?? appText("workspace.check_connection_try_b3dcf38e0")))
           }
           if scheduled == nil && agent == nil && remote?.followupBasis == nil && followup == nil && !acceptedInput { self.restoreUnsentDraft(input, chat: id) }
-        } else if remote?.followupBasis == nil && goal == nil && scheduled == nil && followup == nil {
-          self.reincludeSelections.removeValue(forKey:id)
-          if self.selected == id { self.selectedProjectReferences = [:] }
+        }
+        if useSelection && (acceptedInput || result["status"] == "completed") {
+          if let sourceSelection, let current = self.reincludeSelections[id],
+             current.record == sourceSelection.record, current.digests == sourceSelection.digests {
+            self.reincludeSelections.removeValue(forKey: id)
+          }
+          if self.selected == id && !explicitReferences.isEmpty { self.selectedProjectReferences = [:] }
         }
         if scheduled == nil || !backgroundSchedule { self.chatRunIssues[id] = issue }
         if self.selected == id {
@@ -2180,7 +2378,7 @@ private struct ChatRunIssue {
           guard reply?.ok == true else {
             DispatchQueue.main.async {
               self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: followup == nil,
-                issue: ChatRunIssue(message: "未能保存下一回合的工具权限，请核对聊天状态后继续。"))
+                issue: ChatRunIssue(message: appText("workspace.couldnt_save_tool_permissions_next_df8065ce0")))
             }
             return
           }
@@ -2193,8 +2391,8 @@ private struct ChatRunIssue {
         guard let raw = dc_open_chat_worker(owner.raw, id) else {
           DispatchQueue.main.async {
             self.finishRunAdmission(id: id, runID: uiRun, input: input, restoreDraft: followup == nil,
-              issue: ChatRunIssue(message: box.isCancelled() ? "本次请求已停止。"
-                : "无法建立聊天执行连接，请重试。"))
+              issue: ChatRunIssue(message: box.isCancelled() ? appText("workspace.request_discontinued_43a8db5c9")
+                : appText("workspace.couldnt_connect_chat_service_try_e9a8a64e6")))
           }
           return
         }
@@ -2239,7 +2437,7 @@ private struct ChatRunIssue {
         self.followupChecks.removeValue(forKey: chat)
         if requiresSelection && self.selected != chat { return }
         if allowed {
-          self.run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head))
+          self.run(input: head.text, followup: ChatFollowupTarget(chat: chat, item: head, includeSelections: false))
         }
         completion(self.isChatRunning(chat))
       }
@@ -2279,6 +2477,8 @@ private struct ChatRunIssue {
   }
 
   private func endChatRun(_ chat: String) {
+    // 外部取消可先于 MCP 轮询结束等待。趁本回合仍可定位，关闭它自己的未决面板。
+    chatRuns[chat]?.approval?.cancel()
     if let model = chatRuns[chat]?.refreshQuotaAfterRun {
       refreshAfterRetry(model, chat: chat)
     }
@@ -2403,6 +2603,13 @@ private struct ChatRunIssue {
   }
 
   func stop() {
+    // MCP 独占执行期间，轮询已在主线程匹配任务。不能连带撤销其他聊天的目标唤醒。
+    if let run = currentMCPRun {
+      stopping = true
+      run.cancel()
+      if selected == run.chat { publishRun() }
+      return
+    }
     cancelGoalWake()
     if !helperWorkers.isEmpty {for worker in helperWorkers.values {worker.cancel()};stopping=true;if agentWorkers.isEmpty {return}}
     if !agentWorkers.isEmpty {
@@ -2447,7 +2654,7 @@ private struct ChatRunIssue {
         let reply = self.decode(raw, as: WorkspaceReply<ChatFollowupQueue>.self)
         DispatchQueue.main.async {
           guard valid(), self.handle === handle, reply?.ok == true else {
-            if valid() { self.turnOutcomesError = "未能提交镜像清单或修改意见，本次删除未获授权。" }
+            if valid() { self.turnOutcomesError = appText("workspace.mirror_list_amendments_619faa5cc") }
             finish(nil); return
           }
           self.readFollowups(run.chat)
@@ -2467,11 +2674,11 @@ private struct ChatRunIssue {
       case .review(let items):
         guard !items.isEmpty, Set(items).isSubset(of: choices) else { finish(nil); return }
         let alert = ToolApprovalPanel()
-        alert.messageText = "允许删除清单中的 \(items.count) 个本机 Docker 镜像？"
-        alert.informativeText = "仅本回合有效，每个完整 ID 最多一次。逐项检查标签和所有容器引用，跳过使用中的镜像。不强删，不清理其他镜像。"
+        alert.messageText = appText("workspace.allows_removal_local_f05953ad8", "\(items.count)")
+        alert.informativeText = appText("workspace.round_valid_only_bdb1754bb")
         alert.accessoryView = DockerImageChecklist.preview(items)
-        alert.addButton(withTitle: "允许清单中的 \(items.count) 项")
-        alert.addButton(withTitle: "拒绝")
+        alert.addButton(withTitle: appText("workspace.items_permitted_list_2e32c657a", "\(items.count)"))
+        alert.addButton(withTitle: appText("common.deny"))
         alert.buttons[0].setAccessibilityIdentifier("approval.allowChecklist")
         alert.buttons[1].setAccessibilityIdentifier("approval.deny")
         presentChatReview(alert, run: run) { [self] result in
@@ -2481,6 +2688,7 @@ private struct ChatRunIssue {
           let rest = items.filter { $0.id != current.id }
           guard !rest.isEmpty else { finish(audit); return }
           let ids = rest.map(\.id).joined(separator: "\n")
+          // 这是交给模型的执行约束，须逐字保留工具名与清单边界，界面翻译不能改写。
           let instruction = "清单中剩余待处理的本机镜像如下。每个完整 ID 单独调用 host_exec 的 docker image rm，核对 job_output。不要重复或扩大删除范围。\n" + ids
           steer(instruction) {
             run.imageGrant.replace(rest, audit: audit)
@@ -2501,14 +2709,15 @@ private struct ChatRunIssue {
             path.hasPrefix("/"), ["file", "directory"].contains(scope),
             ["read", "readWrite"].contains(access) else { completion(0); return }
       let alert = ToolApprovalPanel()
-      alert.window.title = "临时路径授权"
-      alert.messageText = scope == "directory" ? "允许读写这个目录？" :
-        (access == "read" ? "允许读取这个文件？" : "允许读写这个文件？")
-      alert.informativeText = path + (scope == "directory" ? "\n范围：此目录及其内的文件。" : "\n范围：仅此文件。")
-      alert.informativeText += "\n默认仅本次任务。也可允许到本应用中的这条聊天结束或撤销。"
-      for (title, identifier) in [("仅本次任务", "approval.allowOnce"),
-                                  ("拒绝", "approval.deny"),
-                                  ("本会话有效", "approval.allowSession")] {
+      alert.window.identifier = NSUserInterfaceItemIdentifier("approval.temporary-path")
+      alert.window.title = appText("workspace.temporary_path_authorization_fd706b269")
+      alert.messageText = scope == "directory" ? appText("workspace.allow_read_write_624130b9e") :
+        (access == "read" ? appText("workspace.allow_read_file_e102876de") : appText("workspace.allow_read_write_ccddda3d5"))
+      alert.informativeText = path + (scope == "directory" ? appText("workspace.scope_catalogue_b800df43a") : appText("workspace.scope_document_alone_9132cd73c"))
+      alert.informativeText += appText("workspace.defaults_only_task_95c46241e")
+      for (title, identifier) in [(appText("workspace.mission_only_e280104fd"), "approval.allowOnce"),
+                                  (appText("common.deny"), "approval.deny"),
+                                  (appText("workspace.ben_good_chater_7fedfba51"), "approval.allowSession")] {
         alert.addButton(withTitle: title)
         alert.buttons.last?.setAccessibilityIdentifier(identifier)
       }
@@ -2553,10 +2762,10 @@ private struct ChatRunIssue {
     }
     let alert = toolReviewAlert(tool, arguments, workspace: run.workspace, review: review)
     if review == nil && tool != "docker_remove_stopped" && tool != "host_exec" {
-      alert.addButton(withTitle: "本回合内允许同类")
+      alert.addButton(withTitle: appText("workspace.allows_same_type_cb2781d66"))
       alert.buttons.last?.setAccessibilityIdentifier("approval.allowTurnClass")
       alert.buttons.last?.isEnabled = scopedClass != nil
-      alert.informativeText += "\n" + (scopedClass?.0.explanation ?? "此操作需要逐次批准。")
+      alert.informativeText += "\n" + (scopedClass?.0.explanation ?? appText("workspace.operation_requires_approval_a45d238cd"))
     }
     willPresent()
     presentChatReview(alert, run: run) { [self] result in
@@ -2589,9 +2798,9 @@ private struct ChatRunIssue {
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch, self.selected == chat else { return }
         if revoked {
-          if let review = self.chatRuns[chat]?.approval, review.window.title == "临时路径授权" { review.cancel() }
+          if let review = self.chatRuns[chat]?.approval, review.window.identifier?.rawValue == "approval.temporary-path" { review.cancel() }
         } else {
-          self.error = "无法撤销临时路径授权。"
+          self.error = appText("workspace.couldnt_revoke_temporary_path_access_2f3ae2645")
         }
       }
     }
@@ -2599,16 +2808,20 @@ private struct ChatRunIssue {
 
   private func presentChatReview(_ alert: ToolApprovalPanel, run: ChatRun,
                                  completion: @escaping (NSApplication.ModalResponse) -> Void) {
-    if let task = run.remoteTask { alert.informativeText += "\n来源：本机 MCP 任务 " + task }
-    alert.informativeText += "\n聊天：" + run.title
+    if let task = run.remoteTask { alert.informativeText += appText("workspace.source_local_mcp_tasks_848a78517") + task }
+    alert.informativeText += appText("workspace.chat_0b0df44e3") + run.title
     alert.window.setAccessibilityIdentifier("chat.approval." + run.chat)
+    objectWillChange.send()
     run.approval = alert
-    // A foreground review is independent of the workspace window and other chats.
+    // 前台请求独立显示。切换聊天或应用后，原聊天仍能找回这一个窗口。
     let parent = run.foreground ? nil :
       NSApp.windows.first { $0.isVisible && !($0 is NSPanel) && $0.identifier?.rawValue.hasPrefix("workspace") == true }
         ?? NSApp.windows.first { $0.isVisible && !($0 is NSPanel) }
-    alert.present(for: parent) { [weak run] response in
-      run?.approval = nil
+    alert.present(for: parent) { [weak self, weak run, weak alert] response in
+      if let run, let alert, run.approval === alert {
+        self?.objectWillChange.send()
+        run.approval = nil
+      }
       completion(response)
     }
   }
@@ -2618,9 +2831,9 @@ private struct ChatRunIssue {
           let plan = values["plan"] as? String else { completion(0); return }
     let reviewEpoch = identityEpoch
     let alert = ToolApprovalPanel()
-    alert.window.title = "审核执行计划"
-    alert.messageText = "审核执行计划"
-    alert.informativeText = "执行计划中的工具操作仍按当前权限设置处理。"
+    alert.window.title = appText("workspace.review_implementation_plan_f0aac9c2c")
+    alert.messageText = appText("workspace.review_implementation_plan_f0aac9c2c")
+    alert.informativeText = appText("workspace.tool_operation_d431d7428")
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 535, height: 230))
     scroll.widthAnchor.constraint(equalToConstant: 535).isActive = true
     scroll.heightAnchor.constraint(equalToConstant: 230).isActive = true
@@ -2636,9 +2849,9 @@ private struct ChatRunIssue {
     text.setAccessibilityIdentifier("plan.review.text")
     scroll.documentView = text
     alert.accessoryView = scroll
-    alert.addButton(withTitle: "批准计划")
-    alert.addButton(withTitle: "继续规划")
-    alert.addButton(withTitle: "关闭并结束本轮")
+    alert.addButton(withTitle: appText("permission_mode_picker.approval_plan_daed57d0a"))
+    alert.addButton(withTitle: appText("workspace.continue_planning_680ea97da"))
+    alert.addButton(withTitle: appText("workspace.close_close_a6fa73c99"))
     alert.closeResponse = .alertThirdButtonReturn
     alert.buttons[0].setAccessibilityIdentifier("plan.review.approve")
     alert.buttons[1].setAccessibilityIdentifier("plan.review.return")
@@ -2662,11 +2875,11 @@ private struct ChatRunIssue {
       feedback.textContainer?.widthTracksTextView = true
       feedback.textContainerInset = NSSize(width: 6, height: 7)
       feedback.setAccessibilityIdentifier("plan.review.feedback")
-      feedback.setAccessibilityLabel("退回反馈（可选）")
+      feedback.setAccessibilityLabel(appText("permission_mode_picker.return_feedback_optional_aa5bf9c7f"))
       feedbackScroll.documentView = feedback
       let status = NSTextField(labelWithString: "")
       stack.addArrangedSubview(scroll)
-      stack.addArrangedSubview(NSTextField(labelWithString: "退回反馈（可选）"))
+      stack.addArrangedSubview(NSTextField(labelWithString: appText("permission_mode_picker.return_feedback_optional_aa5bf9c7f")))
       stack.addArrangedSubview(feedbackScroll)
       stack.addArrangedSubview(status)
       alert.accessoryView = stack
@@ -2674,7 +2887,7 @@ private struct ChatRunIssue {
       alert.validateResponse = { [weak self, weak run] response in
         guard response == .alertSecondButtonReturn, !feedback.string.isEmpty else { return true }
         guard feedback.string.utf8.count <= limit else {
-          status.stringValue = "反馈须在 \(limit) 字节内。"
+          status.stringValue = appText("workspace.feedback_must_within_bytes_0642152d7", "\(limit)")
           return false
         }
         guard self?.handle === handle, let run, !run.callbacks.isCancelled() else { return true }
@@ -2688,7 +2901,7 @@ private struct ChatRunIssue {
           if let result = try? JSONDecoder().decode(WorkspaceReply<Bool>.self, from: Data(String(cString: reply).utf8)),
              result.ok { return true }
         }
-        status.stringValue = "无法提交反馈。请确认当前审核仍有效。"
+        status.stringValue = appText("workspace.possible_a1e6eadff")
         return false
       }
     }
@@ -2713,23 +2926,34 @@ private struct ChatRunIssue {
       && (argv.first == "rmi" || argv.starts(with: ["image", "rm"]) || argv.starts(with: ["image", "remove"]))
     let removal = tool == "docker_remove_stopped" || imageRemoval
     if imageRemoval {
-      alert.messageText = "删除这个本机 Docker 镜像？"
-      alert.informativeText = "当前无法显示批量清单。仅允许下方完整 ID 对应的镜像，执行前核对标签与全部容器引用。不强删，不清理其他镜像。"
+      alert.messageText = appText("workspace.remove_local_docker_mirror_54b3e62ff")
+      alert.informativeText = appText("workspace.batch_list_a83167ae5")
     } else if removal {
-      alert.messageText = "删除本机已停止的容器“" + (values?["name"] as? String ?? "") + "”？"
-      alert.informativeText = "此操作可跨项目。容器可写层中的数据将丢失，镜像和卷会保留。仅批准下方这一个容器，执行前会核对完整 ID、名称和退出状态。"
+      alert.messageText = appText("approval.remove_stopped_container", values?["name"] as? String ?? "")
+      alert.informativeText = appText("workspace.cross_items_6da0612a3")
     } else if hostCommand {
-      alert.messageText = "允许在本机执行这条命令？"
-      alert.informativeText = "签名代理将在命令沙箱外启动下方程序。请核对程序路径和参数，本次授权仅对这条命令有效。"
+      alert.messageText = appText("workspace.allow_order_4f7e4a76d")
+      alert.informativeText = appText("workspace.signature_agent_start_7cd42acae")
     } else if delegation {
-      alert.messageText = "允许委派这个任务？"
-      alert.informativeText = "子任务独立执行，当前回合等待结果。请核对本次任务、模型和上下文。"
+      let scope = values?["tools"] as? String
+      if scope == "project" || scope == "managed" {
+        alert.messageText = appText("workspace.allowing_project_f61996797")
+        alert.informativeText = scope == "managed"
+          ? appText("workspace.whole_group_activated_38069b7fe")
+          : appText("workspace.subtasks_able_read_3b4d87c92")
+      } else {
+        alert.messageText = appText("workspace.allow_assignment_1fc74e84f")
+        alert.informativeText = appText("workspace.sub_task_carried_6b7a94a22")
+      }
+    } else if remoteSSH && values?["write"] != nil {
+      alert.messageText = appText("workspace.allow_writing_remote_temporary_ddcbcac7c")
+      alert.informativeText = appText("workspace.check_target_path_90693a7e5")
     } else if remoteSSH {
-      alert.messageText = "允许在已登记远程主机上执行命令？"
-      alert.informativeText = "仅使用当前身份登记的目标与严格主机密钥校验。命令由远端 shell 解释，不经过本地 shell；请核对目标名称和完整命令。取消本地 SSH 不保证远端进程停止。"
+      alert.messageText = appText("workspace.allow_orders_executed_7fa43e86a")
+      alert.informativeText = appText("workspace.only_target_d77c051af")
     } else {
-      alert.messageText = fileChange ? "允许修改这个文件？" : externalTool ? "允许调用这个外部工具？" : "允许执行这条命令？"
-      alert.informativeText = fileChange ? "本次调用可能修改项目文件。" : externalTool ? "将调用已配置的外部工具服务器，请核对工具名称和本次参数。" : "本次调用可能读取或写入项目文件，并启动本地进程。"
+      alert.messageText = fileChange ? appText("workspace.allow_modify_file_510ffbd88") : externalTool ? appText("workspace.allow_call_external_bc249744a") : appText("workspace.allow_order_f6a1be0df")
+      alert.informativeText = fileChange ? appText("workspace.call_may_modify_d03e9844d") : externalTool ? appText("workspace.configured_external_tool_serve_63700ab80") : appText("workspace.call_may_read_9d667179e")
     }
     let stack = NSStackView()
     stack.orientation = .vertical
@@ -2743,29 +2967,29 @@ private struct ChatRunIssue {
       field.preferredMaxLayoutWidth = 535
       stack.addArrangedSubview(field)
     }
-    label("工具", heading: true)
+    label(appText("tool_records.tools_5ca6730d4"), heading: true)
     label(tool)
     if !delegation && !remoteSSH && !removal {
-      label("工作目录", heading: true)
-      label(hostCommand && workspace.isEmpty ? "当前聊天的默认工作目录" : workspace)
+      label(appText("mcpsettings.working_directory_3db7b06b5"), heading: true)
+      label(hostCommand && workspace.isEmpty ? appText("workspace.default_working_directory_5689fca57") : workspace)
     }
-    label(imageRemoval ? "请求的命令" : removal ? "目标容器" : fileChange ? "文件操作参数" : (externalTool || delegation) ? "调用参数" : "命令", heading: true)
-    if externalTool && values?.isEmpty == true { label("无参数（空 JSON 对象）") }
+    label(imageRemoval ? appText("workspace.request_command_975aede09") : removal ? appText("workspace.target_container_4210fc8f9") : fileChange ? appText("workspace.file_action_parameters_81523bf07") : (externalTool || delegation) ? appText("grant.call_parameters_93410c30c") : appText("plugin_workbench.command_928f87d45"), heading: true)
+    if externalTool && values?.isEmpty == true { label(appText("workspace.arguments_empty_json_object_05ef073f1")) }
     let scroll = ApprovalArgumentsView(tool: tool, arguments: arguments, width: 535, height: 230, review: review)
     stack.addArrangedSubview(scroll)
     scroll.widthAnchor.constraint(equalToConstant: 535).isActive = true
     scroll.heightAnchor.constraint(equalToConstant: 230).isActive = true
     if review != nil {
-      alert.messageText = "允许执行这些待确认命令？"
-      alert.informativeText = remoteSSH ? "请核对已登记的远程目标和待确认命令。" : "本次授权仅用于当前命令组。"
+      alert.messageText = appText("workspace.allow_these_pending_orders_f9a4dda6c")
+      alert.informativeText = remoteSSH ? appText("workspace.check_registered_remote_target_71f38f6bc") : appText("workspace.authorization_used_6a2a8ecae")
     } else if !removal && !hostCommand {
-      label(remoteSSH ? "“仅允许这一次”只批准当前目标和本次命令。" : "“仅允许这一次”仅用于当前调用；“本回合内允许同类”的范围见上方说明。")
+      label(remoteSSH ? appText("workspace.only_time_only_approves_c807af6c4") : appText("workspace.only_time_allowed_cdf116af9"))
     }
-    if !fileChange && !delegation && !remoteSSH && !removal { label("停止进程后，已写入的文件会保留。") }
-    label("等待审批 · 未开始执行", heading: true)
+    if !fileChange && !delegation && !remoteSSH && !removal { label(appText("workspace.process_discontinued_bb6eb8095")) }
+    label(appText("workspace.pending_approval_started_11c80850d"), heading: true)
     alert.accessoryView = stack
-    alert.addButton(withTitle: "仅允许这一次")
-    alert.addButton(withTitle: "拒绝")
+    alert.addButton(withTitle: appText("common.allow_once"))
+    alert.addButton(withTitle: appText("common.deny"))
     alert.buttons[0].keyEquivalent = ""
     alert.window.defaultButtonCell = nil
     alert.buttons[0].setAccessibilityIdentifier("approval.allowOnce")
@@ -2778,13 +3002,13 @@ private struct ChatRunIssue {
     DispatchQueue.main.async { [weak self] in
       guard let self, self.identityEpoch == epoch, !self.busy, let h = self.handle else { return }
       let a = NSAlert()
-      a.messageText = "重命名聊天"
+      a.messageText = appText("workspace.rename_chat_a421221ab")
       let field = NSTextField(string: chat.title)
       field.setAccessibilityIdentifier("chat.rename.input")
       field.frame = NSRect(x: 0, y: 0, width: 320, height: 26)
       a.accessoryView = field
-      a.addButton(withTitle: "保存")
-      a.addButton(withTitle: "取消")
+      a.addButton(withTitle: appText("common.save"))
+      a.addButton(withTitle: appText("common.cancel"))
       a.window.initialFirstResponder = field
       guard a.runModal() == .alertFirstButtonReturn, self.identityEpoch == epoch else { return }
       let title = field.stringValue
@@ -2792,7 +3016,7 @@ private struct ChatRunIssue {
         let ok = dc_rename_chat(h.raw, chat.id, title)
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else { return }
-          if ok != 0 { self.reload() } else { self.error = "重命名失败" }
+          if ok != 0 { self.reload() } else { self.error = appText("workspace.rename_failed_e367f53ae") }
         }
       }
     }
@@ -2812,12 +3036,12 @@ private struct ChatRunIssue {
     do {
       let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
       guard let bytes = attributes[.size] as? NSNumber, bytes.intValue <= 1_048_576 else {
-        configImportIssue = "配置文件最多 1 MiB。"
+        configImportIssue = appText("workspace.profiles_up_mib_1ac609cb0")
         return
       }
       let data = try Data(contentsOf: url)
       guard data.count <= 1_048_576, let source = String(data: data, encoding: .utf8) else {
-        configImportIssue = "请选择有效 UTF-8 静态 JSON／YAML 配置。"
+        configImportIssue = appText("workspace.select_valid_utf_static_6a0ea23b7")
         return
       }
       previewConfiguration(source, reviewFirst: true)
@@ -2830,16 +3054,16 @@ private struct ChatRunIssue {
     else { return }
     let revision = configRevision
     checkingConnection = true
-    connectionStatus = "正在检查…"
+    connectionStatus = appText("workspace.checking_6b72c3d68")
     let epoch = identityEpoch
     let credentialDirectory = directory
     queue.async {
-      let credential = modelCredential(p,directory:credentialDirectory,allowInteraction:true)
+      let credential = modelCredential(p,directory:credentialDirectory,allowInteraction:false)
       guard case .success(let secret) = credential else {
         DispatchQueue.main.async {
           if self.identityEpoch == epoch {
             self.checkingConnection = false
-            self.connectionStatus = "未能读取模型凭据，未发送检查请求。"
+            self.connectionStatus = appText("workspace.model_documents_were_read_2325df51a")
             if case .failure(let error) = credential {
               self.connectionStatus = error.localizedDescription
             }
@@ -2852,34 +3076,28 @@ private struct ChatRunIssue {
         guard self.identityEpoch == epoch else { return }
         self.checkingConnection = false
         guard let result else {
-          self.connectionStatus = "连接检查未返回有效结果"
+          self.connectionStatus = appText("workspace.connection_check_did_return_2440d7ebd")
           return
         }
         guard self.configRevision == revision, self.profiles.contains(p) else {
-          self.connectionStatus = "配置已变化，请重新测试"
+          self.connectionStatus = appText("workspace.configuration_changed_a8a268fd5")
           return
         }
         if !result.ok {
-          switch result.httpStatus ?? 0 {
-          case 401, 403: self.connectionStatus = "认证未通过（HTTP \(result.httpStatus ?? 0)），请检查模型密钥。"
-          case 429: self.connectionStatus = "服务正在限流，请稍后重试。"
-          case 300...399: self.connectionStatus = "服务返回重定向，未转发密钥；请填写最终 API 地址。"
-          default:
-            self.connectionStatus =
-              (result.httpStatus ?? 0) > 0 ? "服务返回 HTTP \(result.httpStatus ?? 0)" : "无法连接服务或配置已变化，请重新检查。"
-          }
+          self.connectionStatus = ModelConnectionFeedback.inventory(
+            httpStatus: result.httpStatus, error: result.error, authentication: p.authentication)
           return
         }
         self.connectionStatus =
           result.listKnown == true
-          ? (result.modelFound == true ? "连接正常 · 已找到模型" : "连接正常 · 列表中未找到此模型 ID")
-          : "HTTP 可达 · 模型目录格式未知，可保存后通过聊天验证。"
+          ? (result.modelFound == true ? appText("workspace.connection_normal_we_37c68aec0") : appText("workspace.connection_normal_model_id_2872f0c99"))
+          : appText("workspace.http_format_6a5522aaf")
         if result.capabilitiesStored == true, let registry = result.registry {
           self.acceptConfiguration(registry)
           self.saveSettings()
-          self.connectionStatus += "；已保存当前连接的能力观察。"
+          self.connectionStatus += appText("workspace.capacity_observations_connecti_c0932dcbe")
         } else if result.modelFound == true {
-          self.connectionStatus += "；能力观察未保存：" + self.configurationError(result.capabilityError)
+          self.connectionStatus += appText("workspace.capability_observation_preserv_5849a0df4") + self.configurationError(result.capabilityError)
         }
       }
     }
@@ -2890,7 +3108,7 @@ private struct ChatRunIssue {
     guard canNavigateChats, pendingIdentitySwitch == nil, !terminating,
       !creatingChat, !switchingModel, !workspaceTransitioning, !attachmentInteraction else { return false }
     guard chats.contains(where: { $0.id == id }) else {
-      error = "找不到这段聊天，请刷新列表后重试。原有来源记录仍保留。"
+      error = appText("workspace.chat_not_found_refresh_list_c282b00fa")
       return false
     }
     // Selection alone has no change event when returning to the same chat

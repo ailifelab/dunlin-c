@@ -1,3 +1,4 @@
+import CDesktop
 import SwiftUI
 struct AgentTaskProgress: Decodable {
   struct Item: Decodable { let content: String; let status: String }
@@ -11,20 +12,13 @@ struct AgentTaskProgress: Decodable {
 
   // A completed provider turn does not close outstanding commitments.
   var unfinishedAfterReply: Int {
-    guard !active, runStatus == "completed" else { return 0 }
-    return todos.filter { $0.status != "completed" }.count
+    dc_agent_unfinished_after_reply(active, runStatus == "completed", todos.count, counts.completed)
   }
 }
 extension WorkspaceStore {
   func loadTaskProgress(chat: String, through: Int? = nil) {
-    let request = UUID()
-    taskProgressRequest = request
-    let stamp = chatStreamRunID
-    var query: [String: Any] = ["op": "chat.progress", "chat": chat]
-    if let through { query["through"] = through }
-    readLocalView(query, as: AgentTaskProgress.self) { reply in
-      guard self.selected == chat, self.taskProgressRequest == request,
-        self.chatStreamRunID == stamp else { return }
+    readTurnView("chat.progress", chat: chat, through: through, request: \.taskProgressRequest,
+      as: AgentTaskProgress.self) { reply in
       self.taskProgressChat = chat
       self.taskProgress = reply.ok ? reply.data : nil
     }
@@ -34,41 +28,74 @@ struct AgentTaskProgressView: View {
   let progress: AgentTaskProgress
   let running: Bool
   let chat: String
-  @State private var expanded = true
+  // 进度回执会频繁刷新，不能反复撑开清单挤走正在阅读的消息。展开只跟随用户操作。
+  @State private var expanded = false
   @State private var showingHistory = false
   private var stopped: Bool {
     guard let status = progress.runStatus, !status.isEmpty else { return false }
     return status != "running" && status != "completed"
   }
   var body: some View {
-    DisclosureGroup(isExpanded: $expanded) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 7) {
-          ForEach(Array(progress.todos.enumerated()), id: \.offset) { _, item in
-            HStack(alignment: .top, spacing: 8) {
-              Image(systemName: item.status == "completed" ? "checkmark.circle.fill" : item.status == "in_progress" ? "circle.inset.filled" : "circle")
-                .foregroundStyle(item.status == "completed" ? Color.green : Color.secondary)
-              Text(verbatim: item.content).frame(maxWidth: .infinity, alignment: .leading)
-              Text(item.status == "completed" ? "已完成" : item.status == "in_progress" ? (running && progress.active ? "进行中" : "未完成") : "待执行")
-                .foregroundStyle(.secondary)
-            }
-          }
-        }.padding(.top, 5)
-      }.frame(maxHeight: 180)
-      if progress.hasHistory == true {
-        Button("进度历史…") { showingHistory = true }
-          .accessibilityIdentifier("chat.taskProgress.history")
-      }
-    } label: {
-      if !running, progress.unfinishedAfterReply > 0 {
-        Label("回复已结束，清单仍有 \(progress.unfinishedAfterReply) 项未完成", systemImage: "exclamationmark.circle")
-          .accessibilityIdentifier("chat.taskProgress.unfinished")
+    Group {
+      if progress.todos.isEmpty {
+        // 新一轮普通问答没有清单。保留历史入口，不把上一轮的完成情况显示成 0/0。
+        if progress.hasHistory == true { historyButton }
       } else {
-        Text("任务进度 · \(progress.counts.completed)/\(progress.todos.count)\(stopped ? " · 已停止，未完成项保留" : "")")
+        currentProgress
       }
-    }.font(.callout).padding(10).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
-      .accessibilityIdentifier("chat.taskProgress")
+    }.font(.callout).padding(.horizontal, 10).padding(.vertical, 6)
+      .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
       .sheet(isPresented: $showingHistory) { TodoHistorySheet(chat: chat) }
+  }
+  private var historyButton: some View {
+    Button(appText("agent_task_progress.progress_history_f28633b92")) { showingHistory = true }
+      .buttonStyle(.borderless).controlSize(.small)
+      .accessibilityIdentifier("chat.taskProgress.history")
+  }
+  @ViewBuilder private var summary: some View {
+    let unfinished = progress.unfinishedAfterReply
+    if !running, unfinished > 0 {
+      Label(appText("agent_task_progress.response_closed_list_remaining_e43ca94dc", "\(unfinished)"), systemImage: "exclamationmark.circle")
+        .accessibilityIdentifier("chat.taskProgress.unfinished")
+    } else {
+      Text(appText("agent_task_progress.task_progress_3577bd5f9", "\(progress.counts.completed)", "\(progress.todos.count)", "\(stopped ? appText("agent_task_progress.discontinued_completed_cf2fbb1d7") : "")"))
+        .monospacedDigit()
+        .accessibilityIdentifier("chat.taskProgress")
+    }
+  }
+  private var currentProgress: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      DisclosureGroup(isExpanded: $expanded) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(progress.todos.enumerated()), id: \.offset) { _, item in
+              HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: item.status == "completed" ? "checkmark.circle.fill" : item.status == "in_progress" ? "circle.inset.filled" : "circle")
+                  .foregroundStyle(item.status == "completed" ? Color.green : Color.secondary)
+                  .accessibilityHidden(true)
+                Text(verbatim: item.content).fixedSize(horizontal: false, vertical: true)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                Text(item.status == "completed" ? appText("agent_collaboration.completed_f28461bb4") : item.status == "in_progress" ? (running && progress.active ? appText("agent_task_progress.ongoing_dc9591e56") : appText("agent_collaboration.completed_6707de42c")) : appText("agent_task_progress.pending_execution_637da5612"))
+                  .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+              }
+            }
+          }.padding(.top, 5)
+        }.frame(maxHeight: 180)
+          .accessibilityIdentifier("chat.taskProgress.list")
+      } label: {
+        HStack(spacing: 8) {
+          summary.fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+          if !expanded, running, progress.active,
+             let current = progress.todos.first(where: { $0.status == "in_progress" }) {
+            Text(verbatim: current.content).foregroundStyle(.secondary)
+              .lineLimit(1).truncationMode(.middle).help(Text(verbatim: current.content))
+              .accessibilityIdentifier("chat.taskProgress.current")
+          }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading)
+      // 历史入口始终可达。与展开按钮分离，避免键盘或鼠标选中历史时误切当前清单。
+      if progress.hasHistory == true { historyButton.fixedSize(horizontal: true, vertical: false) }
+    }
   }
 }
 
@@ -85,9 +112,9 @@ struct TodoHistorySheet: View {
     let snapshot: Snapshot
     var id: Int64 { sourceSequence }
     var title: String {
-      if kind == "turnStart" { return "新回合清除进度" }
-      if !changed { return "重新提交同一进度" }
-      return snapshot.todos.isEmpty ? "已清空任务清单" : "进度更新"
+      if kind == "turnStart" { return appText("agent_task_progress.new_round_clear_progress_ff57eaae1") }
+      if !changed { return appText("agent_task_progress.resubmission_same_progress_cf2bead75") }
+      return snapshot.todos.isEmpty ? appText("agent_task_progress.quantified_list_tasks_ae14fbe73") : appText("agent_task_progress.update_progress_d1be57086", "\(snapshot.counts.completed)", "\(snapshot.todos.count)")
     }
   }
   struct Page: Decodable { let items: [Entry]; let nextBefore: Int64? }
@@ -102,25 +129,26 @@ struct TodoHistorySheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Text("进度历史").font(.title3.weight(.semibold))
+        Text(appText("agent_task_progress.progress_history_8d7301a1e")).font(.title3.weight(.semibold))
         Spacer()
-        SheetDismissButton("关闭", dismiss: dismiss).keyboardShortcut(.cancelAction)
+        SheetDismissButton(appText("common.close"), dismiss: dismiss).keyboardShortcut(.cancelAction)
+          .accessibilityIdentifier("chat.taskProgress.history.close")
       }
-      if failed { Text("无法读取进度历史。").foregroundStyle(.secondary) }
-      else if rows.isEmpty && !loading { Text("暂无进度更新。").foregroundStyle(.secondary) }
+      if failed { Text(appText("agent_task_progress.couldnt_load_progress_history_9075c972c")).foregroundStyle(.secondary) }
+      else if rows.isEmpty && !loading { Text(appText("agent_task_progress.progress_update_available_91a86dab9")).foregroundStyle(.secondary) }
       List(rows) { row in
         VStack(alignment: .leading, spacing: 4) {
           Text(row.title)
             .font(.headline)
           if let proposal = row.proposalSequence {
-            Text("提议 #\(proposal) · 结果 #\(row.sourceSequence)").foregroundStyle(.secondary)
-          } else { Text("消息 #\(row.sourceSequence)").foregroundStyle(.secondary) }
+            Text(appText("agent_task_progress.proposal_results_bf134f0d1", "\(proposal)", "\(row.sourceSequence)")).foregroundStyle(.secondary)
+          } else { Text(appText("agent_task_progress.message_65e5acc9f", "\(row.sourceSequence)")).foregroundStyle(.secondary) }
           ForEach(Array(row.snapshot.todos.enumerated()), id: \.offset) { _, item in
             Text("\(item.content) · \(todoLabel(item.status))")
           }
         }
       }
-      if let before { Button("加载更早记录") { load(before) }.disabled(loading) }
+      if let before { Button(appText("agent_task_progress.loading_earlier_records_0f1f2e041")) { load(before) }.disabled(loading) }
     }.padding(18).frame(minWidth: 500, minHeight: 350)
       .onAppear { load(nil) }
   }
@@ -141,9 +169,9 @@ struct TodoHistorySheet: View {
 
 private func todoLabel(_ status: String) -> String {
   switch status {
-  case "completed": return "已标记完成"
-  case "in_progress": return "进行中"
-  default: return "待执行"
+  case "completed": return appText("agent_task_progress.marked_completed_9594c825d")
+  case "in_progress": return appText("agent_task_progress.ongoing_dc9591e56")
+  default: return appText("agent_task_progress.pending_execution_637da5612")
   }
 }
 
@@ -157,14 +185,14 @@ struct ProjectAgentProgressSheet: View {
     var id: String { chat }
     var stateText: String {
       switch jobState {
-      case "queued": return "待运行"
-      case "running": return "运行中"
-      case "waiting": return "等待子任务"
-      case "cancel_requested": return "正在取消"
-      case "cancelled": return "已取消"
-      case "failed": return "失败"
-      case "interrupted": return "中断"
-      case "succeeded": return "已结算"
+      case "queued": return appText("agent_task_progress.run_a92ef96c8")
+      case "running": return appText("agent_activity.running_1f0eb99b7")
+      case "waiting": return appText("agent_task_progress.waiting_child_mission_7b9496921")
+      case "cancel_requested": return appText("agent_activity.canceling_0b58e0113")
+      case "cancelled": return appText("agent_collaboration.canceled_a37778f17")
+      case "failed": return appText("common.failed")
+      case "interrupted": return appText("agent_activity.interrupt_f9d19345a")
+      case "succeeded": return appText("agent_task_progress.cleared_374d13aec")
       default: return jobState
       }
     }
@@ -186,25 +214,25 @@ struct ProjectAgentProgressSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Text("项目任务进度").font(.title3.weight(.semibold))
+        Text(appText("agent_task_progress.progress_project_tasks_b928ad064")).font(.title3.weight(.semibold))
         Spacer()
-        Button("刷新") { load(nil) }.disabled(loading)
-        SheetDismissButton("关闭", dismiss: dismiss).keyboardShortcut(.cancelAction)
+        Button(appText("common.refresh")) { load(nil) }.disabled(loading)
+        SheetDismissButton(appText("common.close"), dismiss: dismiss).keyboardShortcut(.cancelAction)
       }
-      if failed { Text("无法读取项目进度。").foregroundStyle(.secondary) }
-      else if rows.isEmpty && !loading { Text("暂无项目任务。").foregroundStyle(.secondary) }
+      if failed { Text(appText("agent_task_progress.couldnt_load_project_progress_457ee80fd")).foregroundStyle(.secondary) }
+      else if rows.isEmpty && !loading { Text(appText("agent_task_progress.no_tasks_project_yet_44b3b8bd7")).foregroundStyle(.secondary) }
       List(rows) { row in
         VStack(alignment: .leading, spacing: 4) {
           Text(verbatim: row.title).font(.headline)
-          Text("\(row.stateText) · 清单 \(row.counts.completed)/\(row.todos.count)").foregroundStyle(.secondary)
+          Text(appText("agent_task_progress.list_09d97d554", "\(row.stateText)", "\(row.counts.completed)", "\(row.todos.count)")).foregroundStyle(.secondary)
           ForEach(Array(row.todos.enumerated()), id: \.offset) { _, item in
             let state = item.status == "in_progress" && !["running","waiting"].contains(row.jobState)
-              ? "未完成" : todoLabel(item.status)
+              ? appText("agent_collaboration.completed_6707de42c") : todoLabel(item.status)
             Text("\(item.content) · \(state)")
           }
         }
       }
-      if let before { Button("加载更多") { load(before) }.disabled(loading) }
+      if let before { Button(appText("agent_task_progress.load_more_af90a08fe")) { load(before) }.disabled(loading) }
     }.padding(18).frame(minWidth: 500, minHeight: 350)
       .onAppear { load(nil) }
   }

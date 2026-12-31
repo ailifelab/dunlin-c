@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,7 +90,10 @@ static void run_tool(ah_tool_service *tools,const ah_hooks *hooks,const char *na
     json_object_put(a);
 }
 int main(void) {
-    char temp[]="/tmp/dunlin-agent-test-XXXXXX";
+    char temp[PATH_MAX];
+    const char *dir=getenv("TMPDIR");
+    int len=snprintf(temp,sizeof temp,"%s/dunlin-agent-test-XXXXXX",dir && *dir=='/'?dir:"/tmp");
+    assert(len>0 && (size_t)len<sizeof temp);
     assert(mkdtemp(temp)); assert(!chdir(temp)); assert(!mkdir("work",0700));
     assert(!setenv("HOME",temp,1));
 #ifdef __linux__
@@ -127,7 +131,7 @@ int main(void) {
     assert(json_object_array_length(messages)==4);
     observation=json_object_array_get_idx(messages,2);
     assert(json_object_object_get_ex(observation,"content",&content));
-    assert(strstr(json_object_get_string(content),"requires a configured Dunlin guest or authenticated local executor"));
+    assert(strstr(json_object_get_string(content),"requires an authenticated local executor"));
     assert(!json_object_object_get_ex(state,"pending",&pending));
     assert(!json_object_object_get_ex(state,"pending_arguments",&pending));
     json_object_put(state);state=NULL;sessions.close(lease);
@@ -197,11 +201,21 @@ int main(void) {
     assert(!strcmp(line,"secret")); fclose(file);
     assert(!setenv("DUNLIN_TEST_PRIVATE","secret",1));
 #ifdef __APPLE__
-    run_tool(&tools,&hooks,"exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"echo forbidden > late\"]}",100,AH_DENIED,"requires a configured Dunlin guest or authenticated local executor");
+    run_tool(&tools,&hooks,"exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"echo forbidden > late\"]}",100,AH_DENIED,"requires an authenticated local executor");
     assert(!ah_linux_tool_enable(&tools,"shell",1));
-    run_tool(&tools,&hooks,"shell","{\"command\":\"echo forbidden > late\"}",100,AH_DENIED,"requires a configured Dunlin guest or authenticated local executor");
+    run_tool(&tools,&hooks,"shell","{\"command\":\"echo forbidden > late\"}",100,AH_DENIED,"requires an authenticated local executor");
     assert(access("work/late",F_OK));
 #else
+#ifdef __linux__
+    /* An external hardlink requires a read-only pin or a refused launch.
+     * Check both the command status and the outside inode before removing
+     * this fixture. The following clean-workspace tests require a launch. */
+    run_tool(&tools,&hooks,"exec","{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"printf changed > hard\"]}",
+             1024,AH_EXEC_FAILED,"exit_code=");
+    file=fopen("outside","r"); assert(file && fgets(line,sizeof line,file));
+    assert(!strcmp(line,"secret")); fclose(file);
+    assert(!unlink("work/hard"));
+#endif
     char *child_home=NULL;
     J *home_args=json_tokener_parse("{\"executable\":\"/bin/sh\",\"argv\":[\"-c\",\"printf %s \\\"$HOME\\\"\"]}");
     assert(tools.call(tools.ctx,"exec",home_args,&hooks,1024,1000,&child_home)==AH_DONE);

@@ -69,6 +69,14 @@ def completion(req):
     msgs = req["messages"]
     pos = max(i for i, msg in enumerate(msgs) if msg["role"] == "user")
     prompt = prompt_text(msgs[pos])
+    if prompt.startswith('retry-id '):
+        # Model insists on resubmitting a rejected call with the same ID.
+        original = prompt[len('retry-id '):]
+        if pos + 1 < len(msgs):
+            assert msgs[-1]['role'] == 'tool' and msgs[-1]['tool_call_id'] == 'id-0'
+            assert 'This tool did not run' in msgs[-1]['content']
+            return msgs[pos + 1]['tool_calls']
+        prompt = original
     if prompt in ('picture', 'recall-picture'):
         assert req['max_tokens'] == 64 and req['enable_thinking'] is False and req['temperature']==0
         parts = msgs[0]['content']
@@ -337,18 +345,35 @@ class MockHandler(BaseHTTPRequestHandler):
         if prompt == "disconnect":
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        reply = completion(req)
+        # A capped answer can be continued twice. Never treat the synthetic
+        # continuation instruction as fresh user input and echo it back.
+        messages = req['messages']
+        continuing = (len(messages) >= 3 and messages[-3].get('role') == 'user'
+                      and messages[-3].get('content') == 'output-length'
+                      and messages[-2].get('role') == 'assistant'
+                      and prompt.startswith('Continue the preceding assistant answer'))
+        if continuing:
+            assert not req.get('tools') and not req.get('tool_choice')
+            prefix = messages[-2]['content']
+            assert prefix in ('reply:output-length', 'reply:output-length part two'), prefix
+            reply = ' part two' if prefix == 'reply:output-length' else ' part three'
+        else:
+            reply = completion(req)
         if isinstance(reply,dict) and 'provider_reject' in reply:
             self.send_response(reply.get('http',200));self.end_headers()
             data=wire({'error':{'code':reply['provider_reject'],'message':'simulated-remote-sensitive-string'}})
             self.wfile.write(b'data: '+data+b'\n\n' if stream else data)
             return
         tools = isinstance(reply, list)
-        reason = "length" if prompt=="output-length" else "tool_calls" if tools else "stop"
+        reason = "length" if continuing or prompt=="output-length" else "tool_calls" if tools else "stop"
         # These fixtures intentionally propose an unadvertised tool. The client,
         # rather than a crashed server thread, must reject that proposal.
+        legacy_hidden = {'echo','calc','read_file','write_file','exec','http_get','web_fetch',
+                         'list_files','grep','glob','mkdir_workspace','patch_file','write','edit',
+                         'inspect_environment','job_start','job_list'}
         if tools and prompt not in ("unknown","repair-switch","command-fix-extra","exec-file-repair-twice") and not (prompt=="multiple" and "tool_choice" in req):
-            assert all(c["function"]["name"] in [t["function"]["name"] for t in req["tools"]] for c in reply)
+            advertised = {t["function"]["name"] for t in req.get("tools", [])}
+            assert all(c["function"]["name"] in advertised or c["function"]["name"] in legacy_hidden for c in reply)
         msg = {"role": "assistant", "content": None if tools else reply}
         if tools: msg["tool_calls"] = reply
         doc = {"choices": [{"index": 0, "message": msg, "finish_reason": reason}]}
@@ -391,13 +416,14 @@ class MockServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
     def __init__(self, port=0, bearer=None):
-        HTTPServer.__init__(self, ("127.0.0.1", port), MockHandler)
         self.bearer = bearer
         self.received = threading.Condition()
         self.prompts = []
         self.wait_seconds = 8
         self.errors = []
         self.workers = []
+        # A failed bind calls server_close(), which joins workers and checks errors.
+        HTTPServer.__init__(self, ("127.0.0.1", port), MockHandler)
 
     def process_request(self, request, client_address):
         worker = threading.Thread(target=self.process_request_thread,

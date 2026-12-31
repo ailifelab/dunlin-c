@@ -19,16 +19,20 @@ static dunlin_http_result deliver(const dunlin_http_request *r,long *status){
  else body="{\"id\":\"owned\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"plan-owned\",\"content\":[{\"type\":\"text\",\"text\":\"owned plan reply\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
  json_object_put(j);*status=200;assert(r->body);return r->body(r->user,body,strlen(body))?DUNLIN_HTTP_OK:DUNLIN_HTTP_FAILED;
 }
-static dunlin_http_result fake1(void *unused,const dunlin_http_request *r,long *status){(void)unused;return deliver(r,status);}
 static dunlin_http_result fake2(void *unused,const dunlin_http_request_v2 *r,long *status){
  (void)unused;int ua=0;for(size_t i=0;i<r->header_count;i++){
   assert(strcmp(r->headers[i].name,"x-api-key")&&strcmp(r->headers[i].name,"x-goog-api-key")&&strcmp(r->headers[i].name,"x-dsh-auth-token"));
-  if(!strcmp(r->headers[i].name,"User-Agent")){assert(!strcmp(r->headers[i].value,"dunlin-copilot/0.3.1-dev"));ua=1;}
+  if(!strcmp(r->headers[i].name,"User-Agent")){assert(!strcmp(r->headers[i].value,"dunlin-copilot/0.4.1"));ua=1;}
  }assert(ua);return deliver(&r->request,status);
 }
-/* Trusted transport seam in this test executable only; no production URL override. */
-const dunlin_http_v1 dunlin_curl_http={fake1,NULL};
-const dunlin_http_v2 dunlin_curl_http_v2={fake2,NULL};
+/* 直接编译受测适配器并在实际发包处注入，避免动态库绕开旧的全局替身。 */
+static dunlin_http_result fixture_post(const dunlin_http_request_v2 *r,long *status,dunlin_http_observation_v2 *facts){
+ facts->base.attempts=1;
+ return fake2(NULL,r,status);
+}
+#define dunlin_curl_post_observed_v2 fixture_post
+#include "../desktop/secret_transport.c"
+#undef dunlin_curl_post_observed_v2
 static void exercise(const char *mode,const char *root,const char *protocol,dunlin_protocol kind,int reply){
  dc_secret_transport t;assert(dc_secret_transport_init(&t,root,protocol,mode,"owned-plan-access"));
  dunlin_model_config cfg={.base_url=root,.model="plan-owned",.timeout_ms=1000,.stream=reply==0,.max_response_bytes=8192,.http=&t.v1};

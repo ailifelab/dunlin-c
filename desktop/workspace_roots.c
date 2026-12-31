@@ -43,6 +43,17 @@ int dc_chat_operation_begin(dc_store *s,const char *chat,dc_chat_operation *oper
     return 1;
 }
 
+int dc_chat_operation_held(dc_store *s,const char *chat){
+    struct dc_workspace_roots *pool=s?s->roots:NULL;
+    if(!pool||!chat)return 0;
+    pthread_mutex_lock(&pool->mutex);
+    int held=0;
+    for(dc_chat_operation *item=pool->chat_operations;item;item=item->next)
+        if(!strcmp(item->chat,chat)){held=1;break;}
+    pthread_mutex_unlock(&pool->mutex);
+    return held;
+}
+
 void dc_chat_operation_end(dc_store *s,dc_chat_operation *operation){
     struct dc_workspace_roots *pool=s->roots;
     pthread_mutex_lock(&pool->mutex);

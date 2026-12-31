@@ -1,5 +1,11 @@
 #define _XOPEN_SOURCE 700
 #include "project_files.h"
+#ifdef __APPLE__
+#include "remote_ssh.h"
+#include "../dunlin-compact/platform/workspace_snapshot.h"
+#include "../dunlin-compact/platform/macos/workspace_local_command_protocol.h"
+#include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
+#endif
 #include "web_html.h"
 #include "web_charset.h"
 #include "dunlin/agent_presentation.h"
@@ -17,6 +23,10 @@
 #include <sys/sysctl.h>
 #include <Security/Security.h>
 #include <sys/acl.h>
+#include <spawn.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <signal.h>
 #endif
 #include <json-c/json.h>
 #include <json-c/printbuf.h>
@@ -50,14 +60,26 @@
 typedef struct json_object J;
 typedef struct temporary_path_run temporary_path_run;
 typedef int (*page_cursor_lookup)(void *,const char *,const char *);
-typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;
+typedef struct {temporary_path_run *temporary;int root;int mode;int protect_credentials;int isolated_commands;int dsh_mutations;int converged_surface;int sample_glob;int web_fetch;int web_fetch_http_errors;int web_fetch_redirect;ah_tool_service commands;char *data_directory,*bound_read_path;J *skills;dc_file_journal_v1 journal;void *image_context;dc_project_image_reader image_reader;void *search_context;dc_project_search_sink search_sink;const dc_web_search_context *web_search;void *page_context;page_cursor_lookup page_cursor;
  J *written_versions; /* Confirmed writes made by this pinned tool service. */
  J *observed_programs; /* Host inventory receipts, never model arguments. */
  void *probe_context;
  dc_project_probe_runner probe_runner;
+#ifdef __APPLE__
+ void *command_context;
+ dc_project_command_runner command_runner;
+ int search_outcomes;
+#endif
  void *saved_write_context;
  int (*saved_write_matches)(void *,const char *,const char *,const char *,const char *);
+#if defined(__APPLE__) || defined(__linux__)
+ size_t message_limit;
+ int default_page;
+#endif
 #ifdef __APPLE__
+ int paired_lease;
+ J *paired_plan;
+ const workspace_peers *paired_peers;
  dc_project_probe_runner discovery_runner;
  int private_scope_configured; /* Host supplied data root, even if copying it fails. */
 #endif
@@ -132,9 +154,7 @@ static const char *unquoted_read_path(const files *s,const char *raw,char clean[
  const char *path=named_read_path(s,clean);
  return path_ok(path,0)?path:NULL;
 }
-/* Qwen XML frames can fold a numeric read argument into the path. Peel
- * bounded, known wrappers and retain only the two read_file numeric fields.
- * Each value must agree with any matching explicit argument. */
+/* 只剥离有界的数字参数包装。按行、按字节读取各自校验单位及显式参数。 */
 static int decode_read_string(const char *raw,size_t length,int wrap,char decoded[4097]){
  char encoded[8200];
  size_t used=0;
@@ -155,8 +175,11 @@ static int decode_read_string(const char *raw,size_t length,int wrap,char decode
  json_object_put(array);
  return ok;
 }
-static const char *folded_read_page(const files *s,J *args,char clean[1025],size_t *offset,size_t *maximum){
- const char *raw=str(args,"path");
+enum { LINE_READ_LIMIT=2000, LINE_READ_BYTES=8192 };
+static const char *folded_read_page(const files *s,J *args,int lines,char clean[1025],size_t *offset,size_t *maximum){
+ const char *raw=str(args,lines?"file_path":"path");
+ const char *field=lines?"limit":"max_bytes";
+ size_t field_size=strlen(field);
  const char separator[]="\n&lt;/parameter&gt;\n<parameter=";
  char decoded[4097],inner[4097];
  J *value=NULL;
@@ -199,20 +222,23 @@ static const char *folded_read_page(const files *s,J *args,char clean[1025],size
   const char *digits=last+sizeof separator-1;
   unsigned index;
   if(!strncmp(digits,"offset>\n",8)){index=0;digits+=8;}
-  else if(!strncmp(digits,"max_bytes>\n",11)){index=1;digits+=11;}
+  else if(!strncmp(digits,field,field_size)&&!strncmp(digits+field_size,">\n",2)){
+   index=1;digits+=field_size+2;
+  }
   else return NULL;
   if(*digits<'0'||*digits>'9')return NULL;
   size_t number=0;
   do {
    size_t digit=(size_t)(*digits++-'0');
-   uint64_t limit=index?1048576:INT64_MAX;
+   uint64_t limit=index?(lines?LINE_READ_LIMIT:1048576):INT64_MAX;
    if(limit>SIZE_MAX)limit=SIZE_MAX;
    if(number>(limit-digit)/10)return NULL;
    number=number*10+digit;
   } while(*digits>='0'&&*digits<='9');
-  if(*digits||(index&&!number)||((set&(1u<<index))&&numbers[index]!=number))return NULL;
-  if(json_object_object_get_ex(args,index?"max_bytes":"offset",&value)&&
-     (!json_object_is_type(value,json_type_int)||json_object_get_int64(value)!=(int64_t)number))return NULL;
+  if(*digits||((lines||index)&&!number)||((set&(1u<<index))&&numbers[index]!=number))return NULL;
+  if(json_object_object_get_ex(args,index?field:"offset",&value)&&
+     ((!json_object_is_type(value,json_type_int)&&!(lines&&json_object_is_type(value,json_type_double)))||
+      json_object_get_int64(value)!=(int64_t)number))return NULL;
   numbers[index]=number;
   set|=1u<<index;
   if(!decode_read_string(decoded,(size_t)(last-decoded),0,inner))return NULL;
@@ -283,7 +309,7 @@ static ah_status file_read_page(files *s,J *args,size_t cap,char **out){
   * exact frame before treating it as a literal path; recovered paths still
   * pass named_read_path and the pinned-root traversal below. */
  const char *frame=raw&&strstr(raw,"&lt;/parameter&gt;")?
-  folded_read_page(s,args,folded,&offset,&maximum):NULL;
+  folded_read_page(s,args,0,folded,&offset,&maximum):NULL;
  if(frame)path=frame;
  else if(!path_ok(path,0))path=unquoted_read_path(s,raw,clean);
  int dir=parent(s->root,path,base);
@@ -315,7 +341,6 @@ static ah_status file_read_page(files *s,J *args,size_t cap,char **out){
  return encode_file_page(path,text,offset,maximum,cap,out);
 }
 
-enum { LINE_READ_LIMIT=2000, LINE_READ_BYTES=8192 };
 typedef struct {
  J *rows;
  int64_t offset, total, limit;
@@ -356,9 +381,74 @@ static size_t complete_utf8(const char *bytes,size_t size){
  return width>size-start?start:size;
 }
 
+static const char *dsh_read_path(const files *source,const char *path,int search,char normalized[1025]){
+#ifdef __APPLE__
+ /* 仅整理相对路径中的当前目录和内部分隔符。父目录、凭据和链接仍由原边界拒绝。 */
+ if(!path||!*path||*path=='/')return read_path(source,path);
+ size_t length=strlen(path),used=0;
+ if(length>1024||(!search&&path[length-1]=='/'))return NULL;
+ for(const char *part=path;*part;){
+  const char *slash=strchr(part,'/');
+  size_t size=slash?(size_t)(slash-part):strlen(part);
+  if(size==1&&*part=='.'){
+   if(!search&&!slash)return NULL;
+   if(slash&&slash[1]=='/')return NULL;
+  }else{
+   if(used)normalized[used++]='/';
+   memcpy(normalized+used,part,size);
+   used+=size;
+  }
+  if(!slash)break;
+  part=slash+1;
+  while(*part=='/')part++;
+ }
+ normalized[used]=0;
+ return read_path(source,normalized);
+#else
+ (void)normalized;
+ return search?read_path(source,path):named_read_path(source,path);
+#endif
+}
+
+static int valid_line_number(J *value,int64_t maximum){
+#ifdef __APPLE__
+ /* JSON 的 1 和 1.0 在原版中同为整数，先限制范围再转换，避免截断小数。 */
+ if(json_object_is_type(value,json_type_double)){
+  double number=json_object_get_double(value);
+  return number>=1&&number<=9007199254740991.0&&number<=maximum&&(double)(int64_t)number==number;
+ }
+#endif
+ return json_object_is_type(value,json_type_int)&&json_object_get_int64(value)>=1&&
+        json_object_get_uint64(value)<=(uint64_t)maximum;
+}
+
+/* 仅匹配完整分隔符或其嵌套转义，保留带字面实体的合法路径。 */
+static int folded_line_path(const char *raw){
+#ifdef __APPLE__
+ return raw&&(strstr(raw,"\n&lt;/parameter&gt;\n<parameter=")||
+              strstr(raw,"\\n&lt;/parameter&gt;\\n<parameter="));
+#else
+ (void)raw;
+ return 0;
+#endif
+}
+
+/* 检查和派发共用解码结果的规则，恢复后仍须从固定工作区目录逐级打开。 */
+static const char *line_arguments(const files *s,J *args,char normalized[1025],size_t *offset,size_t *limit){
+ const char *raw=str(args,"file_path");
+ *offset=get(args,"offset")?(size_t)json_object_get_int64(get(args,"offset")):1;
+ *limit=get(args,"limit")?(size_t)json_object_get_int64(get(args,"limit")):LINE_READ_LIMIT;
+ if(folded_line_path(raw))
+  return folded_read_page(s,args,1,normalized,offset,limit);
+ return dsh_read_path(s,raw,0,normalized);
+}
+
 static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t cap,
                                  unsigned timeout,char **out){
- const char *raw=str(args,"file_path"),*path=named_read_path(s,raw);
+ char normalized[1025];
+ size_t offset,limit;
+ const char *raw=str(args,"file_path"),*path=line_arguments(s,args,normalized,&offset,&limit);
+ if(!path)return result(out,AH_INVALID_ARGUMENTS,"invalid line arguments");
  char base[NAME_MAX+1],clean[1025];
  int directory=parent(s->root,path,base),fd=-1;
  int why=errno;
@@ -366,7 +456,7 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
   fd=openat(directory,base,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
   why=errno;close(directory);
  }
- if(fd<0&&why==ENOENT){
+ if(fd<0&&why==ENOENT&&!folded_line_path(raw)){
   const char *retry=unquoted_read_path(s,raw,clean);
   if(retry&&(directory=parent(s->root,retry,base))>=0){
    path=retry;fd=openat(directory,base,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);close(directory);
@@ -377,8 +467,7 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
  if(fstat(fd,&original)||!S_ISREG(original.st_mode)||original.st_nlink!=1||original.st_size<0){
   close(fd);return result(out,AH_READ_FAILED,"expected a regular file with one hard link");
  }
- line_window window={.rows=json_object_new_array(),.offset=get(args,"offset")?json_object_get_int64(get(args,"offset")):1,
-     .limit=get(args,"limit")?json_object_get_int64(get(args,"limit")):LINE_READ_LIMIT,.capacity=cap};
+ line_window window={.rows=json_object_new_array(),.offset=offset,.limit=limit,.capacity=cap};
  char chunk[16384];size_t carry=0;int last_newline=1;
  uint64_t remaining=(uint64_t)original.st_size;
  uint64_t start=ah_os_now_ms(NULL);
@@ -394,7 +483,12 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
   remaining-=(size_t)count;
   size_t used=carry+(size_t)count, complete=remaining?complete_utf8(chunk,used):used;
   if(!ah_utf8_text(chunk,complete)){status=AH_READ_FAILED;error="file is not valid UTF-8 text";break;}
-  for(size_t i=0;i<complete;i++){
+  size_t first=0;
+#ifdef __APPLE__
+  /* 与流式 UTF-8 解码器一致，只消耗文件开头的一个 BOM。 */
+  if(remaining+used==(uint64_t)original.st_size&&complete>=3&&!memcmp(chunk,"\xef\xbb\xbf",3))first=3;
+#endif
+  for(size_t i=first;i<complete;i++){
    last_newline=chunk[i]=='\n';
    if(last_newline){record_line(&window);continue;}
    if(window.full||window.total<window.offset-1||window.total-window.offset>=window.limit-1)continue;
@@ -406,15 +500,15 @@ static ah_status file_read_lines(files *s,J *args,const ah_hooks *hooks,size_t c
  if(!error&&(fstat(fd,&current)||!same(&original,&current))){status=AH_READ_FAILED;error="file changed while reading";}
  close(fd);
  if(!error&&!last_newline)record_line(&window);
-#ifndef __APPLE__
+ /* 行号从 1 开始。空文件的首行是唯一允许返回空页的起点。 */
  if(!error&&window.offset>window.total&&(window.total||window.offset!=1)){
   status=AH_READ_FAILED;error="line offset exceeds file length";
  }
-#endif
  if(error){json_object_put(window.rows);return result(out,status,error);}
  J *page=json_object_new_object();
  json_object_object_add(page,"path",json_object_new_string(path));
  json_object_object_add(page,"offset",json_object_new_int64(window.offset));
+ if(folded_line_path(raw))json_object_object_add(page,"limit",json_object_new_int64(window.limit));
  json_object_object_add(page,"lines",window.rows);
  json_object_object_add(page,"totalLines",json_object_new_int64(window.total));
  for(;;){
@@ -687,8 +781,12 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
  char *before=NULL,*patched=NULL;const char *after=NULL,*failure=NULL;
  const char *version_conflict=NULL;
  const char *workspace_error=NULL;
- int own_version_conflict=0;
+ int own_version_conflict=0,unverified_recovery=0;
  ah_status status=AH_FAILED;int remove=restore&&json_object_get_boolean(get(args,"remove"));
+#ifdef __APPLE__
+ if(s->paired_lease)status=AH_DONE;
+ else
+#endif
  status=workspace_operation_begin(s->root,hooks,timeout,&op);
  if(status!=AH_DONE){failure="workspace operation could not acquire its turn";goto cleanup;}
  status=AH_FAILED;
@@ -708,13 +806,17 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   }
   goto cleanup;
  }
- if(workspace_peers_load(s->root,&peers)){
+ const workspace_peers *snapshot=&peers;
+#ifdef __APPLE__
+ if(s->paired_lease&&s->paired_peers)snapshot=s->paired_peers;
+#endif
+ if(snapshot==&peers&&workspace_peers_load(s->root,&peers)){
   workspace_error="workspace_registry_unavailable";
   failure="Cannot load the workspace registry (workspace_peers_load); no file change was attempted.";
   goto cleanup;
  }
  int parent_error=0;
- if(!writable_parent(s->root,dir,&peers,&parent_error)){
+ if(!writable_parent(s->root,dir,snapshot,&parent_error)){
   if(!parent_error)workspace_error="parent_unsafe";
   failure=parent_error?"Cannot verify the parent directory scope due to a filesystem or resource failure; no file change was attempted.":"The parent directory is outside this workspace or belongs to another registered workspace; no file change was attempted.";
   goto cleanup;
@@ -737,14 +839,21 @@ static ah_status file_write(files *s,const char *name,J *args,const ah_hooks *ho
   failure="conflict: read current file, then provide its expected_sha256; use new for absent files";
   if(!restore)version_conflict=!present?"target_missing":!expected?"digest_missing":
      !strcmp(expected,"new")?"target_exists":"digest_mismatch";
-  if(version_conflict&&!strcmp(version_conflict,"digest_mismatch")&&!credential_path(path)){
+  int mismatch=version_conflict&&!strcmp(version_conflict,"digest_mismatch");
+  if(version_conflict&&(mismatch||s->saved_write_matches)&&!credential_path(path)){
    const char *own_version=str(s->written_versions,path);
-   if(own_version)own_version_conflict=!strcmp(own_version,digest);
-   else if(s->saved_write_matches&&!fstat(s->root,&root)){
+   if(own_version)own_version_conflict=mismatch&&!strcmp(own_version,digest);
+   else if(s->saved_write_matches){
+    if(fstat(s->root,&root)){
+     unverified_recovery=1;
+     goto cleanup;
+    }
     char device[32],inode[32];
     snprintf(device,sizeof device,"%ju",(uintmax_t)root.st_dev);
     snprintf(inode,sizeof inode,"%ju",(uintmax_t)root.st_ino);
-    own_version_conflict=s->saved_write_matches(s->saved_write_context,path,digest,device,inode);
+    int match=s->saved_write_matches(s->saved_write_context,path,digest,device,inode);
+    own_version_conflict=match>0&&mismatch;
+    unverified_recovery=match<0;
    }
   }
   /* A repeated whole-file proposal that already matches the checked bytes
@@ -878,7 +987,8 @@ cleanup:
   if(receipt){
    int valid=receipt_text(receipt,"error","file_version_conflict")&&
        receipt_text(receipt,"reason",version_conflict)&&receipt_text(receipt,"path",path)&&
-       receipt_no_effect(receipt)&&receipt_text(receipt,"message",
+       receipt_no_effect(receipt)&&receipt_text(receipt,"message",unverified_recovery?
+     "No write occurred. The saved batch cannot verify the current file against its write history. Review the file before retrying.":
      "This write did not change the file. Keep earlier successful tool results and do not repeat their operations. "
      "Call read_file on this exact path. Use its current content to recompute only the remaining edit "
      "and pass its sha256 as expected_sha256 in a new tool call. Use new only for an intended creation confirmed absent.");
@@ -886,7 +996,8 @@ cleanup:
     * authorization and the same compare-and-swap check. Unknown journal
     * settlement above must never enter this recoverable receipt path. */
    const char *encoded=valid?json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN):NULL;
-   status=encoded?result(out,AH_TOOL_REPORTED_FAILURE,encoded):AH_FAILED;
+   ah_status outcome=unverified_recovery?AH_FAILED:AH_TOOL_REPORTED_FAILURE;
+   status=encoded?result(out,outcome,encoded):AH_FAILED;
    json_object_put(receipt);
    return status;
   }
@@ -1041,9 +1152,14 @@ typedef struct {
  grep_regex regex;
  uint64_t started, bytes_left, matches;
  unsigned timeout, entries, ignore_rules;
+ unsigned after_lines, lines_left;
  size_t output_left, hit_count, hit_capacity;
  glob_hit *hits;
  struct printbuf *grep_spill;
+#ifdef __APPLE__
+ const char *display_root;
+ size_t root_length;
+#endif
  int spill_new_file;
  int grep, sample_glob, omitted, partial, stop, protect_credentials;
  ah_status status;
@@ -1354,7 +1470,7 @@ static void search_add(project_search *search,J *row){
 /* A count is exact only after a complete scan. Keep it ahead of the last
  * inline rows if the response budget cannot fit both. */
 static void search_report_total(project_search *search,J *response,size_t cap,size_t header){
- if(!search->omitted||search->partial)return;
+ if((!search->omitted&&!search->after_lines)||search->partial)return;
  J *total=json_object_new_int64((int64_t)(search->grep?search->matches:search->hit_count));
  if(!total)return;
  size_t extra=sizeof(",\"total\":")-1+
@@ -1506,10 +1622,10 @@ static void glob_spill(files *source,const project_search *search,J *response,si
  free(text);
 }
 static void grep_spill_row(project_search *search,const char *path,int64_t number,
-                          const char *text,size_t length){
+                          const char *text,size_t length,int context){
  struct printbuf *body=search->grep_spill;
  char label[42];
- int label_size=snprintf(label,sizeof label,"Line %" PRId64 ": ",number);
+ int label_size=snprintf(label,sizeof label,"%s %" PRId64 ": ",context?"Context":"Line",number);
  size_t path_size=search->spill_new_file?strlen(path):0;
  size_t separator=body->bpos?(search->spill_new_file?2:1):0;
  if(label_size<0||(size_t)label_size>=sizeof label||
@@ -2255,6 +2371,31 @@ static grep_form grep_alternation_form(const char **cursor,int flags){
  return (grep_form){GREP_FORM_COMPLEX,joined.delimiter&&!literals};
 }
 
+#if defined(__APPLE__) && defined(DUNLIN_WITH_PCRE2)
+/* 只向 PCRE2 传递已验证的命名捕获和开关。排除前后查找、递归和反向引用。 */
+static const char *grep_group_body(const char *group){
+ if(group[0]!='('||group[1]!='?')return NULL;
+ const char *start=group+2;
+ if(*start=='<'||(*start=='P'&&start[1]=='<')){
+  const char *name=start+(*start=='P'?2:1);
+  const char *end=name;
+  while((*end>='a'&&*end<='z')||(*end>='A'&&*end<='Z')||*end=='_'||
+        (end!=name&&*end>='0'&&*end<='9'))end++;
+  return end!=name&&*end=='>'?end+1:NULL;
+ }
+ const char *p=start;
+ int clearing=0;
+ while(*p&&*p!=':'&&*p!=')'){
+  if(*p=='-'){
+   if(clearing)return NULL;
+   clearing=1;
+  }else if(!strchr("imsUx",*p)||memchr(start,*p,(size_t)(p-start)))return NULL;
+  p++;
+ }
+ return *p&&p>start&&p[-1]!='-'?p+1:NULL;
+}
+#endif
+
 static int search_compile(grep_regex *regex,const char *pattern,grep_locale *scope,int line_pattern){
  int flags=REG_EXTENDED|REG_NOSUB;
  const char *original=pattern;
@@ -2325,7 +2466,11 @@ static int search_compile(grep_regex *regex,const char *pattern,grep_locale *sco
   if(grep_alternation_form(&cursor,flags).delimiter)return REG_BADPAT;
  }
  int raw_range=multibyte&&strchr(pattern,'-')&&strchr(pattern,'[');
- if(!digit_slots&&!space_slots&&!anchor_slots&&!scalar_slots&&!named_slots&&!controls&&!noncapturing&&!lazy&&!raw_range&&!crlf_mode)
+ int scoped=0;
+#if defined(__APPLE__) && defined(DUNLIN_WITH_PCRE2)
+ scoped=line_pattern&&strstr(pattern,"(?")!=NULL;
+#endif
+ if(!scoped&&!digit_slots&&!space_slots&&!anchor_slots&&!scalar_slots&&!named_slots&&!controls&&!noncapturing&&!lazy&&!raw_range&&!crlf_mode)
   return regcomp(&regex->posix,pattern,flags);
  size_t digits_cap=0;
  if(digit_slots){
@@ -2356,6 +2501,20 @@ static int search_compile(grep_regex *regex,const char *pattern,grep_locale *sco
  char *atom=NULL,*groups[SEARCH_PATTERN];
  size_t depth=0;
  for(const char *p=pattern;*p;){
+#if defined(__APPLE__) && defined(DUNLIN_WITH_PCRE2)
+  if(scoped&&!class_start&&*p=='('){
+   const char *body=grep_group_body(p);
+   if(body){
+    /* 独立的开关在此处已经闭合，不参与后续量词的分组栈。 */
+    if(lazy&&body[-1]!=')'){groups[depth++]=write;atom=NULL;}
+    wide=1;
+    memcpy(write,p,(size_t)(body-p));
+    write+=body-p;
+    branch_start=p=body;
+    continue;
+   }
+  }
+#endif
   if(!class_start&&*p=='('&&(p[1]=='*'||(p[1]=='?'&&p[2]!=':')))extended_group=1;
   char anchor=0;
   int optional=0;
@@ -2604,21 +2763,22 @@ static void search_line(project_search *search,const char *path,char *line,size_
                         int64_t number,int terminated){
  line[size]=0;
  const char *text=line;
+ int match;
  if(ah_utf8_text(line,size)){
-  int match=grep_regex_match(&search->regex,line,size,0);
-  if(match<0)search->status=AH_BUDGET;
-  if(match<=0)return;
+  match=grep_regex_match(&search->regex,line,size,0);
   /* Match the CR byte, then remove it from the preview only before a separator. */
   if(terminated&&size&&line[size-1]=='\r')size--;
  }else{
-  int match=grep_matches_invalid_line(&search->regex,line,size);
-  if(match<0)search->status=AH_BUDGET;
-  if(match<=0)return;
+  match=grep_matches_invalid_line(&search->regex,line,size);
   static const char invalid[]="(line is not valid UTF-8)";
   text=invalid;
   size=sizeof invalid-1;
  }
- search->matches++;
+ if(match<0){search->status=AH_BUDGET;return;}
+ // 后文中的新命中只输出一次，并从该行重新计数。输出截断后仍按实际命中累计。
+ if(match){search->matches++;search->lines_left=search->after_lines;}
+ else if(search->lines_left)search->lines_left--;
+ else return;
  if(search->omitted&&!search->grep_spill)return;
  static const char suffix[]=" (line truncated)";
  char preview[SEARCH_PREVIEW+sizeof suffix];
@@ -2630,12 +2790,13 @@ static void search_line(project_search *search,const char *path,char *line,size_
   text=preview;
   size+=sizeof suffix-1;
  }
- if(search->grep_spill)grep_spill_row(search,path,number,text,size);
+ if(search->grep_spill)grep_spill_row(search,path,number,text,size,!match);
  if(search->omitted)return;
  J *row=json_object_new_object();
  if(!row){search->status=AH_FAILED;return;}
  json_object_object_add(row,"path",json_object_new_string(path));
  json_object_object_add(row,"lineNumber",json_object_new_int64(number));
+ if(!match)json_object_object_add(row,"context",json_object_new_boolean(1));
  json_object_object_add(row,"line",json_object_new_string_len(text,(int)size));
  search_add(search,row);
 }
@@ -2697,6 +2858,7 @@ static size_t grep_decode_utf16(char *out,const char *text,size_t size,grep_enco
  return used;
 }
 static void grep_file(project_search *search,int fd,const char *path,const struct stat *st,int explicit_file){
+ search->lines_left=0;
  if(st->st_nlink!=1||st->st_size<0)return;
  search->spill_new_file=1;
  enum { FILE_CHUNK=16384, DISCOVERY_CHUNK=65536, ENCODING_CARRY=3 };
@@ -2801,6 +2963,15 @@ static void search_tree(project_search *search,int fd,const char *prefix,unsigne
    if(child<0){search->partial=1;continue;}
    search_tree(search,child,path,depth+1,search->grep?&scope:NULL);
   }else if(S_ISREG(st.st_mode)&&st.st_nlink==1){
+#ifdef __APPLE__
+   if(search->display_root){
+    size_t prefix_length=strlen(search->display_root);
+    size_t rest=(size_t)n-search->root_length;
+    if(prefix_length+rest>SEARCH_PATH){search->partial=1;continue;}
+    memmove(path+prefix_length,path+search->root_length,rest+1);
+    memcpy(path,search->display_root,prefix_length);
+   }
+#endif
    if(!search->grep){
     if(matched!=search->filter->exclude)glob_retain(search,path,&st);
    }else if(!search->filter||matched){
@@ -2815,9 +2986,14 @@ static void search_tree(project_search *search,int fd,const char *prefix,unsigne
  grep_ignore_clear(&scope);
  closedir(directory);
 }
-static ah_status file_search(files *source,J *args,int grep,int file_only,const ah_hooks *hooks,size_t cap,
+// 只由内部命令映射传递，不能借公开的工具参数扩大读取范围。
+typedef struct { int file_only; unsigned after_lines; } search_scope;
+static ah_status file_search(files *source,J *args,int grep,const search_scope *scope,const ah_hooks *hooks,size_t cap,
                              unsigned timeout,char **out){
- const char *path=read_path(source,str(args,"path")),*pattern=str(args,"pattern"),*include=str(args,"include");
+ int file_only=scope&&scope->file_only;
+ char normalized[1025];
+ const char *raw=str(args,"path");
+ const char *path=dsh_read_path(source,raw,1,normalized),*pattern=str(args,"pattern"),*include=str(args,"include");
  if(!path||!strcmp(path,"."))path="";
  J *response=json_object_new_object(),*rows=json_object_new_array();
  if(!grep)json_object_object_add(response,"root",json_object_new_string(*path?path:"."));
@@ -2828,6 +3004,27 @@ static ah_status file_search(files *source,J *args,int grep,int file_only,const 
  project_search search={.rows=rows,.hooks=hooks,.grep=grep,.sample_glob=!grep&&source->sample_glob,
      .protect_credentials=source->protect_credentials,
      .started=ah_os_now_ms(NULL),.timeout=timeout,.output_left=cap-header,.bytes_left=SEARCH_INPUT_LIMIT};
+ if(grep&&file_only&&scope->after_lines){
+  // 即使返回所有行也要能区分真实命中数与后文行数，先预留总计字段。
+  const size_t reserve=sizeof(",\"total\":18446744073709551615")-1;
+  if(search.output_left<reserve){json_object_put(response);return result(out,AH_BUDGET,"search metadata exceeds result budget");}
+  search.after_lines=scope->after_lines;
+  search.output_left-=reserve;
+ }
+#ifdef __APPLE__
+ /* 忽略规则和描述符遍历使用规范路径，返回给调用者的路径保留搜索根的拼写。 */
+ char display[SEARCH_PATH+1];
+ int directory_only=0;
+ if(path==normalized&&*path){
+  size_t length=strlen(raw);
+  directory_only=raw[length-1]=='/'||(length>=2&&!strcmp(raw+length-2,"/."));
+  while(length&&raw[length-1]=='/')length--;
+  memcpy(display,raw,length);
+  display[length]=0;
+  search.root_length=strlen(path);
+  if(strcmp(display,path))search.display_root=display;
+ }
+#endif
  glob_patterns glob={0};
  if(!grep||include){
   ah_status compiled=glob_compile(&glob,grep?include:pattern);
@@ -2888,7 +3085,12 @@ static ah_status file_search(files *source,J *args,int grep,int file_only,const 
  }
  else if(grep&&S_ISREG(st.st_mode)&&st.st_nlink==1){
   /* An explicit file bypasses discovery filtering, like ripgrep. */
+#ifdef __APPLE__
+  if(directory_only)search.status=AH_READ_FAILED;
+  else grep_file(&search,fd,search.display_root?search.display_root:path,&st,1);
+#else
   grep_file(&search,fd,path,&st,1);
+#endif
  }else search.status=AH_READ_FAILED;
  if(fd>=0)close(fd);
  if(grep){grep_regex_free(&search.regex);grep_restore_locale(&regex_scope);}
@@ -2941,7 +3143,8 @@ static int grep_include_ok(const char *include){
 }
 static int search_args(const files *source,J *args,int grep){
  const char *pattern=str(args,"pattern"),*raw_path=str(args,"path"),*include=str(args,"include");
- const char *path=read_path(source,raw_path);
+ char normalized[1025];
+ const char *path=dsh_read_path(source,raw_path,1,normalized);
  if(!json_object_is_type(args,json_type_object)||!pattern||!*pattern||strlen(pattern)>SEARCH_PATTERN||
     !ah_utf8_text(pattern,strlen(pattern))||(!grep&&!search_nonblank(pattern)))return 0;
  json_object_object_foreach(args,key,value){
@@ -3188,6 +3391,7 @@ failed:
 
 #include "temporary_paths.inc"
 
+static int retired_wrapper_tool(const char *name);
 static J *schema(void *ctx){
  files *s=ctx;J *a=json_object_new_array();
  if(s->skills&&json_object_array_length(s->skills)){
@@ -3239,6 +3443,14 @@ static J *schema(void *ctx){
  const char *names[]={"read_file","list_files","write_file","patch_file"};
  const char *desc[]={"Read " PROJECT_PATH_FORM " UTF8 regular file up to 4 MiB as bounded pages, at most 1 MiB per page. offset and max_bytes are byte counts. If truncated=true, copy returned path and nextOffset into path and offset verbatim. Do not add quotes to the path value. sha256 always covers the complete file for conflict detection.","List direct children by name. Use " PROJECT_LIST_ROOT " for the project root. Symlinks are excluded. If truncated is true, repeat list_files with the same path and after set to nextAfter. limit optionally sets the page size (1 to 1000).","Atomically write " PROJECT_PATH_FORM " file. Use the newest sha256 for that file from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. New file uses expected_sha256=new. " PROJECT_APPROVAL_NOTE "","Replace exactly one old_text span. Use the newest sha256 from read_file or a successful write receipt. Wait for that receipt before proposing another edit to the same file. " PROJECT_APPROVAL_NOTE ""};
  const char *props[]={"{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1048576}}","{\"path\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000}}","{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}","{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"expected_sha256\":{\"type\":\"string\"}}"};
+#ifdef __APPLE__
+ /* 首次调用只需绝对路径。文件总量上限与单页大小不同，续页必须复用已校验的入参路径。 */
+ if(s->bound_read_path)desc[0]=
+  "Read a UTF-8 file. First call: pass only path (absolute). Omit offset and max_bytes. "
+  "If truncated=true, use the same absolute path with offset=nextOffset. "
+  "Optional max_bytes is 1..1048576 per page. sha256 covers the entire file. "
+  "If truncated=false, use the result directly.";
+#endif
  for(int i=0;i<(s->mode==1?2:4);i++){J *fn=json_object_new_object(),*o=json_object_new_object(),*par=json_object_new_object(),*required=json_object_new_array(),*p=json_tokener_parse(props[i]);json_object_object_foreach(p,k,v){(void)v;if(!strcmp(k,"path")||(i>=2&&strcmp(k,"expected_sha256")))json_object_array_add(required,json_object_new_string(k));}json_object_object_add(par,"type",json_object_new_string("object"));json_object_object_add(par,"properties",p);json_object_object_add(par,"required",required);json_object_object_add(par,"additionalProperties",json_object_new_boolean(0));json_object_object_add(fn,"name",json_object_new_string(names[i]));json_object_object_add(fn,"description",json_object_new_string(desc[i]));json_object_object_add(fn,"parameters",par);json_object_object_add(o,"type",json_object_new_string("function"));json_object_object_add(o,"function",fn);json_object_array_add(a,o);}
  if(!s->mode){
 #ifdef __APPLE__
@@ -3257,12 +3469,33 @@ static J *schema(void *ctx){
    J *props=get(get(fn,"parameters"),"properties");
    const char *name=str(fn,"name");
    if(!name||!strcmp(name,"read_skill_resource"))continue;
+   if(s->isolated_commands==2&&props&&(!strcmp(name,"exec")||!strcmp(name,"shell"))){
+    J *inputs=json_tokener_parse("{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
+      "\"description\":\"Local commands in large projects: list only needed existing project-relative files or directories including dependencies. [] starts empty. [\\\".\\\"] requests a full snapshot for small projects. Other files are invisible and cannot be overwritten. A single literal interpreter script defaults to its containing folder (root script alone). Otherwise omission requests the entire project. Use relative paths inside the command.\"}");
+    if(inputs){
+     json_object_object_add(inputs,"maxItems",json_object_new_int(WORKSPACE_INPUT_COUNT));
+     json_object_object_add(props,"workspace_inputs",inputs);
+    }
+   }
    J *field=get(props,"path");if(!field)field=get(props,"file_path");
    if(!field)continue;
    json_object_object_add(field,"description",json_object_new_string("Absolute filesystem path inside the current working folder. Use the folder itself for its root."));
   }
  }
 #endif
+ /* 默认收敛面直接从源 schema 删除旧封装工具，不再依赖模型请求前的二次过滤；
+  * DSH legacy、只读与无 shell 配置不设置收敛面，保留其唯一入口。 */
+ if(s->converged_surface){
+  J *kept=json_object_new_array();
+  if(!kept){json_object_put(a);return NULL;}
+  for(size_t i=0;i<json_object_array_length(a);i++){
+   J *item=json_object_array_get_idx(a,i);
+   const char *name=str(get(item,"function"),"name");
+   if(retired_wrapper_tool(name))continue;
+   if(json_object_array_add(kept,json_object_get(item))){json_object_put(kept);json_object_put(a);return NULL;}
+  }
+  json_object_put(a);a=kept;
+ }
  return a;
 }
 static const char *alias_arg(J *argv,size_t index){
@@ -3322,7 +3555,7 @@ static J *head_read_alias(J *argv,const char **tool){
                    bytes?"max_bytes":"limit",json_object_new_int(maximum));
 }
 
-static J *search_read_alias(J *argv,int rg,const char **tool,int *file_only){
+static J *search_read_alias(J *argv,int rg,const char **tool,search_scope *scope){
  size_t i=1;
  const size_t count=json_object_array_length(argv);
  int recursive=rg,extended=rg;
@@ -3330,6 +3563,20 @@ static J *search_read_alias(J *argv,int rg,const char **tool,int *file_only){
   const char *flag=alias_arg(argv,i);
   if(!strcmp(flag,"--")){i++;break;}
   if(*flag!='-')break;
+#ifdef __APPLE__
+  if(rg&&!strncmp(flag,"-A",2)){
+   if(scope->after_lines)return NULL;
+   const char *value=flag+2;
+   if(!*value){if(++i>=count)return NULL;value=alias_arg(argv,i);}
+   size_t n=strspn(value,"0123456789");
+   if(!n||n>3||value[n]||value[0]=='0')return NULL;
+   unsigned lines=(unsigned)atoi(value);
+   if(lines>100)return NULL;
+   scope->after_lines=lines;
+   recursive=0;
+   continue;
+  }
+#endif
   if(!flag[1])return NULL;
   for(const char *option=flag+1;*option;option++){
    if(*option=='n')continue;
@@ -3350,7 +3597,7 @@ static J *search_read_alias(J *argv,int rg,const char **tool,int *file_only){
  if(!strcmp(path,"./"))path=".";
  else if(!strncmp(path,"./",2))path+=2;
  *tool="grep";
- *file_only=!recursive;
+ scope->file_only=!recursive;
  return alias_args("pattern",json_object_new_string(pattern),"path",json_object_new_string(path));
 }
 
@@ -3373,12 +3620,26 @@ static const char *workspace_ls_path(J *argv){
 
 /* Translate a small set of literal commands to bounded file operations. The
  * model sees the file tool's structured result. No host process is started. */
-static J *workspace_read_alias(const files *source,const char *name,J *args,const char **tool,int *file_only){
- *file_only=0;
+static J *workspace_read_alias(const files *source,const char *name,J *args,const char **tool,search_scope *scope){
+ *scope=(search_scope){0};
  if(!source->protect_credentials||(strcmp(name,"shell")&&strcmp(name,"exec")))return NULL;
  J *argv=dc_literal_command_argv(name,args);
+#ifdef __APPLE__
+ /* 仅为绑定工作区内含正则行尾锚点的单次检索恢复字面参数，不改变通用命令语法。 */
+ if(!argv&&!strcmp(name,"shell")&&source->bound_read_path&&!source->temporary&&
+    json_object_object_length(args)==1){
+  const char *line=str(args,"command");
+  if(line&&strchr(line,'$')&&strlen(json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN))<=16384)
+   argv=dc_literal_broker_words(line);
+ }
+#endif
  if(!literal_argv_valid(argv)){json_object_put(argv);return NULL;}
  const char *program=json_object_get_string(json_object_array_get_idx(argv,0));
+#ifdef __linux__
+ /* 仅把已绑定目录的字面列表请求转交现有分页器，不扩大命令执行范围。 */
+ if(!source->bound_read_path||source->temporary||
+    (strcmp(program,"ls")&&strcmp(program,"/bin/ls"))){json_object_put(argv);return NULL;}
+#endif
  const size_t count=json_object_array_length(argv);
  const char *path=NULL;
  J *mapped=NULL;
@@ -3401,9 +3662,12 @@ static J *workspace_read_alias(const files *source,const char *name,J *args,cons
  }else if(!strcmp(program,"head")||!strcmp(program,"/usr/bin/head")){
   mapped=head_read_alias(argv,tool);
  }else if(!strcmp(program,"rg")||!strcmp(program,"/opt/homebrew/bin/rg")||!strcmp(program,"/usr/local/bin/rg")){
-  mapped=search_read_alias(argv,1,tool,file_only);
+  mapped=search_read_alias(argv,1,tool,scope);
+  if(scope->after_lines&&(strcmp(name,"shell")||json_object_object_length(args)!=1||!source->bound_read_path)){
+   json_object_put(mapped);mapped=NULL;
+  }
  }else if(!strcmp(program,"grep")||!strcmp(program,"/usr/bin/grep")){
-  mapped=search_read_alias(argv,0,tool,file_only);
+  mapped=search_read_alias(argv,0,tool,scope);
  }
  if(path){
   if(!strcmp(*tool,"list_files")&&!strcmp(path,"."))path="";
@@ -3430,7 +3694,8 @@ char *dc_local_command_class_target(const char *tool,const char *arguments,
 }
 typedef enum { probe_unknown,probe_lookup,probe_system_lookup,probe_app,probe_directory,probe_pwd,
                probe_macos_version,probe_listing,probe_python_version,probe_absolute_listing,
-               probe_echo,probe_program_version,probe_node_syntax } inventory_probe;
+               probe_echo,probe_program_version,probe_node_syntax,probe_listing_many,probe_find,
+               probe_cd,probe_git } inventory_probe;
 static const char *probe_arg(J *argv,size_t i){return json_object_get_string(json_object_array_get_idx(argv,i));}
 
 static int application_probe_path(const char *path){
@@ -3555,6 +3820,12 @@ static J *inventory_python_command(J *argv){
  return normalized;
 }
 
+typedef enum { FIND_PRED_NAME, FIND_PRED_INAME, FIND_PRED_PATH, FIND_PRED_TYPE } inventory_find_kind;
+typedef struct { inventory_find_kind kind; int negate; char pattern[256]; char type; } inventory_find_pred;
+static int inventory_find_parse(J *argv,int *maxdepth,int *mindepth,char *type,int *empty,
+                                inventory_find_pred preds[16],size_t *pred_count,const char **start);
+static int inventory_cd_root(const files *s,const char *target);
+static int inventory_git_valid(J *argv);
 static inventory_probe probe_kind(const files *s,J *argv){
  if(!literal_argv_valid(argv))return probe_unknown;
  const size_t n=json_object_array_length(argv);
@@ -3573,8 +3844,24 @@ static inventory_probe probe_kind(const files *s,J *argv){
    for(size_t i=2;i<n;i++)if(probe_arg(argv,i)[0]!='/')absolute=0;
    if(absolute)return probe_absolute_listing;
   }
+  size_t paths=0;
+  for(size_t i=1;i<n;i++){
+   const char *v=probe_arg(argv,i);
+   if(!strcmp(v,"--")){i++;continue;}
+   if(*v=='-'&&v[1])continue;
+   if(strcmp(v,".")&&!path_ok(v,1)&&*v!='/')return probe_unknown;
+   paths++;
+  }
+  if(paths>1)return probe_listing_many;
   char normalized[PATH_MAX];
   if(path_ok(listing_path(s,workspace_ls_path(argv),normalized),1))return probe_listing;
+ }else if((!strcmp(program,"find")||!strcmp(program,"/usr/bin/find"))){
+  int maxdepth,mindepth,empty;char type=0;inventory_find_pred preds[16];size_t pred_count=0;const char *start=NULL;
+  if(inventory_find_parse(argv,&maxdepth,&mindepth,&type,&empty,preds,&pred_count,&start))return probe_find;
+ }else if((!strcmp(program,"cd")||!strcmp(program,"/usr/bin/cd"))){
+  if(n==2&&inventory_cd_root(s,probe_arg(argv,1)))return probe_cd;
+ }else if((!strcmp(program,"git")||!strcmp(program,"/usr/bin/git"))){
+  if(inventory_git_valid(argv))return probe_git;
  }else if((!strcmp(program,"test")||!strcmp(program,"/bin/test"))&&n==3&&!strcmp(probe_arg(argv,1),"-d")){
   if(application_probe_path(last))return probe_app;
   if(!strncmp(last,"./",2))last+=2;
@@ -3593,14 +3880,185 @@ static inventory_probe probe_kind(const files *s,J *argv){
   int kind=dc_inventory_program_probe(argv,s->observed_programs);
   if(kind==1)return probe_program_version;
   if(kind==2){
-   const char *path=probe_arg(argv,2);
-   if(!strncmp(path,"./",2))path+=2;
-   if(path_ok(path,0)&&!credential_path(path))return probe_node_syntax;
+   const char *path=named_read_path(s,probe_arg(argv,2));
+   if(path_ok(path,0)&&path[0]!='-')return probe_node_syntax;
   }
  }
  return probe_unknown;
 }
 
+
+/* 只读 find 的受限元数据观察：不复制文件内容，不跟随符号链接，不执行 -exec/
+ * -delete/-ok。只支持模型扫描项目时常用的 name/iname/path/type/maxdepth/print
+ * 谓词与单个 head 行数上限；输出仍受工具回执预算约束。 */
+static int inventory_wild(const char *pattern,const char *text){
+ const char *star=NULL,*retry=NULL;
+ while(*text){
+  if(*pattern=='*'){star=pattern++;retry=text;}
+  else if(*pattern=='?'||*pattern==*text){pattern++;text++;}
+  else if(star){pattern=star+1;text=++retry;}
+  else return 0;
+ }
+ while(*pattern=='*')pattern++;
+ return !*pattern;
+}
+static int inventory_find_parse(J *argv,int *maxdepth,int *mindepth,char *type,int *empty,
+                                inventory_find_pred preds[16],size_t *pred_count,const char **start){
+ if(!literal_argv_valid(argv))return 0;
+ const char *program=probe_arg(argv,0);
+ if(strcmp(program,"find")&&strcmp(program,"/usr/bin/find"))return 0;
+ size_t n=json_object_array_length(argv);
+ if(n<2||n>64)return 0;
+ *start=probe_arg(argv,1);
+ if(!*start||(*start)[0]=='-')return 0;
+ *maxdepth=*mindepth=-1;*type=0;*empty=0;*pred_count=0;
+ for(size_t i=2;i<n;i++){
+  const char *v=probe_arg(argv,i);
+  if(!strcmp(v,"-print")||!strcmp(v,"-print0"))continue;
+  if(!strcmp(v,"-maxdepth")||!strcmp(v,"-mindepth")){
+   if(i+1>=n)return 0;
+   int depth=atoi(probe_arg(argv,i+1));
+   if(depth<0||depth>100000)return 0;
+   if(!strcmp(v,"-maxdepth"))*maxdepth=depth;else *mindepth=depth;
+   i++;continue;
+  }
+  int negate=!strcmp(v,"-not");
+  if(negate){v=i+1<n?probe_arg(argv,i+1):NULL;if(!v)return 0;i++;}
+  if(!v)return 0;
+  if(*pred_count>=16)return 0;
+  if(!strcmp(v,"-iname"))return 0;
+  if(!strcmp(v,"-name")||!strcmp(v,"-path")){
+   const char *pattern=i+1<n?probe_arg(argv,i+1):NULL;
+   if(!pattern||!*pattern||strlen(pattern)>=256)return 0;
+   inventory_find_pred p={0};
+   p.kind=!strcmp(v,"-name")?FIND_PRED_NAME:FIND_PRED_PATH;
+   p.negate=negate;snprintf(p.pattern,sizeof p.pattern,"%s",pattern);
+   preds[(*pred_count)++]=p;i++;continue;
+  }
+  if(!strcmp(v,"-type")){
+   const char *t=i+1<n?probe_arg(argv,i+1):"";
+   if(!t[0]||t[1]||(t[0]!='f'&&t[0]!='d'&&t[0]!='l'))return 0;
+   inventory_find_pred p={0};p.kind=FIND_PRED_TYPE;p.negate=negate;p.type=t[0];
+   preds[(*pred_count)++]=p;i++;continue;
+  }
+  return 0;
+ }
+ return 1;
+}
+static int inventory_find_match(const inventory_find_pred *preds,size_t pred_count,
+                                const char *path,const char *name,const struct stat *st){
+ for(size_t i=0;i<pred_count;i++){
+  const inventory_find_pred *p=&preds[i];int matched=0;
+  switch(p->kind){
+   case FIND_PRED_NAME: matched=inventory_wild(p->pattern,name);break;
+   case FIND_PRED_INAME: matched=inventory_wild(p->pattern,name);break;
+   case FIND_PRED_PATH: matched=inventory_wild(p->pattern,path);break;
+   case FIND_PRED_TYPE: matched=p->type=='f'?S_ISREG(st->st_mode):p->type=='d'?S_ISDIR(st->st_mode):S_ISLNK(st->st_mode);break;
+  }
+  if((!matched&&!p->negate)||(matched&&p->negate))return 0;
+ }
+ return 1;
+}
+/* 从项目根安全地解析 find 起点，避免 ..、符号链接与越界绝对路径。 */
+static int inventory_find_root(const files *s,const char *start,char relative[PATH_MAX],int *fd){
+ if(!strcmp(start,".")||!strcmp(start,"./")){
+  relative[0]=0;
+  char root_path[PATH_MAX];
+  if(fcntl(s->root,F_GETPATH,root_path)<0)return 0;
+  *fd=open(root_path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  return *fd>=0;
+ }
+ if(*start=='/'){
+  if(!s->bound_read_path){return 0;}
+  size_t n=strlen(s->bound_read_path);
+  if(strncmp(start,s->bound_read_path,n)||(start[n]&&start[n]!='/'))return 0;
+  const char *rel=start+n;if(*rel=='/')rel++;if(!*rel)rel=".";
+  if(strcmp(rel,".")&&(!path_ok(rel,0)||credential_path(rel)))return 0;
+  snprintf(relative,PATH_MAX,"%s",rel);
+ }else{
+  if(!path_ok(start,0)||credential_path(start))return 0;
+  snprintf(relative,PATH_MAX,"%s",start);
+ }
+ char normalized[PATH_MAX];
+ if(strcmp(relative,".")&&!listing_path(s,relative,normalized))return 0;
+ if(relative[0]&&strcmp(relative,".")){
+  *fd=dc_project_open_relative(s->root,relative,1);
+  if(*fd<0)*fd=dc_project_open_relative(s->root,relative,0);
+  if(*fd<0)return 0;
+  struct stat st;if(fstat(*fd,&st)||!S_ISDIR(st.st_mode)){close(*fd);*fd=-1;return 0;}
+ }else{
+  char root_path[PATH_MAX];
+  if(fcntl(s->root,F_GETPATH,root_path)<0)return 0;
+  *fd=open(root_path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  if(*fd<0)return 0;
+ }
+ return 1;
+}
+
+static int inventory_project_root(const files *s,char path[PATH_MAX]){
+ return fcntl(s->root,F_GETPATH,path)>=0;
+}
+/* cd 只作为复合只读观测中的定位标记，不改变后续段的执行根；只接受项目根自身。 */
+static int inventory_cd_root(const files *s,const char *target){
+ if(!target||!*target)return 0;
+ if(!strcmp(target,".")||!strcmp(target,"./"))return 1;
+ char root[PATH_MAX];
+ if(!inventory_project_root(s,root))return 0;
+ if(!strcmp(target,root))return 1;
+ size_t n=strlen(root);
+ if(!strncmp(target,root,n)&&target[n]=='/'&&!target[n+1])return 1;
+ return 0;
+}
+static int inventory_git_opt(const char *v,const char **allow){
+ for(size_t i=0;allow[i];i++)if(!strcmp(v,allow[i]))return 1;
+ return 0;
+}
+/* 只接受 git 的只读查询；禁止配置、别名、pager、hook 与远端副作用。 */
+static int inventory_git_valid(J *argv){
+ if(!literal_argv_valid(argv))return 0;
+ size_t n=json_object_array_length(argv);size_t at=1;
+ const char *cwd=NULL;
+ if(n>at&&!strcmp(probe_arg(argv,at),"-C")){
+  if(at+2>=n)return 0;
+  cwd=probe_arg(argv,at+1);
+  if(cwd[0]!='/')return 0;
+  at+=2;
+ }
+ if(at>=n)return 0;
+ const char *sub=probe_arg(argv,at++);
+ static const char *status[]={"--short","-s","--branch","-b","--porcelain","--porcelain=v1","--porcelain=v2","-uno",NULL};
+ static const char *log[]={"--oneline","-n","-3","--stat","--name-only","--name-status","--no-patch","--no-color",NULL};
+ static const char *branch[]={"-a","-r","-v","-vv","--list","--show-current",NULL};
+ static const char *diff[]={"--stat","--name-only","--name-status","--numstat","--shortstat","--no-ext-diff","--no-textconv","--no-color","--cached","--staged","--check","--summary","--compact-summary",NULL};
+ static const char *show[]={"HEAD","--stat","--name-only","--name-status","--no-ext-diff","--no-textconv",NULL};
+ static const char *revparse[]={"HEAD","--show-toplevel","--git-dir","--is-inside-work-tree","--short",NULL};
+ const char **allow=NULL;int numeric_log=0;
+ if(!strcmp(sub,"status"))allow=status;
+ else if(!strcmp(sub,"log")){allow=log;numeric_log=1;}
+ else if(!strcmp(sub,"branch"))allow=branch;
+ else if(!strcmp(sub,"diff"))allow=diff;
+ else if(!strcmp(sub,"show"))allow=show;
+ else if(!strcmp(sub,"rev-parse"))allow=revparse;
+ else if(!strcmp(sub,"remote")&&at<n&&!strcmp(probe_arg(argv,at),"-v")&&at+1==n)return 1;
+ else if(!strcmp(sub,"stash")&&at<n&&!strcmp(probe_arg(argv,at),"list")&&at+1==n)return 1;
+ else return 0;
+ for(;at<n;at++){
+  const char *v=probe_arg(argv,at);
+  if(inventory_git_opt(v,allow))continue;
+  if(numeric_log&&!strcmp(v,"-n")&&at+1<n){
+   const char *count=probe_arg(argv,++at);
+   if(count[strspn(count,"0123456789")]==0&&atoi(count)>0)continue;
+  }
+  if(!strcmp(v,"--")){
+   for(size_t j=at+1;j<n;j++)if(!path_ok(probe_arg(argv,j),0))return 0;
+   return 1;
+  }
+  if(v[0]=='-')return 0;
+  if(!path_ok(v,0))return 0;
+ }
+ (void)cwd;
+ return 1;
+}
 /* Resolve a bare name only from this service's successful host inventory.
  * Execution receives the observed absolute path, never a fresh PATH lookup. */
 static int probe_observed_program(const files *s,J *argv){
@@ -3631,11 +4089,76 @@ static int probe_observed_program(const files *s,J *argv){
 /* Inventory is a host observation in every executor state. It never starts a
  * shell or acquires authority for an unrecognized segment. Arbitrary commands
  * still use the configured, separately approved executor. */
+
+/* 仅拆分顶层单管道，供只读元数据观察使用。管道两侧仍必须能被字面解析器接受；
+ * 除 head 行数限流外，其余管道组合不会被当作库存观测。 */
+static J *inventory_pipe_segments(const char *command){
+ if(!command||!*command||strlen(command)>16384)return NULL;
+ J *plan=json_object_new_array();
+ if(!plan)return NULL;
+ const char *start=command;char quote=0;
+ for(const char *p=command;;p++){
+  char c=*p;
+  if(c=='\\'&&quote!='\''){if(!p[1])goto fail;p++;continue;}
+  if(c=='\''||c=='"'){if(c==quote)quote=0;else if(!quote)quote=c;continue;}
+  if(c&&quote)continue;
+  if(!c||(c=='|'&&p[1]!='|')){
+   if(p==start)goto fail;
+   char *part=strndup(start,(size_t)(p-start));
+   J *args=json_object_new_object(),*segment=json_object_new_object(),*condition=json_object_new_boolean(0),*variables=json_object_new_array();
+   if(!part||!args||!segment||!condition||!variables||json_object_object_add(args,"command",json_object_new_string(part))){
+    free(part);json_object_put(args);json_object_put(segment);json_object_put(condition);json_object_put(variables);json_object_put(plan);return NULL;
+   }
+   free(part);
+   J *argv=dc_literal_command_argv("shell",args);
+   json_object_put(args);
+   if(!argv||json_object_object_add(segment,"argv",argv)||json_object_object_add(segment,"requiresSuccess",condition)||
+      json_object_object_add(segment,"statusVariables",variables)||json_object_array_add(plan,segment)){
+    json_object_put(argv);json_object_put(condition);json_object_put(variables);json_object_put(segment);json_object_put(plan);return NULL;
+   }
+   if(!c)break;
+   start=p+1;continue;
+  }
+  if(!c)break;
+ }
+ return plan;
+fail:
+ json_object_put(plan);return NULL;
+}
+/* find ... | head -N 只约束元数据观察的条数，head 本身无需作为独立执行段。 */
+static int inventory_head_limit(J *plan){
+ if(!json_object_is_type(plan,json_type_array)||json_object_array_length(plan)!=2)return -1;
+ J *first=json_object_array_get_idx(plan,0),*second=json_object_array_get_idx(plan,1);
+ J *fa=get(first,"argv"),*sa=get(second,"argv");
+ if(!literal_argv_valid(fa)||!literal_argv_valid(sa))return -1;
+ const char *program=probe_arg(fa,0);
+ if(strcmp(program,"find")&&strcmp(program,"/usr/bin/find"))return -1;
+ const char *head=probe_arg(sa,0);
+ if(strcmp(head,"head")&&strcmp(head,"/usr/bin/head"))return -1;
+ size_t n=json_object_array_length(sa);int limit=1000;
+ if(n==2){
+  const char *v=probe_arg(sa,1);
+  if(v[0]!='-'||!v[1]||v[strspn(v+1,"0123456789")+1])return -1;
+  limit=atoi(v+1);
+ }else if(n==3){
+  if(strcmp(probe_arg(sa,1),"-n"))return -1;
+  const char *v=probe_arg(sa,2);
+  if(!v[0]||v[strspn(v,"0123456789")])return -1;
+  limit=atoi(v);
+ }else if(n!=1)return -1;
+ if(limit<=0||limit>100000)return -1;
+ J *value=json_object_new_int(limit);
+ if(!value||json_object_object_add(first,"limit",value)){json_object_put(value);return -1;}
+ if(json_object_array_del_idx(plan,1,1))return -1;
+ return limit;
+}
 static J *workspace_inventory_plan(const files *s,const char *name,J *args){
  if(!s->protect_credentials)return NULL;
  J *plan=NULL;
- if(!strcmp(name,"shell"))plan=dc_literal_shell_segments(str(args,"command"));
- else if(!strcmp(name,"exec")){
+ if(!strcmp(name,"shell")){
+  plan=dc_literal_shell_segments(str(args,"command"));
+  if(!plan)plan=inventory_pipe_segments(str(args,"command"));
+ }else if(!strcmp(name,"exec")){
   J *argv=dc_literal_command_argv(name,args);
   if(!literal_argv_valid(argv)){json_object_put(argv);return NULL;}
   if(json_object_array_length(argv)==3&&
@@ -3653,6 +4176,7 @@ static J *workspace_inventory_plan(const files *s,const char *name,J *args){
   }
  }
  if(!plan)return NULL;
+ (void)inventory_head_limit(plan);
  for(size_t i=0;i<json_object_array_length(plan);i++){
   J *segment=json_object_array_get_idx(plan,i);
   J *argv=get(segment,"argv"),*python=inventory_python_command(argv);
@@ -3755,6 +4279,9 @@ static const char *command_policy_reason_depth(J *argv,unsigned depth){
  }
  if(at==count||!program)return NULL;
  if(!strcasecmp(program,"docker"))return "Docker shell access is disabled. Use docker_compose_up/down/ps/logs or docker_ps/images/version through the signed host broker; never expose the Docker socket to the command sandbox.";
+ {const char *leaf=strrchr(program,'/');leaf=leaf?leaf+1:program;
+  if(!strcasecmp(leaf,"xcrun")||!strcasecmp(leaf,"xcode-select"))
+   return "xcrun and xcode-select cannot run inside the App Sandbox. Invoke the required compiler or toolchain executable by its absolute path from environment inventory, or use the project file tools; do not retry xcrun or xcode-select.";}
  if(!strcmp(program,"mkdir")){
   for(size_t i=at+1;i<count;i++)if(probe_arg(argv,i)[0]=='/')
    return "Use the bound workspace only. Call mkdir_workspace with an absolute path inside the workspace. Do not retry /tmp or /private/tmp.";
@@ -3905,7 +4432,7 @@ static J *probe_echo_value(J *segment,int previous){
 }
 
 static ah_status probe_unavailable(char **out,size_t cap,J *rows){
- static const char body[]="{\"error\":\"executor_unavailable\",\"effectApplied\":false,\"message\":\"本机命令执行器不可用，当前程序探测未执行。可通过 设置 → 命令执行环境 启用本机执行器\"}";
+ static const char body[]="{\"error\":\"executor_unavailable\",\"effectApplied\":false,\"message\":\"本机命令执行器不可用，当前程序探测未执行。请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用\"}";
  J *receipt=dunlin_json_parse(body,sizeof body-1);
  if(!receipt)return result(out,AH_FAILED,"could not allocate unavailable probe observation");
  if(!inventory_add(receipt,"hostObservations",json_object_get(rows))||
@@ -3934,6 +4461,181 @@ static ah_status probe_python_unavailable(char **out,size_t cap,J *rows,const ch
   strlen(encoded)>cap?result(out,AH_BUDGET,"no budget for unavailable Python observation"):
   result(out,AH_TOOL_REPORTED_FAILURE,encoded);
  json_object_put(receipt);return status;
+}
+
+static ah_status inventory_listing_many(files *s,J *argv,const ah_hooks *hooks,size_t cap,uint64_t start,unsigned timeout,J **out){
+ J *entries=json_object_new_array();
+ if(!entries)return AH_FAILED;
+ const char *paths[66];size_t path_count=0;
+ size_t n=json_object_array_length(argv);
+ for(size_t i=1;i<n&&path_count<66;i++){
+  const char *path=probe_arg(argv,i);
+  if(!strcmp(path,"--")){i++;continue;}
+  if(*path=='-'&&path[1])continue;
+  paths[path_count++]=path;
+ }
+ if(!path_count){json_object_put(entries);return AH_READ_FAILED;}
+ size_t remaining=cap/2;
+ int any=0,failed=0;
+ for(size_t i=0;i<path_count;i++){
+  size_t page_cap=remaining/(path_count-i);
+  if(page_cap<1024)page_cap=1024;
+  J *args=json_object_new_object();
+  if(!args||json_object_object_add(args,"path",json_object_new_string(paths[i]))||
+     json_object_object_add(args,"limit",json_object_new_int(200))){json_object_put(args);json_object_put(entries);return AH_FAILED;}
+  char *page=NULL;
+  uint64_t now=ah_os_now_ms(NULL);
+  unsigned remaining_time=timeout&&now>=start+timeout?1:timeout?timeout-(unsigned)(now-start):0;
+  ah_status listed=file_list_page(s,args,hooks,page_cap,remaining_time,&page);
+  json_object_put(args);
+  if(listed==AH_DONE){
+   size_t bytes=page?strlen(page):0;
+   if(bytes>remaining)remaining=0;else remaining-=bytes;
+   J *one=page?dunlin_json_parse(page,strlen(page)):NULL;
+   free(page);
+   if(!one||json_object_array_add(entries,one)){json_object_put(one);json_object_put(entries);return AH_FAILED;}
+   any=1;
+  }else if(listed==AH_READ_FAILED||listed==AH_BUDGET){free(page);failed=1;continue;}
+  else{free(page);json_object_put(entries);return listed;}
+ }
+ if(!any){json_object_put(entries);return AH_READ_FAILED;}
+ *out=entries;return failed?AH_EXEC_FAILED:AH_DONE;
+}
+typedef struct {
+ files *s;
+ J *rows;
+ const inventory_find_pred *preds;
+ size_t pred_count;
+ int maxdepth,mindepth,limit,count,failed;
+} inventory_find_walk;
+static void inventory_find_visit(inventory_find_walk *w,int fd,const char *prefix,int depth){
+ if(w->failed||depth>w->maxdepth||w->count>=w->limit)return;
+ DIR *dir=fdopendir(fd);
+ if(!dir){w->failed=1;close(fd);return;}
+ struct dirent *entry;
+ while((entry=readdir(dir))){
+  if(w->failed||w->count>=w->limit)break;
+  if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
+  struct stat st;
+  if(fstatat(fd,entry->d_name,&st,AT_SYMLINK_NOFOLLOW))continue;
+  if(credential_path(entry->d_name))continue;
+  char rel[PATH_MAX];
+  if(prefix&&strcmp(prefix,".")){
+   int len=snprintf(rel,sizeof rel,"%s/%s",prefix,entry->d_name);
+   if(len<0||(size_t)len>=sizeof rel)continue;
+  }else{
+   int len=snprintf(rel,sizeof rel,"./%s",entry->d_name);
+   if(len<0||(size_t)len>=sizeof rel)continue;
+  }
+  if(depth>=w->mindepth&&inventory_find_match(w->preds,w->pred_count,rel,entry->d_name,&st)){
+   J *row=listing_row(rel,entry->d_name,&st);
+   if(!row||json_object_array_add(w->rows,row)){if(row)json_object_put(row);w->failed=1;break;}
+   w->count++;
+  }
+  if(S_ISDIR(st.st_mode)&&!S_ISLNK(st.st_mode)&&depth<w->maxdepth){
+   int sub=openat(fd,entry->d_name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+   if(sub>=0){
+    inventory_find_visit(w,sub,rel,depth+1);
+    close(sub);
+   }
+  }
+ }
+ closedir(dir);
+}
+static ah_status inventory_find_observe(files *s,J *argv,const ah_hooks *hooks,size_t cap,uint64_t start,unsigned timeout,int limit,J **out){
+ (void)hooks;(void)cap;(void)start;(void)timeout;
+ int maxdepth,mindepth;char type=0;int empty=0;inventory_find_pred preds[16];size_t pred_count=0;const char *start_path=NULL;
+ if(!inventory_find_parse(argv,&maxdepth,&mindepth,&type,&empty,preds,&pred_count,&start_path))return AH_READ_FAILED;
+ if(maxdepth<0)maxdepth=64;
+ if(mindepth<0)mindepth=0;
+ int fd=-1;char relative[PATH_MAX]=".";
+ if(!inventory_find_root(s,start_path,relative,&fd))return AH_READ_FAILED;
+ J *rows=json_object_new_array();
+ if(!rows){close(fd);return AH_FAILED;}
+ inventory_find_walk walk={0};
+ walk.s=s;walk.rows=rows;walk.preds=preds;walk.pred_count=pred_count;walk.maxdepth=maxdepth;walk.mindepth=mindepth;walk.limit=limit;
+ inventory_find_visit(&walk,fd,relative[0]?relative:".",1);
+ if(walk.failed){json_object_put(rows);return AH_READ_FAILED;}
+ *out=rows;return AH_DONE;
+}
+
+/* 只读 git 查询直接以固定系统 git 运行，不复制项目、不读用户配置或触发 hook。 */
+static ah_status inventory_git_observe(files *s,J *argv,const ah_hooks *hooks,size_t cap,unsigned timeout,J **execution){
+ size_t n=json_object_array_length(argv);size_t at=1;
+ char cwd[PATH_MAX]="";
+ if(!inventory_project_root(s,cwd))return AH_READ_FAILED;
+ if(n>at&&!strcmp(probe_arg(argv,at),"-C")){
+  const char *target=probe_arg(argv,at+1);
+  if(target[0]!='/')return AH_READ_FAILED;
+  size_t root_len=strlen(cwd);
+  if(strncmp(target,cwd,root_len)||(target[root_len]&&target[root_len]!='/'))return AH_READ_FAILED;
+  snprintf(cwd,sizeof cwd,"%s",target);
+  at+=2;
+ }
+ const char *sub=at<n?probe_arg(argv,at):NULL;
+ if(!sub)return AH_READ_FAILED;
+ char *git_argv[64];size_t used=0;
+ git_argv[used++]=(char*)"/usr/bin/git";
+ git_argv[used++]=(char*)"--no-pager";git_argv[used++]=(char*)"--no-optional-locks";
+ git_argv[used++]=(char*)"-c";git_argv[used++]=(char*)"core.fsmonitor=false";
+ git_argv[used++]=(char*)"-c";git_argv[used++]=(char*)"core.hooksPath=/dev/null";
+ git_argv[used++]=(char*)"-c";git_argv[used++]=(char*)"diff.external=";
+ git_argv[used++]=(char*)"-c";git_argv[used++]=(char*)"core.pager=cat";
+ if(used+ (n-at) + 4 >=64)return AH_READ_FAILED;
+ git_argv[used++]=(char*)sub;
+ if(!strcmp(sub,"diff")||!strcmp(sub,"show")||!strcmp(sub,"log")){git_argv[used++]=(char*)"--no-ext-diff";git_argv[used++]=(char*)"--no-textconv";}
+ for(size_t i=at+1;i<n;i++)git_argv[used++]=(char*)probe_arg(argv,i);
+ git_argv[used]=NULL;
+ int fds[2];if(pipe(fds))return AH_READ_FAILED;
+ if(fcntl(fds[0],F_SETFD,FD_CLOEXEC)||fcntl(fds[1],F_SETFD,FD_CLOEXEC)){close(fds[0]);close(fds[1]);return AH_READ_FAILED;}
+ posix_spawn_file_actions_t actions;posix_spawnattr_t attr;
+ if(posix_spawn_file_actions_init(&actions)||posix_spawnattr_init(&attr)){close(fds[0]);close(fds[1]);return AH_READ_FAILED;}
+ posix_spawn_file_actions_addchdir(&actions,cwd);
+ posix_spawn_file_actions_adddup2(&actions,fds[1],1);
+ posix_spawn_file_actions_adddup2(&actions,fds[1],2);
+ posix_spawn_file_actions_addclose(&actions,fds[0]);
+ posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP|POSIX_SPAWN_CLOEXEC_DEFAULT);
+ posix_spawnattr_setpgroup(&attr,0);
+ char *env[]={"PATH=/usr/bin:/bin","HOME=/var/empty","LANG=C","LC_ALL=C","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_SYSTEM=/dev/null","GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0","GIT_OPTIONAL_LOCKS=0",NULL};
+ pid_t pid=-1;int spawned=posix_spawn(&pid,"/usr/bin/git",&actions,&attr,git_argv,env);
+ posix_spawn_file_actions_destroy(&actions);posix_spawnattr_destroy(&attr);
+ close(fds[1]);fds[1]=-1;
+ if(spawned){close(fds[0]);return AH_TOOL_UNAVAILABLE;}
+ char *buffer=calloc(cap+1,1);if(!buffer){kill(pid,SIGKILL);waitpid(pid,NULL,0);close(fds[0]);return AH_FAILED;}
+ size_t used_out=0;int truncated=0,status=AH_DONE,reaped=0,done=0,code=0;
+ if(fcntl(fds[0],F_SETFL,O_NONBLOCK)<0)status=AH_READ_FAILED;
+ uint64_t start=ah_os_now_ms(NULL);
+ while(status==AH_DONE&&(!done||!reaped)){
+  if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)){status=AH_CANCELLED;break;}
+  if(timeout&&ah_os_now_ms(NULL)-start>=timeout){status=AH_TIMEOUT;break;}
+  struct pollfd p={done?-1:fds[0],POLLIN|POLLHUP,0};int ready=poll(&p,1,20);
+  if(ready<0&&errno!=EINTR){status=AH_READ_FAILED;break;}
+  if(!done){char block[8192];ssize_t got;
+   while((got=read(fds[0],block,sizeof block))>0){
+    size_t room=cap-used_out;
+    if((size_t)got>room){got=(ssize_t)room;truncated=1;}
+    memcpy(buffer+used_out,block,(size_t)got);used_out+=(size_t)got;
+    if((size_t)got==room){truncated=1;break;}
+   }
+   if(got<0&&errno!=EAGAIN&&errno!=EINTR){status=AH_READ_FAILED;break;}
+   if(!got)done=1;
+  }
+  if(!reaped){pid_t w=waitpid(pid,&code,WNOHANG);if(w==pid)reaped=1;else if(w<0&&errno!=EINTR){status=AH_READ_FAILED;break;}}
+ }
+ if(status!=AH_DONE&&pid>0)kill(pid,SIGKILL);
+ if(pid>0&&!reaped){pid_t w;do{w=waitpid(pid,&code,0);}while(w<0&&errno==EINTR);reaped=w==pid;}
+ close(fds[0]);
+ if(status!=AH_DONE){free(buffer);return status;}
+ J *receipt=json_object_new_object();
+ if(!receipt){free(buffer);return AH_FAILED;}
+ int exit_code=reaped&&WIFEXITED(code)?WEXITSTATUS(code):255;
+ if(!ah_utf8_text(buffer,used_out)){free(buffer);json_object_put(receipt);return AH_READ_FAILED;}
+ json_object_object_add(receipt,"exit_code",json_object_new_int(exit_code));
+ json_object_object_add(receipt,"cwd",json_object_new_string(cwd));
+ json_object_object_add(receipt,"output",json_object_new_string_len(buffer,(int)used_out));
+ json_object_object_add(receipt,"outputLimitReached",json_object_new_boolean(truncated));
+ free(buffer);*execution=receipt;
+ return exit_code==0?AH_DONE:AH_EXEC_FAILED;
 }
 static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  J *rows=json_object_new_array();
@@ -3971,6 +4673,53 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
      json_object_put(rows);return result(out,listed,"inventory listing did not complete");
     }
     status=listing?"found":"unavailable";code=listing?0:1;
+   }else if(kind==probe_listing_many){
+    const char *encoded=json_object_to_json_string_ext(argv,JSON_C_TO_STRING_PLAIN);
+    if(!encoded){json_object_put(rows);return result(out,AH_FAILED,"could not encode inventory arguments");}
+    size_t overhead=strlen(encoded)+sizeof("{\"listing\":,\"argv\":,\"status\":\"found\",\"value\":\"\"}")-1+(i!=0);
+    if(bytes+overhead>=cap){json_object_put(rows);return result(out,AH_BUDGET,"inventory exceeds output budget");}
+    J *entries=NULL;
+    ah_status listed=inventory_listing_many(s,argv,hooks,cap-bytes-overhead,start,timeout,&entries);
+    if(listed==AH_DONE||listed==AH_EXEC_FAILED){
+     listing=entries;status=listing?"found":"unavailable";code=listed==AH_EXEC_FAILED?1:0;
+    }else if(listed==AH_READ_FAILED){status="unavailable";code=1;}
+    else{json_object_put(rows);return result(out,listed,"inventory listings did not complete");}
+   }else if(kind==probe_find){
+    const char *encoded=json_object_to_json_string_ext(argv,JSON_C_TO_STRING_PLAIN);
+    if(!encoded){json_object_put(rows);return result(out,AH_FAILED,"could not encode inventory arguments");}
+    size_t overhead=strlen(encoded)+sizeof("{\"listing\":,\"argv\":,\"status\":\"found\",\"value\":\"\"}")-1+(i!=0);
+    if(bytes+overhead>=cap){json_object_put(rows);return result(out,AH_BUDGET,"inventory exceeds output budget");}
+    J *limit_value=get(segment,"limit");int limit=limit_value?json_object_get_int(limit_value):1000;
+    if(limit<=0||limit>100000){json_object_put(rows);return result(out,AH_READ_FAILED,"invalid find observation limit");}
+    J *entries=NULL;
+    ah_status found=inventory_find_observe(s,argv,hooks,cap-bytes-overhead,start,timeout,limit,&entries);
+    if(found==AH_DONE||found==AH_EXEC_FAILED){
+     listing=entries;status=listing?"found":"unavailable";code=found==AH_EXEC_FAILED?1:0;
+    }else if(found==AH_READ_FAILED){status="unavailable";code=1;}
+    else{json_object_put(rows);return result(out,found,"find observation did not complete");}
+   }else if(kind==probe_cd){
+    status="found";code=0;snprintf(value,sizeof value,"%s",probe_arg(argv,1));
+   }else if(kind==probe_git){
+    const char *encoded=json_object_to_json_string_ext(argv,JSON_C_TO_STRING_PLAIN);
+    if(!encoded){json_object_put(rows);return result(out,AH_FAILED,"could not encode inventory arguments");}
+    size_t overhead=strlen(encoded)+sizeof("{\"execution\":,\"argv\":,\"status\":\"found\",\"value\":\"\"}")-1+(i!=0);
+    if(bytes+overhead>=cap){json_object_put(rows);return result(out,AH_BUDGET,"inventory exceeds output budget");}
+    uint64_t elapsed=ah_os_now_ms(NULL)-start;
+    J *receipt=NULL;
+    ah_status ran=inventory_git_observe(s,argv,hooks,cap-bytes-overhead,timeout?timeout-(unsigned)elapsed:30000,&receipt);
+    if(ran==AH_DONE||ran==AH_EXEC_FAILED){
+     execution=receipt;receipt=NULL;
+     J *exit_value=get(execution,"exit_code");
+     const char *output=str(execution,"output");
+     const char *execution_cwd=str(execution,"cwd");
+     if(!json_object_is_type(exit_value,json_type_int)||!output||!execution_cwd||execution_cwd[0]!='/'){
+      json_object_put(execution);json_object_put(rows);return result(out,AH_FAILED,"invalid git observation receipt");
+     }
+     code=json_object_get_int(exit_value);
+     program_execution=1;observed_value=output;
+     status=code?"failed":"found";
+    }else if(ran==AH_READ_FAILED){status="unavailable";code=1;}
+    else{json_object_put(rows);return result(out,ran,"git observation did not complete");}
    }else if(kind==probe_echo){
     echo=probe_echo_value(segment,previous_code);
     if(!echo){json_object_put(rows);return result(out,AH_FAILED,"could not retain literal echo result");}
@@ -3995,7 +4744,9 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
     if(timeout&&elapsed>=timeout){json_object_put(rows);return result(out,AH_TIMEOUT,"probe timed out");}
     const char *command[67]={0};
     for(size_t j=0;j<json_object_array_length(argv);j++)command[j]=probe_arg(argv,j);
-    const char *input=kind==probe_node_syntax?command[2]:NULL;
+    /* 绝对项目路径在私有副本中必须指向同一相对输入，避免绕过快照。 */
+    const char *input=kind==probe_node_syntax?named_read_path(s,command[2]):NULL;
+    if(input)command[2]=input;
     J *python=kind==probe_python_version?inventory_python_command(argv):NULL;
     char executed_python[PATH_MAX]="",python_reason[256]="";
     const char *requested_python=kind==probe_python_version?probe_arg(argv,0):NULL;
@@ -4113,6 +4864,196 @@ static ah_status workspace_inventory_result(files *s,J *plan,const ah_hooks *hoo
  return status;
 }
 #include "readonly_pipeline.inc"
+
+/* 复合只读命令的通用执行：所有段都必须被同一只读识别器接受，再逐段执行并
+ * 拼接到单个 bounded_read_observation；任一段不能证明只读即交给原执行器。 */
+static char *readonly_quote_argv(J *argv){
+ size_t n=json_object_array_length(argv),cap=1;char *out=malloc(cap);
+ if(!out)return NULL;out[0]=0;
+ for(size_t i=0;i<n;i++){
+  const char *word=probe_arg(argv,i);size_t len=strlen(word);
+  for(const char *p=word;*p;p++)len+=*p=='\''?3:0;
+  /* 单引号包裹、段间空格和结尾 NUL 都要计入，避免每多一段就写越界一字节。 */
+  size_t need=strlen(out)+2+len+(i+1<n?1:0)+1;
+  char *next=realloc(out,need);
+  if(!next){free(out);return NULL;}out=next;
+  strcat(out,"'");
+  for(const char *p=word;*p;p++){if(*p=='\'')strcat(out,"'\\''");else{size_t at=strlen(out);out[at]=*p;out[at+1]=0;}}
+  strcat(out,"'");
+  if(i+1<n)strcat(out," ");
+ }
+ return out;
+}
+/* 预检和派发使用同一个只读判定，不为复合命令另写一套路径及参数规则。
+ * 返回持有的系统程序参数数组。多区间和读到末尾仍只允许独立调用。 */
+static J *readonly_segment_words(const files *s,J *argv){
+ if(!literal_argv_valid(argv))return NULL;
+ if(json_object_array_length(argv)==4&&
+    (!strcmp(probe_arg(argv,0),"sed")||!strcmp(probe_arg(argv,0),"/usr/bin/sed"))&&
+    strpbrk(probe_arg(argv,2),";$"))return NULL;
+ char *quoted=readonly_quote_argv(argv);
+ if(!quoted)return NULL;
+ J *args=json_object_new_object(),*command=json_object_new_string(quoted);
+ free(quoted);
+ if(!args||!command||json_object_object_add(args,"command",command)){
+  json_object_put(command);json_object_put(args);return NULL;
+ }
+ J *plan=workspace_readonly_plan(s,"shell",args);
+ json_object_put(args);
+ J *words=plan&&json_object_array_length(plan)==1?json_object_get(json_object_array_get_idx(plan,0)):NULL;
+ json_object_put(plan);
+ return words;
+}
+/* 内置的单路径搜索已在上游处理。仅预检执行器收到的裸 rg 请求，
+ * 在任何进程启动前报告可恢复的工具缺失。含重定向、赋值、写入或回退
+ * 的命令仍按原策略处理，不根据退出码或模型可控制的输出撤销失败回执。 */
+static int missing_local_search(const files *s,const char *name,J *args){
+ if(s->isolated_commands<=0||strcmp(name,"shell")||get(args,"expected_sha256")||
+    dc_remote_ssh_request(name,args))return 0;
+ const char *line=str(args,"command");
+ if(!line||!strstr(line,"rg"))return 0;
+ J *segments=dc_literal_broker_segments(line);
+ if(!segments)return 0;
+ size_t n=json_object_array_length(segments);
+ J *last=n?get(json_object_array_get_idx(segments,n-1),"argv"):NULL;
+ int match=literal_argv_valid(last)&&!strcmp(probe_arg(last,0),"rg");
+ for(size_t i=0;match&&i+1<n;i++){
+  J *argv=get(json_object_array_get_idx(segments,i),"argv");
+  if(!literal_argv_valid(argv)){match=0;break;}
+  const char *program=probe_arg(argv,0);
+  if(!strcmp(program,"sed")&&json_object_array_length(argv)==4&&
+     !strcmp(probe_arg(argv,1),"-n")&&probe_arg(argv,3)[0]!='-'){
+   const char *range=probe_arg(argv,2);
+   match=*range&&strspn(range,"0123456789,;p ")==strlen(range);
+  }else if(!strcmp(program,"ls")||!strcmp(program,"cat")||!strcmp(program,"grep")||
+           !strcmp(program,"head")||!strcmp(program,"tail")||!strcmp(program,"wc")){
+   J *words=readonly_segment_words(s,argv);
+   match=words!=NULL;
+   json_object_put(words);
+  }else match=0;
+ }
+ json_object_put(segments);
+ if(!match)return 0;
+ char path[PATH_MAX],paths[]=DC_COMMAND_SEARCH_PATH,*save=NULL;
+ for(char *dir=strtok_r(paths,":",&save);dir;dir=strtok_r(NULL,":",&save)){
+  if(snprintf(path,sizeof path,"%s/rg",dir)>=(int)sizeof path||
+     !access(path,X_OK)||errno!=ENOENT)return 0;
+ }
+ workspace_local_bundle bundle;
+ if(workspace_local_bundle_resolve(&bundle)){
+  char *leaf=strrchr(bundle.runner,'/');
+  if(!leaf)return 0;
+  *leaf=0;
+  if(snprintf(path,sizeof path,"%s/rg",bundle.runner)>=(int)sizeof path||
+     !access(path,X_OK)||errno!=ENOENT)return 0;
+ }
+ return 1;
+}
+
+static J *standalone_python_argv(const char *command);
+/* 只在确定会选中 Apple 工具启动器时给出未启动回执。裸名称须逐项核对
+ * 签名助手的实际 PATH 前缀，既不拿宿主 PATH 猜测，也不擅自替换解释器。 */
+static int isolated_python_shim(const files *s,const char *name,J *args){
+ if(s->isolated_commands!=2||!s->bound_read_path||s->temporary)return 0;
+ J *argv=NULL;
+ if(!strcmp(name,"shell")){
+  const char *command=str(args,"command");
+  if(!command||!strstr(command,"python3"))return 0;
+  argv=standalone_python_argv(command);
+ }else if(!strcmp(name,"exec"))argv=dc_literal_command_argv(name,args);
+ const char *path="/usr/bin/python3";
+ int bare=literal_argv_valid(argv)&&!strcmp(probe_arg(argv,0),"python3");
+ int match=bare||(literal_argv_valid(argv)&&!strcmp(probe_arg(argv,0),path));
+ json_object_put(argv);
+ if(!match)return 0;
+ if(bare){
+  workspace_local_bundle bundle;
+  if(!workspace_local_bundle_resolve(&bundle))return 0;
+  char *leaf=strrchr(bundle.runner,'/');
+  if(!leaf)return 0;
+  *leaf=0;
+  char test[PATH_MAX],paths[]=DC_COMMAND_SEARCH_PATH,*save=NULL;
+  const char *dir=bundle.runner;
+  for(;;){
+   int len=snprintf(test,sizeof test,"%s/python3",dir);
+   if(len<0||len>=(int)sizeof test)return 0;
+   if(!strcmp(test,path))break;
+   if(!access(test,X_OK)||errno!=ENOENT)return 0;
+   dir=strtok_r(dir==bundle.runner?paths:NULL,":",&save);
+   if(!dir)return 0;
+  }
+ }
+ CFURLRef url=CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8 *)path,(CFIndex)strlen(path),false);
+ SecStaticCodeRef code=NULL;SecRequirementRef req=NULL;
+ int shim=url&&SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code)==errSecSuccess&&
+  SecRequirementCreateWithString(CFSTR("anchor apple and identifier \"com.apple.dt.xcode_select.tool-shim-public\""),kSecCSDefaultFlags,&req)==errSecSuccess&&
+  SecStaticCodeCheckValidity(code,kSecCSStrictValidate,req)==errSecSuccess;
+ if(req)CFRelease(req);
+ if(code)CFRelease(code);
+ if(url)CFRelease(url);
+ return shim;
+}
+
+/* 逐段验证复合只读命令并返回各段只读计划；不执行命令。任一不能证明只读
+ * 或段数不足即返回 NULL，由调用方交回原执行器。 */
+static J *readonly_compound_plans(const files *s,const char *name,J *args){
+ if(strcmp(name,"shell")||!s->protect_credentials||!s->bound_read_path||get(args,"expected_sha256"))return NULL;
+ const char *command=str(args,"command");
+ J *segments=dc_literal_broker_segments(command);
+ if(!segments||json_object_array_length(segments)<2){json_object_put(segments);return NULL;}
+ size_t stages=json_object_array_length(segments);
+ for(size_t i=0;i<stages;i++){
+  J *segment=json_object_array_get_idx(segments,i);
+  J *words=readonly_segment_words(s,get(segment,"argv"));
+  if(!words||json_object_object_add(segment,"argv",words)){
+   json_object_put(words);json_object_put(segments);return NULL;
+  }
+ }
+ return segments;
+}
+static ah_status readonly_compound_try(files *s,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
+ J *plans=readonly_compound_plans(s,name,args);
+ if(!plans)return AH_INVALID_ARGUMENTS;
+ size_t stages=json_object_array_length(plans);
+ size_t output_capacity=(cap>256?cap-256:256)/6;
+ readonly_bytes bytes={.capacity=stages>1?4*1024*1024:output_capacity};
+ bytes.data=calloc(bytes.capacity+1,1);
+ if(!bytes.data){json_object_put(plans);return AH_FAILED;}
+ uint64_t start=ah_os_now_ms(NULL);
+ ah_status status=readonly_interrupted(hooks,start,timeout);
+ int search_miss=0,prior_error=0;
+ for(size_t i=0;status==AH_DONE&&i<stages;i++){
+  J *plan=json_object_array_get_idx(plans,i);
+  /* 前段无匹配或出错时短路 &&；分号后的独立命令仍应执行。 */
+  if(bytes.exit_code&&json_object_get_boolean(get(plan,"requiresSuccess")))continue;
+  J *words=get(plan,"argv");
+  status=readonly_process(s,words,hooks,start,timeout,&bytes,NULL,0);
+  search_miss=status==AH_DONE&&readonly_grep_miss(words,&bytes);
+  if(bytes.exit_code&&!search_miss)prior_error=1;
+ }
+ json_object_put(plans);
+ if(status==AH_DONE)status=readonly_interrupted(hooks,start,timeout);
+ if(status!=AH_DONE){free(bytes.data);return status==AH_DENIED?AH_INVALID_ARGUMENTS:status;}
+ if(bytes.size>output_capacity){
+  size_t length=output_capacity;
+  while(length&&((unsigned char)bytes.data[length]&0xc0)==0x80)length--;
+  bytes.size=length;bytes.data[length]=0;bytes.truncated=1;
+ }
+ if(memchr(bytes.data,0,bytes.size)||!ah_utf8_text(bytes.data,bytes.size)){free(bytes.data);*out=strdup("Read observation is not UTF-8 text");return AH_READ_FAILED;}
+ J *receipt=json_object_new_object();
+ if(!receipt){free(bytes.data);return AH_FAILED;}
+ ah_status outcome=readonly_search_outcome(s,&bytes,receipt,search_miss&&!prior_error);
+ json_object_object_add(receipt,"output",json_object_new_string_len(bytes.data,(int)bytes.size));
+ json_object_object_add(receipt,"outputLimitReached",json_object_new_boolean(bytes.truncated));
+ json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
+ if(bytes.snapshot)json_object_object_add(receipt,"inputSnapshot",json_object_new_boolean(1));
+ json_object_object_add(receipt,"execution",json_object_new_string("bounded_read_observation"));
+ json_object_object_add(receipt,"exit_code",json_object_new_int(bytes.exit_code));
+ const char *encoded=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);
+ if(!encoded||strlen(encoded)>cap){json_object_put(receipt);free(bytes.data);return AH_READ_FAILED;}
+ *out=strdup(encoded);json_object_put(receipt);free(bytes.data);
+ return *out?outcome:AH_FAILED;
+}
 #endif
 
 static int local_parallel_read(const char *name) {
@@ -4142,8 +5083,245 @@ static int remember_programs(files *s,J *programs){
  json_object_put(s->observed_programs);s->observed_programs=next;
  return 1;
 }
+
+#ifdef __APPLE__
+/* 环境赋值前缀（X=Y）改变执行环境但不改变实际程序；识别程序与 sh -c 递归时
+ * 跳过前缀，让 A=1 前缀的普通命令按真实程序判定。 */
+static int assignment_prefix(const char *word){
+ const char *eq=strchr(word,'=');
+ return eq&&eq!=word&&!memchr(word,'/',(size_t)(eq-word));
+}
+/* 帮我批准档的单段复核判定：例程命令自动批准（git status/npm --version/A=1 ls），
+ * 删除、安装/卸载、解释器与环境包装（sh/bash/env/sudo）、git config 写入、
+ * docker run 与敏感目标保持人工复核。 */
+static int segment_review_required(J *argv,size_t count){
+ size_t at=0;
+ while(at<count&&assignment_prefix(probe_arg(argv,at)))at++;
+ if(at>=count)return 0;
+ const char *program=probe_arg(argv,at),*base=strrchr(program,'/');base=base?base+1:program;
+ static const char *const always[]={"rm","rmdir","sudo","export","env","sh","bash","zsh","command","exec"};
+ for(size_t j=0;j<sizeof always/sizeof *always;j++)if(!strcasecmp(base,always[j]))return 1;
+ if(dc_sensitive_arguments(program,argv))return 1;
+ if(!strcasecmp(base,"pip")||!strcasecmp(base,"pip3")){
+  for(size_t j=at+1;j<count;j++){const char *word=probe_arg(argv,j);
+   if(!strcmp(word,"--version")||!strcmp(word,"-V")||!strcmp(word,"list")||!strcmp(word,"show")||
+      !strcmp(word,"freeze")||!strcmp(word,"check"))return 0;
+   if(!strcmp(word,"install")||!strcmp(word,"uninstall")||!strcmp(word,"download")||!strcmp(word,"wheel"))return 1;
+  }
+  return 1;
+ }
+ if(!strcasecmp(base,"brew")){
+  for(size_t j=at+1;j<count;j++){const char *word=probe_arg(argv,j);
+   if(!strcmp(word,"--version")||!strcmp(word,"-v")||!strcmp(word,"list")||!strcmp(word,"info")||!strcmp(word,"search"))return 0;
+   if(!strcmp(word,"install")||!strcmp(word,"uninstall")||!strcmp(word,"upgrade")||!strcmp(word,"reinstall")||!strcmp(word,"tap"))return 1;
+  }
+  return 1;
+ }
+ if(!strcasecmp(base,"npm")||!strcasecmp(base,"npx")||!strcasecmp(base,"pnpm")||!strcasecmp(base,"yarn")||!strcasecmp(base,"cargo")){
+  /* npx 会下载并执行包；其余包管理器只看首个位置参数（子命令）。 */
+  if(!strcasecmp(base,"npx"))return 1;
+  static const char *const risky[]={"install","i","add","remove","rm","uninstall","publish","upgrade","update",
+   "link","unlink","dedupe","prune","login","logout","token","owner","dist-tag","cache"};
+  for(size_t j=at+1;j<count;j++){const char *word=probe_arg(argv,j);if(word[0]=='-')continue;
+   for(size_t k=0;k<sizeof risky/sizeof *risky;k++)if(!strcasecmp(word,risky[k]))return 1;
+   return 0;
+  }
+  return 0;
+ }
+ if(!strcasecmp(base,"git")){
+  size_t j=at+1;
+  while(j<count&&probe_arg(argv,j)[0]=='-'){const char *flag=probe_arg(argv,j);
+   if(!strcmp(flag,"-C")||!strcmp(flag,"-c")||!strcmp(flag,"--git-dir")||!strcmp(flag,"--work-tree"))j++;
+   j++;
+  }
+  if(j<count&&!strcasecmp(probe_arg(argv,j),"config")){
+   for(size_t k=j+1;k<count;k++){const char *word=probe_arg(argv,k);
+    if(!strcmp(word,"--get")||!strcmp(word,"--get-all")||!strcmp(word,"--list")||!strcmp(word,"-l")||
+       !strcmp(word,"--show-origin")||!strcmp(word,"--name-only"))return 0;
+    if(!strcmp(word,"--global")||!strcmp(word,"--system"))return 1;
+   }
+   return 1;
+  }
+  return 0;
+ }
+ if(!strcasecmp(base,"docker")){
+  for(size_t j=at+1;j<count;j++)if(!strcasecmp(probe_arg(argv,j),"run"))return 1;
+  return 0;
+ }
+ return 0;
+}
+/* 单条字面命令按真实程序判定：例程命令免审批；无法解析、含敏感路径/凭证、
+ * 危险程序或受保护目标时保持逐次审批。未识别的复合命令保持审批与执行器
+ * 配对（approval == effect），只读复合命令由 readonly_compound_plans 先行放行。
+ * 敏感程序与目标判定只在 macOS 侧实现，Linux 保持逐次审批。 */
+static int compound_review_required(const char *name,J *args){
+ J *plan=!strcmp(name,"shell")?dc_literal_shell_segments(str(args,"command")):NULL;
+ J *direct=!strcmp(name,"exec")?dc_literal_command_argv(name,args):NULL;
+ if(!plan&&!direct)return 1;
+ size_t count=direct?1:json_object_array_length(plan);
+ if(count!=1){json_object_put(direct);json_object_put(plan);return 1;}
+ for(size_t i=0;i<count;i++){
+  J *argv=direct?direct:get(json_object_array_get_idx(plan,i),"argv");
+  if(!literal_argv_valid(argv)){json_object_put(direct);json_object_put(plan);return 1;}
+  if(segment_review_required(argv,json_object_array_length(argv))){json_object_put(direct);json_object_put(plan);return 1;}
+ }
+ json_object_put(direct);json_object_put(plan);
+ return 0;
+}
+#endif
+/* shell/exec 在派发前核对可选 expected_sha256 映射（相对路径到当前完整文件哈希，
+ * new 表示应为缺失）。不匹配时不执行命令，避免过期编辑覆盖并发修改。 */
+static int expected_sha256_current(files *s,const char *path,int *exists,char digest[65]){
+ *exists=0;digest[0]=0;
+ char base[NAME_MAX+1];
+ int dir=parent(s->root,path,base);
+ if(dir<0)return -1;
+ struct stat info;
+ if(fstatat(dir,base,&info,AT_SYMLINK_NOFOLLOW)){
+  int missing=errno==ENOENT;close(dir);return missing?1:-1;
+ }
+ if(!S_ISREG(info.st_mode)||info.st_nlink!=1||info.st_size<0||info.st_size>1048576){
+  close(dir);return -1;
+ }
+ read_failure why=READ_SUCCESS;
+ char *text=read_at_status(dir,base,1048576,NULL,&why);close(dir);
+ if(!text)return -1;
+ dc_sha256(text,strlen(text),digest);free(text);*exists=1;return 1;
+}
+static ah_status shell_expected_check(const files *s,J *args,char *error,size_t cap){
+ J *map=get(args,"expected_sha256");
+ if(!map)return AH_DONE;
+ if(!json_object_is_type(map,json_type_object)||json_object_object_length(map)<1||
+    json_object_object_length(map)>16){
+  snprintf(error,cap,"expected_sha256 must contain between 1 and 16 workspace-relative paths");
+  return AH_INVALID_ARGUMENTS;
+ }
+ json_object_object_foreach(map,key,value){
+  const char *expected=json_object_get_string(value);
+  if(!path_ok(key,0)||credential_path(key)){
+   snprintf(error,cap,"expected_sha256 keys must be workspace-relative paths without dot components or symlinks");
+   return AH_INVALID_ARGUMENTS;
+  }
+  if(!json_object_is_type(value,json_type_string)||!expected||
+     (strcmp(expected,"new")&&(strlen(expected)!=64||strspn(expected,"0123456789abcdef")!=64))){
+   snprintf(error,cap,"expected_sha256 values must be new or 64 lowercase hex characters");
+   return AH_INVALID_ARGUMENTS;
+  }
+  int exists=0;char digest[65];
+  if(expected_sha256_current((files *)s,key,&exists,digest)<0){
+   snprintf(error,cap,"cannot verify expected_sha256 for %s; no command dispatched",key);
+   return AH_FAILED;
+  }
+  int match=!strcmp(expected,"new")?!exists:(exists&&!strcmp(expected,digest));
+  if(!match){
+   snprintf(error,cap,"conflict: file_version_conflict for %s; expected %s, current %s; no command dispatched. Read the current file and retry with its new sha256.",key,expected,exists?digest:"absent");
+   return AH_FAILED;
+  }
+ }
+ return AH_DONE;
+}
+/* shell/exec 声明的 expected_sha256 目标在真正执行前后读取 UTF-8 文本，成功改变后
+ * 写入同一 file_operations 历史并立即结算，供现有回退界面使用；多目标由日志实现
+ * 生成唯一调用键。未声明路径或非文本/超限目标不伪造历史。 */
+#define SHELL_HISTORY_LIMIT 16
+typedef struct {
+ int active,count;
+ char *path[SHELL_HISTORY_LIMIT];
+ int existed[SHELL_HISTORY_LIMIT];
+ char *before[SHELL_HISTORY_LIMIT];
+} shell_history_snapshot;
+static void shell_history_clear(shell_history_snapshot *snap){
+ for(int i=0;i<snap->count;i++){free(snap->path[i]);free(snap->before[i]);}
+ memset(snap,0,sizeof *snap);
+}
+static int shell_history_read(const files *s,const char *path,int *existed,char **text){
+ *existed=0;*text=NULL;
+ char base[NAME_MAX+1];int dir=parent(s->root,path,base);
+ if(dir<0)return 0;
+ struct stat info;
+ if(fstatat(dir,base,&info,AT_SYMLINK_NOFOLLOW)){
+  int missing=errno==ENOENT;close(dir);
+  if(!missing)return 0;
+  *text=strdup("");return *text!=NULL;
+ }
+ if(!S_ISREG(info.st_mode)||info.st_nlink!=1||info.st_size<0||info.st_size>1048576){
+  close(dir);return 0;
+ }
+ read_failure why=READ_SUCCESS;
+ char *data=read_at_status(dir,base,1048576,NULL,&why);close(dir);
+ if(!data)return 0;
+ *existed=1;*text=data;return 1;
+}
+static int shell_history_begin(const files *s,const char *name,J *args,shell_history_snapshot *snap){
+ memset(snap,0,sizeof *snap);
+ if(!s->journal.prepare||!s->journal.settle||(strcmp(name,"shell")&&strcmp(name,"exec")))return 0;
+ J *map=get(args,"expected_sha256");
+ if(!json_object_is_type(map,json_type_object))return 0;
+ int total=json_object_object_length(map);
+ if(total<1||total>SHELL_HISTORY_LIMIT)return 0;
+ if(total>1&&!s->journal.prepare_path)return 0;
+ json_object_object_foreach(map,key,value){
+  (void)value;
+  if(!path_ok(key,0)||credential_path(key)){shell_history_clear(snap);return 0;}
+  int existed=0;char *before=NULL;
+  if(!shell_history_read(s,key,&existed,&before))continue;
+  int at=snap->count;
+  snap->path[at]=strdup(key);
+  if(!snap->path[at]){free(before);shell_history_clear(snap);return 0;}
+  snap->before[at]=before;snap->existed[at]=existed;snap->count++;
+ }
+ snap->active=snap->count>0;
+ return snap->active;
+}
+static ah_status shell_history_finish(files *s,const char *name,J *args,shell_history_snapshot *snap,ah_status status){
+ if(!snap->active){shell_history_clear(snap);return status;}
+ struct stat root;char device[32],inode[32];
+ if(fstat(s->root,&root)||!S_ISDIR(root.st_mode)){shell_history_clear(snap);return status;}
+ snprintf(device,sizeof device,"%ju",(uintmax_t)root.st_dev);
+ snprintf(inode,sizeof inode,"%ju",(uintmax_t)root.st_ino);
+ int failed=0;
+ for(int i=0;i<snap->count;i++){
+  int after_exists=0;char *after=NULL;
+  if(!shell_history_read(s,snap->path[i],&after_exists,&after)){failed=1;continue;}
+  int same=snap->existed[i]==after_exists&&(!snap->existed[i]||!strcmp(snap->before[i],after));
+  if(!same){
+   char id[65]={0};int ok=0;
+   const char *after_text=after_exists?after:NULL;
+   if(s->journal.prepare_path)
+    ok=s->journal.prepare_path(s->journal.user,name,i,snap->path[i],args,snap->existed[i],
+       snap->before[i],after_text,device,inode,id);
+   else if(i==0)
+    ok=s->journal.prepare(s->journal.user,name,snap->path[i],args,snap->existed[i],
+       snap->before[i],after_text,device,inode,id);
+   if(ok)ok=s->journal.settle(s->journal.user,id,"applied","Command completed with recorded before/after content.");
+   if(!ok)failed=1;
+  }
+  free(after);
+ }
+ shell_history_clear(snap);
+ return failed?AH_UNKNOWN:status;
+}
+/* 旧封装工具（可由 shell 或文件系统完成的读/写/搜索/执行入口）。收敛默认面下
+ * 模型只应使用 shell，这些名字的准入被删除；DSH legacy 配置（dsh-rc3）与无
+ * shell 的只读/无工作区配置保留其唯一入口。 */
+static int retired_wrapper_tool(const char *name){
+ static const char *const legacy[]={"read","read_file","list_files","grep","glob","mkdir_workspace",
+  "write","write_file","patch_file","edit","inspect_environment","http_get","web_fetch","exec"};
+ for(size_t i=0;i<sizeof legacy/sizeof *legacy;i++)if(name&&!strcmp(name,legacy[i]))return 1;
+ return 0;
+}
+/* shell 的字面 ls/cat 等别名会在内部复用旧只读分页器；别名只从已准入的 shell
+ * 路径进入，因此只在内部转向期间跳过收敛拒绝，模型直接调用旧名仍被拒绝。 */
+static _Thread_local int converged_alias_internal;
+static int converged_retired(const files *s,const char *name){
+ return !converged_alias_internal&&s->converged_surface&&retired_wrapper_tool(name);
+}
 static ah_status check_arguments(void *ctx,const char *name,J *args,int *approval,int *effect,char *error,size_t cap){
  files *s=ctx;int list=!strcmp(name,"list_files"),read=!strcmp(name,"read_file"),write=!strcmp(name,"write_file"),patch=!strcmp(name,"patch_file");
+ if(converged_retired(s,name)){
+  snprintf(error,cap,"该工具已收敛到 shell：请在 shell 中完成文件读写、搜索与命令执行。");
+  return AH_TOOL_UNAVAILABLE;
+ }
  if(!strcmp(name,"web_search")){
   if(!s->web_search){snprintf(error,cap,"web_search is unavailable for this project policy or turn");return AH_FAILED;}
   dl_web_queries queries;
@@ -4209,13 +5387,21 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  if(!strcmp(name,"read")){
   J *offset=NULL,*limit=NULL;
   if(s->mode==2){snprintf(error,cap,"tool disabled by project policy");return AH_FAILED;}
-  if(!json_object_is_type(args,json_type_object)||!path_ok(named_read_path(s,str(args,"file_path")),0))goto bad_line_args;
+  char normalized[1025];
+  size_t start,maximum;
+  if(!json_object_is_type(args,json_type_object)||!path_ok(line_arguments(s,args,normalized,&start,&maximum),0))goto bad_line_args;
   int has_offset=json_object_object_get_ex(args,"offset",&offset),has_limit=json_object_object_get_ex(args,"limit",&limit);
   if(json_object_object_length(args)!=1+has_offset+has_limit||
-     (has_offset&&(!json_object_is_type(offset,json_type_int)||json_object_get_int64(offset)<1||json_object_get_uint64(offset)>INT64_MAX))||
-     (has_limit&&(!json_object_is_type(limit,json_type_int)||json_object_get_int64(limit)<1||json_object_get_int64(limit)>LINE_READ_LIMIT)))goto bad_line_args;
+     (has_offset&&!valid_line_number(offset,INT64_MAX))||
+     (has_limit&&!valid_line_number(limit,LINE_READ_LIMIT)))goto bad_line_args;
   *approval=*effect=0;return AH_DONE;
  bad_line_args:
+#ifdef __APPLE__
+  if(!s->bound_read_path){
+   snprintf(error,cap,"expected project-relative file_path, positive line offset and limit from 1 to 2000");
+   return AH_INVALID_ARGUMENTS;
+  }
+#endif
   snprintf(error,cap,"expected " PROJECT_PATH_FORM " file_path, positive line offset and limit from 1 to 2000");return AH_INVALID_ARGUMENTS;
  }
  if(!strcmp(name,"inspect_environment")){
@@ -4227,33 +5413,92 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  }
  if(s->mode==2||(s->mode==1&&!list&&!read)){snprintf(error,cap,"tool disabled by project policy");return AH_FAILED;}
  if(!list&&!read&&!write&&!patch){
+#ifdef __APPLE__
+  J *inputs=NULL;
+  if(json_object_object_get_ex(args,"workspace_inputs",&inputs)){
+   int valid=s->isolated_commands==2&&(!strcmp(name,"exec")||!strcmp(name,"shell"))&&
+     json_object_is_type(inputs,json_type_array)&&json_object_array_length(inputs)<=WORKSPACE_INPUT_COUNT;
+   for(size_t i=0;valid&&i<json_object_array_length(inputs);++i){
+    J *item=json_object_array_get_idx(inputs,i);
+    const char *path=json_object_get_string(item);
+    valid=json_object_is_type(item,json_type_string)&&path&&
+      (path_ok(path,0)||(json_object_array_length(inputs)==1&&!strcmp(path,".")))&&
+      strlen(path)==(size_t)json_object_get_string_len(item)&&!credential_path(path);
+   }
+   if(!valid){snprintf(error,cap,"workspace_inputs requires up to %d local relative paths",WORKSPACE_INPUT_COUNT);return AH_INVALID_ARGUMENTS;}
+   J *plain=NULL;
+   if(json_object_deep_copy(args,&plain,NULL))return AH_FAILED;
+   json_object_object_del(plain,"workspace_inputs");
+   ah_status rc=check_arguments(ctx,name,plain,approval,effect,error,cap);
+   if(rc==AH_DONE&&dc_remote_ssh_request(name,plain)){
+    snprintf(error,cap,"workspace_inputs is local only");rc=AH_INVALID_ARGUMENTS;
+   }
+   json_object_put(plain);
+   return rc;
+  }
+#endif
   ah_status status=s->commands.check(s->commands.ctx,name,args,approval,effect,error,cap);
   if(status!=AH_DONE)return status;
+  if(!strcmp(name,"shell")||!strcmp(name,"exec")){
+   ah_status expected_status=shell_expected_check(s,args,error,cap);
+   if(expected_status!=AH_DONE)return expected_status;
+  }
 #ifdef __APPLE__
   const char *reason=s->protect_credentials?workspace_command_policy(name,args):NULL;
   if(reason){snprintf(error,cap,"%s",reason);return AH_TOOL_UNAVAILABLE;}
+  reason=dc_remote_ssh_reference_error(name,args);
+  if(reason){
+   *approval=*effect=0;
+   snprintf(error,cap,"%s",reason);
+   return AH_INVALID_ARGUMENTS;
+  }
   J *bounded=workspace_readonly_plan(s,name,args);
   if(bounded){json_object_put(bounded);*approval=*effect=0;return AH_DONE;}
 #endif
   const char *target;
-  int file_only;
-  J *mapped=workspace_read_alias(s,name,args,&target,&file_only);
+  search_scope scope;
+  J *mapped=workspace_read_alias(s,name,args,&target,&scope);
   if(!mapped){
 #ifdef __APPLE__
    J *inventory=workspace_inventory_plan(s,name,args);
    if(inventory){json_object_put(inventory);*approval=*effect=0;return AH_DONE;}
+   /* 复合只读命令与单条只读命令一样由主机只读管线执行，不复制快照。 */
+   J *compound=readonly_compound_plans(s,name,args);
+   if(compound){json_object_put(compound);*approval=*effect=0;return AH_DONE;}
+   if(missing_local_search(s,name,args)){
+    *approval=*effect=0;
+    snprintf(error,cap,"Command not started: no rg executable. Use separate rg -n 'pattern' calls with one path each. For one file add -A 1 to -A 100 before the pattern.");
+    return AH_TOOL_UNAVAILABLE;
+   }
+   if(isolated_python_shim(s,name,args)){
+    *approval=*effect=0;
+    snprintf(error,cap,"Command not started. /usr/bin/python3 is an xcrun launcher unavailable in App Sandbox. Use a verified interpreter path or a different project command with the same version and input limits.");
+    return AH_TOOL_UNAVAILABLE;
+   }
    if(s->isolated_commands<0&&(!strcmp(name,"shell")||!strcmp(name,"exec"))){
-    *approval=*effect=0;snprintf(error,cap,"Command executor unavailable. 可通过 设置 → 命令执行环境 启用本机执行器");return AH_TOOL_UNAVAILABLE;
+    *approval=*effect=0;snprintf(error,cap,"Command executor unavailable. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用");return AH_TOOL_UNAVAILABLE;
    }
 #endif
    /* The configured macOS executor admits processes through the approved
     * effect route. A platform read-only classification alone cannot use it. */
-   if(s->isolated_commands&&(!strcmp(name,"shell")||!strcmp(name,"exec")))
-    *approval=*effect=1;
+#ifdef __APPLE__
+   if(s->isolated_commands&&(!strcmp(name,"shell")||!strcmp(name,"exec"))){
+    *approval=compound_review_required(name,args)?1:0;
+    *effect=1;
+    /* 声明冲突哈希需要审批授予的历史记录；远端 SSH 必须逐次审批，
+     * 都不能借免审批的本地自动执行替代。 */
+    if(!*approval&&(get(args,"expected_sha256")||dc_remote_ssh_request(name,args)!=0))*approval=1;
+    return AH_DONE;
+   }
+#endif
    return status;
   }
   if(!strcmp(target,"pwd"))*approval=*effect=0;
-  else status=check_arguments(ctx,target,mapped,approval,effect,error,cap);
+  else{
+   int prior=converged_alias_internal;converged_alias_internal=1;
+   status=check_arguments(ctx,target,mapped,approval,effect,error,cap);
+   converged_alias_internal=prior;
+  }
   json_object_put(mapped);
   return status;
  }
@@ -4262,7 +5507,7 @@ static ah_status check_arguments(void *ctx,const char *name,J *args,int *approva
  const char *path=str(args,"path");
  if(read){
   const char *frame=path&&strstr(path,"&lt;/parameter&gt;")?
-   folded_read_page(s,args,folded,&recovered_offset,&recovered_maximum):NULL;
+   folded_read_page(s,args,0,folded,&recovered_offset,&recovered_maximum):NULL;
   path=frame?frame:named_read_path(s,path);
   if(!path_ok(path,0))path=unquoted_read_path(s,str(args,"path"),normalized);
  }
@@ -4329,8 +5574,13 @@ static ah_status check(void *ctx,const char *name,J *args,int *approval,int *eff
 static _Thread_local const files *read_group_root;
 enum { PROJECT_TOOL_ERROR_BYTES=256 };
 static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah_hooks *hooks,
-                                     size_t cap,unsigned timeout,char **out,int file_only){
+                                     size_t cap,unsigned timeout,char **out,const search_scope *scope){
  files *s=ctx;int approval=0,effect=0;char err[PROJECT_TOOL_ERROR_BYTES];ah_status checked=check_arguments(ctx,name,args,&approval,&effect,err,sizeof err);if(checked!=AH_DONE)return result(out,checked,err);
+#ifdef __APPLE__
+ /* 等候期间文件可能消失。只读预约绝不能在重新分类后进入命令执行器。 */
+ if(s->paired_lease&&!strcmp(name,"shell")&&(approval||effect))
+  return result(out,AH_DENIED,"Read observation changed while waiting for workspace access");
+#endif
  if(!strcmp(name,"web_search"))return dc_web_search_call(s->web_search,args,hooks,cap,timeout,out);
  if(!strcmp(name,"web_fetch"))return call_web_fetch(str(args,"url"),hooks,cap,timeout,s->web_fetch_http_errors,s->web_fetch_redirect,out);
  if(!strcmp(name,"read_skill_resource")){*out=dc_skill_resource(s->data_directory,s->skills,args,cap);return *out?AH_DONE:result(out,AH_FAILED,"resource not enabled, changed, binary, unsafe or exceeds limit");}
@@ -4362,28 +5612,48 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
     !strcmp(name,"glob")||!strcmp(name,"grep")){
   workspace_operation op={0};
   int grouped=read_group_root==s&&local_parallel_read(name);
+#ifdef __APPLE__
+  grouped=grouped||s->paired_lease;
+#endif
   ah_status status=grouped?AH_DONE:workspace_operation_begin(s->root,hooks,timeout,&op);
   if(status!=AH_DONE)return result(out,status,"workspace operation could not acquire its turn");
+#if defined(__APPLE__) || defined(__linux__)
+  /* 分页结果先编码为 JSON，再作为消息字符串写入检查点。为第二次转义、
+   * 消息头和调用标识留出空间，避免工具成功后整条回执被拒。 */
+  if(s->message_limit&&strcmp(name,"read_image")){
+   if(s->message_limit<=512){
+    workspace_operation_end(&op);
+    return result(out,AH_BUDGET,"message budget too small for a file receipt");
+   }
+   size_t available=(s->message_limit-512)/2;
+   if(cap>available)cap=available;
+   if(s->default_page&&!strcmp(name,"read_file")&&!get(args,"max_bytes")&&cap>16384)cap=16384;
+  }
+#endif
   if(!strcmp(name,"read_file"))status=file_read_page(s,args,cap,out);
   else if(!strcmp(name,"read"))status=file_read_lines(s,args,hooks,cap,timeout,out);
   else if(!strcmp(name,"read_image"))status=file_read_image(s,read_path(s,str(args,"file_path")),hooks,cap,timeout,out);
-  else if(strcmp(name,"list_files"))status=file_search(s,args,!strcmp(name,"grep"),file_only,hooks,cap,timeout,out);
+  else if(strcmp(name,"list_files"))status=file_search(s,args,!strcmp(name,"grep"),scope,hooks,cap,timeout,out);
   else status=file_list_page(s,args,hooks,cap,timeout,out);
   workspace_operation_end(&op);
   return status;
  }
 #ifdef __APPLE__
  J *bounded=workspace_readonly_plan(s,name,args);
+ if(s->paired_plan&&(!bounded||!json_object_equal(s->paired_plan,bounded))){
+  json_object_put(bounded);
+  return result(out,AH_DENIED,"Read observation target changed while waiting for workspace access");
+ }
  if(bounded){
   workspace_operation operation={0};uint64_t started=ah_os_now_ms(NULL);
-  ah_status status=workspace_operation_begin(s->root,hooks,timeout,&operation);
+  ah_status status=s->paired_lease?AH_DONE:workspace_operation_begin(s->root,hooks,timeout,&operation);
   if(status==AH_DONE){
    uint64_t elapsed=ah_os_now_ms(NULL)-started;
    status=timeout&&elapsed>=timeout?result(out,AH_TIMEOUT,"Read observation timed out before dispatch"):
     workspace_readonly_result(s,bounded,hooks,cap,timeout?timeout-(unsigned)elapsed:0,out);
    workspace_operation_end(&operation);
   }
-  if((status==AH_DONE||status==AH_EXEC_FAILED)&&hooks&&hooks->event){
+  if((status==AH_DONE||status==AH_EXEC_FAILED||status==AH_TOOL_SEARCH_MISS)&&hooks&&hooks->event){
    static const char read_policy[]="{\"via\":\"host_policy\",\"riskClass\":\"readonly\"}";
    hooks->event(hooks->user,"approval.readonly",read_policy,sizeof read_policy-1);
   }
@@ -4391,11 +5661,15 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
  }
 #endif
  const char *target;
- int alias_file_only;
- J *mapped=workspace_read_alias(s,name,args,&target,&alias_file_only);
+ search_scope alias_scope;
+ J *mapped=workspace_read_alias(s,name,args,&target,&alias_scope);
  if(mapped){
   ah_status status;
-  if(strcmp(target,"pwd"))status=call_workspace_tool(ctx,target,mapped,hooks,cap,timeout,out,alias_file_only);
+  if(strcmp(target,"pwd")){
+   int prior=converged_alias_internal;converged_alias_internal=1;
+   status=call_workspace_tool(ctx,target,mapped,hooks,cap,timeout,out,&alias_scope);
+   converged_alias_internal=prior;
+  }
   else if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))status=result(out,AH_CANCELLED,"cancelled");
   else if(strlen(str(mapped,"path"))>cap)status=result(out,AH_BUDGET,"path exceeds output budget");
   else status=result(out,AH_DONE,str(mapped,"path"));
@@ -4409,14 +5683,37 @@ static ah_status call_workspace_tool(void *ctx,const char *name,J *args,const ah
   json_object_put(inventory);
   return status;
  }
+ if(!strcmp(name,"shell")){
+  ah_status compound=readonly_compound_try(s,name,args,hooks,cap,timeout,out);
+  if(compound!=AH_INVALID_ARGUMENTS)return compound;
+  if(s->paired_lease)return result(out,AH_DENIED,"Read observation unavailable in shared workspace");
+ }
  if(s->isolated_commands<0&&(!strcmp(name,"shell")||!strcmp(name,"exec")))
-  return result(out,AH_TOOL_UNAVAILABLE,"Command executor unavailable. 可通过 设置 → 命令执行环境 启用本机执行器");
+  return result(out,AH_TOOL_UNAVAILABLE,"Command executor unavailable. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用");
+ /* 免审批但需要隔离执行器的命令由宿主回调运行；workspace_inputs 原样
+  * 保留给执行器做快照选区。 */
+ if(s->command_runner&&s->isolated_commands&&(!strcmp(name,"shell")||!strcmp(name,"exec")))
+  return s->command_runner(s->command_context,name,args,hooks,cap,timeout,out);
 #endif
- return s->commands.call(s->commands.ctx,name,args,hooks,cap,timeout,out);
+ /* 平台工具服务的字段计数不认识宿主扩展的 workspace_inputs；先去掉再校验。 */
+ J *plain=NULL;
+ if(get(args,"workspace_inputs")){
+  if(json_object_deep_copy(args,&plain,NULL))return AH_FAILED;
+  json_object_object_del(plain,"workspace_inputs");
+ }
+ J *forward=plain?plain:args;
+ shell_history_snapshot history={0};
+ int track=shell_history_begin(s,name,forward,&history);
+ ah_status status=s->commands.call(s->commands.ctx,name,forward,hooks,cap,timeout,out);
+ if(track)status=shell_history_finish(s,name,forward,&history,status);
+ json_object_put(plain);
+ return status;
 }
 
 static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *hooks,
                       size_t cap,unsigned timeout,char **out){
+ files *call_files=ctx;
+ if(converged_retired(call_files,name))return result(out,AH_TOOL_UNAVAILABLE,"该工具已收敛到 shell：请在 shell 中完成文件读写、搜索与命令执行。");
  return call_workspace_tool(ctx,name,args,hooks,cap,timeout,out,0);
 }
 static int group_readonly(void *user,const ah_tool_service *route,const char *name,const J *args) {
@@ -4457,6 +5754,14 @@ ah_parallel_tools_v1 dc_project_parallel_reads(dc_project_read_group *group) {
  return (ah_parallel_tools_v1){.user=group,.readonly=group_readonly,.capacity=2,
      .execute=group_call,.begin_group=group_begin,.end_group=group_end};
 }
+#if defined(__APPLE__) || defined(__linux__)
+void dc_project_tools_message_limit(ah_tool_service *tools,size_t limit,int default_page){
+ if(!tools||tools->call!=call)return;
+ files *s=tools->ctx;
+ s->message_limit=limit;
+ s->default_page=default_page;
+}
+#endif
 void dc_project_tools_page_cursor(ah_tool_service *tools,void *ctx,page_cursor_lookup lookup){
  if(tools&&tools->call==call){files *s=tools->ctx;s->page_context=ctx;s->page_cursor=lookup;}
 }
@@ -4481,11 +5786,28 @@ int dc_project_tools_bound_reads(ah_tool_service *tools,const char *root){
  files *s=tools->ctx;
  if(s->root<0||s->bound_read_path)return 0;
  s->bound_read_path=strdup(root);
+#ifdef __linux__
+ /* 只有宿主确认绑定成功的文件服务可以进行受限观察和逐动作风险核验。 */
+ if(s->bound_read_path)s->protect_credentials=1;
+#endif
  return s->bound_read_path!=NULL;
 }
-void dc_project_tools_require_isolated_commands(ah_tool_service *tools,int guest){
- if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=guest<0?-1:guest?1:2;
+void dc_project_tools_converged_surface(ah_tool_service *tools,int converged){
+ if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->converged_surface=converged!=0;
 }
+void dc_project_tools_require_isolated_commands(ah_tool_service *tools,int route){
+ if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->isolated_commands=route==0?2:-1;
+}
+#ifdef __APPLE__
+void dc_project_tools_search_outcomes(ah_tool_service *tools){
+ if(tools&&tools->ctx&&tools->schema==schema)((files *)tools->ctx)->search_outcomes=1;
+}
+void dc_project_tools_command_runner(ah_tool_service *tools,void *context,dc_project_command_runner runner){
+ if(tools&&tools->ctx&&tools->schema==schema){
+  files *s=tools->ctx;s->command_context=context;s->command_runner=runner;
+ }
+}
+#endif
 void dc_project_tools_probes(ah_tool_service *tools,void *context,dc_project_probe_runner runner,J *programs){
  if(!tools||tools->schema!=schema||!tools->ctx)return;
  files *s=tools->ctx;s->probe_context=context;s->probe_runner=runner;
@@ -4544,6 +5866,39 @@ size_t dc_project_tools_mkdir_receipt_bound(const ah_tool_service *tools,const c
 #ifdef __APPLE__
 static int git_control_path(const char *path);
 #include "macos_assist_command.inc"
+/* 支持独立字面命令和恰好一段标准输入。多条命令、重定向到文件、管道、
+ * 复合解释器和不确定的引用不作启动前推断。正文不参与选取程序。 */
+static J *standalone_python_argv(const char *command){
+ if(!strchr(command,'\n'))return dc_literal_broker_words(command);
+ mac_heredoc_span spans[MAC_HEREDOC_MAX];
+ size_t count=0;
+ if(!mac_heredoc_spans(command,spans,MAC_HEREDOC_MAX,&count)||count!=1||
+    spans[0].header_start||spans[0].body_end!=strlen(command))return NULL;
+ const char *op=strstr(command,"<<");
+ if(!op||op+2>=command+spans[0].header_end)return NULL;
+ const char *end=command+spans[0].header_end;
+ char *delimiter=strndup(op+2,(size_t)(end-op-2));
+ J *tail=delimiter?dc_literal_broker_words(delimiter):NULL;
+ free(delimiter);
+ int valid=tail&&json_object_array_length(tail)==1;
+ json_object_put(tail);
+ if(!valid)return NULL;
+ char *prefix=strndup(command,(size_t)(op-command));
+ J *words=prefix?dc_literal_broker_words(prefix):NULL;
+ free(prefix);
+ return words;
+}
+#endif
+#ifdef __APPLE__
+/* 只允许不越过 workspace_inputs 范围的纯 listing 库存观察。 */
+static int inventory_plan_listing_only(J *plan){
+ if(!json_object_is_type(plan,json_type_array)||!json_object_array_length(plan))return 0;
+ for(size_t i=0;i<json_object_array_length(plan);i++){
+  inventory_probe kind=(inventory_probe)json_object_get_int(get(json_object_array_get_idx(plan,i),"kind"));
+  if(kind!=probe_listing&&kind!=probe_listing_many)return 0;
+ }
+ return 1;
+}
 #endif
 ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const char *operation,
  const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,
@@ -4564,13 +5919,47 @@ ah_status dc_project_tools_approved_process(const ah_tool_service *tools,const c
     (uint64_t)root.st_dev!=device||(uint64_t)root.st_ino!=inode)
     return result(out,AH_DENIED,"project command workspace identity changed");
 #ifdef __APPLE__
+ J *wire_arguments=args;
+ J *plain=NULL;
+ if(get(args,"workspace_inputs")){
+  if(json_object_deep_copy(args,&plain,NULL))return AH_FAILED;
+  json_object_object_del(plain,"workspace_inputs");
+  args=plain;
+ }
+ /* 无显式输入时也先走只读 inventory 计划；有 workspace_inputs 时仅允许
+  * 不会越过输入范围的纯 listing 观察。 */
+ J *inventory=workspace_inventory_plan(s,name,plain?plain:args);
+ if(inventory&&(!plain||inventory_plan_listing_only(inventory))){
+  ah_status status=workspace_inventory_result(s,inventory,hooks,cap,timeout,out);
+  json_object_put(inventory);json_object_put(plain);return status;
+ }
+ json_object_put(inventory);
+ if(!plain){
+  ah_status compound=readonly_compound_try(s,name,args,hooks,cap,timeout,out);
+  if(compound!=AH_INVALID_ARGUMENTS)return compound;
+  J *readonly=workspace_readonly_plan(s,name,args);
+  if(readonly){
+   json_object_put(readonly);
+   return call_workspace_tool(s,name,args,hooks,cap,timeout,out,0);
+  }
+ }
  J *mapped=snapshot_arguments(s,name,args);
- if(mapped){
-  ah_status status=ah_posix_approved_process(&s->commands,operation,name,mapped,hooks,cap,timeout,executor,user,out);
-  json_object_put(mapped);return status;
+ if(mapped||plain){
+  shell_history_snapshot history={0};
+  /* 历史记录关联审批时的完整参数（含 workspace_inputs），执行仍用剥离副本。 */
+  int track=shell_history_begin(s,name,wire_arguments,&history);
+  ah_status status=ah_posix_approved_process(&s->commands,operation,name,mapped?mapped:plain,hooks,cap,timeout,executor,user,out);
+  if(track)status=shell_history_finish(s,name,wire_arguments,&history,status);
+  json_object_put(mapped);json_object_put(plain);return status;
  }
 #endif
- return ah_posix_approved_process(&s->commands,operation,name,args,hooks,cap,timeout,executor,user,out);
+ {
+  shell_history_snapshot history={0};
+  int track=shell_history_begin(s,name,args,&history);
+  ah_status status=ah_posix_approved_process(&s->commands,operation,name,args,hooks,cap,timeout,executor,user,out);
+  if(track)status=shell_history_finish(s,name,args,&history,status);
+  return status;
+ }
 }
 void dc_project_tools_skills(ah_tool_service *tools,const char *directory,J *resolved){if(tools&&tools->ctx){files *s=tools->ctx;
 #ifdef __APPLE__
@@ -4621,10 +6010,8 @@ char *dc_preview_file(const char *root,const char *path){
  if(!root||!path)return NULL;J *q=json_object_new_object();json_object_object_add(q,"op",json_object_new_string("files.read"));json_object_object_add(q,"path",json_object_new_string(path));J *o=dc_project_file_query(root,q);json_object_put(q);char *out=o?strdup(json_object_to_json_string_ext(o,JSON_C_TO_STRING_PLAIN)):NULL;json_object_put(o);return out;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "authorization_v2.h"
-#include "remote_ssh.h"
-#include "../dunlin-compact/platform/destructive_guard.h"
 /* Repository control files may affect subsequent trusted Git invocations. */
 static int git_control_path(const char *path){
  for(const char *part=path;part&&*part;){
@@ -4637,22 +6024,69 @@ static int git_control_path(const char *path){
  }
  return 0;
 }
-/* Automatic Node runs use the signed input-only probe. No worktree changes
- * are published. The interpreter may only receive one relative script. */
+#ifdef __APPLE__
+#include "../dunlin-compact/platform/destructive_guard.h"
+int dc_project_script_input_allowed(const char *name){
+ return path_ok(name,0)&&!credential_path(name)&&!git_control_path(name);
+}
+ah_status dc_project_memory_current(const ah_tool_service *tools,const char *device,const char *inode,
+                                   const char *path,const char *digest,const ah_hooks *hooks){
+ if(!digest||strlen(digest)!=64||!dc_project_script_input_allowed(path)||
+    !dc_project_tools_identity(tools,device,inode))return AH_READ_FAILED;
+ const files *s=tools->ctx;
+ if(s->temporary||s->mode==2||!s->protect_credentials||!s->bound_read_path)return AH_READ_FAILED;
+ if(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))return AH_CANCELLED;
+ /* 查询保持 SQLite 读快照，遇到写租约时不能在这里反向等待。 */
+ workspace_operation lease={0};
+ ah_status status=workspace_operation_begin(s->root,hooks,0,&lease);
+ if(status!=AH_DONE)return status;
+ char base[NAME_MAX+1];
+ int dir=parent(s->root,path,base);
+ status=AH_READ_FAILED;
+ if(dir>=0){
+  struct stat observed,current;
+  char *body=read_at(dir,base,READ_PAGE_FILE_LIMIT,&observed);
+  if(body){
+   char hash[65];dc_sha256(body,strlen(body),hash);
+   if(!strcmp(hash,digest)&&!fstatat(dir,base,&current,AT_SYMLINK_NOFOLLOW)&&
+      current.st_nlink==1&&same(&observed,&current)&&
+      observed.st_mtimespec.tv_nsec==current.st_mtimespec.tv_nsec&&
+      observed.st_ctimespec.tv_nsec==current.st_ctimespec.tv_nsec)status=AH_DONE;
+   free(body);
+  }
+  close(dir);
+ }
+ workspace_operation_end(&lease);
+ return hooks&&hooks->cancelled&&hooks->cancelled(hooks->user)?AH_CANCELLED:status;
+}
+/* 解释器只接收已核验的脚本入口和简单字面参数，或单独的测试发现选项。
+ * 脚本参数不会被当作解释器开关，也不允许携带外部路径。 */
+static int node_script_arguments(J *argv){
+ for(size_t i=2;i<json_object_array_length(argv);i++){
+  const char *word=probe_arg(argv,i);
+  if(!dc_project_script_input_allowed(word)||strchr(word,'/')||
+     strspn(word,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")!=strlen(word))return 0;
+ }
+ return 1;
+}
 static J *node_snapshot_plan(const files *s,const char *name,J *args){
  if(!s->protect_credentials||s->isolated_commands!=2||!s->probe_runner||!s->bound_read_path||s->temporary)return NULL;
  J *argv=dc_literal_command_argv(name,args);
- if(!literal_argv_valid(argv)||json_object_array_length(argv)!=2)goto fail;
+ if(!literal_argv_valid(argv)||json_object_array_length(argv)<2||json_object_array_length(argv)>65)goto fail;
  const char *program=probe_arg(argv,0),*input=probe_arg(argv,1);
- input=read_path(s,input);
- if(!input)goto fail;
- if(!strncmp(input,"./",2))input+=2;
- if(*input=='-'||!path_ok(input,0)||credential_path(input)||git_control_path(input))goto fail;
- const char *extension=strrchr(input,'.');
- if(!extension||(strcmp(extension,".js")&&strcmp(extension,".mjs")&&strcmp(extension,".cjs")))goto fail;
- int fd=dc_project_open_relative(s->root,input,0);
- if(fd<0)goto fail;
- close(fd);
+ int tests=!strcmp(input,"--test");
+ if((tests||json_object_array_length(argv)>2)&&!s->discovery_runner)goto fail;
+ if(tests){
+  if(json_object_array_length(argv)!=2)goto fail;
+ }else{
+  input=named_read_path(s,input);
+  if(!input||*input=='-'||!dc_project_script_input_allowed(input)||!node_script_arguments(argv))goto fail;
+  const char *extension=strrchr(input,'.');
+  if(!extension||(strcmp(extension,".js")&&strcmp(extension,".mjs")&&strcmp(extension,".cjs")))goto fail;
+  int fd=dc_project_open_relative(s->root,input,0);
+  if(fd<0)goto fail;
+  close(fd);
+ }
  const char *installed[]={"/opt/homebrew/bin/node","/usr/local/bin/node"};
  for(size_t i=0;i<sizeof installed/sizeof *installed;i++){
   if(strcmp(program,"node")&&strcmp(program,installed[i]))continue;
@@ -4661,30 +6095,323 @@ static J *node_snapshot_plan(const files *s,const char *name,J *args){
      (st.st_mode&022)||access(absolute,X_OK))continue;
   J *resolved=json_object_new_string(absolute);
   if(!resolved)goto fail;
-  if(json_object_array_put_idx(argv,1,json_object_new_string(input))){json_object_put(resolved);goto fail;}
+  J *entry=json_object_new_string(input);
+  if(!entry||json_object_array_put_idx(argv,1,entry)){json_object_put(entry);json_object_put(resolved);goto fail;}
   if(json_object_array_put_idx(argv,0,resolved)){json_object_put(resolved);goto fail;}
   return argv;
  }
 fail:
  json_object_put(argv);return NULL;
 }
+/* 普通聊天的临时授权只适用于文件工具。旧命令中的外部路径不能改作宿主程序审批。
+ * 这里只决定是否保留原工具，并不据此授予文件访问权。 */
+static int temporary_external_operand(const temporary_path_run *run,const char *word){
+ const char *equal=*word=='-'?strchr(word,'='):NULL;
+ const char *path=equal?equal+1:word;
+ if(*path=='/'&&!temporary_contains(run->output,path))return 1;
+ for(const char *part=path;part;){
+  if(part[0]=='.'&&part[1]=='.'&&(!part[2]||part[2]=='/'))return 1;
+  const char *slash=strchr(part,'/');
+  part=slash?slash+1:NULL;
+ }
+ return 0;
+}
+/* 专用只读、库存和脚本快照必须先于一般安装程序，保留项目边界。 */
+int dc_project_keeps_command(const ah_tool_service *tools,const char *name,J *args){
+ if(!tools||tools->call!=call)return 1;
+ files *s=tools->ctx;
+ const char *target=NULL;
+ search_scope scope;
+ J *words=dc_literal_command_argv(name,args);
+ if(!literal_argv_valid(words)){json_object_put(words);return 1;}
+ const char *base=mac_destroy_base(probe_arg(words,0));
+ /* 项目解释器和受限观测的无效参数也必须留在原检查链，不能扩大执行范围。 */
+ int keep=inventory_python_name(base)||!strcmp(base,"node")||!strcmp(base,"nodejs")||
+          !strcmp(base,"ruby")||!strcmp(base,"perl")||!strcmp(base,"osascript")||
+          !strcmp(base,"sleep")||!strcmp(base,"lsof")||
+          (strcmp(base,"docker")&&workspace_command_policy(name,args));
+ if(s->temporary)
+  for(size_t i=1;!keep&&i<json_object_array_length(words);i++)
+   keep=temporary_external_operand(s->temporary,probe_arg(words,i));
+ json_object_put(words);
+ if(keep||s->temporary)return keep;
+ J *plan=workspace_readonly_plan(s,name,args);
+ if(!plan)plan=workspace_read_alias(s,name,args,&target,&scope);
+ if(!plan)plan=workspace_inventory_plan(s,name,args);
+ if(!plan)return 0;
+ json_object_put(plan);
+ return 1;
+}
+
 ah_status dc_project_node_snapshot(const ah_tool_service *tools,const char *name,J *args,
  const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
  if(!tools||tools->call!=call)return result(out,AH_DENIED,"Node input snapshot route unavailable");
  files *s=tools->ctx;
  J *plan=node_snapshot_plan(s,name,args);
  if(!plan)return result(out,AH_DENIED,"Node input snapshot approval no longer matches the workspace");
- const char *argv[]={probe_arg(plan,0),probe_arg(plan,1),NULL};
- ah_status status=s->probe_runner(s->probe_context,s->root,argv,argv[1],hooks,cap,timeout,out);
+ /* 计划已按签名助手的上限核验，额外留一项作终止符。 */
+ const char *argv[66]={0};
+ size_t count=json_object_array_length(plan);
+ for(size_t i=0;i<count;i++)argv[i]=probe_arg(plan,i);
+ int tests=!strcmp(argv[1],"--test");
+ dc_project_probe_runner runner=tests||count>2?s->discovery_runner:s->probe_runner;
+ ah_status status=runner(s->probe_context,s->root,argv,tests?".":argv[1],hooks,cap,timeout,out);
  json_object_put(plan);return status;
 }
+/* 按目标和实际风险决定是否需要人工确认。未知程序和复合语法本身不构成风险。 */
+enum { sensitive_credential=1, sensitive_git=2, sensitive_boundary=4 };
+static const char *sensitive_value(const char *word){
+ const char *value=strchr(word,'=');
+ return value?value+1:word;
+}
+static int sensitive_dotdot(const char *path){
+ for(const char *part=path;part&&*part;){
+  const char *slash=strchr(part,'/');
+  size_t n=slash?(size_t)(slash-part):strlen(part);
+  if(n==2&&!memcmp(part,"..",2))return 1;
+  part=slash?slash+1:NULL;
+ }
+ return 0;
+}
+/* 凭据之外，系统路径里也有明确秘密内容：root 家目录、proc 进程环境/内存/描述符
+ * 以及 shadow/sudoers/SSH 主机私钥等。这些即使只读也不能自动放行。 */
+static int secret_system_path(const char *path){
+ if(!path||path[0]!='/')return 0;
+ if(!strncmp(path,"/root",5)&&(!path[5]||path[5]=='/'))return 1;
+ if(!strncmp(path,"/proc/",6)){
+  const char *rest=path+6,*slash=strchr(rest,'/');
+  if(!slash||slash==rest)return 0;
+  const char *entry=slash+1;size_t n=strcspn(entry,"/");
+  if((n==7&&!memcmp(entry,"environ",7))||(n==3&&!memcmp(entry,"mem",3))||
+     (n==4&&!memcmp(entry,"root",4))||(n==3&&!memcmp(entry,"cwd",3))||
+     (n==7&&!memcmp(entry,"cmdline",7))||(n==2&&!memcmp(entry,"fd",2))||
+     (n==9&&!memcmp(entry,"map_files",9)))return 1;
+ }
+ if(!strncmp(path,"/etc/",5)){
+  const char *rest=path+5;
+  if(!strncmp(rest,"ssh/ssh_host_",13))return 1;
+  const char *base=strrchr(rest,'/');base=base?base+1:rest;
+  if(!strcmp(base,"shadow")||!strcmp(base,"gshadow")||!strcmp(base,"sudoers")||
+     !strncmp(base,"shadow-",7)||!strncmp(base,"gshadow-",8))return 1;
+ }
+ if(!strncmp(path,"/etc/ssl/private",16)&&(!path[16]||path[16]=='/'))return 1;
+ return 0;
+}
+static int sensitive_operand_kind(const char *word,int remote){
+ if(!word)return sensitive_boundary;
+ const char *value=strchr(word,'=');
+ if(value)word=value+1;
+ int kind=0;
+ if(credential_path(word)||secret_system_path(word))kind|=sensitive_credential;
+ if(git_control_path(word))kind|=sensitive_git;
+ /* 本地命令的 .. 只会在已隔离的私有工作树内解析，不再需要人工复核；
+  * 远端 shell 仍保留穿越判定，防止越出登记范围。 */
+ if(remote&&(!strcmp(word,"..")||!strncmp(word,"../",3)||strstr(word,"/../")))kind|=sensitive_boundary;
+ /* 本地命令运行在 App Sandbox 与隔离工作树内：/System 是只读封印卷，
+  * /Library/Developer 是公开工具链，写入被沙箱拒绝、内容公开，不再需要人工复核；
+  * /Library 其余部分（LaunchDaemons/Preferences/Keychains 等系统配置）与远端 shell
+  * 仍保持敏感判定。 */
+ if(!remote){
+  static const char *const benign[]={"/System","/Library/Developer"};
+  for(size_t i=0;i<sizeof benign/sizeof *benign;i++){
+   size_t n=strlen(benign[i]);
+   if(!strncasecmp(word,benign[i],n)&&(!word[n]||word[n]=='/'))return kind;
+  }
+ }
+ static const char *const protected[]={"/etc","/private/etc","/root","/proc","/System","/Library"};
+ for(size_t i=0;i<sizeof protected/sizeof *protected;i++){
+  size_t n=strlen(protected[i]);
+  if(!strncasecmp(word,protected[i],n)&&(!word[n]||word[n]=='/'))kind|=sensitive_boundary;
+ }
+ return kind;
+}
+/* 只放行 HOME 下凭据目录的元数据观察，以及 .ssh 非密钥配置的只读读取。
+ * 项目内相对 .ssh/.env、私钥文件、写入重定向、系统目录和远端命令保持敏感。 */
+static int home_credential_operand(const char *word){
+ const char *path=sensitive_value(word);
+ if(!*path||sensitive_dotdot(path))return 0;
+ if(!strncmp(path,"~/",2))return 1;
+ const char *home=getenv("HOME");size_t n=home?strlen(home):0;
+ return n&&!strncmp(path,home,n)&&path[n]=='/';
+}
+static int ssh_config_operand(const char *word){
+ const char *path=sensitive_value(word);
+ if(!*path||sensitive_dotdot(path))return 0;
+ if(!strncmp(path,"~/",2))path+=2;
+ else{
+  const char *home=getenv("HOME");size_t n=home?strlen(home):0;
+  if(!n||strncmp(path,home,n)||path[n]!='/')return 0;
+  path+=n+1;
+ }
+ if(strncmp(path,".ssh/",5)||strchr(path+5,'/'))return 0;
+ const char *file=path+5;
+ size_t n=strlen(file);
+ return !strcmp(file,"config")||!strcmp(file,"known_hosts")||!strcmp(file,"known_hosts.old")||
+        (n>4&&!strcmp(file+n-4,".pub"));
+}
+static int sensitive_metadata_command(const char *base){
+ return !strcmp(base,"ls")||!strcmp(base,"stat")||!strcmp(base,"du")||
+        !strcmp(base,"test")||!strcmp(base,"[");
+}
+static int sensitive_sed_print(const char *p){
+ for(int field=0;field<2;field++){
+  size_t n=strspn(p,"0123456789");
+  if(!n||n>6||*p=='0')return 0;
+  p+=n;
+  if(!strcmp(p,"p"))return 1;
+  if(*p!=',')return 0;
+  p++;
+ }
+ return 0;
+}
+/* 通用只读观测程序：这些程序只读取/输出信息，不修改目标；远端系统路径只有在
+ * 这类程序作为输入且不是重定向目标时才不触发人工复核。 */
+static int sensitive_observation_command(const char *base,char **words,size_t at,size_t count){
+ static const char *const programs[]={
+  "cat","head","tail","grep","egrep","fgrep","ls","stat","du","df","test","[",
+  "printf","echo","uname","hostname","id","whoami","pwd","ps","pgrep","wc",
+  "cut","tr","sha1sum","sha256sum","sha512sum","md5sum","cksum","cmp",
+  "basename","dirname","readlink","realpath","which","lsof"
+ };
+ for(size_t i=0;i<sizeof programs/sizeof *programs;i++)if(!strcmp(base,programs[i]))return 1;
+ return !strcmp(base,"sed")&&count==at+4&&!strcmp(words[at+1],"-n")&&
+        sensitive_sed_print(words[at+2])&&words[at+3][0]!='-';
+}
+static int sensitive_config_reader(const char *base,char **words,size_t at,size_t count){
+ if(!strcmp(base,"cat")||!strcmp(base,"head")||!strcmp(base,"tail"))return 1;
+ return !strcmp(base,"sed")&&count==at+4&&!strcmp(words[at+1],"-n")&&
+        sensitive_sed_print(words[at+2])&&words[at+3][0]!='-';
+}
+static int sensitive_find_filter(char **words,size_t at,size_t count,size_t i){
+ if(i<=at+1)return 0;
+ static const char *const filters[]={"-path","-ipath","-wholename","-iwholename","-name","-iname",
+  "-lname","-ilname","-regex","-iregex"};
+ int filter=0;
+ for(size_t j=0;j<sizeof filters/sizeof *filters;j++)if(!strcmp(words[i-1],filters[j])){filter=1;break;}
+ if(!filter)return 0;
+ for(size_t j=at+1;j<count;j++){
+  const char *word=words[j];
+  if(!strcmp(word,"-delete")||!strncmp(word,"-exec",5)||!strncmp(word,"-ok",3)||
+     !strncmp(word,"-fprint",7)||!strcmp(word,"-fls"))return 0;
+ }
+ return 1;
+}
+static int sensitive_control_word(const char *base){
+ static const char *const words[]={"if","then","else","elif","while","until","do","fi","done","!","{","}"};
+ for(size_t i=0;i<sizeof words/sizeof *words;i++)if(!strcmp(base,words[i]))return 1;
+ return 0;
+}
+/* 返回值：0=非敏感，1=需单独评审，2=仅远端只读系统观测（agent 档可宿主放行）。 */
+static int sensitive_shell(const char *source,const char *root,int remote,unsigned depth,int inspect);
+static int sensitive_action_ext(char **words,size_t count,const unsigned char *redirect,
+ const char *root,int remote,unsigned depth,int inspect){
+ if(!count)return 0;
+ size_t at=0;
+ const char *base=NULL;
+ for(;;){
+  while(at<count&&assignment_prefix(words[at]))at++;
+  if(at>=count)return 0;
+  base=mac_destroy_base(words[at]);
+  if(sensitive_control_word(base)&&at+1<count){at++;continue;}
+  break;
+ }
+ if(sensitive_control_word(base))return 0;
+ if(!strcasecmp(base,"reboot")||!strcasecmp(base,"shutdown"))return 1;
+ int observed=0;
+ int metadata=inspect&&!remote&&sensitive_metadata_command(base);
+ int reader=inspect&&!remote&&sensitive_config_reader(base,words,at,count);
+ int observation=inspect&&remote&&sensitive_observation_command(base,words,at,count);
+ int find=inspect&&!remote&&!strcmp(base,"find");
+ for(size_t i=0;i<count;i++){
+  int kind=sensitive_operand_kind(words[i],remote);
+  if(kind){
+   int allow=0;
+   if(inspect&&redirect&&!redirect[i]){
+    if(metadata&&(kind&sensitive_credential)&&!(kind&sensitive_boundary)&&home_credential_operand(words[i]))allow=1;
+    else if(reader&&(kind&sensitive_credential)&&!(kind&sensitive_boundary)&&ssh_config_operand(words[i]))allow=1;
+    else if(find&&(kind&(sensitive_credential|sensitive_git))&&!(kind&sensitive_boundary)&&
+            sensitive_find_filter(words,at,count,i))allow=1;
+    else if(remote&&observation&&kind==sensitive_boundary&&!sensitive_dotdot(sensitive_value(words[i]))){
+     allow=1;observed=1;
+    }
+   }
+   if(!allow)return 1;
+  }
+  if(i&&(!strcmp(base,"rm")||!strcmp(base,"rmdir"))&&
+     (!strcmp(words[i],".")||!strcmp(words[i],"./")||!strcmp(words[i],"*")))return 1;
+ }
+ if(!strcmp(base,"sh")||!strcmp(base,"bash")||!strcmp(base,"zsh"))
+  for(size_t i=at+1;i+1<count;i++)
+   if(words[i][0]=='-'&&strchr(words[i],'c'))
+    return sensitive_shell(words[i+1],root,remote,depth+1,0)?1:0;
+ return observed?2:0;
+}
+/* 与硬拒绝扫描共用分词边界，但额外标记重定向目标，避免把 `> .ssh/config`
+ * 误当成只读配置操作。 */
+static int sensitive_shell(const char *source,const char *root,int remote,unsigned depth,int inspect){
+ if(!source||depth>4)return 1;
+ size_t size=strlen(source);if(size>65536)return 1;
+ size_t capacity=size/2+2;
+ char *copy=malloc(size+1);char **words=calloc(capacity,sizeof *words);
+ unsigned char *redirect=calloc(capacity,sizeof *redirect);
+ if(!copy||!words||!redirect){free(copy);free(words);free(redirect);return 1;}
+ size_t n=0,used=0;char quote=0;int word=0,result=0,at_redirect=0;
+ for(size_t i=0;i<=size;i++){
+  char c=source[i];
+  if(c=='\\'&&quote!='\''&&source[i+1]){
+   if(!word){if(n==capacity){result=1;break;}words[n]=copy+used;redirect[n]=at_redirect?1:0;n++;word=1;}
+   copy[used++]=source[++i];continue;
+  }
+  if(c=='\''||c=='"'){
+   if(!quote){quote=c;if(!word){if(n==capacity){result=1;break;}words[n]=copy+used;redirect[n]=at_redirect?1:0;n++;word=1;}continue;}
+   if(quote==c){quote=0;continue;}
+  }
+  int separator=!quote&&(c==';'||c=='|'||c=='&'||c=='\n'||c=='('||c==')');
+  if(!c||(!quote&&(isspace((unsigned char)c)||separator||c=='>'||c=='<'))){
+   if(word){copy[used++]=0;word=0;at_redirect=0;}
+   if(separator||!c){
+    if(n){int hit=sensitive_action_ext(words,n,redirect,root,remote,depth,inspect);
+     if(hit==1)result=1;else if(hit==2&&!result)result=2;}
+    n=0;
+   }
+   if(c=='>'||c=='<')at_redirect=1;
+   if(!c)break;continue;
+  }
+  if(!word){if(n==capacity){result=1;break;}words[n]=copy+used;redirect[n]=at_redirect?1:0;n++;word=1;}
+  copy[used++]=c;
+ }
+ free(copy);free(words);free(redirect);return result;
+}
+int dc_sensitive_arguments(const char *program,J *argv){
+ if(!program||!json_object_is_type(argv,json_type_array))return 1;
+ size_t n=json_object_array_length(argv);
+ /* 与执行器共用参数上限，不能受只读计划较短的识别上限影响。 */
+ char *words[129]={(char *)program};
+ unsigned char redirect[129]={0};
+ if(n>128)return 1;
+ for(size_t i=0;i<n;i++){
+  J *arg=json_object_array_get_idx(argv,i);
+  if(!json_object_is_type(arg,json_type_string))return 1;
+  words[i+1]=(char *)json_object_get_string(arg);
+ }
+ return sensitive_action_ext(words,n+1,redirect,NULL,0,0,1);
+}
+#endif
 J *dc_project_authorization_risk(const ah_tool_service *tools,const char *name,J *args){
  if(!tools||tools->call!=call)return NULL;
+#ifdef __linux__
+ /* Linux 不为命令、插件、临时路径或未开放的工具签发自主授权。 */
+ if(!name||!tools->ctx||((files *)tools->ctx)->mode||
+    (strcmp(name,"write_file")&&strcmp(name,"patch_file")&&strcmp(name,"write")&&strcmp(name,"edit")))return NULL;
+ const char *path=str(args,!strcmp(name,"write")||!strcmp(name,"edit")?"file_path":"path");
+ if(!path)return NULL;
+#else
+ const char *path=str(args,"path");if(!path)path=str(args,"file_path");
+#endif
  files *s=tools->ctx;J *action=json_object_new_object();if(!action)return NULL;
  json_object_object_add(action,"tool",json_object_new_string(name));
  json_object_object_add(action,"workspace",json_object_new_string(s->bound_read_path?s->bound_read_path:""));
- int checked=0,configured=0,blocked=0,readonly=0;
- const char *path=str(args,"path");if(!path)path=str(args,"file_path");
+ int checked=0;
  if(path){
   json_object_object_add(action,"path",json_object_new_string(path));
   path=mutation_path(s,path);
@@ -4708,6 +6435,12 @@ J *dc_project_authorization_risk(const ah_tool_service *tools,const char *name,J
   }
   if(path)json_object_object_add(action,"target",json_object_new_string(path));
  }
+#ifdef __linux__
+ /* 文件写入在实际操作锁内仍会重新检查父目录、文件身份和 expected_sha256。 */
+ J *out=dc_authorization_risk(action,checked,0,0,0);
+ json_object_put(action);return out;
+#else
+ int configured=0,blocked=0,readonly=0;
  if(!strcmp(name,"shell")||!strcmp(name,"exec")){
   J *plan=dc_macos_readonly_plan(name,args,s->bound_read_path,getenv("HOME"));readonly=plan!=NULL;json_object_put(plan);
   J *argv=dc_literal_command_argv(name,args);if(argv)json_object_object_add(action,"argv",argv);
@@ -4726,23 +6459,50 @@ J *dc_project_authorization_risk(const ah_tool_service *tools,const char *name,J
    json_object_object_add(action,"target",json_object_new_string(target));json_object_put(remote);free(target);}
  }
  J *review=NULL;
+ int creates=0;
  int remote=!strcmp(name,"ssh_exec"),persistent=!strcmp(name,"shell_session_run");
  int local=!strcmp(name,"shell")||!strcmp(name,"exec")||!strcmp(name,"job_start");
+ const char *command=str(args,"command");
+ if(remote&&command)blocked=mac_remote_refusal(command);
+ if((persistent||!strcmp(name,"job_start"))&&command)blocked=destructive_workspace_request(command,NULL,s->bound_read_path);
+ int sensitive=0;
+ if(!blocked&&!readonly&&!configured&&(remote||local||persistent)){
+  char *data_heredocs=command&&local?mac_shell_without_data_heredocs(command):NULL;
+  sensitive=command?sensitive_shell(data_heredocs?data_heredocs:command,s->bound_read_path,remote,0,1):
+                    dc_sensitive_arguments(str(args,"executable"),get(args,"argv"));
+  free(data_heredocs);
+ }
+ if(remote&&str(args,"target"))json_object_object_add(action,"target",json_object_new_string(str(args,"target")));
+ /* 已知形态只补充执行范围和人工复核摘要，不能覆盖敏感目标判定。 */
  if(!blocked&&!configured&&!readonly&&args&&(
      (remote&&str(args,"target")&&str(args,"command"))||
      ((local||persistent)&&s->bound_read_path&&s->isolated_commands>0&&!s->temporary))&&
-     assisted_command(args,remote||persistent,s->bound_read_path,&review)){
-  if(remote)json_object_object_add(action,"target",json_object_new_string(str(args,"target")));
+     assisted_command(name,args,remote?assisted_ssh:persistent?assisted_session:assisted_local,s->bound_read_path,&review,&creates)&&!sensitive){
   J *result=dc_authorization_scoped(action,remote?"host-effect":"workspace-command",
-      remote?"registered-ssh-inspection":persistent?"session-inspection":"isolated-project-command");
+      remote?(creates?"registered-ssh-directory":"registered-ssh-inspection"):persistent?"session-inspection":"isolated-project-command");
   json_object_put(action);return result;
  }
- J *out=dc_authorization_risk(action,checked,configured,blocked,readonly);
+ /* 评审需要看到实际命令和目标，不能仅凭 SSH 别名或会话 ID 批准。
+  * 数据块可能携带文件正文，不把它们拼进评审，也不以残缺命令申请放行。 */
+ if(sensitive==1&&command&&!get(action,"argv")&&strlen(command)<=16384&&!strstr(command,"<<")){
+  J *words=dc_literal_command_argv("shell",args);
+  if(words)json_object_object_add(action,"argv",words);
+  else json_object_object_add(action,"command",json_object_new_string(command));
+  if(persistent){
+   const char *session=str(args,"session_id");
+   json_object_object_add(action,"target",json_object_new_string(session?session:"new-session"));
+  }
+ }
+ /* 远端非秘密只读观测仍走宿主直批；其余敏感操作逐次评审。 */
+ J *out=sensitive==2&&remote?dc_authorization_scoped(action,"host-effect","sensitive-target"):
+     sensitive?dc_authorization_manual(action,"host-effect","sensitive-target"):
+     dc_authorization_risk(action,checked,configured,blocked,readonly);
  /* The presentation is outside the normalized action. It must never
   * change grant identity or turn a partial decision into execution. */
  if(out&&review)json_object_object_add(out,"commandReview",review);
  else json_object_put(review);
  json_object_put(action);return out;
+#endif
 }
 #endif
 #ifdef __APPLE__
@@ -4788,4 +6548,8 @@ ah_status dc_project_discovery_fixed(const ah_tool_service *tools,const dc_disco
  const char *argv[16]={p->program};size_t n=1;for(size_t i=0;p->argv[i]&&n<15;i++)argv[n++]=p->argv[i];
  return s->probe_runner(s->probe_context,s->root,argv,NULL,h,cap,timeout,out);
 }
+#endif
+
+#ifdef __APPLE__
+#include "project_pair.inc"
 #endif

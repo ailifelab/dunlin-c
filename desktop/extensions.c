@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #define _XOPEN_SOURCE 700
+#include "store_sql.h"
 #include "extensions.h"
 #include "plan_review.h"
 #include "extension_mutex.h"
@@ -16,7 +17,7 @@
 #include "dunlin/worker_sandbox.h"
 #if defined(__APPLE__)
 #include "worker_guest_macos.h"
-#include "workspace_guest.h"
+#include "workspace_commands.h"
 #elif defined(__linux__) && defined(DUNLIN_WITH_DSH)
 #include "../compat/dsh/linux_runtime.h"
 #include "../modules/extensions/script_worker.h"
@@ -30,8 +31,9 @@
 #include "dunlin/workflow_worker.h"
 #include "dunlin/ptc_worker.h"
 #include "dunlin/content_hash.h"
+#include "dunlin/extension_switch.h"
 #include "dunlin/terminal.h"
-#include "dunlin/agent_scheduler.h"
+#include "agent_limits.h"
 #include "dunlin/compact/json.h"
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -70,14 +72,8 @@ typedef struct {
     int fault_isolation_unconfirmed;
     J *observed_bundled_identity;
 } extension_state;
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);const char *text=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return text&&strlen(text)==(size_t)json_object_get_string_len(v)?text:NULL;}
-static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
+#include "../modules/json_fields.h"
 static int id(const char *s){return s&&*s&&strlen(s)<=256&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_:./@+")==strlen(s);}
-static sqlite3_stmt *prep(dc_store *s,const char *v){sqlite3_stmt *q=NULL;return sqlite3_prepare_v2(s->db,v,-1,&q,NULL)==SQLITE_OK?q:NULL;}
-static void bind(sqlite3_stmt *q,int n,const char *v){sqlite3_bind_text(q,n,v?v:"",-1,SQLITE_TRANSIENT);}
-static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;}
-static int sql(dc_store *s,const char *v){return sqlite3_exec(s->db,v,NULL,NULL,NULL)==SQLITE_OK;}
 static J *reply(int ok,const char *error,J *data){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(o,"error",json_object_new_string(error));if(data)json_object_object_add(o,"data",data);return o;}
 static J *fail(const char *code){return reply(0,code,NULL);}
 static extension_state *state(dc_store *s){if(!s->extensions){extension_state *e=calloc(1,sizeof *e);if(e){if(!extension_mutex_init(&e->mutex)){free(e);e=NULL;}else{e->users=1;e->active=json_object_new_object();if(!e->active){extension_mutex_destroy(&e->mutex);free(e);e=NULL;}}}s->extensions=e;}return s->extensions;}
@@ -252,7 +248,7 @@ int dc_extensions_schema(dc_store *s){
   if(!ready)sql(s,"ROLLBACK");
  }
  if(ready)fault_rotate(s);
- ready=ready&&switch_schema(s)&&compatibility_engine_schema(s)&&compat_storage_schema(s)&&dc_helpers_schema(s)&&state(s)!=NULL;
+ ready=ready&&dl_switch_recover(s->db)&&compatibility_engine_schema(s)&&compat_storage_schema(s)&&dc_helpers_schema(s)&&state(s)!=NULL;
 #if defined(__APPLE__)
  if(ready)sandbox_reclaim_inactive(s);
 #endif
@@ -280,6 +276,11 @@ static J *environment(dc_store *s){sqlite3_stmt *q=prep(s,"SELECT desired,state,
  const char *baseline=str(active,"baseline");
  if(!baseline)baseline=e&&e->provider?e->provider->baseline:"DSH 适配器未装配";
  json_object_object_add(o,"healthy",json_object_new_boolean(healthy));
+#ifdef __APPLE__
+ /* 已迁移的资料在手动停用后仍绑定上次确认的身份。 */
+ if(!healthy&&eq(str(o,"state"),"off")&&compat_active_profile(s)>0)
+  json_object_object_add(o,"storedProfile",json_object_new_boolean(1));
+#endif
  json_object_object_add(o,"baseline",json_object_new_string(baseline));
  json_object_put(active);sqlite3_finalize(q);return reply(1,NULL,o);}
 static const char *gate_unlocked(dc_store *s,J *engines,const char *kind){
@@ -657,7 +658,7 @@ static J *activate(dc_store *s,J *r,const dc_hooks *hooks){
       (!next_host||eq(previous_host,next_host)?previous_host:NULL);
   if(!lifecycle_begin_for_host(s,source,package,version,lifecycle_host,r,lifecycle)){error="invocation_audit_unavailable";goto done;}
   if(enable&&current&&previous&&target&&!eq(str(current,"version"),version)){
-   if(!switch_begin(s,lifecycle,source,package,current,version,configuration)){error="extension_switch_audit_unavailable";goto done;}
+   if(!dl_switch_begin(s->db,lifecycle,source,package,current,version,configuration)){error="extension_switch_audit_unavailable";goto done;}
    transition=lifecycle;
   }
   if(!native_jobs_revoke(s,source,package)){error="native_agent_revocation_unavailable";goto done;}
@@ -666,9 +667,9 @@ static J *activate(dc_store *s,J *r,const dc_hooks *hooks){
   snprintf(fault_host,sizeof fault_host,"%s",current_host?current_host:host?host:"");
   if(previous){
    if(!pending_harvest(s,previous,current,NULL)){json_object_put(args);error="extension_pending_receipt_unavailable";goto done;}
-   if(!switch_stage(s,transition,0,"running")){json_object_put(args);error="extension_switch_audit_unavailable";goto done;}
+   if(!dl_switch_stage(s->db,transition,0,"running")){json_object_put(args);error="extension_switch_audit_unavailable";goto done;}
    J *deactivated=worker_request(s,previous,"plugins.deactivate",args,hooks);
-   if(!switch_stage(s,transition,0,switch_effect(deactivated))){
+   if(!dl_switch_stage(s->db,transition,0,switch_effect(deactivated))){
     json_object_put(deactivated);json_object_put(args);lifecycle_unknown=1;error="extension_switch_finalization_failed";goto done;
    }
    if(!plugin_stop_confirmed(deactivated)){
@@ -699,9 +700,13 @@ static J *activate(dc_store *s,J *r,const dc_hooks *hooks){
    json_object_object_add(args,"root",json_object_new_string(sandboxed?canonical:path));
    json_object_object_add(args,"entry",json_object_new_string(str(manifest,"entry")?str(manifest,"entry"):"index.ts"));
    json_object_object_add(args,"config",json_object_get(configuration));
-   if(!switch_stage(s,transition,1,"running")){json_object_put(args);error="extension_switch_audit_unavailable";goto done;}
+#if defined(__APPLE__)
+   /* 固定路由适配只认已校验的完整安装包，不从插件配置或调用参数取摘要。 */
+   if(eq(host,"node-dsh"))json_object_object_add(args,"packageDigest",json_object_new_string(digest));
+#endif
+   if(!dl_switch_stage(s->db,transition,1,"running")){json_object_put(args);error="extension_switch_audit_unavailable";goto done;}
    J *activated=worker_request(s,target,"plugins.activate",args,hooks);
-   if(!switch_stage(s,transition,1,switch_effect(activated))){
+   if(!dl_switch_stage(s->db,transition,1,switch_effect(activated))){
     json_object_put(activated);json_object_put(args);lifecycle_unknown=1;error="extension_switch_finalization_failed";goto done;
    }
    if(!activated||!json_object_get_boolean(get(activated,"ok"))){
@@ -848,6 +853,8 @@ static J *configuration_request(dc_store *s,J *r){
  J *out=json_object_new_object();json_object_object_add(out,"config",value);json_object_object_add(out,"hash",json_object_new_string(hash));json_object_object_add(out,"active",json_object_new_boolean(running));return reply(1,NULL,out);
 }
 #include "extension_presentation.inc"
+#include "extension_public_commands.inc"
+#include "extension_client_summary.inc"
 static J *client_storage(dc_store *s,J *r){
  const char *source=str(r,"source"),*package=str(r,"package"),*version=str(r,"version");
  if(!id(source)||!id(package)||!id(version))return fail("invalid_client_storage_owner");
@@ -879,7 +886,16 @@ static J *client_storage(dc_store *s,J *r){
  }
  sqlite3_finalize(q);
  J *saved=NULL;
- const char *error=client_data_read(s,source,package,digest,manifest,write?NULL:&saved);
+ /* 终端按已审核的版本做增量更新，在同一个写事务内复核旧内容。
+  * 页面原有的整表写入仍走同一兼容性和完整性检查。 */
+ int guarded=write&&json_object_object_get_ex(r,"expectedHash",NULL);
+ const char *error=client_data_read(s,source,package,digest,manifest,write&&!guarded?NULL:&saved);
+ if(guarded){
+  char before[65];
+  if(!error&&(!client_value_hash(saved,before)||!eq(str(r,"expectedHash"),before)))
+   error="extension_client_storage_changed";
+  json_object_put(saved);saved=NULL;
+ }
  if(write&&!error){
   char data_sha[65];dc_sha256(payload,strlen(payload),data_sha);
   q=prep(s,"INSERT INTO extension_client_storage(source,package,value,writer_digest,data_schema,data_sha256)"
@@ -898,13 +914,37 @@ static J *client_storage(dc_store *s,J *r){
  return error?fail(error):reply(1,NULL,write?json_object_get(value):saved);
 }
 static J *model_tools(dc_store *s,const dc_hooks *hooks){
- extension_state *e=state(s);J *out=json_object_new_array();if(!e||!dc_worker_alive(e->dsh))return reply(1,NULL,out);
- J *params=json_object_new_object(),*response=worker_request(s,e->dsh,"plugins.tools",params,hooks);json_object_put(params);J *rows=get(response,"data");
+ extension_state *e=state(s);J *out=json_object_new_array();
+ if(!out)return fail("extension_tool_inventory_unavailable");
+ if(!e||!dc_worker_alive(e->dsh))return reply(1,NULL,out);
+ J *params=json_object_new_object();
+ J *response=params?worker_request(s,e->dsh,"plugins.tools",params,hooks):NULL;
+ json_object_put(params);
+ J *rows=get(response,"data");
  if(!json_object_get_boolean(get(response,"ok"))||!json_object_is_type(rows,json_type_array)){json_object_put(response);json_object_put(out);return fail("extension_tool_inventory_unavailable");}
  for(size_t i=0;i<json_object_array_length(rows)&&i<128;i++){
   J *row=json_object_array_get_idx(rows,i),*active=get(e->active,str(row,"plugin")?str(row,"plugin"):"");if(!active)continue;
   sqlite3_stmt *q=prep(s,"SELECT v.digest,coalesce(c.config,'{}') FROM extension_versions v LEFT JOIN extension_configuration c ON c.source=v.source AND c.package=v.package AND c.version=v.version WHERE v.source=? AND v.package=? AND v.version=? AND v.quarantined=0");if(q){bind(q,1,str(active,"source"));bind(q,2,str(active,"package"));bind(q,3,str(active,"version"));}
-  if(q&&sqlite3_step(q)==SQLITE_ROW){J *copy=dunlin_json_parse(json_object_to_json_string_ext(row,JSON_C_TO_STRING_PLAIN),strlen(json_object_to_json_string_ext(row,JSON_C_TO_STRING_PLAIN)));json_object_object_add(copy,"digest",json_object_new_string((const char*)sqlite3_column_text(q,0)));const char *config=(const char*)sqlite3_column_text(q,1);char config_hash[65];dc_sha256(config,strlen(config),config_hash);json_object_object_add(copy,"configurationHash",json_object_new_string(config_hash));for(size_t n=0;n<3;n++){const char *key=(const char*[]){"source","package","version"}[n];json_object_object_add(copy,key,json_object_get(get(active,key)));}json_object_array_add(out,copy);}sqlite3_finalize(q);
+  if(q&&sqlite3_step(q)==SQLITE_ROW){
+   /* The parsed Worker response owns fresh rows. Retain only admitted ones. */
+   const char *digest=(const char*)sqlite3_column_text(q,0);
+   const char *config=(const char*)sqlite3_column_text(q,1);
+   char config_hash[65];
+   if(config)dc_sha256(config,strlen(config),config_hash);
+   int ok=digest&&config&&put(row,"digest",json_object_new_string(digest))&&
+       put(row,"configurationHash",json_object_new_string(config_hash));
+   const char *keys[]={"source","package","version"};
+   for(size_t n=0;ok&&n<3;n++)ok=put(row,keys[n],json_object_get(get(active,keys[n])));
+   if(ok&&json_object_array_add(out,json_object_get(row))){
+    json_object_put(row);
+    ok=0;
+   }
+   if(!ok){
+    sqlite3_finalize(q);json_object_put(response);json_object_put(out);
+    return fail("extension_tool_inventory_unavailable");
+   }
+  }
+  sqlite3_finalize(q);
  }
  json_object_put(response);return reply(1,NULL,out);
 }
@@ -1257,7 +1297,7 @@ static int trusted_review_current(dc_store *s,const char *source,const char *pac
  if(config){
   extension_normalize_configuration(package,config);
   char digest[65];
-  hash_configuration(json_object_to_json_string_ext(config,JSON_C_TO_STRING_PLAIN),digest);
+  dl_switch_config_hash(json_object_to_json_string_ext(config,JSON_C_TO_STRING_PLAIN),digest);
   ok=eq(digest,review->configuration_digest);
   json_object_put(config);
   return ok;
@@ -1360,19 +1400,8 @@ static J *recover(dc_store *s,J *r,const dc_hooks *hooks){
    if(config){
     extension_normalize_configuration(package,config);
     if(trusted_recovery){
-     char python_version[33];
-     gate=s->workspace_guest?probe_trusted_python(s,e,python_version,hooks):
-      "trusted_python_recovery_environment_unavailable";
-     if(!gate&&!recovery_review_inputs(s,e,package_digest,config,e->python_runtime_digest,&review))
-      gate="extension_recovery_trial_unavailable";
-     if(!gate){
-      ah_hooks trial_hooks={.user=hooks?hooks->user:NULL,.cancelled=hooks?hooks->cancelled:NULL};
-      const char *entry=str(manifest,"entry");
-      gate=dc_workspace_guest_python_trial(s,path,files,identity,entry,config,python_version,
-       review.engine_digest,&trial_hooks);
-     }
-     if(!gate)gate=probe_trusted_python(s,e,python_version,hooks);
-     if(!gate&&!dc_package_verify(path,files))gate="extension_integrity_failed";
+     // 已停用的隔离试跑不能改由宿主直接加载扩展。
+     gate="trusted_python_recovery_environment_unavailable";
     }else gate=isolated_recovery_trial(s,e,source,package,package_digest,path,files,manifest,config,sandbox_recovery,&review,hooks);
     if(!gate)completed_review=&review;
     json_object_put(config);
@@ -1804,6 +1833,56 @@ static J *fault_log(dc_store *s,J *request){
  return out;
 }
 
+#include "extension_workbench.inc"
+J *dc_extensions_read(dc_store *reader,J *request){
+ const char *op=str(request,"op");
+ if(!reader||!reader->db||reader->lock!=-1||reader->extensions||
+    sqlite3_db_readonly(reader->db,"main")!=1||!sqlite3_get_autocommit(reader->db))
+  return fail("extension_reader_unavailable");
+ if(!eq(op,"extensions.list")&&!eq(op,"extensions.config.get")&&!eq(op,"extensions.faults")&&
+    !eq(op,"extensions.faultPolicy.get")&&!eq(op,"extensions.switches")&&
+    !eq(op,"compat.status")&&!eq(op,"compat.transitions")&&!eq(op,"extensions.clientSummary")&&
+    !eq(op,"extensions.clientView"))
+  return fail("unsupported_read_view");
+
+ /* 仅借当前只读连接，清单、版本和配置依赖在同一快照内求值。
+  * 不进入通用请求分发，不共享写进程的实例，也不做启动恢复。 */
+ dc_store view={.directory=reader->directory,.db=reader->db,.lock=-1};
+ if(!sql(&view,"BEGIN"))return fail("extension_reader_unavailable");
+ extension_state *e=state(&view);
+ J *result=NULL;
+ if(e){
+#ifdef DUNLIN_WITH_DSH
+  /* 只登记静态适配器的版本信息和函数表，不探测或准备运行环境。 */
+  extern void dc_desktop_install_dsh(dc_store *);
+  dc_desktop_install_dsh(&view);
+#endif
+  if(eq(op,"extensions.list"))result=inventory(&view);
+  else if(eq(op,"extensions.clientSummary"))result=client_saved_summary(&view,request);
+  else if(eq(op,"extensions.clientView"))result=workbench_read(&view,request);
+  else if(eq(op,"extensions.config.get")){
+   result=configuration_request(&view,request);
+   J *data=get(result,"data");
+   if(data)json_object_object_del(data,"config");
+  }else if(eq(op,"extensions.faults")){
+   result=fault_log(&view,request);
+   J *rows=get(result,"data");
+   if(json_object_is_type(rows,json_type_array))
+    for(size_t i=0;i<json_object_array_length(rows);i++)
+     json_object_object_del(json_object_array_get_idx(rows,i),"diagnostic");
+  }else if(eq(op,"extensions.faultPolicy.get"))result=get_fault_classification(&view);
+  else if(eq(op,"extensions.switches"))result=switch_history(&view,request);
+  else if(eq(op,"compat.status"))result=environment(&view);
+  else if(eq(op,"compat.transitions"))result=compat_transition_history(&view,e);
+  /* dc_extensions_close 会结算终端和调用记录。空读者只释放本次分配的内存和锁。 */
+  json_object_put(e->active);
+  extension_mutex_destroy(&e->mutex);
+  free(e);
+ }
+ if(!sql(&view,"ROLLBACK")){json_object_put(result);return fail("extension_reader_unavailable");}
+ return result?result:fail("extension_reader_unavailable");
+}
+
 static J *request_unlocked(dc_store *s,J *r,const dc_hooks *hooks){
  const char *op=str(r,"op");if(!op)return fail("invalid_extension_request");extension_state *e=state(s);if(!e)return fail("out_of_memory");
  if(eq(op,"extensions.quiesce"))return quiesce(s,r,hooks);
@@ -1867,6 +1946,12 @@ static J *request_unlocked(dc_store *s,J *r,const dc_hooks *hooks){
   if(profile<0)return fail("compatibility_profile_unavailable");
   J *saved=resume||profile?compat_stored_identity(s):NULL;
   if(profile&&!saved)return fail("compatibility_profile_unavailable");
+#ifdef __APPLE__
+  /* 仅恢复必须带有此前确认的引擎、路径和资源摘要。缺失身份时不得退化为初次启用。 */
+  if(json_object_get_boolean(get(r,"resumeOnly"))&&(!resume||!saved)){
+   json_object_put(saved);return fail("compatibility_saved_identity_unavailable");
+  }
+#endif
   const char *asset_digest=str(saved,"assetDigest");
   const char *root=e->assets;
   char *managed_root=NULL;
@@ -1944,6 +2029,9 @@ static J *request_unlocked(dc_store *s,J *r,const dc_hooks *hooks){
  }
  if(eq(op,"extensions.list"))return inventory(s);
  if(eq(op,"extensions.clients"))return clients(s,hooks);
+ if(eq(op,"extensions.workbenchCommands"))return workbench_command(s,r,hooks,0);
+ if(eq(op,"extensions.workbenchCommand"))return workbench_command(s,r,hooks,1);
+ if(eq(op,"extensions.clientSummary"))return client_saved_summary(s,r);
  if(eq(op,"extensions.clientFault")){
   const char *source=str(r,"source"),*package=str(r,"package"),*version=str(r,"version");if(!id(source)||!id(package)||!id(version))return fail("invalid_client_fault");
   char identity[65];package_identity(source,package,identity);J *active=get(e->active,identity);if(!eq(str(active,"version"),version)||!eq(str(active,"host"),"node-dsh")||(get(r,"instance")&&!eq(str(r,"instance"),str(active,"instance"))))return fail("stale_client_fault");

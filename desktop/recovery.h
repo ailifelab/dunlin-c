@@ -4,6 +4,11 @@
 int dc_recovery_schema(dc_store *);
 struct json_object *dc_recovery_request(dc_store *,struct json_object *);
 #ifdef __APPLE__
+/* 独占启动时在授权、工具状态清理之前调用，失败时不得启动写者。 */
+int dc_recovery_capture_reviews(dc_store *);
+/* 只在同一快照内使用。旧审批已作废，这里只证明提案可重新进入审批。 */
+enum { DC_RECOVERY_PROPOSED=1, DC_RECOVERY_REVIEW=2 };
+int dc_recovery_unstarted(dc_store *,int64_t record,int validation_failure);
 /* Internal macOS command admission evidence. mark runs before a checkpoint is
  * committed; admit commits synchronously before dispatch. recover is called
  * only by dc_open's exclusive startup owner, never by worker/open or failures. */

@@ -2,6 +2,24 @@ import CDesktop
 import Foundation
 
 extension WorkspaceStore {
+  // 保存可能已经提交而窗口尚未收到回执。发送请求前从同一个写者读取持久修订。
+  @MainActor func referencePriceRouteIsCurrent(_ profile: ModelProfile, revision: Int64) async -> Bool {
+    guard configurationReady, let h = handle, configRevision == revision,
+      profile.providerID == "deepseek-account" else { return false }
+    let epoch = identityEpoch
+    let matches: Bool = await withCheckedContinuation { continuation in
+      queue.async {
+        let registry = self.loadConfiguration(h)
+        continuation.resume(returning: registry?.revision == revision
+          && registry?.models.contains(where: { $0.hasSameDeploymentRoute(as: profile) }) == true)
+      }
+    }
+    return matches && identityEpoch == epoch && handle === h && configRevision == revision
+      && configurationReady && !workspaceTransitioning && pendingIdentitySwitch == nil
+      && !terminating && !busy && !hasChatRuns && !configSaving && !checkingConnection
+      && !creatingChat && !switchingModel
+  }
+
   func readReferencePrice(model: String, revision: Int64,
     completion: @escaping (ModelReferencePrice?) -> Void) {
     guard configurationReady, let h = handle, configRevision == revision else {
@@ -32,7 +50,7 @@ extension WorkspaceStore {
       !creatingChat, !switchingModel, pendingIdentitySwitch == nil, !terminating,
       let data = try? JSONEncoder().encode(observation), let raw = String(data: data, encoding: .utf8)
     else {
-      completion(nil, "配置正在使用或已变化，价格记录未应用。请重新刷新。")
+      completion(nil, appText("model_reference_pricing.configuration_use_09c1d7c82"))
       return
     }
     let epoch = identityEpoch
@@ -41,7 +59,7 @@ extension WorkspaceStore {
         as: WorkspaceReply<ModelReferencePrice>.self)
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch, self.handle === h, self.configRevision == revision else {
-          completion(nil, "身份或配置已变化，旧价格回执未应用。")
+          completion(nil, appText("model_reference_pricing.identity_configuration_changed_571964523"))
           return
         }
         guard reply?.ok == true, let quote = reply?.data, quote.isFresh else {

@@ -1,5 +1,6 @@
 #ifndef DUNLIN_EXTENSION_SERVICES_H
 #define DUNLIN_EXTENSION_SERVICES_H
+#include "desktop.h"
 #include "plugin_port.h"
 #include <stdint.h>
 #ifdef __cplusplus

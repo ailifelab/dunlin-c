@@ -78,6 +78,11 @@ static J *source_excerpt(dc_store *s,J *request){
       " coalesce(json_extract(m.value,'$._dunlin_display'),json_extract(m.value,'$.content')),"
       " json_extract(m.value,'$._dunlin_time') FROM chats c,json_each(c.state,'$.messages') m"
       " WHERE c.id=?1 AND coalesce(json_type(m.value,'$._dunlin_display'),json_type(m.value,'$.content'))='text'"
+#ifdef __APPLE__
+      /* 先排除内部引用和系统帧，防止直接按序号读回，也不让隐藏行占用前后文名额。 */
+      " AND json_type(m.value,'$._dunlin_reference') IS NULL"
+      " AND json_extract(m.value,'$.role') IN ('user','assistant','tool')"
+#endif
       " AND (?3 IS NULL OR EXISTS(SELECT 1 FROM chat_properties p WHERE p.chat=c.id AND p.project=?3))"
       " AND (m.key=?2 OR json_extract(m.value,'$.role') IN ('user','assistant'))),"
       " preceding AS (SELECT * FROM visible WHERE seq<?2 ORDER BY seq DESC LIMIT 1),"

@@ -15,6 +15,10 @@ static int add(J *o,const char *key,J *v){
 }
 J *dc_context_public_profile(J *cfg){
  static const char *keys[]={"base_url","model","protocol","max_tokens","temperature",
+#ifdef __APPLE__
+  /* 重建请求必须沿用本回合工具面，否则采集器将再次过滤已准入的旧版文件工具。 */
+  "tool_surface",
+#endif
   "enable_thinking","omlx_chat_template","reasoning_effort","reasoning_capabilities",
   "chat_tool_metadata","stream","timeout_ms","system_prompt","max_messages",
   "max_context_bytes","max_message_bytes","max_response_bytes"};

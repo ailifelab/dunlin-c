@@ -15,6 +15,7 @@ import * as Renderer from './vendor/ui-renderer/src/client/index.ts'
 import {installWorkbench,workbenchSlots,observation} from './workbench.tsx'
 import {installPresentation} from './presentation.ts'
 
+declare const __DUNLIN_MACOS__:boolean
 export const supportedSlots = Object.freeze(['conversation.composer.dock','conversation.chat.reasoning.body','settings.general.item','dunlin.workbench','shell.overlay'])
 const baseline = new Map<string,unknown>([
   ['@deepseek-ai/dsh-client-runtime/client',Object.freeze({defineStore:Store.defineStore})],
@@ -33,7 +34,10 @@ export async function createSurface(sessionID:string,report:(fault:Fault)=>void 
   const {LocaleRuntime}=LocaleRegistration.factory(requireSDK);
   root.provide('locale',new LocaleRuntime(root,undefined,{languages:['zh-CN'],preference:'zh'}));root.slots.installLocale(root.locale);
   const {ThemeRuntime}=ThemeRegistration.factory(requireSDK);
-  const themeListeners=new Set<()=>void>();let themeSettings:any={fontSize:14,codeFontSize:11,terminalFontSize:13,textFontFamily:'',codeFontFamily:'',terminalFontFamily:'',preference:['light','dark','system'].includes(options.theme)?options.theme:'system'};
+  const initialPreference=['light','dark','system'].includes(options.theme)?options.theme:'system';
+  const appearance=typeof __DUNLIN_MACOS__!=='undefined'&&__DUNLIN_MACOS__&&options.slot==='settings.general.item';
+  let adopted=appearance&&options.theme===initialPreference;
+  const themeListeners=new Set<()=>void>();let themeSettings:any={fontSize:14,codeFontSize:11,terminalFontSize:13,textFontFamily:'',codeFontFamily:'',terminalFontFamily:'',preference:initialPreference};
   const host={getSnapshot:()=>({value:themeSettings}),subscribe:(fn:()=>void)=>{themeListeners.add(fn);return()=>themeListeners.delete(fn)},set:async(key:string,value:any)=>{themeSettings={...themeSettings,[key]:value};for(const fn of themeListeners)fn()}};
   root.provide('theme',new ThemeRuntime(root,host));
   const appliedTokens=new Set<string>();let removeSelectedTheme:(()=>void)|undefined,hostPreference:{id:string,owner?:string}|undefined;let applyingTheme=0;
@@ -48,6 +52,13 @@ export async function createSurface(sessionID:string,report:(fault:Fault)=>void 
   root.effect(()=>()=>removeSelectedTheme?.());
   root.on('theme/change',(snapshot:any)=>{
     if(typeof document==='undefined')return;
+    // 经 C 验证的外观插件先注册皮肤，再接管用户切换事件。待原生所选皮肤
+    // 首次注册就采用它，避免把窗口初始化误发为用户操作。其余主题沿用原校验。
+    if(appearance&&!adopted&&!ready&&options.presentationPublisher&&!options.themeDefinition&&
+       snapshot.themes.some((item:any)=>item.id===options.theme)){
+      adopted=true
+      if(snapshot.preference!==options.theme){root.theme.setTheme(options.theme);return}
+    }
     if(snapshot.active?.colorScheme==='dark')document.body.dataset.dsDarkTheme='true';else delete document.body.dataset.dsDarkTheme;
     const tokens=snapshot.active?.tokens??{};for(const key of appliedTokens)if(!(key in tokens)){document.body.style.removeProperty(key);appliedTokens.delete(key)}
     for(const [key,value] of Object.entries(tokens))if((key.startsWith('--dsw-')||key.startsWith('--shiki-'))&&typeof value==='string'){document.body.style.setProperty(key,value);appliedTokens.add(key)}
@@ -144,7 +155,12 @@ export async function createSurface(sessionID:string,report:(fault:Fault)=>void 
       if(names.some((name:string)=>!root.get(name)))throw Error('unsupported client service')
       fiber=await root.plugin({...module,name:expectedID},config)
       if(!fiber || fiber.state!==Cordis.FiberState.ACTIVE || root.slots.entries('root').length!==1)throw Error('client activation failed')
-      plugins.set(expectedID,fiber);if(options.themeDefinition)setThemeDefinition(options.themeDefinition,options.theme);else if(options.theme)root.theme.setTheme(options.theme);ready=true
+      plugins.set(expectedID,fiber)
+      // macOS 外观页的内置偏好已由 ThemeRuntime 构造时读取。插件加载后再调用
+      // setTheme 会被当作用户主动切换，抢在异步恢复前清空持久化选择。
+      if(options.themeDefinition)setThemeDefinition(options.themeDefinition,options.theme)
+      else if(options.theme&&!adopted)root.theme.setTheme(options.theme)
+      ready=true
     }catch(error){
       if(fiber)await fiber.dispose()
       report({plugin:expectedID,phase:'activate',code:'client_activation_failed'})

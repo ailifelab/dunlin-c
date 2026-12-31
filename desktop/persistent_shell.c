@@ -179,7 +179,7 @@ static ah_status check(void *opaque,const char *name,J *args,int *approval,int *
 #ifdef __APPLE__
     if(!local_available(r)){
         *approval=*effect=0;
-        snprintf(error,cap,"Command executor unavailable. Enable the local command helper in Settings.");
+        snprintf(error,cap,"Command executor unavailable. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用。");
         return AH_TOOL_UNAVAILABLE;
     }
 #endif
@@ -379,7 +379,11 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
     dl_shell_result_clear(&observed);
     ah_status status=rc==DL_SHELL_UNKNOWN||rc==DL_SHELL_TIMEOUT||rc==DL_SHELL_CANCELLED?
         AH_UNKNOWN:AH_DONE;
+#ifdef __APPLE__
+    if(rc==DL_SHELL_TIMEOUT_BEFORE_DISPATCH)status=AH_TOOL_TIMEOUT_BEFORE_EFFECT;
+#else
     if(rc==DL_SHELL_TIMEOUT_BEFORE_DISPATCH)status=AH_TIMEOUT;
+#endif
     if(rc==DL_SHELL_CANCELLED_BEFORE_DISPATCH)status=AH_CANCELLED;
     if(rc==DL_SHELL_UNAVAILABLE)status=AH_TOOL_UNAVAILABLE;
     return encode(value,cap,out,status);

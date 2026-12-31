@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 #include <unistd.h>
 
 typedef struct { char **paths; size_t count; int gate; int *descriptors; } workspace_peers;
@@ -96,6 +99,9 @@ static int workspace_register_mode(int root,int flags) {
     char registry_path[PATH_MAX];
     if(gate<0 || workspace_fd_path(gate,registry_path))goto fail;
     size_t prefix=strlen(registry_path);
+#ifdef __APPLE__
+probe_again:
+#endif
     if(!strncmp(path,registry_path,prefix) && (!path[prefix] || path[prefix]=='/'))goto fail;
     if(flock(gate,LOCK_SH|flags) || (probe=workspace_registry_probe_lock(gate,flags))<0)goto fail;
     record=openat(gate,key,O_RDWR|O_NOFOLLOW|O_CLOEXEC);
@@ -111,7 +117,20 @@ static int workspace_register_mode(int root,int flags) {
         close(record);record=-1;
     }
     close(probe);probe=-1;
-    if(flock(gate,LOCK_UN) || flock(gate,LOCK_EX|flags))goto fail;
+    if(flock(gate,LOCK_UN))goto fail;
+#ifdef __APPLE__
+    /* 同一个新工作区可被多个子任务同时首次打开。另一线程若已登记并持有写前快照，
+     * 排队等待独占锁会挡住同批的只读探测。让出门锁后重新核对路径和存活记录。
+     * 只有已发布且仍在用的同一目录可以复用，新建或改名始终要求独占锁。 */
+    if(flock(gate,LOCK_EX|LOCK_NB)){
+        if(flags||errno!=EWOULDBLOCK)goto fail;
+        nanosleep(&(struct timespec){.tv_nsec=2000000},NULL);
+        if(workspace_fd_path(root,path))goto fail;
+        goto probe_again;
+    }
+#else
+    if(flock(gate,LOCK_EX|flags))goto fail;
+#endif
     if(workspace_fd_path(root,path))goto fail;
     record=openat(gate,key,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     size_t size=strlen(path);

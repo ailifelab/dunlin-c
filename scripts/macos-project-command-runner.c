@@ -75,7 +75,7 @@ static bool command_path(char *value, size_t capacity) {
     if (!leaf) return false;
     *leaf = 0;
     if (strchr((const char *)path, ':')) return false;
-    int size = snprintf(value, capacity, "PATH=%s:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", path);
+    int size = snprintf(value, capacity, "PATH=%s:" DC_COMMAND_SEARCH_PATH, path);
     return size > 0 && (size_t)size < capacity;
 }
 

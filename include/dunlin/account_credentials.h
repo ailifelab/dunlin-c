@@ -8,7 +8,8 @@ extern "C" {
  * the generic credential component has no account-module/store dependency. */
 typedef struct {const char *directory;const dc_model_vault *vault;} dc_account_credential_context;
 int dc_account_credential_resolve(void *,const char *authentication,const char *reference,char **secret,int *error);
-/* Convenience composition for hosts using the built-in provider plugin. */
+/* 账号解析失败时，密钥库读写回调失败报告 DC_CREDENTIAL_VAULT，
+ * 与会话不可用的 DC_CREDENTIAL_SIGN_IN 区分。只读解析也遵守该约定。 */
 char *dc_account_model_credential(const char *directory,const char *authentication,const char *reference,const dc_model_vault *,int *error);
 /* Resolve an existing unexpired credential without contacting a provider,
  * refreshing a token, or saving to the vault. The caller supplies a

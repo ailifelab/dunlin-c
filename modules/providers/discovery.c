@@ -9,6 +9,9 @@
 #include "dunlin/compact/json.h"
 #include <curl/curl.h>
 #include <json-c/json.h>
+#ifdef __APPLE__
+#include "../provider_catalog/token_fields.h"
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -61,7 +64,11 @@ static char *probe(const char *raw,const char *secret,const dc_hooks *hooks,int 
   if(known)for(size_t i=0;i<json_object_array_length(models);i++){
    J *row=json_object_array_get_idx(models,i);const char *id=str(row,ollama||gemini?"name":"id");if(gemini&&id&&!strncmp(id,"models/",7))id+=7;
    if(!id||!*id||strlen(id)>512||(secret&&*secret&&strstr(id,secret)))continue;
+#ifdef __APPLE__
+   const char *const *windows=dc_window_keys,*const *inputs=dc_input_keys,*const *outputs=dc_output_keys;
+#else
    const char *windows[]={"context_window","max_model_len","context_length",NULL};const char *inputs[]={"inputTokenLimit","input_token_limit","max_input_tokens",NULL};const char *outputs[]={"max_output_tokens","output_token_limit","outputTokenLimit",NULL};
+#endif
    if(!found&&model&&!strcmp(id,model)){
     found=1;window=number(row,windows);input=number(row,inputs);output=number(row,outputs);
     const char *rev=str(row,"model_revision");if(!rev)rev=str(row,"revision");

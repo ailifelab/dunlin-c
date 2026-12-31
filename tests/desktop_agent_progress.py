@@ -33,7 +33,12 @@ class Model(http.server.BaseHTTPRequestHandler):
    elif stage==1:tool=('todo_write',dict(todos=plans))
    elif scenario=='clear' and stage in (2,3):tool=('todo_write',dict(todos=[]))
    elif stage==2:tool=('write_file',dict(path='must-not-exist.txt',text='denied effect')) if scenario=='denied' else ('read_file',dict(path='observed.txt'))
-   elif stage==3:
+   elif scenario=='slice' and 3<=stage<=7:tool=('todo_write',dict(todos=plans))
+   elif scenario=='slice' and stage==8:message=dict(role='assistant',content='Still working.')
+   elif scenario=='slice' and stage==9:tool=('todo_write',dict(todos=completed))
+   elif (stage==3 and scenario=='early') or (stage>=3 and scenario=='stall'):
+    message=dict(role='assistant',content='Taking a look.')
+   elif stage==3 or scenario=='early' and stage==4:
     assert any(m.get('role')=='tool' and 'Observed fixture result' in (m.get('content') or '') for m in body['messages'])
     tool=('todo_write',dict(todos=completed))
    else:message=dict(role='assistant',content='I read observed.txt and verified: Observed fixture result. No files were modified.')
@@ -63,13 +68,37 @@ try:
   base=pathlib.Path(tmp);root=base/'identity';root.mkdir(mode=0o700);work=base/'project';work.mkdir()
   (work/'observed.txt').write_text('Observed fixture result');db=lib.dc_open(str(root).encode());assert db
   config=dict(base_url='http://127.0.0.1:%d/v1'%server.server_port,model='fixture',stream=False,max_tokens=1024,desktop_tools='readOnly')
-  def run(prompt):return value(lib.dc_run_with_secret(db,current.encode(),enc(config),prompt.encode(),C.byref(hooks),b''))
-  for scenario in ['normal','denied','cancel','simple','no-tools','clear']:
-   current=scenario;stage=0;cancel=False;commits.clear();approvals.clear();assert lib.dc_add_chat(db,current.encode(),current.encode(),str(work).encode())
+  if sys.platform=='darwin':config['desktop_file_profile']='dsh-rc3'
+  def run(prompt):
+   worker=None
+   if scenario=='slice':
+    lib.dc_open_chat_worker.argtypes=[P,S]
+    lib.dc_open_chat_worker.restype=P
+    worker=lib.dc_open_chat_worker(db,current.encode())
+    assert worker
+   try:return value(lib.dc_run_with_secret(worker or db,current.encode(),enc(config),prompt.encode(),C.byref(hooks),b''))
+   finally:
+    if worker:lib.dc_close(worker)
+  for scenario in (['early','stall','slice'] if sys.platform=='darwin' else [])+['normal','denied','cancel','simple','no-tools','clear']:
+   current=scenario;stage=0;cancel=False;commits.clear();approvals.clear()
+   directory=work
+   if scenario=='slice':
+    directory=base/'slice'
+    directory.mkdir()
+    (directory/'observed.txt').write_text('Observed fixture result')
+    assert value(lib.dc_workspace_request(db,enc(dict(op='projects.create',id='slice-project',name='Slice',path=str(directory),instructions='',model='',policy='ask',context=[]))))['ok']
+   assert lib.dc_add_chat(db,current.encode(),current.encode(),str(directory).encode())
    config['desktop_tools']='ask' if scenario=='denied' else 'noTools' if scenario=='no-tools' else 'readOnly'
    result=run('Inspect the owned fixture then report the observed result.');assert not errors,errors
    p=read()['data'];assert not (work/'must-not-exist.txt').exists()
-   if scenario=='normal':
+   if scenario=='slice':
+    assert stage==10 and result['status']=='completed' and p['counts']['completed']==2,(stage,result,p)
+   elif scenario=='early':
+    assert stage==5 and result['status']=='completed' and p['counts']['completed']==2,(stage,result,p)
+    assert '2/2' in result['text'] and 'Inspect fixture' in result['text'] and 'todo_write' in str(requests[-2]['messages'][-1]),result
+   elif scenario=='stall':
+    assert stage==4 and result['status']=='failed' and not p['active'] and not p['counts']['completed'],(stage,result,p)
+   elif scenario=='normal':
     assert result['status']=='completed' and stage==4,result
     assert p['counts']==dict(pending=0,inProgress=0,completed=2) and p['runStatus']=='completed' and not p['active'],p
     assert any(x['counts']['inProgress']==1 for x in commits) and any(x['counts']['completed']==2 for x in commits)
@@ -116,6 +145,7 @@ try:
    workspace('agents.create',id=id,project=project,model='owned',revision=revision,task=id,chat=chat)
   cfg=workspace('config.model',id='owned',revision=revision)
   cfg.update(stream=False,desktop_tools='ask')
+  if sys.platform=='darwin':cfg['desktop_file_profile']='dsh-rc3'
   for job,phase,project in [('read','normal','project'),('blocked','denied','project'),
                             ('stopped','cancel','project'),('foreign','simple','other')]:
    scenario=phase;stage=0;cancel=False;current='agent-'+job

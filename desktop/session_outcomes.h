@@ -9,6 +9,16 @@
 /* Canonical desktop metadata only. Model messages and compact runtime are
  * unchanged. Non-success turn outcomes survive the next turn's status field. */
 static inline json_object *dc_outcome_get(json_object *o,const char *key){json_object *v=NULL;json_object_object_get_ex(o,key,&v);return v;}
+#ifdef __APPLE__
+/* 仅允许已结算的清单回合把本地产生的报告提升为用户可见结果。 */
+static inline int dc_outcome_task_report(json_object *state){
+ json_object *marker=dc_outcome_get(state,"task_reported"),*status=dc_outcome_get(state,"status");
+ return json_object_is_type(marker,json_type_boolean)&&json_object_get_boolean(marker)&&
+     json_object_is_type(status,json_type_int)&&json_object_get_int(status)==AH_FAILED&&
+     !json_object_get_boolean(dc_outcome_get(state,"active"))&&!dc_outcome_get(state,"pending")&&
+     json_object_is_type(dc_outcome_get(state,"detail"),json_type_string);
+}
+#endif
 static inline json_object *dc_outcome_row(json_object *state,const char *run){
  json_object *messages=dc_outcome_get(state,"messages"),*status=dc_outcome_get(state,"status");
  if(!json_object_is_type(messages,json_type_array)||json_object_get_boolean(dc_outcome_get(state,"active"))||!json_object_is_type(status,json_type_int)||json_object_get_int(status)<=0||json_object_get_int(status)>9)return NULL;
@@ -19,6 +29,9 @@ static inline json_object *dc_outcome_row(json_object *state,const char *run){
  json_object_object_add(row,"message",json_object_new_int64((int64_t)index));json_object_object_add(row,"through",json_object_new_int64((int64_t)count-1));json_object_object_add(row,"status",json_object_get(status));
  const char *detail=json_object_get_string(dc_outcome_get(state,"detail"));if(!detail)detail="Native turn did not complete";size_t length=strlen(detail),n=length>2048?2048:length;while(n<length&&((unsigned char)detail[n]&0xc0)==0x80)n--;
  json_object_object_add(row,"detail",json_object_new_string_len(detail,(int)n));if(n<length)json_object_object_add(row,"truncated",json_object_new_boolean(1));
+#ifdef __APPLE__
+ if(dc_outcome_task_report(state))json_object_object_add(row,"taskReport",json_object_new_boolean(1));
+#endif
  if(run&&strlen(run)<=64)json_object_object_add(row,"run",json_object_new_string(run));return row;
 }
 /* A fork copies only outcomes wholly inside its actual committed prefix. */

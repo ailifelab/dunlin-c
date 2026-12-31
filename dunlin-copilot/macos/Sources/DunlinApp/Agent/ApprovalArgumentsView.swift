@@ -86,8 +86,8 @@ import AppKit
       result.append(NSAttributedString(string: row.text + "\n", attributes: attributes))
     }
     text.textStorage?.setAttributedString(result)
-    more.title = expanded ? "收起到前 20 行" : "展开其余 \(content.lines.count - 20) 行"
-    if content.commandContext { more.title = expanded ? "收起完整命令" : "查看完整命令" }
+    more.title = expanded ? appText("approval_arguments.before_closing_rows_6b2f782ee") : appText("approval_arguments.expand_remaining_rows_4865576b7", "\(content.lines.count - 20)")
+    if content.commandContext { more.title = expanded ? appText("approval_arguments.put_full_order_away_649ca7d69") : appText("approval_arguments.view_full_command_7f28c0182") }
     needsLayout = true
     layoutSubtreeIfNeeded()
   }
@@ -161,7 +161,7 @@ import AppKit
   private static func pretty(_ value: Any) -> String {
     guard let data = try? JSONSerialization.data(withJSONObject: value,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) else {
-      return "参数无法呈现，已隐藏原始内容。"
+      return appText("approval_arguments.arguments_presented_3b551dc57")
     }
     return String(decoding: data, as: UTF8.self)
   }
@@ -179,7 +179,7 @@ import AppKit
   }
   private static func project(tool: String, arguments: String, review: String?) -> Content {
     guard let original = try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed]) else {
-      return Content(header: [Row(text: "参数不是有效 JSON，已隐藏原始内容。")])
+      return Content(header: [Row(text: appText("approval_arguments.parameters_valid_json_e1c0e7d0a"))])
     }
     var known = secrets(in: original)
     // argv already defines value boundaries. A single --token=value argument
@@ -205,22 +205,22 @@ import AppKit
     }
     func version() -> [Row] {
       guard let hash = string("expected_sha256") else { return [] }
-      return [Row(text: hash == "new" ? "版本：新文件" : "版本：\(hash.prefix(8))…")]
+      return [Row(text: hash == "new" ? appText("approval_arguments.version_new_document_fa5d36476") : appText("approval_arguments.version_8ef4e358a", "\(hash.prefix(8))"))]
     }
     func extras(excluding names: [String]) -> [Row] {
       if tool == "ssh_exec", let target = string("target"), !names.contains("target") {
-        var rows = [Row(text: "远程主机  " + target)]
-        if let timeout = fields["timeout_ms"] as? NSNumber { rows.append(Row(text: "超时  \(timeout) 毫秒")) }
+        var rows = [Row(text: appText("approval_arguments.remote_host_aa4b0b5e3") + target)]
+        if let timeout = fields["timeout_ms"] as? NSNumber { rows.append(Row(text: appText("approval_arguments.timeout_ms_4784bb37e", "\(timeout)"))) }
         return rows + extras(excluding: names + ["target","timeout_ms"])
       }
       let extra = fields.filter { !names.contains($0.key) }
-      return extra.isEmpty ? [] : [Row(text: "其他参数："), Row(text: pretty(extra))]
+      return extra.isEmpty ? [] : [Row(text: appText("approval_arguments.other_parameters_7633ee2f8")), Row(text: pretty(extra))]
     }
     let path = string("path", "file_path")?.replacingOccurrences(of: "\n", with: "⏎")
       .replacingOccurrences(of: "\r", with: "⏎")
     if ["patch_file", "edit"].contains(tool), let path,
        let old = string("old_text", "old_string"), let new = string("new_text", "new_string") {
-      return Content(header: [Row(text: "文件：\(path)")] + version(),
+      return Content(header: [Row(text: appText("approval_arguments.documents_a3ea22b57", "\(path)"))] + version(),
         lines: lines(old).map { Row(text: "-" + $0, color: .systemRed.withAlphaComponent(0.14)) }
           + lines(new).map { Row(text: "+" + $0, color: .systemGreen.withAlphaComponent(0.14)) },
         footer: extras(excluding: ["path", "file_path", "old_text", "new_text", "old_string", "new_string", "expected_sha256"]))
@@ -229,7 +229,7 @@ import AppKit
       let originalFields = original as? [String: Any]
       let bytes = ((originalFields?["text"] ?? originalFields?["content"]) as? String)?.utf8.count ?? 0
       let preview = lines(content).map { Row(text: $0) }
-      return Content(header: [Row(text: "文件：\(path)"), Row(text: "\(bytes) 字节 · \(preview.count) 行")] + version(),
+      return Content(header: [Row(text: appText("approval_arguments.documents_a3ea22b57", "\(path)")), Row(text: appText("approval_arguments.bytes_lines_b8ef88d3f", "\(bytes)", "\(preview.count)"))] + version(),
         lines: preview, footer: extras(excluding: ["path", "file_path", "text", "content", "expected_sha256"]),
         collapsible: preview.count > 20)
     }
@@ -239,7 +239,7 @@ import AppKit
        let raw = (original as? [String: Any])?["command"] as? String,
        let command = string("command"), data.total > 1, !data.items.isEmpty, data.items.count <= data.total {
       let bytes = Array(raw.utf8)
-      var rows = [Row(text: "需确认 \(data.items.count) 条 · 已自动核验 \(data.total - data.items.count) 条")]
+      var rows = [Row(text: appText("approval_arguments.recognition_required_automatic_2a4152a49", "\(data.items.count)", "\(data.total - data.items.count)"))]
       var end = 0
       for item in data.items {
         guard item.line > 0, item.start >= end, item.start < item.end, item.end <= bytes.count,
@@ -249,37 +249,55 @@ import AppKit
         end = item.end
         let reason: String
         switch item.reason {
-        case "credential": reason = "涉及凭据或敏感配置文件"
-        case "git": reason = "涉及 Git 控制文件"
-        case "outside": reason = "路径超出当前工作目录"
-        case "pipeline": reason = "需要核对管道中的数据去向"
-        case "syntax": reason = "需要核对执行方式"
-        case "remote": reason = tool == "ssh_exec" ? "超出远端查询范围" : "超出会话查询范围"
-        default: reason = "程序或参数超出自动批准范围"
+        case "credential": reason = appText("approval_arguments.involving_documented_sensitive_e1fd3411c")
+        case "git": reason = appText("approval_arguments.involving_git_control_files_f2be5f8b8")
+        case "outside": reason = appText("approval_arguments.path_beyond_working_directory_3a8bd9eaf")
+        case "pipeline": reason = appText("approval_arguments.need_check_data_movements_f813ebe84")
+        case "syntax": reason = appText("approval_arguments.need_check_implementation_moda_9c7f43bf3")
+        case "remote": reason = tool == "ssh_exec" ? appText("approval_arguments.beyond_remote_automatic_approv_c7a7b8591") : appText("approval_arguments.beyond_chat_query_2da2c0b72")
+        default: reason = appText("approval_arguments.procedures_parameters_beyond_a_0d08a68ff")
         }
-        rows.append(Row(text: "第 \(item.line) 行 · \(reason)"))
+        rows.append(Row(text: appText("approval_arguments.line_5f9ab5b1c", "\(item.line)", "\(reason)")))
         rows.append(Row(text: redact(part, known: known), color: .systemOrange.withAlphaComponent(0.15)))
       }
       rows += extras(excluding: ["command"])
-      rows.append(Row(text: "确认后按原顺序和条件执行整组，拒绝则整组不执行。"))
-      return Content(header: rows, lines: [Row(text: "完整命令"), Row(text: command)],
+      rows.append(Row(text: appText("approval_arguments.confirmed_group_d08b10205")))
+      return Content(header: rows, lines: [Row(text: appText("approval_arguments.full_command_ca9d203b4")), Row(text: command)],
                      collapsible: true, commandContext: true)
     }
     if tool == "shell", let command = string("command") {
       return Content(header: [Row(text: command)], footer: extras(excluding: ["command"]))
     }
+    if tool == "ssh_exec", let upload = fields["upload"] as? [String: Any],
+       let destination = upload["path"] as? String {
+      let header = extras(excluding: ["upload"]) + [Row(text: appText("approval_arguments.remote_new_file_97a67b078") + destination)]
+      if let source = upload["source"] as? String {
+        return Content(header: header + [Row(text: appText("approval_arguments.project_documents_98eabed79") + source)])
+      }
+      if let files = upload["files"] as? [String] {
+        return Content(header: header + [Row(text: appText("approval_arguments.pack_up_tar_gz_5741d3b70"))],
+                       lines: files.map { Row(text: $0) }, collapsible: true)
+      }
+    }
+    if tool == "ssh_exec", let write = fields["write"] as? [String: Any],
+       let destination = write["path"] as? String, let offset = write["offset"] as? NSNumber,
+       let text = write["text"] as? String {
+      return Content(header: extras(excluding: ["write"]) + [
+        Row(text: appText("approval_arguments.remote_file_e836b296f") + destination), Row(text: appText("approval_arguments.start_offset_bytes_267cdab77", "\(offset)"))],
+        lines: [Row(text: appText("approval_arguments.writing_content_0b93e5466")), Row(text: text)], collapsible: true)
+    }
     if tool == "ssh_exec", let command = string("command") {
       return Content(header: extras(excluding: ["command"]) + [Row(text: command)])
     }
     if tool == "docker_remove_stopped", let name = string("name"), let id = string("container_id") {
-      return Content(header: [Row(text: "容器  \(name)"), Row(text: "完整 ID  \(id)"),
+      return Content(header: [Row(text: appText("approval_arguments.containers_3ee587ca6", "\(name)")), Row(text: appText("approval_arguments.complete_id_705bb8204", "\(id)")),
         Row(text: "docker container rm \(quoted(id))")])
     }
     if tool.hasPrefix("docker_compose_"), let path = string("compose_file") {
-      let actions = ["docker_compose_up":"启动服务", "docker_compose_down":"停止并移除服务和项目网络",
-                     "docker_compose_ps":"查看服务", "docker_compose_logs":"查看日志"]
+      let actions = ["docker_compose_up":appText("approval_arguments.start_service_18b731202"), "docker_compose_down":appText("approval_arguments.stop_remove_service_5d77084e9"),
+                     "docker_compose_ps":appText("approval_arguments.view_service_410cef19d"), "docker_compose_logs":appText("approval_arguments.view_log_659875587")]
       if let action = actions[tool] {
-        return Content(header: [Row(text: action), Row(text: "Compose 文件  \(path)")], footer: extras(excluding: ["compose_file"]))
+        return Content(header: [Row(text: action), Row(text: appText("approval_arguments.compose_documentation_e9f4ce06b", "\(path)"))], footer: extras(excluding: ["compose_file"]))
       }
     }
     if tool == "exec" || tool == "host_exec" {

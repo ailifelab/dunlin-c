@@ -2,7 +2,10 @@ import CDesktop
 
 enum ModelContextBudget {
   static func preview(_ capabilities: dc_context_capabilities, inputLimit: UInt64 = 0,
-                      choice: Int?, protectedInput: UInt64? = nil) -> dc_context_range? {
+                      choice: Int?, protectedInput: UInt64? = nil,
+                      providerDefaultOutput: Bool = false) -> dc_context_range? {
+    // 单看能力数字无法知道协议是否允许省略输出上限。只有已校验的模型配置能选用默认输出。
+    guard capabilities.requested_output > 0 || providerDefaultOutput else { return nil }
     var caps = capabilities
     var result = dc_context_range()
     let status = dc_context_editor_budget(&caps, choice == nil ? 0 : 1, Int64(choice ?? 0), &result)

@@ -14,12 +14,13 @@ core_build="${DUNLIN_CORE_BUILD_DIR:-build/desktop/native-26-source}"
 case "$core_build" in build/desktop/*) ;; *) printf '%s\n' 'Core build output must stay under build/desktop' >&2; exit 2;; esac
 make BUILD="$core_build" JSON_C_PREFIX="$native_deps" CFLAGS='-O2 -g -std=c11 -Wall -Wextra -Wpedantic -Werror=deprecated-declarations -mmacosx-version-min=26.0' "$core_build/libdunlin.a" "$core_build/libdunlin-kernel.a"
 mkdir -p "$core_build/objects-v51"
+python3 -B scripts/compile-macos-languages.py "$core_build/objects-v51/dunlin_languages.inc"
 xml_include="$(xcrun --show-sdk-path)/usr/include/libxml2"
 compile_desktop_source() {
   cc -O2 -g -std=c11 -mmacosx-version-min=26.0 -D_DARWIN_C_SOURCE -DDUNLIN_WITH_DSH \
     -Wall -Wextra -Werror=deprecated-declarations -Iinclude -Ivendor/libyaml/include \
     -include modules/config_yaml/build_config.h -I"$native_deps/include" \
-    -I"$media_deps/include" -I"$xml_include" "$@"
+    -I"$media_deps/include" -I"$xml_include" -I"$core_build/objects-v51" "$@"
 }
 set --
 for source in dunlin-compact/platform/macos/worker_guest_bundle.c dunlin-compact/platform/macos/worker_guest_helper.c desktop/*.c modules/*/*.c compat/dsh/*.c vendor/libyaml/src/*.c; do
@@ -27,6 +28,8 @@ for source in dunlin-compact/platform/macos/worker_guest_bundle.c dunlin-compact
   # produce empty objects and libtool warns when adding them to the archive.
   case "$source" in
     compat/dsh/linux_runtime.c) continue ;;
+    # 调度器由 libdunlin.a 提供，终端显示由命令入口直接链接，桌面库不重复归档。
+    modules/tool_batch/scheduler.c|modules/terminal_display/display.c) continue ;;
   esac
   object="$core_build/objects-v51/$(printf '%s' "$source" | tr / _)o"
   if [ "$source" = desktop/project_files.c ]; then

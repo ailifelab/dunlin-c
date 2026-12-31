@@ -10,5 +10,10 @@ typedef struct {
         int existed,const char *before,const char *after,const char *root_device,
         const char *root_inode,char operation_id[65]);
     int (*settle)(void *,const char *operation_id,const char *state,const char *detail);
+    /* 同一次工具调用声明多个文件目标时的可选入口；index=0 等同 prepare，
+     * 其余索引由实现分配唯一 call 键。NULL 表示该实现只支持单文件目标。 */
+    int (*prepare_path)(void *,const char *operation,int index,const char *path,
+        struct json_object *arguments,int existed,const char *before,const char *after,
+        const char *root_device,const char *root_inode,char operation_id[65]);
 } dc_file_journal_v1;
 #endif

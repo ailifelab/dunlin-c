@@ -15,7 +15,8 @@ typedef enum {
     DUNLIN_MODEL_EMPTY_RESPONSE, /* a complete assistant envelope with no text or calls */
     DUNLIN_MODEL_CONTEXT_LIMIT, /* confirmed upstream context-window limit */
     DUNLIN_MODEL_STREAM_INTERRUPTED, /* stream ended after valid text but before completion */
-    DUNLIN_MODEL_FIRST_BYTE_TIMEOUT, DUNLIN_MODEL_IDLE_TIMEOUT
+    DUNLIN_MODEL_FIRST_BYTE_TIMEOUT, DUNLIN_MODEL_IDLE_TIMEOUT,
+    DUNLIN_MODEL_IMAGE_OFFLOAD /* provider requires oldest input images offloaded */
 } dunlin_model_status;
 typedef struct {
     const char *base_url;        /* http(s) API root, e.g. http://localhost:8080/v1 */

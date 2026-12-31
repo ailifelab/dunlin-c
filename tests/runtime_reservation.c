@@ -34,12 +34,17 @@ int main(int argc,char **argv) {
  ak_scope *provider=NULL;assert(ak_install(dunlin_kernel(r),&plugin,(void *)&table,&provider)==AK_OK);
  const ah_tool_reservation_v1 service={AH_TOOL_RESERVATION_ABI,sizeof service,NULL,prepare,returned,finish};
  assert(dunlin_set_tool_reservation(r,&service));
+ ah_tool_reservation_v2 window={service,AH_RESERVE_EFFECT_WINDOW};
+ window.base.abi_version=AH_TOOL_RESERVATION_ABI_V2;
+ window.base.struct_size=sizeof window;
+ assert(!dunlin_set_tool_reservation(r,&window.base));
  ah_result result=dunlin_turn(dunlin_scope(r),dunlin_limits(r),NULL,"provider-present","fixture");
  assert(result.status==AH_DENIED&&entries==1&&!requests);free(result.text);
  assert(ak_remove(provider)==AK_OK);entries=0;
  result=dunlin_turn(dunlin_scope(r),dunlin_limits(r),NULL,"provider-withdrawn","fixture");
  printf("withdrawn_provider_status=%s provider_entries=%u http_requests=%u\n",ah_status_name(result.status),entries,requests);
  int passed=result.status==AH_FAILED&&!entries&&!requests;free(result.text);
+ assert(dunlin_set_tool_reservation(r,&window.base));
  assert(dunlin_set_tool_reservation(r,NULL));assert(dunlin_close(r)==AK_OK);
  return passed?0:1;
 }

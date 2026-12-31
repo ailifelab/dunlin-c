@@ -38,10 +38,15 @@ def crash(sdk, directory, cfg):
     db=sdk.lib.dc_open(os.fsencode(directory))
     goal=sdk.get(db,'goal.get',chat='crash')
     goal=sdk.get(db,'goal.resume',chat='crash',**ref(goal))
+    if sys.platform=='darwin':
+        # macOS 默认只暴露命令工具。强退点必须在真实的文件写入之后。
+        cfg=dict(cfg,desktop_file_profile='dsh-rc3')
+        sdk.get(db,'permissions.set',chat='crash',mode='request')
 
     @APPROVE
     def approve(_, name, args):
-        return int(name==b'write_file' and json.loads(args)['path']=='crash-proof.txt')
+        return int(name==b'write_file' and json.loads(args)==dict(
+            path='crash-proof.txt',text='Committed fixture effect',expected_sha256='new'))
 
     @EVENT
     def event(_, topic, payload):

@@ -4,6 +4,8 @@
 #include "dunlin/compact/readonly_command.h"
 #include "dunlin/compact/tools.h"
 #include "http_get.h"
+#include "process_progress.h"
+#include "process_preview.h"
 #include <json-c/json.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,9 +33,10 @@
 
 typedef struct json_object J;
 typedef enum { ECHO, CALC, READ_FILE, WRITE_FILE, EXEC, HTTP_GET, SHELL, COUNT } tool_id;
+typedef struct { ah_process_preview observe; void *user; } process_preview;
 typedef struct { int dir; unsigned enabled; char *child_path, *child_home; int registration; const workspace_peers *peers; const char *temporary; const ah_process_output_v1 *process_output; } tool_state;
 #ifdef __APPLE__
-#define COMMAND_REMOTE_GUIDANCE " For a short wait use standalone sleep 0–120 (integer seconds). For a TCP listener use standalone lsof -nP -iTCP:PORT -sTCP:LISTEN. Read the tool receipt for the exit code instead of appending shell commands. Local workspace path and installation restrictions apply independently to local command segments. An SSH remote command, including remote mkdir or installation, is reviewed as a remote operation; it is not a local package installation. Remote operations still require approval. Adding ssh elsewhere does not bypass checks on local segments."
+#define COMMAND_REMOTE_GUIDANCE " For a short wait use standalone sleep 0–120 (integer seconds). For a TCP listener use standalone lsof -nP -iTCP:PORT -sTCP:LISTEN. Read the tool receipt for the exit code instead of appending shell commands. For a Node syntax check, use inspect_environment to discover node, then exec with that absolute executable and argv [\"--check\", \"/absolute/workspace/file.js\"]. For a registered SSH alias, use ssh_exec when offered and read job_status/job_output. A literal SSH invocation needs explicit -i /absolute/key and -oUserKnownHostsFile=/absolute/known_hosts before the destination, then the entire remote command as one argv item. Ask for missing references or registration. Remote commands are reviewed as remote operations. Do not replay an unknown SSH effect."
 #else
 #define COMMAND_REMOTE_GUIDANCE ""
 #endif
@@ -50,9 +53,9 @@ static const struct {
     {"http_get", "Read bounded UTF-8 text from a public HTTPS URL. GET only; no credentials, headers, body or redirects; no approval. Use this instead of shell/curl for public web reads.", "{\"url\":{\"type\":\"string\"}}", 1},
     {"shell",
 #ifdef __APPLE__
-        "Run a command in the workspace. Recognized literal read-only probes run without approval. "
+        "Run a synchronous workspace command. Call shell once, then wait. It returns output and exit_code directly, never a job_id. "
+        "Recognized literal read-only probes run without approval. "
         "Literal read-only probes may be combined with ; and &&; each segment is checked independently. "
-        "With a configured Dunlin guest, use a separate literal xcodebuild command for offline compilation with read-only sources. Use a new workspace output directory for -derivedDataPath, or omit it for .dunlin-xcode/DerivedData. "
         "Prefer inspect_environment for program/OS inventory when that read-only tool is advertised. "
         "Other commands require the configured approval policy. "
 #else
@@ -83,8 +86,12 @@ static J *schemas(void *p) {
 #ifdef __APPLE__
         if(i==EXEC||i==SHELL)
             json_object_object_add(props,"timeout_ms",json_tokener_parse(
-                "{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600000,\"description\":\"Optional execution window, no greater than the configured tool_timeout_ms. Use job_start for longer work.\"}"));
+                "{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600000,\"description\":\"Optional duration up to tool_timeout_ms. Wait for the result before choosing another action.\"}"));
 #endif
+        /* 把文件冲突保护移到统一执行入口：以工作区相对路径声明执行前的当前哈希。 */
+        if(i==EXEC||i==SHELL)
+            json_object_object_add(props,"expected_sha256",json_tokener_parse(
+                "{\"type\":\"object\",\"description\":\"Optional workspace-relative path to current SHA-256 digest, or new for an absent file. Checked before dispatch; a mismatch returns file_version_conflict without running the command.\",\"additionalProperties\":{\"type\":\"string\",\"pattern\":\"^(new|[0-9a-f]{64})$\"},\"maxProperties\":16}"));
         json_object_object_add(par,"type",json_object_new_string("object"));
         json_object_object_add(par,"properties",props);
         json_object_object_add(par,"required",req);
@@ -109,6 +116,36 @@ static J *get(J *o,const char *k) {
     return value;
 }
 static const char *field(J *obj,const char *key) { return string(get(obj,key)); }
+/* 冲突前置条件只用工作区相对路径，禁止越出根、点分量和托管暂存前缀。 */
+static int expected_path_ok(const char *path) {
+    if(!path||!*path||*path=='/'||strchr(path,'\\')||strlen(path)>1024||!ah_utf8_text(path,strlen(path)))
+        return 0;
+    for(const char *part=path;*part;) {
+        const char *slash=strchr(part,'/');
+        size_t n=slash?(size_t)(slash-part):strlen(part);
+        if(!n||n>NAME_MAX||(n==1&&*part=='.')||(n==2&&!memcmp(part,"..",2))||
+           !strncmp(part,".dunlin-",8)||!strncmp(part,".dunlin-tmp-",10)) return 0;
+        if(!slash) break;
+        part=slash+1;
+        if(!*part) return 0;
+    }
+    return 1;
+}
+static const char *expected_field_error(J *expected) {
+    if(!json_object_is_type(expected,json_type_object))
+        return "expected_sha256 must be an object mapping workspace-relative paths to sha256 or new";
+    int count=json_object_object_length(expected);
+    if(count<1||count>16)
+        return "expected_sha256 must contain between 1 and 16 workspace-relative paths";
+    json_object_object_foreach(expected,key,value) {
+        if(!expected_path_ok(key))
+            return "expected_sha256 keys must be workspace-relative paths without dot components or reserved .dunlin prefixes";
+        const char *digest=string(value);
+        if(!digest||(strcmp(digest,"new")&&(strlen(digest)!=64||strspn(digest,"0123456789abcdef")!=64)))
+            return "expected_sha256 values must be new or 64 lowercase hex characters";
+    }
+    return NULL;
+}
 static int basename_ok(const char *path) {
     return path && *path && !strchr(path,'/') && strcmp(path,".") && strcmp(path,"..") &&
         strncmp(path,".dunlin-tmp-",10) && strlen(path)<=NAME_MAX;
@@ -168,6 +205,15 @@ static const char *argument_error(int id,J *a) {
     default: return "unknown tool";
     }
     unsigned fields=catalog[id].count;
+    int expected_present=0;
+    if(id==EXEC||id==SHELL){
+        J *expected=get(a,"expected_sha256");
+        if(expected){
+            const char *why=expected_field_error(expected);
+            if(why)return why;
+            expected_present=1;
+        }
+    }
 #ifdef __APPLE__
     J *timeout=get(a,"timeout_ms");
     if((id==EXEC||id==SHELL)&&timeout){
@@ -176,6 +222,7 @@ static const char *argument_error(int id,J *a) {
         fields++;
     }
 #endif
+    if(expected_present)fields++;
     return (unsigned)json_object_object_length(a)==fields?NULL:"remove fields not listed in the tool schema";
 }
 static ah_status check(void *ctx,const char *name,J *a,int *approval,int *effect,char *err,size_t len) {
@@ -442,7 +489,7 @@ static _Noreturn void supervise(tool_state *s,int control,int input,int output,i
 static int create_pipe(int fd[2]) {
     return pipe2(fd,O_CLOEXEC);
 }
-static ah_status execute_supervised(tool_state *s,char *const argv[],int include_status,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
+static ah_status execute_supervised(tool_state *s,char *const argv[],int include_status,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out,const process_preview *preview) {
     /* A completed shell may report a marked preview. Bound the extra bytes
      * consumed while waiting for exit, independently of the retained result. */
     size_t capture=cap;
@@ -475,6 +522,12 @@ static ah_status execute_supervised(tool_state *s,char *const argv[],int include
         if (hooks->cancelled && hooks->cancelled(hooks->user)) { reason="cancelled"; break; }
         if (hooks->now_ms(hooks->user)-start>=timeout) { reason="timeout"; break; }
         ssize_t n=sink?read(fds[0],chunk,sizeof chunk):read(fds[0],data+used,capture+1-used);
+        if(preview && (n>0 || (n<0 && errno==EAGAIN))) {
+            int saved=errno;
+            if(n>0) preview->observe(preview->user,"output",data+used,(size_t)n);
+            else preview->observe(preview->user,"tick",NULL,0);
+            errno=saved;
+        }
         if(n>0) {
             if((size_t)n>SIZE_MAX-used) { reason="output counter limit exceeded"; break; }
             if(sink&&!sink->output(sink->user,chunk,(size_t)n)) { reason="output sink failed"; break; }
@@ -499,13 +552,7 @@ static ah_status execute_supervised(tool_state *s,char *const argv[],int include
         }
         if(exited && eof) break;
         uint64_t now=hooks->now_ms(hooks->user);
-        if(hooks->event && now-last_progress>=5000) {
-            char progress[128];
-            int length=snprintf(progress,sizeof progress,"elapsed_ms=%llu output_bytes=%zu",
-                (unsigned long long)(now-start),used);
-            hooks->event(hooks->user,"exec.progress",progress,(size_t)length);
-            last_progress=now;
-        }
+        process_progress(hooks, start, now, &last_progress, used);
         if(n<=0) {
             struct pollfd pfd={fds[0],POLLIN,0};
             poll(&pfd,eof?0:1,10);
@@ -572,7 +619,10 @@ static J *process_argv(int id,const char *name,J *args,char *argv[66]) {
     }
     return normalized;
 }
-static ah_status call_scoped(void *ctx,const char *name,J *a,const ah_hooks *h,size_t cap,unsigned timeout,char **out) {
+static ah_status call_scoped(void *ctx,const char *name,J *a,const ah_hooks *h,size_t cap,unsigned timeout,char **out,const process_preview *preview) {
+#ifdef __APPLE__
+    (void)preview;
+#endif
     int approve,effect; char error[80]={0};
     *out=NULL;
     ah_status checked=check(ctx,name,a,&approve,&effect,error,sizeof error);
@@ -589,12 +639,12 @@ static ah_status call_scoped(void *ctx,const char *name,J *a,const ah_hooks *h,s
     case SHELL:
     case EXEC: {
 #ifdef __APPLE__
-        return result(out,AH_DENIED,"macOS workspace execution requires a configured Dunlin guest or authenticated local executor. 可通过 设置 → 命令执行环境 启用本机执行器");
+        return result(out,AH_DENIED,"macOS workspace execution requires an authenticated local executor. 请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用");
 #else
         char *argv[66];
         int id=find_tool(name);
         J *normalized=process_argv(id,name,a,argv);
-        ah_status status=execute_supervised(ctx,argv,id==SHELL,h,cap,timeout,out);
+        ah_status status=execute_supervised(ctx,argv,id==SHELL,h,cap,timeout,out,preview);
         json_object_put(normalized);
         return status;
 #endif
@@ -604,10 +654,10 @@ static ah_status call_scoped(void *ctx,const char *name,J *a,const ah_hooks *h,s
     }
     return strlen(txt)<=cap ? result(out,AH_DONE,txt) : result(out,AH_BUDGET,"output limit exceeded");
 }
-static ah_status call(void *ctx,const char *name,J *a,const ah_hooks *h,size_t cap,unsigned timeout,char **out) {
+static ah_status call_observed(void *ctx,const char *name,J *a,const ah_hooks *h,size_t cap,unsigned timeout,char **out,const process_preview *preview) {
     int id=find_tool(name);
     if(id!=READ_FILE && id!=WRITE_FILE && id!=EXEC && id!=SHELL)
-        return call_scoped(ctx,name,a,h,cap,timeout,out);
+        return call_scoped(ctx,name,a,h,cap,timeout,out,preview);
     workspace_operation op={0};
     ah_status status=workspace_operation_begin(((tool_state *)ctx)->dir,h,timeout,&op);
     if(status!=AH_DONE)return result(out,status,"workspace operation could not acquire its turn");
@@ -630,17 +680,29 @@ static ah_status call(void *ctx,const char *name,J *a,const ah_hooks *h,size_t c
                     break;
                 }
             }
-            if(status==AH_DONE)status=call_scoped(&scoped,name,a,h,cap,timeout,out);
+            if(status==AH_DONE)status=call_scoped(&scoped,name,a,h,cap,timeout,out,preview);
             if(scoped.temporary)rmdir(scoped.temporary);
         }
 #else
-        status=call_scoped(&scoped,name,a,h,cap,timeout,out);
+        status=call_scoped(&scoped,name,a,h,cap,timeout,out,preview);
 #endif
         workspace_peers_free(&peers);
     }
     workspace_operation_end(&op);
     return status;
 }
+static ah_status call(void *ctx,const char *name,J *a,const ah_hooks *h,size_t cap,unsigned timeout,char **out) {
+    return call_observed(ctx,name,a,h,cap,timeout,out,NULL);
+}
+#ifndef __APPLE__
+ah_status ah_posix_preview_call(const ah_tool_service *service,const char *name,J *args,
+    const ah_hooks *hooks,size_t cap,unsigned timeout,char **out,ah_process_preview observe,void *user) {
+    if(!service || service->call!=call || !service->ctx || !name || !out ||
+       (strcmp(name,"shell") && strcmp(name,"exec"))) return AH_INVALID_ARGUMENTS;
+    process_preview preview={observe,user};
+    return call_observed(service->ctx,name,args,hooks,cap,timeout,out,observe?&preview:NULL);
+}
+#endif
 ah_status ah_linux_process_run(const ah_tool_service *service,const char *name,J *args,
     const ah_hooks *hooks,unsigned timeout,const ah_process_output_v1 *output,char **out)
 {
@@ -736,6 +798,4 @@ void ah_linux_tools_close(ah_tool_service *out) {
     }
 }
 
-#ifndef DUNLIN_COMPACT_NO_PERSISTENT_TRANSPORT
 #include "persistent_shell_linux.inc"
-#endif

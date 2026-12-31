@@ -114,10 +114,57 @@ static void temporary_copy(const char *id, char output[100])
     assert(!chmod(output, 0600));
 }
 
+static unsigned publications;
+
+static void publish(void *context)
+{
+    ah_session_service *other = context;
+    struct json_object *state = NULL;
+    void *lease = NULL;
+    assert(other->open(other->ctx, "other", &lease, &state) == AH_BUSY);
+    assert(ah_session_read_snapshot(other, "sample", &state) == AH_BUSY);
+    ++publications;
+}
+
+static void idle_gate(void)
+{
+    ah_session_service a, b;
+    assert(!ah_linux_sessions(&a, "idle") && !ah_linux_sessions(&b, "idle"));
+    assert(ah_session_publish_if_idle_v1(&a, NULL, &b) == AH_FAILED);
+    assert(ah_session_publish_if_idle_v1(&a, publish, &b) == AH_DONE);
+    void *lease = NULL;
+    struct json_object *state = NULL;
+    assert(b.open(b.ctx, "sample", &lease, &state) == AH_DONE && !state);
+    assert(ah_session_publish_if_idle_v1(&a, publish, &b) == AH_BUSY);
+    b.close(lease);
+    const char *file = "idle/sample.json";
+    assert(!symlink("missing", file));
+    assert(ah_session_publish_if_idle_v1(&a, publish, &b) == AH_FAILED);
+    assert(!unlink(file));
+    const struct { const char *json; ah_status expected; } cases[] = {
+        {"{", AH_FAILED}, {"{}", AH_FAILED}, {"[]", AH_FAILED},
+        {"{\"pending\":null}", AH_UNKNOWN},
+        {"{\"pending_arguments\":{}}", AH_UNKNOWN},
+        {"{\"pending_operation\":\"lost\"}", AH_UNKNOWN},
+        {"{\"active\":true}", AH_BUSY},
+        {"{\"active\":false,\"version\":99,\"messages\":[],\"rounds\":0}", AH_FAILED},
+        {"{\"active\":false,\"version\":1,\"messages\":[],\"rounds\":0}", AH_DONE}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        FILE *f = fopen(file, "w");
+        assert(f && fputs(cases[i].json, f) >= 0 && !fclose(f) && !chmod(file, 0600));
+        assert(ah_session_publish_if_idle_v1(&a, publish, &b) == cases[i].expected);
+    }
+    assert(publications == 2);
+    ah_linux_sessions_close(&a);
+    ah_linux_sessions_close(&b);
+}
+
 int main(int argc, char **argv)
 {
     assert((argc == 2 || (argc == 3 && !strcmp(argv[2], "--interrupt"))) &&
            !chdir(argv[1]) && !mkdir("work", 0700));
+    idle_gate();
     configuration("config.json", "sessions", 2);
     dunlin_runtime *r = open_runtime("config.json", "person-a");
     sibling = open_runtime("config.json", "person-b");
@@ -187,6 +234,11 @@ int main(int argc, char **argv)
         ah_result blocked = dunlin_turn_for_model(r, NULL, "generation-1", "request while pending", NULL, NULL);
         assert(blocked.status == AH_BUSY && calls == before);
         free(blocked.text);
+        ah_session_service gate_store;
+        assert(!ah_linux_sessions(&gate_store, "sessions"));
+        assert(ah_session_publish_if_idle_v1(&gate_store, publish, &gate_store) == AH_BUSY);
+        assert(publications == 2);
+        ah_linux_sessions_close(&gate_store);
         assert(dunlin_preview_session_purge(r, "person-a", &result) == DUNLIN_SESSION_PURGE_RECOVERY_REQUIRED);
         assert(dunlin_apply_session_purge(r, "person-b", "different-request", review.token, &result) == DUNLIN_SESSION_PURGE_BUSY);
     }

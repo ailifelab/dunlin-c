@@ -1,5 +1,9 @@
 import CDesktop
 
+func grantIsActive(_ status: String) -> Bool {
+  dl_grant_is_active(status, status.utf8.count) != 0
+}
+
 final class NativeGrantCancellation {
   let raw: OpaquePointer? = dl_grant_cancellation_open()
 
@@ -23,10 +27,10 @@ struct GrantCancellationOwner {
 
 func grantStatusText(status:String,allowed:Bool)->String {
   switch status {
-  case "awaiting":return "等待确认"
-  case "interrupted":return "已中断 · 已失效"
-  case "denied":return "已拒绝"
-  case "expired":return "单次 · 已失效"
-  default:return allowed ? "仅限当前调用":"未授权"
+  case "awaiting":return appText("grant_cancellation.wait_confirmation_e5d2184f2")
+  case "interrupted":return appText("grant_cancellation.interrupted_expiry_05402fa46")
+  case "denied":return appText("grant_cancellation.rejected_f098218a3")
+  case "expired":return appText("grant_cancellation.single_expired_1fd6373aa")
+  default:return allowed ? appText("grant_cancellation.call_only_7195ff8b1"):appText("grant_cancellation.unauthorized_94bc3d40d")
   }
 }

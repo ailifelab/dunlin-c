@@ -70,6 +70,17 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     }
     window.setContentSize(NSSize(width: 480,height: 1400));host.layoutSubtreeIfNeeded()
     try await waitFor("narrow web width") { web.frame.width < 500 }
+    // 原生宽度先变，网页进程可能仍使用旧宽度。独立核对两者后再读取换行高度，
+    // 不以内容高度是否增加作为等待条件。
+    let deadline = Date().addingTimeInterval(5)
+    var viewport = (try await evaluate(web, "window.innerWidth") as! NSNumber).doubleValue
+    let firstWidth = viewport
+    while abs(viewport - web.bounds.width) > 1 && Date() < deadline {
+      try await Task.sleep(for: .milliseconds(30))
+      viewport = (try await evaluate(web, "window.innerWidth") as! NSNumber).doubleValue
+    }
+    print("resize native \(web.bounds.width), first DOM \(firstWidth), aligned DOM \(viewport)")
+    try check(abs(viewport - web.bounds.width) <= 1 && viewport > 0 && viewport < 500, "DOM width did not resize")
     let narrow = (try await evaluate(web, "document.querySelector('article').getBoundingClientRect().height") as! NSNumber).doubleValue
     try check(narrow > wide, "resize did not wrap content")
     try await waitFor("resize auto height") { host.layoutSubtreeIfNeeded();return abs(web.frame.height - ceil(narrow)) <= 2 }
@@ -122,6 +133,33 @@ private struct Failure: Error, CustomStringConvertible { let description: String
     let imageHeight = (try await evaluate(web, "document.querySelector('article').getBoundingClientRect().height") as! NSNumber).doubleValue
     try await waitFor("SVG fits message height") { host.layoutSubtreeIfNeeded();return abs(web.frame.height - ceil(imageHeight)) <= 2 }
     print("PASS the actual chat renderer decoded the labeled inline SVG and sized the message to fit")
+    // 同一个消息视图会随串流从普通文字变成富文本，再由下一条回复复用。
+    for choice in [ChatTextSize.small, .standard, .large] {
+      host.rootView = content("DONE_CHECK_ALPHA", size: choice)
+      try await waitFor("plain text releases WebKit") {
+        host.layoutSubtreeIfNeeded()
+        return webView(in: host) == nil && host.fittingSize.height >= CGFloat(choice.points * 1.5)
+      }
+      let singleHeight = host.fittingSize.height
+      host.rootView = content("第一段\n\nThis reply contains several rendered lines. \n\n最後一段", size: choice)
+      try await waitFor("plain paragraphs use native text") {
+        host.layoutSubtreeIfNeeded()
+        return webView(in: host) == nil && host.fittingSize.height >= singleHeight + CGFloat(choice.points * 3)
+      }
+    }
+    host.rootView = content("完成 **第二阶段**，查看 [说明](https://example.com/)。")
+    try await waitFor("rich view restored") {
+      host.layoutSubtreeIfNeeded()
+      return webView(in: host).map { $0 !== web && !$0.isLoading && $0.url?.absoluteString == "about:blank" } ?? false
+    }
+    let second = webView(in: host)!
+    try check(!second.configuration.defaultWebpagePreferences.allowsContentJavaScript, "scripts enabled on reuse")
+    try check(!second.configuration.websiteDataStore.isPersistent, "persistent store on reuse")
+    let secondText = try await evaluate(second, "document.querySelector('strong')?.textContent")
+    try check((secondText as? String) == "第二阶段", "formatted text not restored after plain reply")
+    host.rootView = content("¡Listo!")
+    try await waitFor("second plain reply") { host.layoutSubtreeIfNeeded(); return webView(in: host) == nil }
+    print("PASS actual plain replies release the web view at three sizes and preserve rich mode isolation on reuse")
     window.contentView = nil
     window.close()
   }

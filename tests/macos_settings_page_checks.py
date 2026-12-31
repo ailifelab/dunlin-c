@@ -24,7 +24,7 @@ def check_sections(directory):
         help_text = "选择实时 AI 服务商" if label == "服务商" else "选择通话使用的" + label
         assert re.search(r"AXPopUpButton +%s .+ help=%s$" % (label, help_text), devices, re.MULTILINE), label
 
-    destinations = {"agents.open": "Agent 协作", "tools.sidebar": "工具执行记录",
+    destinations = {"agents.open": "智能体协作", "tools.sidebar": "工具执行记录",
                     "project.list": "你的项目", "chat.archive-list": "已归档",
                     "chat.row.owned-short": "owned-short message 000"}
     for control, title in destinations.items():

@@ -23,7 +23,7 @@ extension WorkspaceStore {
     cancelLocalQuery()
     guard let handle, !terminating, pendingIdentitySwitch == nil,
           let bytes = try? JSONSerialization.data(withJSONObject:body) else {
-      completion(WorkspaceReply(ok:false,error:"当前身份无法检索知识库",data:nil))
+      completion(WorkspaceReply(ok:false,error:appText("knowledge.identity_unable_retrieval_2e114ef1b"),data:nil))
       return
     }
     let page = String(decoding:bytes,as:UTF8.self)
@@ -35,7 +35,7 @@ extension WorkspaceStore {
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch, self.localQueryWorker === worker else { return }
         self.localQueryWorker = nil
-        completion(result ?? WorkspaceReply(ok:false,error:"知识服务未返回有效结果",data:nil))
+        completion(result ?? WorkspaceReply(ok:false,error:appText("knowledge.knowledge_services_did_return_bc002163f"),data:nil))
       }
     }
   }
@@ -44,20 +44,20 @@ extension WorkspaceStore {
     guard let handle,let data=try? JSONSerialization.data(withJSONObject:body),let raw=String(data:data,encoding:.utf8) else{return}
     let epoch=identityEpoch
     let principal = currentIdentity?.id ?? ""
-    queue.async{let result=self.decode(dc_identity_knowledge_call(handle.raw,principal,raw),as:WorkspaceReply<T>.self) ?? WorkspaceReply(ok:false,error:"知识服务未返回有效结果",data:nil);DispatchQueue.main.async{if self.identityEpoch==epoch{completion(result)}}}
+    queue.async{let result=self.decode(dc_identity_knowledge_call(handle.raw,principal,raw),as:WorkspaceReply<T>.self) ?? WorkspaceReply(ok:false,error:appText("knowledge.knowledge_services_did_return_bc002163f"),data:nil);DispatchQueue.main.async{if self.identityEpoch==epoch{completion(result)}}}
   }
   func registerMemorySubjects(){
     for identity in identities where !identity.hidden {knowledgeRequest(["op":"memory.subject.add","id":identity.id,"name":identity.name,"kind":identity.kind],as:NoData.self){_ in}}
   }
-  func remember(_ message:Message){guard let chat=selected,let sequence=message.sequence,let hash=message.sourceHash else{error="这条消息缺少稳定来源信息，请重新载入聊天。";return};remembering=MemorySelection(chat:chat,sequence:sequence,sourceHash:hash,text:message.content,role:message.role)}
+  func remember(_ message:Message){guard let chat=selected,let sequence=message.sequence,let hash=message.sourceHash else{error=appText("knowledge.message_lacks_stable_source_29c787e4b");return};remembering=MemorySelection(chat:chat,sequence:sequence,sourceHash:hash,text:message.content,role:message.role)}
 }
 enum KnowledgePageRoute {
   case overview, memory, documents
   var title:String {
     switch self {
-    case .overview: "记忆与知识库"
-    case .memory: "人物记忆"
-    case .documents: "知识库"
+    case .overview: appText("settings.memory")
+    case .memory: appText("knowledge.personal_memory_c6f0148b3")
+    case .documents: appText("knowledge.knowledge_base_975b35f9c")
     }
   }
 }
@@ -71,49 +71,49 @@ struct KnowledgeView: View {
       VStack(alignment: .leading, spacing: 16) {
         card {
           HStack(alignment: .firstTextBaseline) {
-            Text("个性化记忆").font(.headline)
+            Text(appText("knowledge.personalized_memory_71a35edb7")).font(.headline)
             Spacer()
-            Toggle("个性化记忆", isOn: $store.knowledgePreferences.memory)
+            Toggle(appText("knowledge.personalized_memory_71a35edb7"), isOn: $store.knowledgePreferences.memory)
               .labelsHidden().toggleStyle(.switch).accessibilityIdentifier("memory.enabled")
           }
-          Text("从已提交的聊天与明确反馈中提取候选，保留来源与有效期。")
-          Text("当前指令优先；从他人转述得出的印象不会作为本人确认事实。")
+          Text(appText("knowledge.candidates_drawn_submitted_dc70cb7e2"))
+          Text(appText("knowledge.directive_takes_precedence_17a928423"))
         }
         card {
-          Text("知识库").font(.headline)
-          Text("项目文档、说明书和明确加入的资料可以被检索并引用。")
+          Text(appText("knowledge.knowledge_base_975b35f9c")).font(.headline)
+          Text(appText("knowledge.project_documents_instructions_b9a717cbd"))
           HStack {
-            Text("私人、家庭和项目资料分别设置可见范围。")
+            Text(appText("knowledge.private_family_project_informa_fbbdddfb8"))
             Spacer()
             Button { store.knowledgePage = .documents } label: {
-              Text("管理知识库")
+              Text(appText("knowledge.managing_knowledge_base_9c8670b57"))
             }.buttonStyle(.bordered)
               .accessibilityIdentifier("knowledge.manage")
           }
         }
         card {
-          Text("纠正与忘记").font(.headline)
-          Text("查看来源、修改偏好、删除记忆或暂停使用。")
-          Text("删除来源聊天会清理依赖它的记忆；独立保存的记忆可以单独删除。")
+          Text(appText("knowledge.correct_forget_da26c921f")).font(.headline)
+          Text(appText("knowledge.view_source_modify_preference__41d894ef9"))
+          Text(appText("knowledge.removing_source_chats_cleans_u_e8e18baec"))
         }
         HStack(spacing: 24) {
-          Button("查看我的记忆 →") { openMemory(shared:false) }.accessibilityIdentifier("memory.personal")
-          Button("查看家庭共享记忆 →") { openMemory(shared:true) }.accessibilityIdentifier("memory.household")
+          Button(appText("knowledge.look_my_memory_2bb5c9060")) { openMemory(shared:false) }.accessibilityIdentifier("memory.personal")
+          Button(appText("knowledge.checking_family_memory_sharing_695fb56db")) { openMemory(shared:true) }.accessibilityIdentifier("memory.household")
         }.buttonStyle(.link).foregroundStyle(store.themeTint)
       }.sheet(isPresented: Binding(get:{choosingShared != nil},set:{if !$0 {choosingShared=nil}})) {
         let shared = choosingShared == true
         let choices = eligible(shared:shared)
         VStack(alignment:.leading,spacing:18) {
-          Text(shared ? "选择家庭共享身份" : "选择个人身份").font(.title2)
+          Text(shared ? appText("knowledge.choose_family_share_identity_9a577e516") : appText("knowledge.selection_personal_identity_7830b8f63")).font(.title2)
           if choices.isEmpty {
-            Text("当前身份尚未关联可用的家庭空间。").foregroundStyle(.secondary)
-            Button("管理身份与家庭") { choosingShared=nil;store.settingsSection="身份与家庭" }
+            Text(appText("knowledge.status_does_87761b22a")).foregroundStyle(.secondary)
+            Button(appText("knowledge.management_identity_family_fe4dd769b")) { choosingShared=nil;store.settingsSection="身份与家庭" }
           } else {
             ForEach(choices) { identity in
-              Button(identity.name) { choosingShared=nil;store.selectSettledIdentity(identity,openMemory:true) }
+              Button(identity.interfaceName) { choosingShared=nil;store.selectSettledIdentity(identity,openMemory:true) }
             }
           }
-          HStack{Spacer();Button("取消"){choosingShared=nil}}
+          HStack{Spacer();Button(appText("common.cancel")){choosingShared=nil}}
         }.padding(24).frame(minWidth:360).settingsSheetSurface(store)
       }
     } else {
@@ -164,16 +164,17 @@ private struct KnowledgeLibrary:View {
   var scopeID:String{scopeChoice=="global" ? "":String(scopeChoice.dropFirst(scopeChoice.hasPrefix("project:") ? 8:5))}
   var body:some View {
     VStack(alignment:.leading,spacing:22){
-      Button("返回记忆与知识库"){store.knowledgePage = .overview}.accessibilityIdentifier("knowledge.back")
+      Button(appText("knowledge.return_memory_knowledge_base_bf344eeee")){store.knowledgePage = .overview}.accessibilityIdentifier("knowledge.back")
       HStack {
-        Text((store.currentIdentity?.name ?? "当前身份") + (isMemory ? "的记忆":"的资料")).font(.headline)
+        Text((store.currentIdentity?.interfaceName ?? appText("skills.identity_febfae60a")) + (isMemory ? appText("knowledge.memory_12ebb3907"):appText("knowledge.information_f6b4977da"))).font(.headline)
         Spacer()
-        Button(isMemory ? "添加记忆…" : "＋ 添加资料"){if isMemory {newMemory=true}else{document=true}}
+        Button(isMemory ? appText("knowledge.add_memory_a0f65e7bd") : appText("knowledge.add_information_0a761a60a")){if isMemory {newMemory=true}else{document=true}}
           .buttonStyle(.borderedProminent).accessibilityIdentifier(isMemory ? "memory.add":"knowledge.add")
       }
+      KnowledgeGraphBrowser(roots: rows).id(store.identityEpoch)
       if isMemory {
-      Picker("作用范围",selection:$scopeChoice){Text("当前身份 · 全局").tag("global");ForEach(store.projects){Text("项目 · "+$0.name).tag("project:"+$0.id)};if let chat=store.selectedChat{Text("当前对话 · "+chat.title).tag("chat:"+chat.id)}}
-      Text(mode=="memory" ? "候选需确认后才能用于个性化。人物对象、说话人、原始证据与推断类型分别保存。":"本地分块检索保留原文位置与内容摘要。当前支持 UTF-8 文本、Markdown 与代码资料，按身份和项目隔离。")
+      Picker(appText("knowledge.scope_role_c5101b778"),selection:$scopeChoice){Text(appText("knowledge.status_6f5e4fbab")).tag("global");ForEach(store.projects){Text(appText("catalog.item_3502bf77e")+$0.name).tag("project:"+$0.id)};if let chat=store.selectedChat{Text(appText("knowledge.dialogue_40dcf759f")+chat.title).tag("chat:"+chat.id)}}
+      Text(mode=="memory" ? appText("knowledge.candidates_need_56b81363c"):appText("knowledge.local_block_search_keep_18fdf9c75"))
         .font(.callout).foregroundStyle(.secondary)
       }
       if !isMemory {
@@ -182,42 +183,42 @@ private struct KnowledgeLibrary:View {
       }
       if isMemory {
       if let chat=store.selectedChat {
-        Toggle("允许从「"+chat.title+"」学习",isOn:Binding(get:{learningEnabled == true},set:setSourcePolicy))
+        Toggle(appText("knowledge.allow_learning", chat.title), isOn: Binding(get:{learningEnabled == true},set:setSourcePolicy))
           .disabled(learningEnabled == nil || learningSaving).accessibilityIdentifier("memory.chat.learning")
       }
-      searchField("用自然语言查找已确认记忆和资料")
+      searchField(appText("knowledge.search_confirmed_memories_2c85f08a5"))
       if !query.isEmpty {ForEach(hits){hit in Button{details=hit}label:{VStack(alignment:.leading,spacing:5){Text(hit.name).font(.headline);Text(hit.body.text ?? "").lineLimit(3).font(.callout).foregroundStyle(.secondary)}.frame(maxWidth:.infinity,alignment:.leading)}.buttonStyle(.plain)}}
       searchNavigation
       }
-      if rows.isEmpty {ContentUnavailableView(mode=="memory" ? "还没有记忆":"还没有资料",systemImage:mode=="memory" ? "brain.head.profile":"books.vertical",description:Text(mode=="memory" ? "可以手动添加，也可以从聊天消息菜单保存带出处的候选。":"导入文本后可立即在本地检索，原始文件不会被修改。"))}
+      if rows.isEmpty {ContentUnavailableView(mode=="memory" ? appText("knowledge.don_remember_yet_6473b8226"):appText("knowledge.information_yet_75b480f16"),systemImage:mode=="memory" ? "brain.head.profile":"books.vertical",description:Text(mode=="memory" ? appText("knowledge.add_manually_3745f77e1"):appText("knowledge.imported_text_retrieved_e1a146e37")))}
       if isMemory { ForEach(rows){item in
         GroupBox {
           VStack(alignment:.leading,spacing:12){
             HStack{Label(item.kind=="memory" ? kind(item.body.kind ?? "fact"):item.name,systemImage:item.kind=="memory" ? "brain.head.profile":"doc.text").font(.headline);Spacer();if item.kind=="memory"{Text(status(item)).font(.caption).foregroundStyle(.secondary)}}
             Text(item.body.text ?? "").font(.callout).lineLimit(item.kind=="document" ? 3:8).textSelection(.enabled)
-            if item.kind=="memory" {Text("对象：\(subjects.first{$0.id==item.body.subject}?.name ?? item.body.subject ?? "") · 来源：\(item.sourceChat.isEmpty ? "手动保存":item.body.sourceRole=="user" ? "用户原话":"Agent / 工具记录")").font(.caption).foregroundStyle(.secondary)}
+            if item.kind=="memory" {Text(appText("knowledge.object_source_3ac38bd8d", "\(subjects.first{$0.id==item.body.subject}?.name ?? item.body.subject ?? "")", "\(item.sourceChat.isEmpty ? appText("knowledge.manually_save_1bbb28053"):item.body.sourceRole=="user" ? appText("knowledge.user_words_27adc713b"):appText("knowledge.agent_tool_record_d02da00c9"))")).font(.caption).foregroundStyle(.secondary)}
             HStack {
               if item.kind=="memory" {
-                if item.body.status != "confirmed"{Button("确认"){change(item,status:"confirmed")}}else{Button("暂停使用"){change(item,status:"proposed")}}
-                Button("更正…"){editing=item}
+                if item.body.status != "confirmed"{Button(appText("common.confirm")){change(item,status:"confirmed")}}else{Button(appText("knowledge.pause_f0bb107c1")){change(item,status:"proposed")}}
+                Button(appText("knowledge.corrigendum_00eab2bcd")){editing=item}
               }
-              Button("来源与详情"){details=item};Spacer();Button("删除…",role:.destructive){remove(item)}
+              Button(appText("knowledge.source_details_1816788da")){details=item};Spacer();Button(appText("knowledge.delete_0552e329c"),role:.destructive){remove(item)}
             }.font(.callout)
           }.padding(12)
         }
       }
       }
-      if hasMore{Button("加载更多"){load(more:true)}}
+      if hasMore{Button(appText("agent_task_progress.load_more_af90a08fe")){load(more:true)}}
       if !isMemory {
-        Text("聊天检索只覆盖当前身份允许的资料。").foregroundStyle(.secondary)
-        DisclosureGroup("检索设置") {
+        Text(appText("knowledge.chat_retrieval_only_covers_4c831297a")).foregroundStyle(.secondary)
+        DisclosureGroup(appText("knowledge.retrieval_settings_879da89f8")) {
           VStack(alignment:.leading,spacing:10) {
-            Toggle("按本次问题检索知识库资料",isOn:$store.knowledgePreferences.rag)
-            Picker("检索范围",selection:$scopeChoice) {
-              Text("当前身份").tag("global");ForEach(store.projects){Text($0.name).tag("project:"+$0.id)}
+            Toggle(appText("knowledge.retrieving_knowledge_base_acco_4ac88120a"),isOn:$store.knowledgePreferences.rag)
+            Picker(appText("index_settings.retrieving_range_8d1e6ff11"),selection:$scopeChoice) {
+              Text(appText("skills.identity_febfae60a")).tag("global");ForEach(store.projects){Text($0.name).tag("project:"+$0.id)}
             }
-            searchField("查找资料")
-            ForEach(hits){hit in Button(hit.relatedTo==nil ? hit.name : hit.name+" · 相邻片段"){details=hit}}
+            searchField(appText("knowledge.search_information_12560edf6"))
+            ForEach(hits){hit in Button(hit.relatedTo==nil ? hit.name : hit.name+appText("knowledge.side_side_footage_eb6fb2ed4")){details=hit}}
             searchNavigation
           }.padding(10)
         }
@@ -235,34 +236,34 @@ private struct KnowledgeLibrary:View {
       }
       .onChange(of:store.identityEpoch){_,_ in rows=[];clearSearch();subjects=[];scopeChoice="global";editing=nil;details=nil;newMemory=false;document=false;load();loadSubjects()}
       .onDisappear {clearSearch()}
-      .sheet(isPresented:$newMemory,onDismiss:{load();clearSearch()}){MemoryEditor(scope:scope,scopeID:scopeID)}
+      .sheet(isPresented:$newMemory,onDismiss:{loadSubjects();load();clearSearch()}){MemoryEditor(scope:scope,scopeID:scopeID)}
       .sheet(item:$editing,onDismiss:{load();clearSearch()}){node in MemoryEditor(node:node)}
       .sheet(isPresented:$document,onDismiss:{load();clearSearch()}){KnowledgeImportView(scope:scope=="chat" ? "global":scope,scopeID:scope=="chat" ? "":scopeID)}
       .sheet(item:$details){node in KnowledgeDetailView(node:node)}
       .sheet(item:$moving){node in KnowledgeScopeSheet(node:node){load();clearSearch()}}
   }
-  private func searchField(_ prompt: LocalizedStringKey) -> some View {
+  private func searchField(_ prompt: String) -> some View {
     HStack {
       TextField(prompt, text: $query).textFieldStyle(.roundedBorder).onSubmit(search)
-      Button("查找", action: search)
+      Button(appText("tool_records.find_3003318e7"), action: search)
     }
   }
 
   @ViewBuilder private var searchNavigation:some View {
-    if searchRequest != nil {ProgressView("正在检索…").controlSize(.small)}
-    if showingSearch && hits.isEmpty {Text(isMemory ? "这页没有匹配的记忆。":"这页没有匹配的资料。").foregroundStyle(.secondary)}
+    if searchRequest != nil {ProgressView(appText("knowledge.retrieving_1dad8492f")).controlSize(.small)}
+    if showingSearch && hits.isEmpty {Text(isMemory ? appText("knowledge.there_matching_memory_40767ca0a"):appText("knowledge.there_matching_information_6149ec2c8")).foregroundStyle(.secondary)}
     if hybridSearch {
       HStack {
-        Text(hybridPartial ? "关键词与语义结果 · 部分覆盖":"关键词与语义结果").foregroundStyle(.secondary)
-        Button("仅看关键词结果"){searchPage(nil,lexicalOnly:true)}
+        Text(hybridPartial ? appText("knowledge.keywords_semantics_results_par_e3a533698"):appText("knowledge.keywords_semantic_results_eba4be78a")).foregroundStyle(.secondary)
+        Button(appText("knowledge.read_keyword_results_only_1f2e5d9d9")){searchPage(nil,lexicalOnly:true)}
           .accessibilityIdentifier("knowledge.search.keywords")
       }.disabled(searchRequest != nil)
     }
     if laterSearchPage || searchCursor != nil {
       HStack {
-        if laterSearchPage {Button("搜索第一页"){searchPage(nil,lexicalOnly:true)}}
+        if laterSearchPage {Button(appText("knowledge.search_first_page_d89b0ba9e")){searchPage(nil,lexicalOnly:true)}}
         if let cursor=searchCursor {
-          Button("下一页"){searchPage(cursor)}.accessibilityIdentifier("knowledge.search.next")
+          Button(appText("common.next")){searchPage(cursor)}.accessibilityIdentifier("knowledge.search.next")
         }
       }.disabled(searchRequest != nil)
     }
@@ -274,7 +275,7 @@ private struct KnowledgeLibrary:View {
     guard let chat=store.selected, isMemory else{return}
     store.knowledgeRequest(["op":"memory.source.policy","chat":chat],as:[String:Bool].self){r in
       guard store.selected==chat else{return}
-      if r.ok { learningEnabled=r.data?["enabled"] }else{error=r.error ?? "读取失败"}
+      if r.ok { learningEnabled=r.data?["enabled"] }else{error=r.error ?? appText("knowledge.reading_failed_6aa27f14b")}
     }
   }
   private func setSourcePolicy(_ enabled:Bool){
@@ -283,7 +284,7 @@ private struct KnowledgeLibrary:View {
     store.knowledgeRequest(["op":"memory.source.policy","chat":chat,"enabled":enabled],as:[String:Bool].self){r in
       learningSaving=false
       guard store.selected==chat else{return}
-      if r.ok {learningEnabled=r.data?["enabled"];clearSearch()}else{error=r.error ?? "保存失败"}
+      if r.ok {learningEnabled=r.data?["enabled"];clearSearch()}else{error=r.error ?? appText("common.save_error")}
     }
   }
   @State private var moving:KnowledgeNode?
@@ -293,27 +294,27 @@ private struct KnowledgeLibrary:View {
       HStack {
         Text(item.name).font(.headline)
         Spacer()
-        Text(refreshed == item.id ? "索引已更新":"可检索")
+        Text(refreshed == item.id ? appText("knowledge.index_updated_9567a8e64"):appText("knowledge.retrievable_0f47508d0"))
           .font(.caption).frame(minWidth:130).padding(.horizontal,10).padding(.vertical,3)
           .background(store.themeTint.opacity(0.12),in:Capsule())
       }
-      Text(item.scope == "project" ? "项目可见 · " + (store.projects.first(where:{$0.id == item.scopeID})?.name ?? item.scopeID)
-           : store.currentIdentity?.kind == "shared" ? "家庭共享 · 原文留在本机" : "个人私有 · 原文留在本机")
+      Text(item.scope == "project" ? appText("knowledge.project_visible_6393f2c8d") + (store.projects.first(where:{$0.id == item.scopeID})?.name ?? item.scopeID)
+           : store.currentIdentity?.kind == "shared" ? appText("knowledge.family_sharing_leave_original_f2816b291") : appText("knowledge.private_one_original_7ce2c7959"))
         .font(.callout).foregroundStyle(.secondary)
       HStack(spacing:16) {
-        Button("查看来源"){details=item}.accessibilityIdentifier("knowledge.source."+item.id)
-        Button("更改范围"){moving=item}.accessibilityIdentifier("knowledge.scope."+item.id)
-        Button("更新索引"){
+        Button(appText("skills.view_source_209d14597")){details=item}.accessibilityIdentifier("knowledge.source."+item.id)
+        Button(appText("knowledge.change_scope_61d047858")){moving=item}.accessibilityIdentifier("knowledge.scope."+item.id)
+        Button(appText("knowledge.update_index_31a4c53e2")){
           store.knowledgeRequest(["op":"knowledge.reindex","id":item.id,"revision":item.revision],as:KnowledgeNode.self){r in
-            if r.ok {refreshed=item.id;error="";clearSearch()}else{error=r.error ?? "更新失败"}
+            if r.ok {refreshed=item.id;error="";clearSearch()}else{error=r.error ?? appText("knowledge.update_failed_ec99e5c45")}
           }
         }.accessibilityIdentifier("knowledge.reindex."+item.id)
-        Button("删除…",role:.destructive){remove(item)}.accessibilityIdentifier("knowledge.remove."+item.id)
+        Button(appText("knowledge.delete_0552e329c"),role:.destructive){remove(item)}.accessibilityIdentifier("knowledge.remove."+item.id)
       }.buttonStyle(.link).foregroundStyle(store.themeTint)
     }.padding(22).frame(maxWidth:.infinity,minHeight:131,alignment:.topLeading)
       .background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
   }
-  private func load(more:Bool=false){let op=mode=="memory" ? "memory.list":"knowledge.list",selectedScope=scopeChoice;store.knowledgeRequest(["op":op,"scope":isMemory ? scope:"all","scopeID":isMemory ? scopeID:"","after":more ? next:0,"limit":30],as:KnowledgePage.self){r in guard scopeChoice==selectedScope,(mode=="memory" ? "memory.list":"knowledge.list")==op else{return};if let page=r.data,r.ok{rows=more ? rows+page.rows:page.rows;next=page.next;hasMore=page.hasMore;error=""}else{error=r.error ?? "读取失败"}}}
+  private func load(more:Bool=false){let op=mode=="memory" ? "memory.list":"knowledge.list",selectedScope=scopeChoice;store.knowledgeRequest(["op":op,"scope":isMemory ? scope:"all","scopeID":isMemory ? scopeID:"","after":more ? next:0,"limit":30],as:KnowledgePage.self){r in guard scopeChoice==selectedScope,(mode=="memory" ? "memory.list":"knowledge.list")==op else{return};if let page=r.data,r.ok{rows=more ? rows+page.rows:page.rows;next=page.next;hasMore=page.hasMore;error=""}else{error=r.error ?? appText("knowledge.reading_failed_6aa27f14b")}}}
   private func loadSubjects(){store.knowledgeRequest(["op":"memory.subjects"],as:[MemorySubject].self){r in subjects=r.data ?? []}}
   private func clearSearch(){
     store.cancelLocalQuery()
@@ -335,7 +336,7 @@ private struct KnowledgeLibrary:View {
       searchRequest=nil
       guard let page=reply.data, reply.ok else{
         clearSearch()
-        error=reply.error ?? "检索失败"
+        error=reply.error ?? appText("knowledge.search_failed_2b19c4374")
         return
       }
       hits=page.rows+page.related
@@ -350,12 +351,64 @@ private struct KnowledgeLibrary:View {
     if lexicalOnly || cursor != nil {store.knowledgeRequest(body,as:KnowledgeSearchPage.self,completion:display)}
     else {store.searchKnowledge(body,completion:display)}
   }
-  private func change(_ item:KnowledgeNode,status:String){store.knowledgeRequest(["op":"memory.update","id":item.id,"revision":item.revision,"status":status],as:KnowledgeNode.self){r in if r.ok{load();clearSearch()}else{error=r.error ?? "保存失败"}}}
-  private func remove(_ item:KnowledgeNode){let a=NSAlert();a.messageText=item.kind=="memory" ? "删除这条记忆？":"删除这份知识资料？";a.informativeText="将停止用于检索与个性化，来源聊天和用户文件保留。";a.addButton(withTitle:"删除");a.addButton(withTitle:"取消");a.buttons[0].keyEquivalent="";a.window.defaultButtonCell=nil;guard a.runModal() == .alertFirstButtonReturn else{return};store.knowledgeRequest(["op":item.kind=="memory" ? "memory.remove":"knowledge.remove","id":item.id,"revision":item.revision],as:NoData.self){r in if r.ok{load();clearSearch()}else{error=r.error ?? "保存失败"}}}
-  private func kind(_ s:String)->String {s=="preference" ? "偏好":s=="inference" ? "推断":"事实陈述"}
-  private func status(_ item:KnowledgeNode)->String {if let expires=item.body.expiresAt,expires>0,expires<Int64(Date().timeIntervalSince1970){return "已过期"};return item.body.status=="confirmed" ? "已确认":item.body.status=="rejected" ? "已拒绝":"待确认"}
+  private func change(_ item:KnowledgeNode,status:String){store.knowledgeRequest(["op":"memory.update","id":item.id,"revision":item.revision,"status":status],as:KnowledgeNode.self){r in if r.ok{load();clearSearch()}else{error=r.error ?? appText("common.save_error")}}}
+  private func remove(_ item:KnowledgeNode){let a=NSAlert();a.messageText=item.kind=="memory" ? appText("knowledge.remove_memory_a071de661"):appText("knowledge.deleting_information_81f043607");a.informativeText=appText("knowledge.use_retrieve_personalize_9015e255a");a.addButton(withTitle:appText("common.delete"));a.addButton(withTitle:appText("common.cancel"));a.buttons[0].keyEquivalent="";a.window.defaultButtonCell=nil;guard a.runModal() == .alertFirstButtonReturn else{return};store.knowledgeRequest(["op":item.kind=="memory" ? "memory.remove":"knowledge.remove","id":item.id,"revision":item.revision],as:NoData.self){r in if r.ok{load();clearSearch()}else{error=r.error ?? appText("common.save_error")}}}
+  private func kind(_ s:String)->String {s=="preference" ? appText("knowledge.preferences_58cc643c3"):s=="inference" ? appText("knowledge.inference_465edc3aa"):appText("knowledge.factual_statement_a294c7a4a")}
+  private func status(_ item:KnowledgeNode)->String {if let expires=item.body.expiresAt,expires>0,expires<Int64(Date().timeIntervalSince1970){return appText("knowledge.expired_2fe0e3339")};return item.body.status=="confirmed" ? appText("extensions.confirmed_d56a511f4"):item.body.status=="rejected" ? appText("grant_cancellation.rejected_f098218a3"):appText("knowledge.confirmed_a8b0bd9c6")}
 }
+private struct NewMemorySubject: View {
+  @EnvironmentObject var store: WorkspaceStore
+  @Environment(\.dismiss) private var dismiss
+  @State private var name = ""
+  @State private var kind = "person"
+  @State private var saving = false
+  @State private var error = ""
+  var onCreated: (MemorySubject) -> Void
+
+  private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text(appText("knowledge.add_description_object_9bcd6ec3c")).font(.title2.weight(.semibold))
+      Text(appText("knowledge.adds_only_objects_556f75ba1"))
+        .font(.callout).foregroundStyle(.secondary)
+      Picker(appText("knowledge.object_type_96443b9d6"), selection: $kind) {
+        Text(appText("knowledge.personal_15dec5079")).tag("person")
+        Text(appText("knowledge.groups_d14fc4b5a")).tag("shared")
+      }.pickerStyle(.segmented).disabled(saving)
+      TextField(appText("chat_schedule.name_d44e9b3d3"), text: $name).textFieldStyle(.roundedBorder).disabled(saving)
+        .accessibilityIdentifier("memory.subject.name")
+      if !error.isEmpty { Text(error).foregroundStyle(.red) }
+      HStack {
+        Spacer()
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss).disabled(saving)
+        Button(appText("knowledge.add_select_71039c2c2"), action: add).buttonStyle(.borderedProminent)
+          .disabled(trimmed.isEmpty || saving).accessibilityIdentifier("memory.subject.save")
+      }
+    }.padding(24).frame(width: 430).interactiveDismissDisabled(saving)
+      .onChange(of: store.identityEpoch) { _, _ in dismiss() }
+  }
+
+  private func add() {
+    guard !saving, !trimmed.isEmpty else { return }
+    // 共享服务按 ID 更新记录。新建对象必须使用新 ID，不能通过同名覆盖现有身份。
+    let item = MemorySubject(id: UUID().uuidString, name: trimmed, kind: kind)
+    saving = true
+    store.knowledgeRequest(["op": "memory.subject.add", "id": item.id, "name": item.name, "kind": item.kind],
+                           as: NoData.self) { reply in
+      saving = false
+      guard reply.ok else {
+        error = reply.error == "invalid_subject" ? appText("knowledge.name_invalid_5ae7f68c9") : appText("knowledge.save_failed_try_again_3461df8de")
+        return
+      }
+      onCreated(item)
+      dismiss()
+    }
+  }
+}
+
 struct MemoryEditor:View {
+  @State private var addingSubject = false
   @EnvironmentObject var store:WorkspaceStore
   @Environment(\.dismiss) private var dismiss
   var selection:MemorySelection?;var node:KnowledgeNode?;var scope="global";var scopeID=""
@@ -364,27 +417,41 @@ struct MemoryEditor:View {
   @State private var subjects:[MemorySubject]=[];@State private var error="";@State private var busy=false;@State private var id=UUID().uuidString
   var body:some View {
     VStack(alignment:.leading,spacing:20){
-      Text(node==nil ? "保存记忆候选":"更正记忆").font(.title2.weight(.semibold))
+      Text(node==nil ? appText("knowledge.save_memory_candidates_bfd90651a"):appText("knowledge.correct_memory_0296d654a")).font(.title2.weight(.semibold))
       Form {
-        Picker("描述对象",selection:$subject){ForEach(subjects){Text($0.name).tag($0.id)}}.disabled(node != nil)
-        Picker("类型",selection:$kind){Text("偏好").tag("preference");Text("事实陈述").tag("fact");Text("推断").tag("inference")}.disabled(node != nil)
-        if node==nil{Toggle("设置有效期",isOn:$expires);if expires{DatePicker("有效期至",selection:$date)}}
+        HStack {
+          Picker(appText("knowledge.synchronising_folder_32db5a575"), selection: $subject) {
+            ForEach(subjects) { Text($0.name).tag($0.id) }
+          }.disabled(node != nil || busy).accessibilityIdentifier("memory.subject")
+          if node == nil {
+            Button(appText("knowledge.add_object_b7ceaf9b3")) { addingSubject = true }.disabled(busy)
+              .accessibilityIdentifier("memory.subject.add")
+          }
+        }
+        Picker(appText("knowledge.type_ba40014ff"),selection:$kind){Text(appText("knowledge.preferences_58cc643c3")).tag("preference");Text(appText("knowledge.factual_statement_a294c7a4a")).tag("fact");Text(appText("knowledge.inference_465edc3aa")).tag("inference")}.disabled(node != nil)
+        if node==nil{Toggle(appText("knowledge.settings_validity_period_5f2845b9d"),isOn:$expires);if expires{DatePicker(appText("knowledge.valid_until_4874fa5d4"),selection:$date)}}
       }.formStyle(.grouped).frame(height:node==nil ? 180:110)
       TextEditor(text:$text).font(.body).frame(minHeight:100,maxHeight:180).border(.quaternary)
-      if let selection {DisclosureGroup("查看来源原文（\(selection.role)）"){ScrollView{Text(selection.text).font(.callout).textSelection(.enabled)}.frame(maxHeight:120)};Toggle("独立保存，删除来源聊天后仍保留",isOn:$independent)}
-      Text("候选不是已确认的人物结论。说话人和描述对象分开记录；确认、暂停和更正都在记忆列表中管理。").font(.caption).foregroundStyle(.secondary)
+      if let selection {DisclosureGroup(appText("knowledge.view_source_original_8c3d40e2f", "\(selection.role)")){ScrollView{Text(selection.text).font(.callout).textSelection(.enabled)}.frame(maxHeight:120)};Toggle(appText("knowledge.save_independently_save_after__7852e0896"),isOn:$independent)}
+      Text(appText("knowledge.candidates_confirmed_character_3685fe341")).font(.caption).foregroundStyle(.secondary)
       if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)}
-      HStack{Spacer();SheetDismissButton("取消", dismiss: dismiss).disabled(busy);Button(node==nil ? "保存候选":"保存更正"){save()}.buttonStyle(.borderedProminent).disabled(text.isEmpty||subject.isEmpty||busy)}
+      HStack{Spacer();SheetDismissButton(appText("common.cancel"), dismiss: dismiss).disabled(busy);Button(node==nil ? appText("knowledge.save_candidates_056ad86ef"):appText("knowledge.save_corrections_529ad4582")){save()}.buttonStyle(.borderedProminent).disabled(text.isEmpty||subject.isEmpty||busy)}
     }.padding(28).frame(width:700,height:660).onAppear{
       text=node?.body.text ?? ((selection?.text.utf8.count ?? 0)<=4096 ? selection?.text ?? "":"");subject=node?.body.subject ?? store.currentIdentity?.id ?? "local";kind=node?.body.kind ?? "preference"
       store.knowledgeRequest(["op":"memory.subjects"],as:[MemorySubject].self){r in subjects=r.data ?? [];error=r.error ?? ""}
+    }
+    .sheet(isPresented: $addingSubject) {
+      NewMemorySubject { created in
+        subjects.append(created)
+        subject = created.id
+      }
     }
   }
   private func save(){
     busy=true;var r:[String:Any]
     if let node{r=["op":"memory.update","id":node.id,"revision":node.revision,"status":node.body.status ?? "proposed","text":text]}
     else{r=["op":"memory.create","id":id,"text":text,"kind":kind,"subject":subject,"scope":scope,"scopeID":scopeID,"expiresAt":expires ? Int64(date.timeIntervalSince1970):0,"independent":independent];if let selection{r["sourceChat"]=selection.chat;r["sourceSequence"]=selection.sequence;r["sourceHash"]=selection.sourceHash}}
-    store.knowledgeRequest(r,as:KnowledgeNode.self){r in busy=false;if r.ok{dismiss()}else{error=r.error ?? "保存失败"}}
+    store.knowledgeRequest(r,as:KnowledgeNode.self){r in busy=false;if r.ok{dismiss()}else{error=r.error ?? appText("common.save_error")}}
   }
 }
 struct KnowledgeImportView:View {
@@ -392,10 +459,10 @@ struct KnowledgeImportView:View {
   var scope:String;var scopeID:String
   @State private var name="";@State private var text="";@State private var error="";@State private var busy=false;@State private var id=UUID().uuidString
   var body:some View {
-    VStack(alignment:.leading,spacing:18){Text("导入知识资料").font(.title2.weight(.semibold));TextField("资料名称",text:$name).textFieldStyle(.roundedBorder);HStack{Button("选择 UTF-8 文件…"){choose()};Spacer();Text("\(text.utf8.count) / 262144 bytes").font(.caption).foregroundStyle(.secondary)};TextEditor(text:$text).font(.system(.body, design: .monospaced)).border(.quaternary);Text("保存原始文本与片段位置，不改写来源文件。当前使用本地词项检索，不会生成向量或发送到云端。").font(.caption).foregroundStyle(.secondary);if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)};HStack{Spacer();SheetDismissButton("取消", dismiss: dismiss);Button("保存资料"){save()}.buttonStyle(.borderedProminent).disabled(name.isEmpty||text.isEmpty||text.utf8.count>262144||busy)}}.padding(28).frame(width:760,height:620)
+    VStack(alignment:.leading,spacing:18){Text(appText("knowledge.importing_knowledge_8637501c9")).font(.title2.weight(.semibold));TextField(appText("knowledge.name_information_5e91097d3"),text:$name).textFieldStyle(.roundedBorder);HStack{Button(appText("knowledge.select_utf_file_9f8c30a03")){choose()};Spacer();Text(appText("interface.bytes", "\(text.utf8.count)")).font(.caption).foregroundStyle(.secondary)};TextEditor(text:$text).font(.system(.body, design: .monospaced)).border(.quaternary);Text(appText("knowledge.saves_original_text_9be5e2eb8")).font(.caption).foregroundStyle(.secondary);if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)};HStack{Spacer();SheetDismissButton(appText("common.cancel"), dismiss: dismiss);Button(appText("knowledge.save_information_c0a70fcb5")){save()}.buttonStyle(.borderedProminent).disabled(name.isEmpty||text.isEmpty||text.utf8.count>262144||busy)}}.padding(28).frame(width:760,height:620)
   }
-  private func choose(){let p=NSOpenPanel();p.canChooseDirectories=false;p.allowsMultipleSelection=false;guard p.runModal() == .OK,let url=p.url else{return};do{let n=(try url.resourceValues(forKeys:[.fileSizeKey])).fileSize ?? Int.max;guard n<=262144 else{error="资料最多 256 KiB，请选择需要的文本片段。";return};text=try String(contentsOf:url,encoding:.utf8);name=url.lastPathComponent}catch{self.error=error.localizedDescription}}
-  private func save(){busy=true;store.knowledgeRequest(["op":"knowledge.add","id":id,"name":name,"text":text,"scope":scope,"scopeID":scopeID],as:KnowledgeNode.self){r in busy=false;if r.ok{dismiss()}else{error=r.error ?? "保存失败"}}}
+  private func choose(){let p=NSOpenPanel();p.canChooseDirectories=false;p.allowsMultipleSelection=false;guard p.runModal() == .OK,let url=p.url else{return};do{let n=(try url.resourceValues(forKeys:[.fileSizeKey])).fileSize ?? Int.max;guard n<=262144 else{error=appText("knowledge.information_up_kib_deadf93cd");return};text=try String(contentsOf:url,encoding:.utf8);name=url.lastPathComponent}catch{self.error=error.localizedDescription}}
+  private func save(){busy=true;store.knowledgeRequest(["op":"knowledge.add","id":id,"name":name,"text":text,"scope":scope,"scopeID":scopeID],as:KnowledgeNode.self){r in busy=false;if r.ok{dismiss()}else{error=r.error ?? appText("common.save_error")}}}
 }
 struct KnowledgeDetailView: View {
   @EnvironmentObject var store: WorkspaceStore
@@ -457,15 +524,15 @@ struct KnowledgeDetailView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text(sourceError.isEmpty ? node.name : "资料来源已变化").font(.title2.weight(.semibold))
+        Text(sourceError.isEmpty ? node.name : appText("knowledge.source_changed_c96cc24a6")).font(.title2.weight(.semibold))
         Spacer()
-        SheetDismissButton("完成", dismiss: dismiss)
+        SheetDismissButton(appText("common.done"), dismiss: dismiss)
       }
       if !sourceError.isEmpty {
         Text(knowledgeReason(sourceError)).foregroundStyle(.red)
         Spacer()
       } else {
-        Text("修订 \(node.revision) · \(node.scope) · \(node.owner)")
+        Text(appText("knowledge.revision_6fd65a976", "\(node.revision)", "\(node.scope)", "\(node.owner)"))
           .font(.caption).foregroundStyle(.secondary)
         ScrollView {
           VStack(alignment: .leading, spacing: 20) {
@@ -473,11 +540,11 @@ struct KnowledgeDetailView: View {
               if let source {
                 Text(source.text).textSelection(.enabled)
                 HStack {
-                  Text("资料修订 \(source.documentRevision) · UTF-8 字节 \(source.startByte)–\(source.endByte)")
+                  Text(appText("knowledge.revised_information_utf_bytes_56f1e6703", "\(source.documentRevision)", "\(source.startByte)", "\(source.endByte)"))
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
                   Spacer()
                   if document == nil {
-                    Button("查看完整资料") { readDocument(source) }.disabled(openingDocument)
+                    Button(appText("knowledge.view_full_information_8877f92de")) { readDocument(source) }.disabled(openingDocument)
                   }
                 }
               } else if sourceError.isEmpty {ProgressView().controlSize(.small)}
@@ -494,20 +561,20 @@ struct KnowledgeDetailView: View {
               Text(node.body.text ?? node.body.quote ?? "").textSelection(.enabled)
             }
             if !node.sourceChat.isEmpty {
-              GroupBox("聊天来源") {
+              GroupBox(appText("knowledge.chat_source_87a3e7afb")) {
                 VStack(alignment: .leading, spacing: 8) {
-                  Text("\(node.sourceChat) · 原消息 \(node.sourceSequence)")
+                  Text(appText("knowledge.text_a3d561298", "\(node.sourceChat)", "\(node.sourceSequence)"))
                     .font(.caption.monospaced())
-                  Text(node.body.sourceQuote ?? "引用保留在来源记录中。")
+                  Text(node.body.sourceQuote ?? appText("knowledge.reference_kept_9417ebafa"))
                     .font(.callout).textSelection(.enabled)
-                  Button("定位原消息") {
+                  Button(appText("knowledge.position_messages_092b65ae4")) {
                     if store.openChat(node.sourceChat, sequence: node.sourceSequence) { dismiss() }
                   }
                 }
               }
             }
             ForEach(related) { record in
-              GroupBox("来源关系") {
+              GroupBox(appText("knowledge.source_relationship_ac0a7e67e")) {
                 Text(record.body.quote ?? record.body.text ?? record.id)
                   .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
               }
@@ -538,15 +605,15 @@ struct KnowledgeDetailView: View {
 }
 func knowledgeReason(_ code:String)->String {
   switch code {
-  case "identity_not_bound":return "当前数据尚未绑定可信身份，请重新打开身份。"
-  case "revision_conflict","revision_conflict_or_storage_error":return "内容已变化，请刷新后重新操作。"
-  case "stale_search_cursor","invalid_search_cursor":return "检索结果已变化，请从第一页重新查找。"
-  case "memory_source_paused":return "已暂停从这段聊天学习。可在人物记忆页恢复。"
-  case "memory_source_changed","memory_source_missing":return "来源已变化或不可用，未保存候选。"
-  case "invalid_memory_assertion","invalid_memory_text":return "请检查记忆对象、类型和文本长度（最多 4 KiB）。"
-  case "invalid_knowledge_document":return "资料名称或文本无效；仅支持最多 256 KiB 的 UTF-8 文本。"
-  case "invalid_knowledge_scope":return "所选项目或聊天已不可用。"
-  case "knowledge_source_changed":return "资料来源已变化或不可用，请重新检索。"
+  case "identity_not_bound":return appText("knowledge.data_does_86ff100a0")
+  case "revision_conflict","revision_conflict_or_storage_error":return appText("knowledge.changed_content_refresh_3aaf15ad5")
+  case "stale_search_cursor","invalid_search_cursor":return appText("knowledge.search_results_changed_8b9f2943b")
+  case "memory_source_paused":return appText("knowledge.learning_chat_4627ff719")
+  case "memory_source_changed","memory_source_missing":return appText("knowledge.source_changed_a28da0bda")
+  case "invalid_memory_assertion","invalid_memory_text":return appText("knowledge.check_memory_objects_types_a71fcc56a")
+  case "invalid_knowledge_document":return appText("knowledge.information_name_text_eef88dab6")
+  case "invalid_knowledge_scope":return appText("knowledge.selected_item_chat_0e94cb991")
+  case "knowledge_source_changed":return appText("knowledge.source_information_c6b02d99c")
   default:return code
   }
 }
@@ -561,25 +628,205 @@ private struct KnowledgeScopeSheet: View {
   @State private var error=""
   var body:some View {
     VStack(alignment:.leading,spacing:18) {
-      Text("更改资料范围").font(.title2)
+      Text(appText("knowledge.changes_scope_91c69468f")).font(.title2)
       Text(node.name).font(.headline)
-      Picker("可见范围",selection:$project){
-        Text(store.currentIdentity?.kind == "shared" ? "家庭共享" : "个人私有").tag("")
-        ForEach(store.projects){Text("项目 · "+$0.name).tag($0.id)}
+      Picker(appText("knowledge.visible_range_4aae96e09"),selection:$project){
+        Text(store.currentIdentity?.kind == "shared" ? appText("knowledge.family_sharing_e450c6bf5") : appText("knowledge.private_669630bc1")).tag("")
+        ForEach(store.projects){Text(appText("catalog.item_3502bf77e")+$0.name).tag($0.id)}
       }
       if !error.isEmpty{Text(knowledgeReason(error)).foregroundStyle(.red)}
       HStack {
-        SheetDismissButton("取消", dismiss: dismiss)
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss)
         Spacer()
-        Button("保存范围"){
+        Button(appText("knowledge.save_range_10ebcbdc1")){
           saving=true
           store.knowledgeRequest(["op":"knowledge.move","id":node.id,"revision":node.revision,
             "scope":project.isEmpty ? "global":"project","scopeID":project],as:KnowledgeNode.self){r in
             saving=false
-            if r.ok{didMove();dismiss()}else{error=r.error ?? "保存失败"}
+            if r.ok{didMove();dismiss()}else{error=r.error ?? appText("common.save_error")}
           }
         }.buttonStyle(.borderedProminent).disabled(project==node.scopeID || saving)
       }
     }.onAppear{project=node.scopeID}.padding(24).frame(width:430)
+  }
+}
+
+// 图谱只解码定位、关联校验和展示所需的元数据，不保留原文、证据引文或任意扩展字段。
+struct KnowledgeGraphNode: Decodable, Identifiable, Equatable {
+  struct Fields: Decodable, Equatable {
+    let document, subject, source, target, type: String?
+  }
+  let id, owner, kind, state, scope, scopeID: String
+  let revision, sequence: Int64
+  let sourceChat, sourceHash: String
+  let sourceSequence: Int
+  let body: Fields
+
+  static func validID(_ value: String) -> Bool {
+    (1...128).contains(value.utf8.count) && value.utf8.allSatisfy {
+      (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) ||
+        "-_.:/@+".utf8.contains($0)
+    }
+  }
+
+  func visible(to principal: String) -> Bool {
+    guard owner == principal, state == "active", revision > 0, Self.validID(id) else { return false }
+    switch scope {
+    case "global": guard scopeID.isEmpty else { return false }
+    case "project": guard Self.validID(scopeID) else { return false }
+    case "chat": guard ["memory","evidence"].contains(kind), Self.validID(scopeID) else { return false }
+    default: return false
+    }
+    switch kind {
+    case "relationship":
+      return scope == "global" && [body.source,body.type,body.target].allSatisfy { Self.validID($0 ?? "") }
+    case "memory": return Self.validID(body.subject ?? "")
+    default: return ["document","chunk","evidence"].contains(kind)
+    }
+  }
+
+  func connects(to target: Self, by edge: String) -> Bool {
+    guard scope == target.scope, scopeID == target.scopeID else { return false }
+    switch edge {
+    case "partOf":
+      return kind == "chunk" && target.kind == "document" && body.document == target.id &&
+        !sourceHash.isEmpty && sourceHash == target.sourceHash
+    case "derivedFrom":
+      return kind == "memory" && target.kind == "evidence" && !sourceChat.isEmpty &&
+        sourceChat == target.sourceChat && sourceSequence == target.sourceSequence &&
+        !sourceHash.isEmpty && sourceHash == target.sourceHash
+    default: return true
+    }
+  }
+
+  var summary: String {
+    var value = "\(id) · \(kind) · \(scope)\(scopeID.isEmpty ? "" : "/" + scopeID) · v\(revision)"
+    if kind == "relationship", let source = body.source, let type = body.type, let target = body.target {
+      value += " · \(source) → \(type) → \(target)"
+    } else if kind == "memory", let subject = body.subject { value += appText("knowledge.object_61de68001", "\(subject)") }
+    return value
+  }
+}
+
+struct KnowledgeGraphQuery: Equatable {
+  var root = ""
+  var edge = "related"
+  var incoming = false
+  var limit = 10
+  var valid: Bool {
+    KnowledgeGraphNode.validID(root) && KnowledgeGraphNode.validID(edge) && (1...100).contains(limit)
+  }
+  struct Snapshot: Equatable {
+    let query: KnowledgeGraphQuery
+    let root: KnowledgeGraphNode
+    let rows: [KnowledgeGraphNode]
+    let capped: Bool
+    func page(_ offset: Int) -> ArraySlice<KnowledgeGraphNode> {
+      rows.dropFirst(offset).prefix(query.limit)
+    }
+    func canContinue(from previous: Self?, at offset: Int) -> Bool {
+      self == previous && offset >= 0 && offset < rows.count && offset.isMultiple(of: query.limit)
+    }
+  }
+
+  @MainActor func read(_ store: WorkspaceStore, completion: @escaping (Snapshot?) -> Void) {
+    guard valid, let owner = store.currentIdentity?.id else { completion(nil); return }
+    let lookup = ["op":"graph.get","id":root]
+    store.knowledgeRequest(lookup, as: KnowledgeGraphNode.self) { first in
+      guard first.ok, let node = first.data, node.id == root, node.visible(to: owner) else {
+        completion(nil); return
+      }
+      let request = ["op": incoming ? "graph.incoming" : "graph.neighbors", "id":root, "type":edge]
+      store.knowledgeRequest(request, as: [KnowledgeGraphNode].self) { reply in
+        guard reply.ok, let targets = reply.data, targets.count <= 100,
+              targets.allSatisfy({ $0.visible(to: owner) }),
+              zip(targets, targets.dropFirst()).allSatisfy({ $0.id < $1.id }) else {
+          completion(nil); return
+        }
+        // 分次读取期间根可能已移动或被删除，发布结果前再次校验。
+        store.knowledgeRequest(lookup, as: KnowledgeGraphNode.self) { last in
+          guard last.ok, last.data == node, store.currentIdentity?.id == owner else {
+            completion(nil); return
+          }
+          let rows = targets.filter { incoming ? $0.connects(to: node, by: edge) : node.connects(to: $0, by: edge) }
+          completion(Snapshot(query: self, root: node, rows: rows, capped: targets.count == 100))
+        }
+      }
+    }
+  }
+}
+
+private struct KnowledgeGraphBrowser: View {
+  @EnvironmentObject var store: WorkspaceStore
+  let roots: [KnowledgeNode]
+  @State private var query = KnowledgeGraphQuery()
+  @State private var snapshot: KnowledgeGraphQuery.Snapshot?
+  @State private var offset = 0
+  @State private var pending: UUID?
+  @State private var error = ""
+
+  private func read(_ start: Int? = nil) {
+    let token = UUID(), requested = query
+    pending = token
+    error = ""
+    requested.read(store) { result in
+      guard pending == token, query == requested else { return }
+      pending = nil
+      guard let result, start.map({ result.canContinue(from: snapshot, at: $0) }) ?? true else {
+        snapshot = nil
+        error = start != nil ? appText("knowledge.relationships_changed_re_07a6500fb") : appText("knowledge.query_made_da7403659")
+        return
+      }
+      snapshot = result
+      offset = start ?? 0
+    }
+  }
+
+  var body: some View {
+    DisclosureGroup(appText("knowledge.relationship_diagram_87f30c43f")) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          TextField(appText("knowledge.root_id_2a2b64f74"), text: $query.root).accessibilityIdentifier("knowledge.graph.root")
+          Menu(appText("knowledge.select_list_8d87fc582")) {
+            ForEach(roots.filter { $0.owner == store.currentIdentity?.id && $0.state == "active" }) { node in
+              Button { query.root = node.id } label: { Text(verbatim: node.id) }
+            }
+          }.disabled(roots.isEmpty)
+        }
+        HStack {
+          TextField(appText("knowledge.side_type_0c38902f8"), text: $query.edge).accessibilityIdentifier("knowledge.graph.edge")
+          Menu(appText("knowledge.common_relationships_9354f0cda")) {
+            Button(appText("knowledge.document_which_c9e113807")) { query.edge = "partOf" }
+            Button(appText("knowledge.evidence_origin_c1ef66481")) { query.edge = "derivedFrom" }
+            Button(appText("knowledge.relevant_nodes_ed3ccba86")) { query.edge = "related" }
+          }
+          Picker(appText("knowledge.direction_1121471a0"), selection: $query.incoming) {
+            Text(appText("knowledge.out_07e6faaff")).tag(false)
+            Text(appText("knowledge.step_aside_8e11597fd")).tag(true)
+          }.pickerStyle(.segmented).fixedSize()
+        }
+        HStack {
+          Stepper(appText("knowledge.per_page_d0c795579", "\(query.limit)"), value: $query.limit, in: 1...100)
+          Spacer()
+          Button(appText("knowledge.question_bcd6771e0")) { read() }.disabled(!query.valid || pending != nil)
+            .accessibilityIdentifier("knowledge.graph.search")
+        }
+        if !error.isEmpty { Text(error).foregroundStyle(.red) }
+        if let result = snapshot, result.query == query {
+          Text(verbatim: result.root.summary).font(.headline).textSelection(.enabled)
+          if result.capped { Text(appText("knowledge.service_return_ceiling_0ee958c48")).foregroundStyle(.secondary) }
+          if result.rows.isEmpty { Text(appText("knowledge.there_matching_neighbors_d2741c7e5")) }
+          ForEach(result.page(offset)) { row in
+            Button { query.root = row.id } label: { Text(verbatim: row.summary) }.buttonStyle(.link)
+          }
+          HStack {
+            Button(appText("common.previous")) { read(offset - query.limit) }.disabled(offset == 0)
+            Text(appText("knowledge.page_94289aa33", "\(offset / query.limit + 1)"))
+            Button(appText("common.next")) { read(offset + query.limit) }.disabled(offset + query.limit >= result.rows.count)
+          }.disabled(pending != nil)
+        }
+      }.padding(.vertical, 8)
+    }
+    .onChange(of: query) { _, _ in pending = nil; snapshot = nil; offset = 0; error = "" }
   }
 }

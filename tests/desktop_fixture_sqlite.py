@@ -69,7 +69,12 @@ class _Connection:
     def __del__(self):self.close()
 
 class _IsolatedSQLite:
-    def connect(self,*args,**kwargs):return _Connection(*args,**kwargs) if sys.platform.startswith('linux') or os.environ.get('DUNLIN_TEST_SQL_PROCESS')=='1' else _sqlite3.connect(*args,**kwargs)
+    def connect(self,*args,**kwargs):
+        # macOS 的 Python 也可能自带另一版 SQLite。跨库关闭同一文件会释放进程的锁，
+        # 使并发恢复时读取的 WAL 共享映射失效。辅助查询沿用独立进程和真实磁盘。
+        if sys.platform=='darwin' or sys.platform.startswith('linux') or os.environ.get('DUNLIN_TEST_SQL_PROCESS')=='1':
+            return _Connection(*args,**kwargs)
+        return _sqlite3.connect(*args,**kwargs)
     def __getattr__(self,name):return getattr(_sqlite3,name)
 isolated_sqlite=_IsolatedSQLite()
 

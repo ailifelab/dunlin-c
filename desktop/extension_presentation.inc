@@ -20,9 +20,39 @@ static J *presentation_read(dc_store *s){
   J *v=dunlin_json_parse((const char*)sqlite3_column_text(q,3),(size_t)sqlite3_column_bytes(q,3));if(!presentation_valid(v)){json_object_put(v);sqlite3_finalize(q);json_object_put(rows);return fail("invalid_saved_presentation");}json_object_object_add(v,"owner",json_object_new_string(identity));J *preferences=json_object_new_array();const char *names[]={"catppuccin-latte","catppuccin-frappe","catppuccin-macchiato","catppuccin-mocha"};for(size_t i=0;i<4;i++)json_object_array_add(preferences,json_object_new_string(names[i]));json_object_object_add(v,"preferences",preferences);json_object_array_add(rows,v);
  }sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(rows);return fail("storage_error");}return reply(1,NULL,rows);
 }
+/* 终端只能修改已发布的提示，不能替换样式。按原始数据库值做条件更新，
+ * 在获取原值和写入之间发生的变化也要拒绝。发布者校验由调用方先执行。 */
+static int presentation_update(dc_store *s,J *r,J *value,const char *digest){
+ const char *source=str(r,"source"),*package=str(r,"package"),*version=str(r,"version");
+ sqlite3_stmt *q=prep(s,"SELECT value FROM extension_presentations WHERE source=? AND package=? AND version=? AND digest=?");
+ if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);bind(q,4,digest);}
+ const char *raw=NULL;
+ char hash[65];
+ J *before=NULL;
+ sqlite3_stmt *update=NULL;
+ if(q&&sqlite3_step(q)==SQLITE_ROW&&client_data_text(q,0,&raw)&&raw)
+  before=dunlin_json_parse(raw,strlen(raw));
+ if(presentation_valid(before)&&client_value_hash(before,hash)&&eq(str(r,"expectedHash"),hash)&&
+    json_object_equal(get(before,"selectedCSS"),get(value,"selectedCSS"))&&
+    json_object_equal(get(before,"globalCSS"),get(value,"globalCSS"))){
+  update=prep(s,"UPDATE extension_presentations SET value=? WHERE source=? AND package=? AND version=? AND digest=? AND value=?");
+  if(update){
+   bind(update,1,json_object_to_json_string_ext(value,JSON_C_TO_STRING_PLAIN));
+   bind(update,2,source);bind(update,3,package);bind(update,4,version);bind(update,5,digest);
+   if(sqlite3_bind_text(update,6,raw,-1,SQLITE_TRANSIENT)!=SQLITE_OK){sqlite3_finalize(update);update=NULL;}
+  }
+ }
+ json_object_put(before);sqlite3_finalize(q);
+ return update&&step(update)&&sqlite3_changes(s->db)==1;
+}
 static J *presentation_write(dc_store *s,J *r){
  const char *source=str(r,"source"),*package=str(r,"package"),*version=str(r,"version"),*instance=str(r,"instance");if(!id(source)||!id(package)||!id(version)||!instance)return fail("invalid_presentation_owner");extension_state *e=state(s);char identity[65];package_identity(source,package,identity);J *active=e?get(e->active,identity):NULL;if(!active||!eq(str(active,"version"),version)||!eq(str(active,"instance"),instance)||!dc_worker_alive(e->dsh))return fail("stale_presentation_owner");
  sqlite3_stmt *q=prep(s,"SELECT v.path,v.files,v.manifest,v.digest FROM extension_versions v JOIN extension_bindings b ON b.source=v.source AND b.package=v.package AND b.version=v.version WHERE v.source=? AND v.package=? AND v.version=? AND v.quarantined=0 AND b.enabled=1");if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);}if(!q||sqlite3_step(q)!=SQLITE_ROW){sqlite3_finalize(q);return fail("presentation_owner_unavailable");}
  J *files=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*manifest=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));const char *path=(const char*)sqlite3_column_text(q,0);char *code=eq(package,"dsh-catppuccin")&&eq(str(manifest,"upstreamVersion"),"0.2.6")&&str(get(manifest,"client"),"entry")&&dc_package_verify(path,files)?dc_package_read_text(path,files,str(get(manifest,"client"),"entry")):NULL;char hash[65]="";if(code)dc_sha256(code,strlen(code),hash);free(code);char *digest=strdup((const char*)sqlite3_column_text(q,3));json_object_put(files);json_object_put(manifest);sqlite3_finalize(q);if(!digest)return fail("out_of_memory");if(!presentation_client(package,hash)){free(digest);return fail("presentation_client_unsupported");}
- J *value=get(r,"value");if(!presentation_valid(value)){free(digest);return fail("invalid_theme_presentation");}q=prep(s,"INSERT INTO extension_presentations(source,package,version,digest,value) VALUES(?,?,?,?,?) ON CONFLICT(source,package) DO UPDATE SET version=excluded.version,digest=excluded.digest,value=excluded.value");if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);bind(q,4,digest);bind(q,5,json_object_to_json_string_ext(value,JSON_C_TO_STRING_PLAIN));}free(digest);if(!step(q))return fail("storage_error");return reply(1,NULL,json_object_new_boolean(1));
+ J *value=get(r,"value");if(!presentation_valid(value)){free(digest);return fail("invalid_theme_presentation");}
+ if(json_object_object_get_ex(r,"expectedHash",NULL)){
+  int updated=presentation_update(s,r,value,digest);free(digest);
+  return updated?reply(1,NULL,json_object_new_boolean(1)):fail("presentation_update_unconfirmed");
+ }
+ q=prep(s,"INSERT INTO extension_presentations(source,package,version,digest,value) VALUES(?,?,?,?,?) ON CONFLICT(source,package) DO UPDATE SET version=excluded.version,digest=excluded.digest,value=excluded.value");if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);bind(q,4,digest);bind(q,5,json_object_to_json_string_ext(value,JSON_C_TO_STRING_PLAIN));}int saved=step(q);free(digest);if(!saved)return fail("storage_error");return reply(1,NULL,json_object_new_boolean(1));
 }

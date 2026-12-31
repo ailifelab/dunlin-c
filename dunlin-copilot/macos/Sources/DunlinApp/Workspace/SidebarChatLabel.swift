@@ -5,13 +5,17 @@ struct SidebarChatLabel: View {
   let chat: Chat
   let project: String?
   let running: Bool
+  let awaitingReview: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovering = false
 
   var body: some View {
     HStack(spacing: 6) {
       Text(chat.title).lineLimit(1)
-      if running {
+      if awaitingReview {
+        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+          .accessibilityLabel(appText("trajectory.waiting_confirmation_e47bea01c"))
+      } else if running {
         Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90").foregroundStyle(.secondary)
       }
     }
@@ -38,13 +42,13 @@ private struct SidebarChatDetails: View, Equatable {
     VStack(alignment: .leading, spacing: 10) {
       Text(chat.title).font(.callout.weight(.semibold)).lineLimit(2)
       Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-        detail("创建时间", chat.created.map {
+        detail(appText("sidebar_chat_label.created_07ec86e0f"), chat.created.map {
           Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened)
-        } ?? "未记录")
-        detail("项目", project ?? (chat.project.isEmpty ? "未归属项目" : "项目不可用"))
-        detail("目录", chat.workspace.isEmpty ? "未绑定目录" : chat.workspace)
+        } ?? appText("application_grant_batch.unrecorded_7450cc5b1"))
+        detail(appText("common.project"), project ?? (chat.project.isEmpty ? appText("sidebar_chat_label.unattributed_items_d52ef0c78") : appText("sidebar_chat_label.available_f35faa219")))
+        detail(appText("sidebar_chat_label.contents_52daa71eb"), chat.workspace.isEmpty ? appText("sidebar_chat_label.unbound_directory_7d261f053") : chat.workspace)
         if !chat.workspace.isEmpty && chat.workspaceAvailable == false {
-          detail("目录状态", "不可用")
+          detail(appText("sidebar_chat_label.directory_status_fbe1b7562"), appText("extensions.available_460b3574e"))
         }
       }.font(.caption)
     }

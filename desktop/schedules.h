@@ -9,7 +9,7 @@ struct json_object;
 typedef struct {
     int64_t decision_ms;
     char profile[65],basis[65];
-    dl_schedule_record records[DL_SCHEDULE_SCAN_MAX];
+    char ids[DL_SCHEDULE_SCAN_MAX][DL_SCHEDULE_ID_MAX+1];
     dl_schedule_delivery deliveries[DL_SCHEDULE_SCAN_MAX];
     size_t count;
     char *prompt;

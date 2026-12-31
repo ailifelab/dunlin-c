@@ -3,6 +3,7 @@
 #include <json-c/json_object_iterator.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 typedef struct {
@@ -45,35 +46,61 @@ static int hex4(cursor *c)
     return value;
 }
 
+/* Skip only ASCII 0x20..0x7f excluding quote and backslash. A high bit
+ * marks non-ASCII, a control after subtracting 32, or a zero byte after
+ * XOR and subtracting 1. A borrow already implies a special byte in this
+ * word. Fall back to the exact scalar checks for the entire word. */
+static int plain_ascii(const unsigned char *p)
+{
+    uint64_t word;
+    memcpy(&word, p, sizeof word);
+    const uint64_t ones = UINT64_C(0x0101010101010101);
+    uint64_t flags = word | (word - 32 * ones) |
+        ((word ^ ('"' * ones)) - ones) | ((word ^ ('\\' * ones)) - ones);
+    return !(flags & (128 * ones));
+}
+
 static int string(cursor *c)
 {
-    if (!take(c, '"')) return 0;
-    while (c->p < c->end) {
-        unsigned char ch = *c->p++;
-        if (ch == '"') return 1;
+    /* Publish the position once, after the entire string is valid. */
+    cursor scan = *c;
+    if (!take(&scan, '"')) return 0;
+    while (scan.p < scan.end) {
+        unsigned char ch = *scan.p++;
+        if (ch == '"') {
+            c->p = scan.p;
+            return 1;
+        }
         if (ch < 32) return 0;
         if (ch == '\\') {
-            if (c->p == c->end) return 0;
-            ch = *c->p++;
-            if (ch != 'u') {
-                if (!ch || !strchr("\"\\/bfnrt", ch)) return 0;
+            if (scan.p == scan.end) return 0;
+            ch = *scan.p++;
+            switch (ch) {
+            case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
                 continue;
+            case 'u':
+                break;
+            default:
+                return 0;
             }
-            int u = hex4(c);
+            int u = hex4(&scan);
             if (u <= 0 || (u >= 0xdc00 && u <= 0xdfff)) return 0;
             if (u >= 0xd800 && u <= 0xdbff) {
-                if (!literal(c, "\\u")) return 0;
-                int low = hex4(c);
+                if (!literal(&scan, "\\u")) return 0;
+                int low = hex4(&scan);
                 if (low < 0xdc00 || low > 0xdfff) return 0;
             }
         } else if (ch >= 0x80) {
             if (ch < 0xc2 || ch > 0xf4) return 0;
             int count = ch < 0xe0 ? 1 : ch < 0xf0 ? 2 : 3;
-            if (c->end - c->p < count) return 0;
-            unsigned char next = *c->p;
+            if (scan.end - scan.p < count) return 0;
+            unsigned char next = *scan.p;
             if ((ch == 0xe0 && next < 0xa0) || (ch == 0xed && next >= 0xa0) ||
                 (ch == 0xf0 && next < 0x90) || (ch == 0xf4 && next >= 0x90)) return 0;
-            while (count--) if ((*c->p++ & 0xc0) != 0x80) return 0;
+            while (count--) if ((*scan.p++ & 0xc0) != 0x80) return 0;
+        } else {
+            while (scan.end - scan.p >= 8 && plain_ascii(scan.p))
+                scan.p += 8;
         }
     }
     return 0;

@@ -17,7 +17,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from macos_vault_profile import (APP_ENTITLEMENT, APP_ID, COMMAND_APP_ID, GROUP_ENTITLEMENT,
-                                 TEAM_ENTITLEMENT, VAULT_SUFFIX, claimed_vault_entitlements)
+                                 TEAM_ENTITLEMENT, VAULT_SUFFIX, claimed_vault_entitlements,
+                                 development_command_entitlements)
 
 
 class VaultProfileTest(unittest.TestCase):
@@ -41,6 +42,68 @@ class VaultProfileTest(unittest.TestCase):
                 GROUP_ENTITLEMENT: [f"{self.team}.*", "unrelated.group"],
             },
         }
+
+    def development(self):
+        profile = copy.deepcopy(self.profile)
+        del profile["ProvisionsAllDevices"]
+        profile["ProvisionedDevices"] = ["fixture-device"]
+        profile["ApplicationIdentifierPrefix"] = [self.team]
+        profile["Entitlements"].update({
+            APP_ENTITLEMENT: f"{self.team}.*",
+            "com.apple.security.get-task-allow": True,
+        })
+        return profile
+
+    def test_development_command_claims_exact_identity_and_group(self):
+        own_id = f"{self.team}.{COMMAND_APP_ID}"
+        for identifier in (own_id, f"{self.team}.*"):
+            for grant in (self.group, f"{self.team}.*"):
+                with self.subTest(identifier=identifier, grant=grant):
+                    profile = self.development()
+                    profile["Entitlements"][APP_ENTITLEMENT] = identifier
+                    profile["Entitlements"][GROUP_ENTITLEMENT] = [grant, "unrelated.group"]
+                    self.assertEqual(development_command_entitlements(
+                        profile, self.team, self.certificate, self.now),
+                        {APP_ENTITLEMENT: own_id, TEAM_ENTITLEMENT: self.team,
+                         GROUP_ENTITLEMENT: [self.group]})
+                    with self.assertRaises(ValueError):
+                        claimed_vault_entitlements(profile, self.team, self.certificate,
+                                                   self.now, COMMAND_APP_ID)
+
+    def test_development_command_matches_supplied_device(self):
+        profile = self.development()
+        own = development_command_entitlements(profile, self.team, self.certificate, self.now, "FIXTURE-device")
+        self.assertEqual(own[GROUP_ENTITLEMENT], [self.group])
+        with self.assertRaisesRegex(ValueError, "DUNLIN_COMMAND_DEVELOPMENT_PROFILE"):
+            development_command_entitlements(profile, self.team, self.certificate, self.now, "other-device")
+
+    def test_development_command_rejects_mismatched_profile(self):
+        for key, value in (
+            ("ProvisionsAllDevices", True), ("ProvisionedDevices", []),
+            ("ProvisionedDevices", [""]), ("ProvisionedDevices", "any"),
+            ("ApplicationIdentifierPrefix", ["OTHERTEAM1"]),
+            ("TeamIdentifier", ["OTHERTEAM1"]), ("DeveloperCertificates", [b"other"]),
+            ("Platform", ["iOS"]), ("ExpirationDate", self.now),
+            ("CreationDate", self.now + timedelta(seconds=1)), ("Entitlements", None),
+        ):
+            with self.subTest(key=key, value=value):
+                profile = self.development()
+                profile[key] = value
+                with self.assertRaises(ValueError):
+                    development_command_entitlements(profile, self.team, self.certificate, self.now)
+
+    def test_development_command_rejects_unrelated_grants(self):
+        for key, value in (
+            (APP_ENTITLEMENT, self.app), (APP_ENTITLEMENT, f"{self.team}.org.dunlin.*"),
+            (APP_ENTITLEMENT, "OTHERTEAM1.*"), (APP_ENTITLEMENT, "*"),
+            (TEAM_ENTITLEMENT, "OTHERTEAM1"), (GROUP_ENTITLEMENT, ["*"]),
+            (GROUP_ENTITLEMENT, [self.app]), (GROUP_ENTITLEMENT, ["OTHERTEAM1.*"]),
+        ):
+            with self.subTest(key=key, value=value):
+                profile = self.development()
+                profile["Entitlements"][key] = value
+                with self.assertRaises(ValueError):
+                    development_command_entitlements(profile, self.team, self.certificate, self.now)
 
     def test_only_private_group_is_claimed(self):
         for grant in (self.group, f"{self.team}.*"):

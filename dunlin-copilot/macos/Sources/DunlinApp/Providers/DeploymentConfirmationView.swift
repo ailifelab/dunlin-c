@@ -9,46 +9,46 @@ struct DeploymentConfirmationView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("确认已保存的部署声明").font(.title2.bold())
+      Text(appText("deployment_confirmation.confirmation_retained_deployme_36a5a122e")).font(.title2.bold())
         VStack(alignment: .leading, spacing: 12) {
-          LabeledContent("模型配置", value: review.profile.name)
-          LabeledContent("配置 ID", value: review.profile.id)
-          LabeledContent("保存版本", value: String(review.revision))
-          LabeledContent("服务地址", value: review.profile.endpoint)
-          LabeledContent("模型 ID", value: review.profile.model)
-          LabeledContent("协议", value: review.profile.protocolName)
-          LabeledContent("服务商引用", value: review.profile.providerID ?? "独立连接")
-          LabeledContent("认证方式", value: review.profile.authentication ?? "auto")
-          LabeledContent("凭据引用", value: review.profile.credentialID ?? "未指定独立引用")
-          LabeledContent("凭据版本", value: String(review.profile.credentialRevision ?? 0))
-          LabeledContent("环境凭据引用", value: review.profile.keyEnvironment ?? "未指定")
+          LabeledContent(appText("deployment_confirmation.model_configuration_8cbcf741e"), value: review.profile.name)
+          LabeledContent(appText("deployment_confirmation.configure_id_38a84eea7"), value: review.profile.id)
+          LabeledContent(appText("deployment_confirmation.save_version_3c652be5c"), value: String(review.revision))
+          LabeledContent(appText("deployment_confirmation.chile_02739d1ba"), value: review.profile.endpoint)
+          LabeledContent(appText("deployment_confirmation.model_id_8b84338de"), value: review.profile.model)
+          LabeledContent(appText("deployment_confirmation.agreements_ab2f31f30"), value: review.profile.protocolName)
+          LabeledContent(appText("deployment_confirmation.service_reference_a7e3a962c"), value: review.profile.providerID ?? appText("deployment_confirmation.independent_connection_18e145c4a"))
+          LabeledContent(appText("deployment_confirmation.method_authentication_d1ff8f98b"), value: review.profile.authentication ?? "auto")
+          LabeledContent(appText("deployment_confirmation.evidentiary_references_d44911bf6"), value: review.profile.credentialID ?? appText("deployment_confirmation.independent_reference_specifie_b550db2ac"))
+          LabeledContent(appText("deployment_confirmation.documented_version_ea6cd2967"), value: String(review.profile.credentialRevision ?? 0))
+          LabeledContent(appText("deployment_confirmation.environmental_evidence_referen_6d5619340"), value: review.profile.keyEnvironment ?? appText("deployment_confirmation.specified_7409a6080"))
           Divider()
-          LabeledContent("声明：部署窗口", value: tokens(review.profile.deploymentLimit))
+          LabeledContent(appText("deployment_confirmation.statement_deployment_window_7851ea4ab"), value: tokens(review.profile.deploymentLimit))
             .accessibilityIdentifier("model.deployment.review.window")
-          LabeledContent("声明：部署最大输出", value: tokens(review.profile.outputLimit))
+          LabeledContent(appText("deployment_confirmation.statement_deployment_maximum_o_bf40d6f5c"), value: tokens(review.profile.outputLimit))
             .accessibilityIdentifier("model.deployment.review.output")
-          Text("确认仅记录以上已保存的声明，不会保存编辑中的数值。未知项仍保持未知。")
+          Text(appText("deployment_confirmation.confirms_only_above_a1e295ce6"))
           Divider()
-          Text("服务观察（独立来源）").font(.headline)
+          Text(appText("deployment_confirmation.services_watch_independent_sou_3a106be3c")).font(.headline)
           if let service = review.profile.capabilitiesRecord {
-            LabeledContent("服务总窗口", value: service.contextLimit > 0 ? "\(service.contextLimit) tokens" : "未知（0）")
-            LabeledContent("服务最大输出", value: service.outputLimit > 0 ? "\(service.outputLimit) tokens" : "未知（0）")
-            LabeledContent("模型版本锚点", value: service.modelRevision ?? "服务未报告")
-            LabeledContent("Tokenizer 版本锚点", value: service.tokenizerRevision ?? "服务未报告")
-            LabeledContent("协议投影版本", value: service.binding.protocolRevision)
+            LabeledContent(appText("deployment_confirmation.service_master_window_467b0e754"), value: service.contextLimit > 0 ? "\(service.contextLimit) tokens" : appText("deployment_confirmation.unknown_73adb1ddc"))
+            LabeledContent(appText("deployment_confirmation.maximum_output_service_f712c1058"), value: service.outputLimit > 0 ? "\(service.outputLimit) tokens" : appText("deployment_confirmation.unknown_73adb1ddc"))
+            LabeledContent(appText("deployment_confirmation.model_version_anchor_35e3bdc78"), value: service.modelRevision ?? appText("deployment_confirmation.services_reported_380d972f8"))
+            LabeledContent(appText("deployment_confirmation.tokenizer_version_anchorpoint_0b623959f"), value: service.tokenizerRevision ?? appText("deployment_confirmation.services_reported_380d972f8"))
+            LabeledContent(appText("deployment_confirmation.protocol_projection_version_1b7fbba22"), value: service.binding.protocolRevision)
           } else {
-            Text("没有当前连接的服务观察；模型与 Tokenizer 版本未知。")
+            Text(appText("deployment_confirmation.service_observation_currently__c30fe8161"))
           }
-          Text("用户确认不是服务报告、部署实测、资源推荐或精确 token 计量。实际预算仍取模型、部署与客户端限制的交集。连接、声明、凭据或已知版本变化后需要重新审核。")
+          Text(appText("deployment_confirmation.users_confirm_they_290e4618a"))
             .font(.callout).foregroundStyle(.secondary)
         }.textSelection(.enabled)
       if let issue { Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
       HStack {
-        Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+        Button(appText("common.cancel"), action: cancel).keyboardShortcut(.cancelAction)
           .accessibilityIdentifier("model.deployment.review.cancel").disabled(working)
         Spacer()
-        if working { ProgressView("正在记录确认…").controlSize(.small) }
-        Button("确认以上保存声明", action: confirm)
+        if working { ProgressView(appText("deployment_confirmation.recording_confirmation_33056127f")).controlSize(.small) }
+        Button(appText("deployment_confirmation.confirm_above_depositary_decla_7909367cc"), action: confirm)
           .accessibilityIdentifier("model.deployment.review.confirm")
           .disabled(working || issue != nil)
       }
@@ -57,7 +57,7 @@ struct DeploymentConfirmationView: View {
   }
 
   private func tokens(_ value: Int?) -> String {
-    guard let value, value > 0 else { return "未知（0）" }
+    guard let value, value > 0 else { return appText("deployment_confirmation.unknown_73adb1ddc") }
     return "\(value) tokens"
   }
 }

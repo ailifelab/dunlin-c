@@ -74,6 +74,14 @@ arguments = [
 ]
 
 
+def folded(path, field, number):
+    return json.dumps(path) + "\n&lt;/parameter&gt;\n<parameter=" + field + ">\n" + str(number)
+
+
+if sys.platform == "darwin":
+    arguments.append(("folded", dict(file_path=folded("brief.txt", "limit", 1))))
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -148,12 +156,47 @@ with tempfile.TemporaryDirectory(prefix="dunlin-line-read-") as temporary, \
             (dict(file_path="hardlink"), "one hard link"),
             (dict(file_path="bad.txt", limit=1), "UTF-8"),
             (dict(file_path="brief.txt", offset=4), "file length"),
+            (dict(file_path="empty.txt", offset=2), "file length"),
             (dict(file_path="brief.txt", offset=0), "positive line offset"),
             (dict(file_path="brief.txt", limit=2001), "limit from 1 to 2000"),
             (dict(file_path="brief.txt", limit=None), "limit from 1 to 2000"),
         ]:
             status, message = raw_read(tools, args)
             assert status != 0 and diagnostic in message, (status, message)
+        if sys.platform == "darwin":
+            for field, value in [("limit", 0), ("limit", 2001), ("offset", 0), ("limit", "1x"),
+                                 ("max_bytes", 2), ("offset", "18446744073709551616")]:
+                assert raw_read(tools, dict(file_path=folded("brief.txt", field, value)))[0] != 0
+            for unsafe in ("../workspace/brief.txt", "alias", "hardlink", "/brief.txt"):
+                assert raw_read(tools, dict(file_path=folded(unsafe, "limit", 1)))[0] != 0
+            wrapped = folded("brief.txt", "limit", 1)
+            literal = "&lt;/parameter&gt;"
+            (workspace / "&lt;").mkdir()
+            (workspace / literal).write_text("literal")
+            status, message = raw_read(tools, dict(file_path=literal))
+            assert status == 0 and json.loads(message)["path"] == literal, message
+            assert "limit" not in json.loads(message)
+            assert raw_read(tools, dict(file_path=wrapped, limit=2))[0] != 0
+            status, message = raw_read(tools, dict(file_path=folded(wrapped, "offset", 3)))
+            assert status == 0 and json.loads(message)["lines"] == [dict(number=3, text="last")], message
+            for path in ("./alias", "./hardlink", "./../workspace/brief.txt", ".//brief.txt"):
+                status, message = raw_read(tools, dict(file_path=path))
+                assert status != 0, (path, message)
+            (workspace / "bom.txt").write_bytes(b"\xef\xbb\xbf")
+            status, message = raw_read(tools, dict(file_path="./bom.txt"))
+            assert status == 0 and json.loads(message)["totalLines"] == 0
+            (workspace / "bom.txt").write_text("\ufeffone\n\ufefftwo", encoding="utf-8")
+            status, message = raw_read(tools, dict(file_path="./bom.txt"))
+            assert status == 0 and json.loads(message)["lines"] == [
+                dict(number=1, text="one"), dict(number=2, text="\ufefftwo")]
+            (workspace / "bom.txt").unlink()
+            status, message = raw_read(tools, dict(file_path="brief.txt", offset=3))
+            assert status == 0 and json.loads(message) == dict(
+                path="brief.txt", offset=3, totalLines=3, lines=[dict(number=3, text="last")],
+                eof=True, truncated=False, nextOffset=None)
+            status, message = raw_read(tools, dict(file_path="empty.txt", offset=1))
+            assert status == 0 and json.loads(message) == dict(
+                path="empty.txt", offset=1, totalLines=0, lines=[], eof=True, truncated=False, nextOffset=None)
         status, message = raw_read(tools, dict(file_path="long.txt"), budget=128)
         assert status != 0 and "result budget" in message
         for name, args in [
@@ -208,8 +251,15 @@ with tempfile.TemporaryDirectory(prefix="dunlin-line-read-") as temporary, \
         finally:
             sdk.dc_free(pointer)
         assert response["status"] == "completed" and not errors, (response, errors)
+        if sys.platform == "darwin":
+            assert results["folded"]["lines"] == [dict(number=1, text="one")]
+            assert results["folded"]["path"] == "brief.txt" and results["folded"]["nextOffset"] == 2
+            batch = next(m["tool_calls"] for m in requests[1]["messages"] if m.get("tool_calls"))
+            call = next(c for c in batch if c["id"] == "folded")
+            projected = json.loads(call["function"]["arguments"])
+            assert projected == dict(file_path="brief.txt", limit=1), projected
         assert results["window"] == dict(path="large.txt", offset=201, totalLines=203,
-            truncated=True, nextOffset=203,
+            truncated=True, nextOffset=203, **({"eof": False} if sys.platform == "darwin" else {}),
             lines=[dict(number=201,text="第201行"), dict(number=202,text="第202行")])
         assert results["default"]["lines"] == [
             dict(number=1, text="one"), dict(number=2, text=""), dict(number=3, text="last")]

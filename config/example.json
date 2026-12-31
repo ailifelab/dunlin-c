@@ -6,5 +6,5 @@
   "workspace": "work",
   "session_dir": "sessions",
   "plugins": ["loop", "model", "tools", "sessions", "permission", "clock"],
-  "enabled_tools": ["echo", "calc", "read_file", "write_file", "exec"]
+  "enabled_tools": ["shell"]
 }

@@ -106,7 +106,8 @@ static int helper_signature(const char *path, unsigned char digest[DUNLIN_WORKER
     return error;
 }
 
-static int copy_bytes(int source, int dest, off_t size, const unsigned char *expected)
+/* dest 为 -1 时只校验重新打开的来源，不再分配第二份压缩归档。 */
+static int verify_asset_bytes(int source, int dest, off_t size, const unsigned char *expected)
 {
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
@@ -118,7 +119,7 @@ static int copy_bytes(int source, int dest, off_t size, const unsigned char *exp
         if (count <= 0) return count < 0 ? errno : EIO;
         CC_SHA256_Update(&digest, data, (CC_LONG)count);
         ssize_t offset = 0;
-        while (offset < count) {
+        while (dest != -1 && offset < count) {
             ssize_t written = write(dest, data + offset, (size_t)(count - offset));
             if (written < 0 && errno == EINTR) continue;
             if (written <= 0) return written < 0 ? errno : EIO;
@@ -130,8 +131,10 @@ static int copy_bytes(int source, int dest, off_t size, const unsigned char *exp
     return memcmp(actual, expected, digest_size) ? EACCES : 0;
 }
 
+#include "worker_guest_image.inc"
+
 static int stage(int from, int task, unsigned item, const unsigned char *expected,
-    const char *folder, char path[PATH_MAX])
+    const char *folder, char path[PATH_MAX], script_prepare *script)
 {
     const char *name = names[item];
     int length = snprintf(path, PATH_MAX, "%s/%s", folder, name);
@@ -142,9 +145,20 @@ static int stage(int from, int task, unsigned item, const unsigned char *expecte
     int error = 0;
     /* Bound data from malformed or incomplete application bundles. */
     if (info.st_size > 128 * 1024 * 1024) error = EFBIG;
+    int expand = script && item == 2 && !memcmp(expected, script_image_digest, sizeof script_image_digest);
+    if (!error && expand && script->group) {
+        int created = 0;
+        error = publish_prepared_script(src, task, info.st_size, script, &created);
+        if (error || created) { close(src); return error; }
+    }
     int dest = error ? -1 : openat(task, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (dest < 0 && !error) error = errno;
-    if (!error) error = copy_bytes(src, dest, info.st_size, expected);
+    if (!error) {
+        if (expand)
+            error = stage_script_image(src, dest, info.st_size, script);
+        else
+            error = verify_asset_bytes(src, dest, info.st_size, expected);
+    }
     close(src);
     if (dest >= 0) {
         mode_t mode = item == 0 ? 0500 : item == 1 ? 0400 : 0600;
@@ -155,7 +169,7 @@ static int stage(int from, int task, unsigned item, const unsigned char *expecte
     return error;
 }
 
-static int stage_from_bundle(int task, SecStaticCodeRef bundle, dunlin_worker_guest_files *files)
+static int stage_from_bundle(int task, SecStaticCodeRef bundle, dunlin_worker_guest_files *files, script_prepare *script)
 {
     char folder[PATH_MAX], app[PATH_MAX];
     struct stat pinned;
@@ -183,7 +197,7 @@ static int stage_from_bundle(int task, SecStaticCodeRef bundle, dunlin_worker_gu
 
     error = manifest(resources, bundle, &digests[0][0], sizeof digests);
     while (!error && copied < asset_count) {
-        error = stage(copied ? resources : helpers, task, copied, digests[copied], folder, paths[copied]);
+        error = stage(copied ? resources : helpers, task, copied, digests[copied], folder, paths[copied], script);
         if (!error) ++copied;
     }
     if (!error) {
@@ -217,29 +231,44 @@ done:
     return 0;
 }
 
-int dunlin_worker_guest_stage_from_self(int task, dunlin_worker_guest_files *files)
+static int stage_from_self(int task, dunlin_worker_guest_files *files, int script)
 {
     if (!files) { errno = EINVAL; return -1; }
     *files = (dunlin_worker_guest_files){0};
+    script_prepare pending = {0};
     SecCodeRef running = NULL;
     SecStaticCodeRef bundle = NULL;
     int rc = -1, error = EACCES;
     if (SecCodeCopySelf(kSecCSDefaultFlags, &running) == errSecSuccess &&
         SecCodeCheckValidity(running, kSecCSDefaultFlags, NULL) == errSecSuccess &&
         SecCodeCopyStaticCode(running, kSecCSDefaultFlags, &bundle) == errSecSuccess) {
-        rc = stage_from_bundle(task, bundle, files);
+        rc = stage_from_bundle(task, bundle, files, script ? &pending : NULL);
         error = errno;
         if (rc && (error == ENOTDIR || error == ENOENT)) {
+            char path[PATH_MAX];
+            if (script && dunlin_copilot_command_parent_path(bundle, error == ENOENT, path))
+                start_script_prepare(&pending, path, task);
             SecStaticCodeRef app = dunlin_copy_copilot_command_bundle(running, bundle, error == ENOENT);
             if (app) {
-                rc = stage_from_bundle(task, app, files);
+                rc = stage_from_bundle(task, app, files, script ? &pending : NULL);
                 error = errno;
                 CFRelease(app);
             }
         }
     }
+    end_script_prepare(&pending);
     if (bundle) CFRelease(bundle);
     if (running) CFRelease(running);
     errno = error;
     return rc;
+}
+
+int dunlin_worker_guest_stage_from_self(int task, dunlin_worker_guest_files *files)
+{
+    return stage_from_self(task, files, 0);
+}
+
+int dunlin_worker_guest_stage_script_from_self(int task, dunlin_worker_guest_files *files)
+{
+    return stage_from_self(task, files, 1);
 }

@@ -7,6 +7,8 @@
 static ah_status readonly_process(files *s,J *words,const ah_hooks *hooks,uint64_t start,unsigned timeout,readonly_bytes *bytes,const readonly_bytes *input,int sandbox_only){
  size_t n=json_object_array_length(words);if(!n||n>66)return AH_INVALID_ARGUMENTS;
  const char *program=probe_arg(words,0),*base=strrchr(program,'/');base=base?base+1:program;
+ int version_fd=-1;
+ struct stat original={0};
  char *argv[160]={0},mapped[66][48];int pinned[66],fds[2]={-1,-1},nullfd=-1;size_t held=0,used=0;int cwd=s->root;
  ah_status status=AH_READ_FAILED;posix_spawn_file_actions_t actions;int actions_ready=0;FILE *source=NULL;int pass[66],slot[66];size_t passing=0;int directories=0;
  argv[used++]=(char *)program;
@@ -37,6 +39,22 @@ static ah_status readonly_process(files *s,J *words,const ah_hooks *hooks,uint64
    }
    int fd=readonly_open(s,v,1);if(fd<0)fd=readonly_open(s,v,0);if(fd<0)goto finish;
    pinned[held++]=fd;struct stat st;if(fstat(fd,&st))goto finish;
+   /* 复用已逐级固定的描述符和这次实际读出的字节。仅对版本检查可接受的项目内
+    * 普通文本启用，输出窗口与校验上限分开。不会二次按路径打开，或扩大授权范围。 */
+   if(bytes->single_stage&&!input&&!strcmp(base,"cat")&&i+1==n&&
+      (n==2||(n==3&&!strcmp(probe_arg(words,1),"--")))&&
+      S_ISREG(st.st_mode)&&st.st_nlink==1&&st.st_size>=0&&st.st_size<=1048576){
+    size_t root_len=strlen(s->bound_read_path);
+    if(!strncmp(v,s->bound_read_path,root_len)&&v[root_len]=='/'&&path_ok(v+root_len+1,0)){
+     size_t needed=(size_t)st.st_size;
+     if(needed>bytes->capacity){
+      char *expanded=realloc(bytes->data,needed+1);
+      if(!expanded){status=AH_FAILED;goto finish;}
+      bytes->data=expanded;bytes->capacity=needed;
+     }
+     version_fd=fd;original=st;
+    }
+   }
    if(S_ISDIR(st.st_mode)){
     if(cwd!=s->root)goto finish;cwd=fd;directories++;argv[used++]=".";
    }else if(!strcmp(base,"ls")){
@@ -53,19 +71,28 @@ static ah_status readonly_process(files *s,J *words,const ah_hooks *hooks,uint64
  if(!strcmp(base,"grep")&&directories)tree=1;
  if(!strcmp(base,"git")||tree||sandbox_only){
   dc_project_probe_runner runner=sandbox_only?s->discovery_runner:s->probe_runner;
-  if(!runner){status=AH_TOOL_UNAVAILABLE;goto finish;}
+  /* 只返回固定阶段信息，不把助手原始输出或宿主路径传给模型。 */
+  if(!runner){
+   bytes->failure="Read observation runner unavailable. Check signed host and Dunlin Project Command helper.";
+   status=AH_TOOL_UNAVAILABLE;goto finish;
+  }
   uint64_t elapsed=ah_os_now_ms(NULL)-start;if(timeout&&elapsed>=timeout){status=AH_TIMEOUT;goto finish;}
   char actual_git[PATH_MAX],git_reason[256];
   if(!strcmp(base,"git")){
-   if(!inventory_apple_clt_executable(actual_git,git_reason,sizeof git_reason,1)){status=AH_TOOL_UNAVAILABLE;goto finish;}
+   if(!inventory_apple_clt_executable(actual_git,git_reason,sizeof git_reason,1)){
+    bytes->failure="Read observation requires verified Apple Command Line Tools Git. Check installation, permissions and code signature.";
+    status=AH_TOOL_UNAVAILABLE;goto finish;
+   }
    argv[0]=actual_git;
   }
   char *raw=NULL;status=runner(s->probe_context,tree&&!sandbox_only?cwd:s->root,(const char *const *)argv,NULL,hooks,
     bytes->capacity,timeout?timeout-(unsigned)elapsed:30000,&raw);
+  if(status==AH_TOOL_UNAVAILABLE)bytes->failure="Read observation helper unavailable during dispatch. Check the signed app and nested helper.";
   J *receipt=raw?dunlin_json_parse(raw,strlen(raw)):NULL;free(raw);const char *output=str(receipt,"output");J *code=get(receipt,"exit_code");
   if((status==AH_DONE||status==AH_EXEC_FAILED)&&output&&json_object_is_type(code,json_type_int)){
    readonly_append(bytes,output,strlen(output));bytes->snapshot=1;bytes->exit_code=json_object_get_int(code);bytes->truncated|=json_object_get_boolean(get(receipt,"outputLimitReached"));status=AH_DONE;
   }else if(status==AH_DONE)status=AH_READ_FAILED;
+  if(status==AH_READ_FAILED)bytes->failure="Read observation helper did not return a verified snapshot result.";
   json_object_put(receipt);goto finish;
  }
  if(pipe(fds)||fcntl(fds[0],F_SETFD,FD_CLOEXEC)||fcntl(fds[1],F_SETFD,FD_CLOEXEC))goto finish;
@@ -110,6 +137,14 @@ static ah_status readonly_process(files *s,J *words,const ah_hooks *hooks,uint64
  if(status==AH_DONE&&(!reaped||!WIFEXITED(code)))status=AH_READ_FAILED;
  if(status==AH_DONE){
   bytes->exit_code=WEXITSTATUS(code);
+  if(version_fd>=0&&!bytes->exit_code&&!bytes->truncated&&bytes->size==(size_t)original.st_size){
+   struct stat after;
+   if(!fstat(version_fd,&after)&&after.st_nlink==1&&after.st_size==original.st_size&&
+      after.st_mtimespec.tv_sec==original.st_mtimespec.tv_sec&&after.st_mtimespec.tv_nsec==original.st_mtimespec.tv_nsec&&
+      after.st_ctimespec.tv_sec==original.st_ctimespec.tv_sec&&after.st_ctimespec.tv_nsec==original.st_ctimespec.tv_nsec&&
+      !memchr(bytes->data,0,bytes->size)&&ah_utf8_text(bytes->data,bytes->size))
+    dc_sha256(bytes->data,bytes->size,bytes->sha256);
+  }
   if(!strcmp(base,"wc")&&used==2){size_t begin=strspn(bytes->data," \t");if(begin){memmove(bytes->data,bytes->data+begin,bytes->size-begin+1);bytes->size-=begin;}}
  }
 finish:

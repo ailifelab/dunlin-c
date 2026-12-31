@@ -18,9 +18,9 @@ xcodebuild -project dunlin-copilot/macos/DunlinCopilot.xcodeproj \
 `--data-dir` 并使用独立的 HOME、配置与会话。自行在应用中配置模型，勿将密钥写进代码。
 在 Xcode 的 Signing & Capabilities 选择自己的 Team；仓库不含证书、私钥或 Team。
 Product → Archive 负责归档。GitHub 二进制直接分发需要在同一 Release 候选上完成
-Developer ID 签名、公证和下载后启动验证，见[发布门槛](release-scope.md#github-macos-首发)。
+Developer ID 签名、[应用与 DMG 两次公证回执检查](release-scope.md#macos-正式发布检查)和下载后启动验证。
 Apple Silicon Worker 的构建依赖见 [Worker guest](../scripts/worker-guest/README.md)。
-任意 Shell 需要[独立 macOS 工作区虚拟机](../dunlin-copilot/macos/README.md#命令运行环境)。
+macOS 项目命令使用[签名的本机执行器](../dunlin-copilot/macos/README.md#命令执行环境)，命令子进程保留 App Sandbox。
 
 ## Dunlin Compact / Dunlin Command
 

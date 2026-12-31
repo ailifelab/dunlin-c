@@ -7,23 +7,34 @@ enum FileDropReader {
   private final class Batch: @unchecked Sendable {
     let lock = NSLock()
     var urls: [URL?]
-    var remaining: Int
+    var pending: IndexSet
     var completion: ((Result<[URL], Failure>) -> Void)?
     init(count: Int, completion: @escaping (Result<[URL], Failure>) -> Void) {
-      urls = Array(repeating: nil, count: count); remaining = count; self.completion = completion
+      urls = Array(repeating: nil, count: count)
+      pending = IndexSet(integersIn: 0..<count)
+      self.completion = completion
     }
     func resolve(_ index: Int, url: URL?) {
       lock.lock()
-      guard completion != nil else { lock.unlock(); return }
-      urls[index] = url; remaining -= 1
-      guard remaining == 0 else { lock.unlock(); return }
-      let result = urls.compactMap { $0 }, done = completion; completion = nil
+      // 同一项重复回调不能扣减其他项的等待次数，失败的项也只处理一次。
+      guard let done = completion, pending.remove(index) != nil else { lock.unlock(); return }
+      urls[index] = url
+      guard pending.isEmpty else { lock.unlock(); return }
+      let result = urls.compactMap { $0 }
       let complete = result.count == urls.count
+      completion = nil
+      // 定时器仍会持有批次对象，完成后立即释放已读取的路径。
+      urls.removeAll()
       lock.unlock()
-      DispatchQueue.main.async { done?(complete ? .success(result) : .failure(.unreadable)) }
+      DispatchQueue.main.async { done(complete ? .success(result) : .failure(.unreadable)) }
     }
     func timeout() {
-      lock.lock(); let done = completion; completion = nil; lock.unlock()
+      lock.lock()
+      let done = completion
+      completion = nil
+      urls.removeAll()
+      pending.removeAll()
+      lock.unlock()
       done?(.failure(.unreadable))
     }
   }
@@ -48,7 +59,11 @@ enum FileDropReader {
             url = URL(string: value)
           }
         }
-        if let value = url, value.isFileURL,
+        // 后续只使用本机绝对路径，不能把含额外 URL 成分或空字节的地址截成另一份文件。
+        if let value = url, value.isFileURL, value.path.hasPrefix("/"),
+          !value.path(percentEncoded: true).contains("%00"),
+          value.user == nil, value.password == nil, value.port == nil,
+          value.query == nil, value.fragment == nil,
           value.host == nil || value.host == "" || value.host == "localhost" {
           batch.resolve(index, url: value)
         } else { batch.resolve(index, url: nil) }

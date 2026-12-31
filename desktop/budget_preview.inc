@@ -1,6 +1,9 @@
 /* Native draft preparation. This file is included after the production runner
  * so it uses its exact prompt/plan builders and facade schema implementations. */
 #include "context_advice.h"
+#ifdef __APPLE__
+#include "../dunlin-compact/runtime/request_tools.h"
+#endif
 static const char *budget_preview_string(J *o,const char *key){
  J *v=get(o,key);
  if(!json_object_is_type(v,json_type_string))return NULL;
@@ -92,7 +95,62 @@ static int budget_preview_opaque(J *messages){
  }
  return 0;
 }
+#ifdef __APPLE__
+/* Swift 和 json-c 的字典遍历顺序不同。费用建议的来源和目标都要使用同一份
+ * 按键排序的请求。保留所有字段（含 null）、原始类型和数组次序，不改调用者的对象。 */
+static int budget_preview_key_compare(const void *a,const void *b){
+ return strcmp(*(const char *const *)a,*(const char *const *)b);
+}
+static int budget_preview_ordered(J *v,unsigned depth,J **out){
+ if(depth>64)return 0;
+ if(json_object_is_type(v,json_type_object)){
+  size_t n=(size_t)json_object_object_length(v),i=0;
+  const char **keys=n?calloc(n,sizeof *keys):NULL;
+  if(n&&!keys)return 0;
+  json_object_object_foreach(v,key,child){(void)child;keys[i++]=key;}
+  if(n>1)qsort(keys,n,sizeof *keys,budget_preview_key_compare);
+  J *copy=json_object_new_object();
+  for(i=0;copy&&i<n;i++){
+   J *value=NULL;
+   if(!budget_preview_ordered(get(v,keys[i]),depth+1,&value)||
+      json_object_object_add(copy,keys[i],value)!=0){
+    json_object_put(value);json_object_put(copy);copy=NULL;
+   }
+  }
+  free(keys);
+  *out=copy;return copy!=NULL;
+ }
+ if(json_object_is_type(v,json_type_array)){
+  J *copy=json_object_new_array();
+  if(!copy)return 0;
+  for(size_t i=0;i<json_object_array_length(v);i++){
+   J *value=NULL;
+   if(!budget_preview_ordered(json_object_array_get_idx(v,i),depth+1,&value)||
+      json_object_array_add(copy,value)!=0){
+    json_object_put(value);json_object_put(copy);return 0;
+   }
+  }
+  *out=copy;return 1;
+ }
+ /* json-c 可能保留源文本中的十进制写法。按同一 double 值编码，不舍入到固定精度。 */
+ if(json_object_is_type(v,json_type_double)){
+  *out=json_object_new_double(json_object_get_double(v));return *out!=NULL;
+ }
+ *out=json_object_get(v);return 1;
+}
+static J *budget_preview_run(dc_store *s,J *request);
 J *dc_budget_preview_request(dc_store *s,J *request){
+ if(!get(request,"referencePrice"))return budget_preview_run(s,request);
+ J *ordered=NULL;
+ if(!budget_preview_ordered(request,0,&ordered))return budget_preview_reply(NULL,"无法核对费用建议的请求。");
+ J *result=budget_preview_run(s,ordered);
+ json_object_put(ordered);
+ return result;
+}
+static J *budget_preview_run(dc_store *s,J *request){
+#else
+J *dc_budget_preview_request(dc_store *s,J *request){
+#endif
  const char *chat=budget_preview_string(request,"chat"),*model=budget_preview_string(request,"model");
  const char *input=budget_preview_string(request,"input");
  J *revision=get(request,"revision"),*policy=get(request,"context");
@@ -101,6 +159,12 @@ J *dc_budget_preview_request(dc_store *s,J *request){
     json_object_get_uint64(revision)>INT64_MAX||!json_object_is_type(policy,json_type_object))
   return budget_preview_reply(NULL,"预算预览参数无效或草稿过大。");
  const char *flags[]={"ptcOnly","inboxAutoTurn","approvalChannel"};
+#ifdef __APPLE__
+ J *interactive=NULL;
+ if(json_object_object_get_ex(request,"interactiveHost",&interactive)&&
+    !json_object_is_type(interactive,json_type_boolean))
+  return budget_preview_reply(NULL,"无效的交互宿主标志。");
+#endif
  for(size_t i=0;i<sizeof flags/sizeof *flags;i++)
   if(get(request,flags[i])&&!json_object_is_type(get(request,flags[i]),json_type_boolean))
    return budget_preview_reply(NULL,"预算预览的工作流选项无效。");
@@ -221,22 +285,43 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(!no_work_root&&!dc_project_tools_identity(&file_tools,
      budget_preview_string(binding,"device"),budget_preview_string(binding,"inode")))goto done;
  int dsh=0;const char *file_profile=budget_preview_string(cfg,"desktop_file_profile");
+#ifdef __APPLE__
+ /* 独立宿主可以像真实回合一样显式选择旧版文件工具。该设置只供本次
+  * 草稿计量，不能改写会话配置，也不允许未知值降级为默认工具。 */
+ if(json_object_object_get_ex(request,"desktop_file_profile",NULL)){
+  file_profile=budget_preview_string(request,"desktop_file_profile");
+  if(!file_profile||strcmp(file_profile,"dsh-rc3")){
+   snprintf(detail,sizeof detail,"无效的桌面文件工具配置。");goto done;
+  }
+  json_object_object_add(cfg,"desktop_file_profile",json_object_get(get(request,"desktop_file_profile")));
+ }
+#endif
  if(file_profile){if(strcmp(file_profile,"dsh-rc3"))goto done;dsh=1;}
+#ifdef __APPLE__
+ if(dsh)json_object_object_add(cfg,"tool_surface",json_object_new_string("legacy"));
+#endif
  if(dsh){dc_project_tools_enable_dsh_mutations(&file_tools);dc_project_tools_enable_dsh_glob_sampling(&file_tools);}
  int search_ready=dc_web_search_resolve_host(s,&search_host);
  if(search_ready&&!strcmp(policy_name,"ask"))dc_project_tools_web_search(&file_tools,&search_context);
  if(!strcmp(policy_name,"ask"))dc_project_tools_enable_web_fetch(&file_tools,dsh,dsh);
 #ifdef __APPLE__
- int local_command=!no_work_root&&!s->workspace_guest&&dc_workspace_local_command_available();
- if(!no_work_root&&(s->workspace_guest||local_command))
-  dc_project_tools_require_isolated_commands(&file_tools,s->workspace_guest!=NULL);
+ int local_command=!no_work_root&&dc_workspace_local_command_available();
+ if(!no_work_root)
+  dc_project_tools_require_isolated_commands(&file_tools,local_command?0:-1);
 #endif
  char disclosed[PATH_MAX]="",device[32],inode[32];
  int disclose=!no_work_root&&strcmp(policy_name,"noTools")&&
   dc_workspace_root(s,workspace,disclosed,device,inode)&&!strcmp(disclosed,workspace)&&
   !strcmp(device,budget_preview_string(binding,"device"))&&!strcmp(inode,budget_preview_string(binding,"inode"));
  if(disclose&&!dc_project_tools_bound_reads(&file_tools,disclosed))goto done;
+#ifdef __APPLE__
+ if(project_uses_shell_surface(s,disclose,dsh,0,policy_name))
+  dc_project_tools_converged_surface(&file_tools,1);
+#endif
  int prompt=prepare_desktop_prompt(s,cfg,project,enabled,1,0,unavailable,unbound,disclose,disclosed,policy_name);
+#ifdef __APPLE__
+ if(prompt==1&&disclose)append_host_facts(s,chat,cfg,disclosed,input);
+#endif
  if(prompt!=1){snprintf(detail,sizeof detail,prompt==2?"启用的 Skills 内容超过当前配置上限。":"无法准备当前系统指令。");goto done;}
  if(!unavailable)dc_project_tools_skills(&file_tools,s->directory,enabled);
  if(!unavailable&&(project||get(request,"projectContext"))){
@@ -262,8 +347,15 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(!dc_agents_tools(s,&file_tools,&agent_tools))goto done;
  const ah_tool_service *base=agent_tools.ctx?&agent_tools:&file_tools;
  settings_raw=copyjson(cfg);
- if(!project&&delegation&&s->ordinary_vault&&!agent_tools.ctx){
-  if(!settings_raw||!dc_agents_ordinary_tools(s,&file_tools,&agent_tools,chat,"preview",model,settings_raw,NULL,NULL))goto done;
+ int foreground=s->ordinary_vault!=NULL;
+#ifdef __APPLE__
+ /* 前台宿主只声明本次计量对应交互式输入。只读计量没有运行期凭据，
+  * 不取凭据、不派发任务，不将这个标记作为任何工具的执行授权。 */
+ foreground|=json_object_get_boolean(interactive)&&get(cfg,"desktop_profile_id");
+#endif
+ if(delegation&&!strcmp(policy_name,"ask")&&foreground&&!agent_tools.ctx){
+  if(!settings_raw||!dc_agents_ordinary_tools(s,&file_tools,&agent_tools,
+      project?budget_preview_string(project,"id"):NULL,chat,"preview",model,settings_raw,NULL,NULL,NULL))goto done;
   if(agent_tools.ctx)base=&agent_tools;
  }
  if(delegation){
@@ -279,6 +371,27 @@ J *dc_budget_preview_request(dc_store *s,J *request){
   if(!dc_background_tools(&background,&background_tools))goto done;
   base=&background_tools;
  }
+#ifdef __APPLE__
+ /* 只借用正式链路的定义，避免预览创建发现会话、登记程序或取得远程凭据。 */
+ ah_tool_service docker_tools={0},ssh_tools={0},discovery_tools={0},host_tools={0};
+ dc_docker_tool_run docker={.base=base,.turn=&history_run,.root=workspace,.effects=background.effects};
+ dc_ssh_tool_run ssh={.effects=background.effects};
+ dc_discovery_run discovery={0};
+ dc_host_exec_run host={.discovery=&discovery,.effects=background.effects};
+ if(delegation){
+  if(!dc_docker_tools(&docker,&docker_tools))goto done;
+  ssh.base=&docker_tools;
+  ssh_tools=(ah_tool_service){.ctx=&ssh,.schema=dc_ssh_tool_schema};
+  base=&ssh_tools;
+  if(s->discovery){
+   discovery.base=base;
+   discovery_tools=(ah_tool_service){.ctx=&discovery,.schema=dc_discovery_tool_schema};
+   host.base=&discovery_tools;
+   host_tools=(ah_tool_service){.ctx=&host,.schema=dc_host_exec_tool_schema};
+   base=&host_tools;
+  }
+ }
+#endif
  dc_shell_tools_run shell={.base=base,.turn=&history_run,.root=workspace,
   .device=background.device,.inode=background.inode};
  int persistent_shell=delegation&&!strcmp(policy_name,"ask")&&s->shell_pool&&dc_permissions_shell_enabled(s,chat);
@@ -294,6 +407,11 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  dc_attachment_tools attachment={s,chat,base,0,dsh&&delegation};
  ah_tool_service attachment_adapter=dc_attachment_read_tools(&attachment);
  if(dsh&&delegation)base=&attachment_adapter;
+#ifdef __APPLE__
+ dc_memory_tools memory_tools={s,chat,base,&file_tools};
+ ah_tool_service memory_adapter=dc_memory_adapter(&memory_tools);
+ if(project_has_memory_index(s,delegation,0))base=&memory_adapter;
+#endif
  lease preview_session={.store=s,.id=chat,.run=""};
  dc_plan_run plan={.session=&preview_session,.base=base};
  ah_tool_service plan_tools={&plan,dc_plan_tool_schema,dc_plan_tool_check,dc_plan_tool_call};
@@ -302,6 +420,18 @@ J *dc_budget_preview_request(dc_store *s,J *request){
  if(delegation)base=&goal_tools;
  tools=base->schema(base->ctx);
  if(!json_object_is_type(tools,json_type_array))goto done;
+#ifdef __APPLE__
+ /* 运行时会按模型的工具时限收紧调用参数。预览也必须计量同一份请求定义，
+  * 否则临界窗口会误报超限，快照的工具摘要也与发送时不同。 */
+ if(json_object_array_length(tools)){
+  J *timeout=get(cfg,"tool_timeout_ms");
+  unsigned budget=timeout?(unsigned)json_object_get_int64(timeout):ah_default_limits().tool_timeout_ms;
+  J *actual=dunlin_request_tools(tools,budget);
+  if(!actual)goto done;
+  json_object_put(tools);
+  tools=actual;
+ }
+#endif
  history=json_object_new_array();if(!history)goto done;
  for(size_t i=0;prior&&i<json_object_array_length(prior);i++)
   if(json_object_array_add(history,json_object_get(json_object_array_get_idx(prior,i))))goto done;

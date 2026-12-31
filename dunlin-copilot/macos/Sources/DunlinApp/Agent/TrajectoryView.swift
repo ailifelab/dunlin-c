@@ -10,15 +10,15 @@ struct TrajectoryUsage: Decodable {
   let partial: Bool
 
   var title: String {
-    let label = partial ? "已记录用量" : "Token 用量"
+    let label = partial ? appText("trajectory.recorded_usage_9e63c63db") : appText("trajectory.token_usage_c3350517b")
     guard let totalTokens else { return label }
     return "\(label) \(totalTokens.formatted()) Token"
   }
 
   var breakdown: String? {
     var counts: [String] = []
-    if let inputTokens { counts.append("输入 \(inputTokens.formatted())") }
-    if let outputTokens { counts.append("输出 \(outputTokens.formatted())") }
+    if let inputTokens { counts.append(appText("trajectory.enter_d144654fa", "\(inputTokens.formatted())")) }
+    if let outputTokens { counts.append(appText("trajectory.output_7732c6d72", "\(outputTokens.formatted())")) }
     return counts.isEmpty ? nil : counts.joined(separator: " · ")
   }
 }
@@ -47,60 +47,60 @@ struct TrajectoryEvent: Decodable, Identifiable {
   var workflowActivity: [String] { workflowActivityLabels(in: body) }
   var title: String {
     switch kind {
-    case "turn.start": return "回合开始"
-    case "turn.end": return "回合返回"
-    case "model.request": return "模型请求 · 输入"
-    case "model.response": return "模型响应 · 输出"
-    case "model.metrics": return "模型用量与耗时"
-    case "model.visible_text": return "流式可见文本"
-    case "model.first_visible_text": return "收到本次请求的首段文本"
-    case "model.request.end": return "本次提议检查结束"
-    case "model.proposal_retry", "tool.required_retry": return "提议未通过，准备重试"
-    case "model.progress": return "等待模型响应"
-    case "agent.workflow.progress": return workflowActivity.last ?? "工作流进度"
-    case "approval.request": return "检查工具权限"
-    case "approval.model": return "模型评审中"
-    case "approval.model.end": return "模型评审结束"
-    case "approval.manual": return "等待你确认"
-    case "approval.readonly": return "自动放行 · 已核验只读"
-    case "approval.envelope": return "授权依据"
+    case "turn.start": return appText("trajectory.rounds_begin_e8ffbc807")
+    case "turn.end": return appText("trajectory.round_back_cd844be86")
+    case "model.request": return appText("trajectory.model_request_enter_42bc41912")
+    case "model.response": return appText("trajectory.model_response_output_1cd212a9c")
+    case "model.metrics": return appText("trajectory.model_usage_versus_time_consum_8d239f605")
+    case "model.visible_text": return appText("trajectory.fluid_visible_text_23dbf03a8")
+    case "model.first_visible_text": return appText("trajectory.first_paragraph_request_29663f8eb")
+    case "model.request.end": return appText("trajectory.proposal_closed_2b1191831")
+    case "model.proposal_retry", "tool.required_retry": return appText("trajectory.proposal_adopted_762a68f80")
+    case "model.progress": return appText("trajectory.waiting_model_response_a304ae4ae")
+    case "agent.workflow.progress": return workflowActivity.last ?? appText("trajectory.workflow_progress_cb4c845b0")
+    case "approval.request": return appText("trajectory.check_tool_permissions_5c89166ef")
+    case "approval.model": return appText("trajectory.model_evaluation_process_6b60135b8")
+    case "approval.model.end": return appText("trajectory.model_evaluation_over_edecbfc9d")
+    case "approval.manual": return appText("trajectory.waiting_confirmation_e47bea01c")
+    case "approval.readonly": return appText("trajectory.automatically_release_verifyed_5fdc61d5f")
+    case "approval.envelope": return appText("trajectory.basis_authorization_7f8a625f5")
     case "approval.decision":
-      let outcome = fields["committed"]?.formatted == "false" ? "未提交" :
-        fields["interrupted"]?.formatted == "true" ? "已中断" :
-        fields["allowed"]?.formatted == "true" ? "已放行" : "已拒绝"
+      let outcome = fields["committed"]?.formatted == "false" ? appText("trajectory.submitted_8032af4a5") :
+        fields["interrupted"]?.formatted == "true" ? appText("permission_mode_picker.interrupted_88cf2dc00") :
+        fields["allowed"]?.formatted == "true" ? appText("trajectory.released_78de59f65") : appText("grant_cancellation.rejected_f098218a3")
       let via: String?
       if case .string(let value)? = fields["via"] { via = value } else { via = nil }
       switch via {
-      case "host_policy": return "自动放行 · 工作区规则 · " + outcome
-      case "full_access": return "自动放行 · 完全访问 · " + outcome
-      case "model_review": return "模型评审 · " + outcome
-      case "manual": return "人工确认 · " + outcome
-      case "turn_class": return "复用本回合同类批准 · " + outcome
-      default: return "授权决定 · " + outcome
+      case "host_policy": return appText("trajectory.automatically_release_workspac_7cfef942a") + outcome
+      case "full_access": return appText("trajectory.automatically_release_full_acc_031963293") + outcome
+      case "model_review": return appText("trajectory.model_evaluation_c1fc43e87") + outcome
+      case "manual": return appText("trajectory.manual_confirmation_61631608b") + outcome
+      case "turn_class": return appText("trajectory.re_approve_same_approval_58f07ddf3") + outcome
+      default: return appText("trajectory.delegation_authority_77802278d") + outcome
       }
-    case "tool.pre_execute": return "工具执行前检查通过"
-    case "tool.start": return "开始调用工具"
-    case "tool.post_execute": return "工具已返回，待提交"
-    case "tool.finalized": return "工具结果已持久提交"
-    case "tool.result": return "工具结果通知"
-    case "tool.outcome_unknown": return "外部效果未知"
-    case "source.committed": return "聊天原文已提交"
-    case "context.compacting": return "正在压缩上下文"
-    case "context.model.request": return "摘要模型请求 · 输入"
-    case "context.model.response": return "摘要模型响应 · 输出"
-    case "context.model.metrics": return "摘要模型用量与耗时"
-    case "context.model.end": return "摘要请求结束"
+    case "tool.pre_execute": return appText("trajectory.check_pass_before_tool_f8b9f05e7")
+    case "tool.start": return appText("trajectory.start_call_tool_725614180")
+    case "tool.post_execute": return appText("trajectory.tool_returned_submitted_96bb2a199")
+    case "tool.finalized": return appText("trajectory.results_tool_574384f54")
+    case "tool.result": return appText("trajectory.notification_tool_results_86094aac2")
+    case "tool.outcome_unknown": return appText("trajectory.external_effects_unknown_305450f63")
+    case "source.committed": return appText("trajectory.chat_text_saved_9a7240e7b")
+    case "context.compacting": return appText("trajectory.compressing_context_97ac80033")
+    case "context.model.request": return appText("trajectory.summary_model_request_input_dcac2bff6")
+    case "context.model.response": return appText("trajectory.summary_model_response_output_b7caca8dd")
+    case "context.model.metrics": return appText("trajectory.summary_model_usage_53e075551")
+    case "context.model.end": return appText("trajectory.summary_request_closed_a1b4e63e8")
     case "context.summary.grounding":
       let kept = fields["kept"]?.formatted ?? "0"
       let dropped = fields["dropped"]?.formatted ?? "0"
-      return "摘要原文核对 · kept=\(kept), dropped=\(dropped)"
-    case "context.compacted": return "派生上下文已应用"
-    case "knowledge.context": return "知识引用已选取"
-    case "admission.result": return "回合准入结果"
-    case "file.operation.request": return "用户确认文件回退"
-    case "file.operation.result": return "文件回退结果"
-    case "file.operation.rejected": return "文件回退检查未通过"
-    case "recovery.abandoned": return "用户结束回合，保留未决记录"
+      return appText("trajectory.summary_check_original_languag_8fa4f935d", "\(kept)", "\(dropped)")
+    case "context.compacted": return appText("trajectory.context_applied_dd0dd27d2")
+    case "knowledge.context": return appText("trajectory.knowledge_reference_selected_007ac6247")
+    case "admission.result": return appText("trajectory.round_access_results_85d3aada7")
+    case "file.operation.request": return appText("trajectory.user_confirm_file_back_db88cf19c")
+    case "file.operation.result": return appText("trajectory.file_back_result_9efb92194")
+    case "file.operation.rejected": return appText("trajectory.document_exit_check_failed_db1d1a44a")
+    case "recovery.abandoned": return appText("trajectory.user_ends_round_866c4635b")
     default: return kind
     }
   }
@@ -223,9 +223,20 @@ private struct TraceIntervalBar: View {
   }
 }
 extension WorkspaceStore {
-  func readTrajectory<T: Decodable>(
-    _ body: [String: Any], as: T.Type, completion: @escaping (WorkspaceReply<T>) -> Void
-  ) { readLocalView(body, as: T.self, completion: completion) }
+  func readTurnView<T: Decodable>(
+    _ op: String, chat: String, through: Int?, request: ReferenceWritableKeyPath<WorkspaceStore, UUID>,
+    as: T.Type, completion: @escaping (WorkspaceReply<T>) -> Void
+  ) {
+    let id = UUID(), stamp = chatStreamRunID
+    self[keyPath: request] = id
+    var query: [String: Any] = ["op": op, "chat": chat]
+    if let through { query["through"] = through }
+    readLocalView(query, as: T.self) { reply in
+      guard self.selected == chat, self[keyPath: request] == id,
+        self.chatStreamRunID == stamp else { return }
+      completion(reply)
+    }
+  }
   func readLocalView<T: Decodable>(
     _ body: [String: Any], as: T.Type, completion: @escaping (WorkspaceReply<T>) -> Void
   ) {
@@ -235,28 +246,33 @@ extension WorkspaceStore {
     let path = directory.path
     let principal = currentIdentity?.id ?? ""
     let epoch = identityEpoch
-    DispatchQueue.global(qos: .utility).async {
+    let read = DispatchWorkItem {
       let result =
         self.decode(dc_read_identity_view(path, principal, raw), as: WorkspaceReply<T>.self)
-        ?? WorkspaceReply(ok: false, error: "本地记录暂不可读，原始数据仍保留。", data: nil)
+        ?? WorkspaceReply(ok: false, error: appText("trajectory.local_records_readable_569f55131"), data: nil)
       DispatchQueue.main.async { if self.identityEpoch == epoch { completion(result) } }
+    }
+    if body["op"] as? String == "permissions.shell.get" {
+      scheduleShellRead(read)
+    } else {
+      DispatchQueue.global(qos: .utility).async(execute: read)
     }
   }
 }
 private func traceStatus(_ value: String) -> String {
   switch value {
-  case "recording": return "运行中"
-  case "completed": return "已完成"
-  case "interrupted": return "进程中断"
-  case "unknown": return "效果未知"
-  case "abandoned_unknown": return "已结束 · 效果未知"
-  case "abandoned": return "已由用户结束"
-  case "cancelled": return "已停止"
-  case "denied": return "调用受阻"
-  case "failed": return "失败"
-  case "budget": return "预算用尽"
-  case "timeout": return "超时"
-  case "busy": return "准入未通过"
+  case "recording": return appText("agent_activity.running_1f0eb99b7")
+  case "completed": return appText("agent_collaboration.completed_f28461bb4")
+  case "interrupted": return appText("trajectory.process_interrupted_4c67dc5ae")
+  case "unknown": return appText("tool_records.effect_unknown_f7ddf906e")
+  case "abandoned_unknown": return appText("trajectory.over_working_8967f071a")
+  case "abandoned": return appText("trajectory.ended_user_dfc982cb1")
+  case "cancelled": return appText("grant.stopped_f006455e3")
+  case "denied": return appText("tool_records.call_blocked_092a2c5c2")
+  case "failed": return appText("common.failed")
+  case "budget": return appText("trajectory.budget_exhausted_bcc889a92")
+  case "timeout": return appText("trajectory.timeout_e512cf016")
+  case "busy": return appText("trajectory.access_denied_c520940ed")
   default: return value
   }
 }
@@ -265,12 +281,12 @@ private func milliseconds(_ value: Int64) -> String {
 }
 private func trajectoryError(_ value: String?) -> String {
   switch value {
-  case "trace_cache_unavailable": return "轨迹缓存暂不可用，聊天原文仍保留。"
-  case "chat_not_found": return "当前聊天已移除或暂不可读。"
-  case "trace_not_found": return "此轨迹已清理或超过保留限额。"
-  case "trace_storage_error": return "轨迹缓存读取未完成，请刷新后重试。"
-  case "invalid_trace_query", "invalid_trace_settings": return "轨迹查询或配额参数无效。"
-  default: return value ?? "轨迹操作未完成"
+  case "trace_cache_unavailable": return appText("trajectory.track_cache_available_a9dddc5e6")
+  case "chat_not_found": return appText("trajectory.get_message_7a5e26de0")
+  case "trace_not_found": return appText("trajectory.trajectory_cleared_2b0f663a2")
+  case "trace_storage_error": return appText("trajectory.track_cache_complete_1e2c3d5b8")
+  case "invalid_trace_query", "invalid_trace_settings": return appText("trajectory.track_query_quota_parameter_7e09706b9")
+  default: return value ?? appText("trajectory.track_operation_completed_c810db3e0")
   }
 }
 
@@ -289,6 +305,7 @@ struct TrajectoryView: View {
   @State private var submittedQuery = ""
   @State private var error = ""
   @State private var exportValue: TraceExport?
+  @State private var exportRequest = UUID()
   private let tick = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
   private var segments: [TrajectorySegment] { segmentWindow.items }
   private var events: [TrajectoryEvent] { eventWindow.items }
@@ -318,7 +335,7 @@ struct TrajectoryView: View {
         active[key] = result.count
         result.append(
           TraceInterval(
-            id: e.id, title: isModel ? "模型 \(e.attempt)" : isApproval ? e.title : "工具提交",
+            id: e.id, title: isModel ? appText("trajectory.model_636e3deff", "\(e.attempt)") : isApproval ? e.title : appText("trajectory.tool_submission_e324f282a"),
             start: e.ms, end: nil, color: e.color))
       } else if isEnd, let i = active.removeValue(forKey: key) {
         result[i].end = e.ms
@@ -330,16 +347,16 @@ struct TrajectoryView: View {
     VStack(spacing: 0) {
       HStack(spacing: 16) {
         VStack(alignment: .leading, spacing: 5) {
-          Text("运行轨迹").font(.title2.weight(.semibold))
-          Text(store.selectedChat?.title ?? "聊天").font(.callout).foregroundStyle(.secondary)
+          Text(appText("settings.activity")).font(.title2.weight(.semibold))
+          Text(store.selectedChat?.title ?? appText("common.chat")).font(.callout).foregroundStyle(.secondary)
         }
         Spacer()
         if store.busy {
           ProgressView().controlSize(.small)
-          Text("实时观察").font(.caption).foregroundStyle(.secondary)
+          Text(appText("trajectory.real_time_observation_a26f20d53")).font(.caption).foregroundStyle(.secondary)
         }
         if store.trajectoryRunFocus != nil {
-          Button("显示全部回合") {
+          Button(appText("trajectory.show_all_rounds_5402ca952")) {
             store.trajectoryRunFocus = nil
             store.trajectoryCallFocus = nil
             query = ""
@@ -350,21 +367,24 @@ struct TrajectoryView: View {
         Button {
           reloadSegments()
         } label: {
-          Label("刷新", systemImage: "arrow.clockwise")
+          Label(appText("common.refresh"), systemImage: "arrow.clockwise")
         }.accessibilityIdentifier("trajectory.refresh")
-        Button("导出…") { export() }.disabled(segmentID == nil).accessibilityIdentifier(
+        Button(appText("trajectory.export_summary_ce6b06a28")) { export(summaryOnly: true) }.disabled(segmentID == nil).accessibilityIdentifier(
           "trajectory.export")
         Menu {
-          Button("清理此聊天轨迹…", role: .destructive) { clear() }.disabled(store.busy)
+          Button(appText("trajectory.export_desensitization_details_5754f8a7f")) { export(summaryOnly: false) }.disabled(segmentID == nil)
+            .accessibilityIdentifier("trajectory.export.details")
+          Divider()
+          Button(appText("trajectory.clear_chat_track_5a97b1af0"), role: .destructive) { clear() }.disabled(store.busy)
         } label: {
           Image(systemName: "ellipsis")
-        }.accessibilityLabel("轨迹操作").menuIndicator(.hidden).help("轨迹操作")
-        if !embedded { SheetDismissButton("完成", dismiss: dismiss).keyboardShortcut(.cancelAction) }
+        }.accessibilityLabel(appText("trajectory.trail_operations_6f00152e1")).menuIndicator(.hidden).help(appText("trajectory.trail_operations_6f00152e1"))
+        if !embedded { SheetDismissButton(appText("common.done"), dismiss: dismiss).keyboardShortcut(.cancelAction) }
       }.padding(24)
       Divider()
       HSplitView {
         VStack(alignment: .leading, spacing: 0) {
-          Text("回合与恢复记录").font(.headline).padding(16)
+          Text(appText("trajectory.rounds_restore_records_66857f8ec")).font(.headline).padding(16)
           List(selection: $segmentID) {
             ForEach(segments) { s in
               VStack(alignment: .leading, spacing: 6) {
@@ -373,7 +393,7 @@ struct TrajectoryView: View {
                   Spacer()
                   if s.partial {
                     Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).help(
-                      "此轨迹存在省略或中断")
+                      appText("trajectory.there_omission_interruption_83aba5aba"))
                   }
                 }
                 HStack {
@@ -390,16 +410,16 @@ struct TrajectoryView: View {
                   Date(timeIntervalSince1970: Double(s.started) / 1000),
                   format: .dateTime.month().day().hour().minute().second()
                 ).font(.caption2).foregroundStyle(.secondary)
-                Text("回合 \(s.run.prefix(8)) · \(s.protocol)").font(.caption2.monospaced())
+                Text(appText("trajectory.round_fe7bc1911", "\(s.run.prefix(8))", "\(s.protocol)")).font(.caption2.monospaced())
                   .foregroundStyle(.tertiary)
               }.padding(.vertical, 7).tag(s.id)
             }
           }.listStyle(.sidebar).accessibilityIdentifier("trajectory.segments")
           if segmentWindow.more {
-            Button("更早的回合") { reloadSegments(.older) }.padding(12)
+            Button(appText("trajectory.early_rounds_1c32b86d7")) { reloadSegments(.older) }.padding(12)
           }
           if segments.isEmpty {
-            Text("此聊天还没有可用轨迹。关闭记录期间的运行不会补造轨迹。").font(.caption).foregroundStyle(.secondary).padding(
+            Text(appText("trajectory.chat_does_yet_7245266bb")).font(.caption).foregroundStyle(.secondary).padding(
               16)
           }
         }.frame(minWidth: 220, idealWidth: 245, maxWidth: 300).background(.regularMaterial)
@@ -409,7 +429,7 @@ struct TrajectoryView: View {
               Text(traceStatus(segment.status)).font(.headline)
               Spacer()
               if let first = segment.firstText {
-                Text("开始后 \(milliseconds(first)) 收到首段文本").font(.caption).foregroundStyle(.secondary)
+                Text(appText("trajectory.after_starting_received_first__5f5737887", "\(milliseconds(first))")).font(.caption).foregroundStyle(.secondary)
               }
             }
             if let usage = segment.usage {
@@ -419,40 +439,40 @@ struct TrajectoryView: View {
                   Text(counts).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 if usage.partial {
-                  Text("当前用量可能尚未完整记录。").font(.caption).foregroundStyle(.secondary)
+                  Text(appText("trajectory.usage_may_c8c60f0aa")).font(.caption).foregroundStyle(.secondary)
                 }
               }.accessibilityElement(children: .combine).accessibilityIdentifier("trajectory.usage")
             } else {
-              Text("暂无 Token 用量").font(.caption).foregroundStyle(.secondary)
+              Text(appText("trajectory.available_token_ba30646dc")).font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("trajectory.usage")
             }
             if segment.partial {
-              Label("轨迹存在缺口；不能据此判定外部效果未发生。", systemImage: "exclamationmark.triangle").font(.caption)
+              Label(appText("trajectory.there_gap_381cd10d0"), systemImage: "exclamationmark.triangle").font(.caption)
                 .foregroundStyle(.orange)
             }
-            Text("模型响应结束、工具结果提交和回合结束分别记录。缺失用量不会显示为 0。").font(.caption).foregroundStyle(.secondary)
+            Text(appText("trajectory.model_response_ends_tool_resul_0db9f412d")).font(.caption).foregroundStyle(.secondary)
             if !intervals.isEmpty { timeline }
             HStack {
-              Picker("事件", selection: $kind) {
-                Text("全部").tag("")
-                Text("模型").tag("model.")
-                Text("工具").tag("tool.")
-                Text("工作流").tag("agent.workflow.progress")
-                Text("授权").tag("approval.")
-                Text("上下文").tag("context.")
-                Text("文件回退").tag("file.")
-                Text("原文").tag("source.")
+              Picker(appText("trajectory.events_c560201b3"), selection: $kind) {
+                Text(appText("trajectory.all_5c55a6793")).tag("")
+                Text(appText("settings.models")).tag("model.")
+                Text(appText("tool_records.tools_5ca6730d4")).tag("tool.")
+                Text(appText("trajectory.workstream_c71d0bca4")).tag("agent.workflow.progress")
+                Text(appText("trajectory.authorization_6cf2531ab")).tag("approval.")
+                Text(appText("trajectory.context_6fc38ef36")).tag("context.")
+                Text(appText("trajectory.file_back_93f076106")).tag("file.")
+                Text(appText("trajectory.original_354b28c85")).tag("source.")
               }.labelsHidden().frame(width: 120)
-              TextField("搜索轨迹内容", text: $query).textFieldStyle(.roundedBorder).onSubmit {
+              TextField(appText("trajectory.search_trajectory_content_4fc92e174"), text: $query).textFieldStyle(.roundedBorder).onSubmit {
                 reloadEvents()
               }.accessibilityIdentifier("trajectory.search")
-              Button("查找") { reloadEvents() }
+              Button(appText("tool_records.find_3003318e7")) { reloadEvents() }
             }
             ScrollViewReader { proxy in
               ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                   if eventWindow.more {
-                    Button("加载更早的事件") { reloadEvents(.older) }.frame(maxWidth: .infinity)
+                    Button(appText("trajectory.load_earlier_events_661c9ca76")) { reloadEvents(.older) }.frame(maxWidth: .infinity)
                       .padding(8)
                   }
                   ForEach(events.sorted { $0.id < $1.id }) { e in
@@ -468,8 +488,8 @@ struct TrajectoryView: View {
                           Text(e.title).font(.callout.weight(.medium))
                           HStack {
                             Text("+" + milliseconds(e.ms))
-                            if e.attempt > 0 { Text("尝试 \(e.attempt)") }
-                            if e.partial { Text("部分记录").foregroundStyle(.orange) }
+                            if e.attempt > 0 { Text(appText("trajectory.try_3089ab61d", "\(e.attempt)")) }
+                            if e.partial { Text(appText("trajectory.partial_records_3442356d6")).foregroundStyle(.orange) }
                           }.font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -491,8 +511,8 @@ struct TrajectoryView: View {
             }
           } else {
             ContentUnavailableView(
-              "选择一个回合", systemImage: "point.3.connected.trianglepath.dotted",
-              description: Text("查看模型请求、工具执行和授权的先后关系。"))
+              appText("trajectory.select_round_9ffa75e5a"), systemImage: "point.3.connected.trianglepath.dotted",
+              description: Text(appText("trajectory.view_sequence_model_57fb4310d")))
           }
         }.padding(20).frame(minWidth: 380, idealWidth: 470)
         inspector.frame(minWidth: 280, idealWidth: 340, maxWidth: 440)
@@ -527,19 +547,19 @@ struct TrajectoryView: View {
   }
   private var inspector: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("事件详情").font(.headline)
+      Text(appText("trajectory.event_details_c039ca857")).font(.headline)
       if let detail {
         Text(detail.title).font(.callout.weight(.medium))
-        LabeledContent("距本次运行开始", value: milliseconds(detail.ms)).font(.caption)
-        if detail.attempt > 0 { LabeledContent("模型尝试", value: "\(detail.attempt)").font(.caption) }
+        LabeledContent(appText("trajectory.start_operation_373b428e0"), value: milliseconds(detail.ms)).font(.caption)
+        if detail.attempt > 0 { LabeledContent(appText("trajectory.model_try_55dc2bfe2"), value: "\(detail.attempt)").font(.caption) }
         if detail.kind.contains("metrics") {
-          Text("耗时包含请求至响应结束。字节数不含 HTTP 头；不可用的 token 统计保持缺失。首段文本延迟不是所有模型的首 token 延迟。").font(.caption)
+          Text(appText("trajectory.time_consuming_contains_reques_ed6812958")).font(.caption)
             .foregroundStyle(.secondary)
         }
         if let sequence = detail.sourceSequence, let content = detail.fields["content"],
           case .string = content
         {
-          Button("定位聊天原文 \(sequence+1)") {
+          Button(appText("trajectory.positioning_chat_original_ab69583d4", "\(sequence+1)")) {
             store.jumpToToolSource(sequence)
             if !embedded { dismiss() }
           }.accessibilityIdentifier("trajectory.source")
@@ -547,7 +567,7 @@ struct TrajectoryView: View {
         ScrollView {
           if detail.kind == "agent.workflow.progress" {
             let labels = detail.workflowActivity
-            Text(labels.isEmpty ? "此事件没有可显示的阶段或子任务状态。" : labels.joined(separator: "\n"))
+            Text(labels.isEmpty ? appText("trajectory.event_stage_837f517c2") : labels.joined(separator: "\n"))
               .frame(maxWidth: .infinity, alignment: .leading)
           } else {
             Text(detail.body.formatted).font(.system(.caption, design: .monospaced)).textSelection(
@@ -555,9 +575,9 @@ struct TrajectoryView: View {
             ).frame(maxWidth: .infinity, alignment: .leading)
           }
         }
-        if detail.partial { Text("详情因记录策略或本地限额有所省略。").font(.caption).foregroundStyle(.orange) }
+        if detail.partial { Text(appText("trajectory.details_omitted_because_1e689005e")).font(.caption).foregroundStyle(.orange) }
       } else {
-        Text("选择事件查看输入、输出、时序与来源。").font(.callout).foregroundStyle(.secondary)
+        Text(appText("trajectory.select_event_see_d8c4798f7")).font(.callout).foregroundStyle(.secondary)
         Spacer()
       }
     }.padding(20).background(Color(nsColor: .controlBackgroundColor))
@@ -566,7 +586,7 @@ struct TrajectoryView: View {
     let scale = max(1, segment?.duration ?? events.map(\.ms).max() ?? 1)
     return VStack(alignment: .leading, spacing: 7) {
       HStack {
-        Text("当前已加载事件的时序").font(.caption.weight(.medium))
+        Text(appText("trajectory.sequence_events_loaded_89f069d19")).font(.caption.weight(.medium))
         Spacer()
         Text(milliseconds(scale)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
       }
@@ -576,8 +596,8 @@ struct TrajectoryView: View {
             HStack(spacing: 10) {
               Text(phase.title).font(.caption).frame(width: 68, alignment: .leading)
               TraceIntervalBar(phase: phase, scale: scale).frame(height: 9).help(
-                phase.end.map { milliseconds($0 - phase.start) } ?? "当前筛选或分页中没有结束记录；没有推算完成时间")
-              Text(phase.end.map { milliseconds($0 - phase.start) } ?? "结束未显示").font(
+                phase.end.map { milliseconds($0 - phase.start) } ?? appText("trajectory.end_record_694e3f2b9"))
+              Text(phase.end.map { milliseconds($0 - phase.start) } ?? appText("trajectory.end_showed_bbe8d70bb")).font(
                 .caption2.monospacedDigit()
               ).foregroundStyle(.secondary).frame(width: 57, alignment: .trailing)
             }
@@ -592,6 +612,7 @@ struct TrajectoryView: View {
     segmentID = nil
     selectedEvent = nil
     error = ""
+    exportRequest = UUID()
     exportValue = nil
   }
 
@@ -602,7 +623,7 @@ struct TrajectoryView: View {
     func read(_ cursor: Int64, accumulated: [Item]) {
       var request = body
       if cursor > 0 { request["before"] = cursor }
-      store.readTrajectory(request, as: TrajectoryPage<Item>.self) { reply in
+      store.readLocalView(request, as: TrajectoryPage<Item>.self) { reply in
         guard current() else { return }
         guard let page = reply.data, reply.ok else { completion(reply); return }
         let items = accumulated + page.items
@@ -679,15 +700,25 @@ struct TrajectoryView: View {
     }
   }
 
-  private func export() {
+  private func export(summaryOnly: Bool) {
     guard let segmentID else { return }
     let requestChat = chat
-    store.readTrajectory(
-      ["op": "trace.export", "chat": requestChat, "segment": segmentID], as: JSONValue.self
+    let request = UUID()
+    exportRequest = request
+    store.readLocalView(
+      ["op": "trace.export", "chat": requestChat, "segment": segmentID, "summaryOnly": summaryOnly],
+      as: JSONValue.self
     ) { r in
-      guard chat == requestChat, self.segmentID == segmentID else { return }
+      guard exportRequest == request, chat == requestChat, self.segmentID == segmentID else { return }
       if let value = r.data, r.ok {
-        exportValue = TraceExport(text: value.formatted)
+        // 旧版读取服务可能忽略摘要选项，不能把正文当作安全摘要展示。
+        if summaryOnly {
+          guard case .object(let fields) = value, case .bool(false)? = fields["payloadsIncluded"] else {
+            error = appText("trajectory.unable_generate_textless_traje_989169116")
+            return
+          }
+        }
+        exportValue = TraceExport(text: value.formatted, summaryOnly: summaryOnly)
       } else {
         error = trajectoryError(r.error)
       }
@@ -695,10 +726,10 @@ struct TrajectoryView: View {
   }
   private func clear() {
     let alert = NSAlert()
-    alert.messageText = "清理此聊天的运行轨迹？"
-    alert.informativeText = "已结束的轨迹片段将被永久清理，不能补回当时的请求和时序。聊天原文、项目文件与授权审计保留。"
-    alert.addButton(withTitle: "清理轨迹")
-    alert.addButton(withTitle: "取消")
+    alert.messageText = appText("trajectory.clear_running_track_2c260ecd3")
+    alert.informativeText = appText("trajectory.completed_track_segment_863cfa6d6")
+    alert.addButton(withTitle: appText("trajectory.clear_track_214bf6825"))
+    alert.addButton(withTitle: appText("common.cancel"))
     alert.buttons[0].keyEquivalent = ""
     alert.window.defaultButtonCell = nil
     guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -717,6 +748,7 @@ struct TrajectoryView: View {
 struct TraceExport: Identifiable {
   let id = UUID()
   let text: String
+  var summaryOnly = false
 }
 struct TraceExportView: View {
   let value: TraceExport
@@ -724,8 +756,10 @@ struct TraceExportView: View {
   @State private var error = ""
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("导出轨迹预览").font(.title2.weight(.semibold))
-      Text("已移除模型密钥及结构化敏感字段。用户文本、文件内容和命令输出仍可能包含私人信息，请检查后保存或分享。此导出只包含所选运行片段。").font(.callout)
+      Text(appText("trajectory.export_track_preview_58add01ae")).font(.title2.weight(.semibold))
+      Text(value.summaryOnly
+        ? appText("trajectory.summary_contains_only_cf98f7c30")
+        : appText("trajectory.model_key_structured_a165d1421")).font(.callout)
         .foregroundStyle(.secondary)
       ScrollView {
         Text(value.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).frame(
@@ -734,8 +768,8 @@ struct TraceExportView: View {
       HStack {
         Text(error).foregroundStyle(.red)
         Spacer()
-        SheetDismissButton("取消", dismiss: dismiss)
-        Button("保存 JSON…") { save() }.buttonStyle(.borderedProminent)
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss)
+        Button(appText("trajectory.save_json_3660d71ac")) { save() }.buttonStyle(.borderedProminent)
       }
     }.padding(28).frame(width: 820, height: 650)
   }
@@ -755,45 +789,45 @@ struct TrajectorySettingsView: View {
   @State private var quota = 64
   @State private var error = ""
   var body: some View {
-    SettingsPanel("本地运行轨迹") {
+    SettingsPanel(appText("trajectory.local_run_tracks_58afa174e")) {
       if let status, status.available {
-        LabeledContent("记录模型与工具运行轨迹") {
+        LabeledContent(appText("trajectory.recording_trajectory_models_d0c6536d4")) {
           Toggle(
-            "记录模型与工具运行轨迹",
+            appText("trajectory.recording_trajectory_models_d0c6536d4"),
             isOn: Binding(get: { status.enabled ?? false }, set: { update(["enabled": $0]) })
           ).labelsHidden().accessibilityIdentifier("trajectory.enabled")
         }
-        LabeledContent("保留脱敏后的输入与输出详情") {
+        LabeledContent(appText("trajectory.keep_unsensitized_input_output_0ba1ac621")) {
           Toggle(
-            "保留脱敏后的输入与输出详情",
+            appText("trajectory.keep_unsensitized_input_output_0ba1ac621"),
             isOn: Binding(get: { status.capture ?? false }, set: { update(["capture": $0]) })
           ).labelsHidden().accessibilityIdentifier("trajectory.capture")
         }
-        LabeledContent("记录方式", value: "本地 · 不自动上传")
-        LabeledContent("轨迹片段", value: "\(status.segments ?? 0)")
+        LabeledContent(appText("trajectory.recording_mode_c79c04e49"), value: appText("trajectory.local_automatically_upload_20c8c8515"))
+        LabeledContent(appText("trajectory.track_snippets_03fb5d63b"), value: "\(status.segments ?? 0)")
         LabeledContent(
-          "缓存内容与记录开销",
+          appText("trajectory.cache_content_record_costs_47d056c8c"),
           value: ByteCountFormatter.string(
             fromByteCount: status.payloadBytes ?? 0, countStyle: .file))
         HStack {
-          Text("内容配额（MiB）")
+          Text(appText("trajectory.content_quota_mib_8233dbd07"))
           Spacer()
-          TextField("内容配额（MiB）", value: $quota, format: .number)
+          TextField(appText("trajectory.content_quota_mib_8233dbd07"), value: $quota, format: .number)
             .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 96)
-          Button("应用") { update(["quota": Int64(quota) * 1_048_576]) }.disabled(
+          Button(appText("trajectory.apply_63c73c473")) { update(["quota": Int64(quota) * 1_048_576]) }.disabled(
             quota < 1 || quota > 4096)
         }
-        Text("仅清理已结束的较早轨迹，保留聊天原文；活动轨迹达到限额会标记部分覆盖。此配额计算记录内容与行开销，SQLite 页面、日志和临时空间另计。").font(
+        Text(appText("trajectory.only_cleans_earlier_completed_b65b062b1")).font(
           .caption
         ).foregroundStyle(.secondary)
-        Text("关闭记录或详情后只影响后续运行，已有记录保留。模型返回不表示任务完成；中断和未知外部效果会分别保留。").font(.caption).foregroundStyle(
+        Text(appText("trajectory.closes_records_details_2b7b4d91f")).font(.caption).foregroundStyle(
           .secondary)
       } else {
-        Text("轨迹缓存暂不可用，聊天原文与执行授权仍由各自模块保存。").foregroundStyle(.secondary)
+        Text(appText("trajectory.track_caches_available_1f31bc10d")).foregroundStyle(.secondary)
       }
       if !error.isEmpty { Text(error).foregroundStyle(.orange) }
     }.labeledContentStyle(SettingsValueStyle()).toggleStyle(.switch).onAppear {
-      store.readTrajectory(["op": "trace.status"], as: TrajectoryStatus.self) { r in
+      store.readLocalView(["op": "trace.status"], as: TrajectoryStatus.self) { r in
         status = r.data
         if let bytes = r.data?.quota { quota = Int(bytes / 1_048_576) }
       }

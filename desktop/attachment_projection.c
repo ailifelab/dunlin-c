@@ -420,7 +420,8 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *model,co
         J *group_seq=get(m,GROUP_SEQUENCE);
         if(group_seq&&p->tool_images){
             int64_t group=json_object_get_int64(group_seq);
-            if((!p->omit_history_images||group>=last_user)&&!expand_group_images(p,m,group,&images))goto invalid_image;
+            if(!dc_attachment_is_offloaded(p->store,p->chat,group)&&
+               (!p->omit_history_images||group>=last_user)&&!expand_group_images(p,m,group,&images))goto invalid_image;
         }
         if(batch&&!tool&&json_object_array_length(batch)){
             size_t count=json_object_array_length(batch);
@@ -436,7 +437,10 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *model,co
             char hash[65];dc_attachment_message_hash(canonical,hash);
             if(dl_attachments_info(p->store->attachments,DL_ATTACHMENT_CHAT,p->chat,seq,hash,&a)!=DL_ATTACHMENT_OK)goto invalid_image;
             int current=seq>=last_user||(last_user>=0&&queued_parent(p,canonical,seq)==last_user);
-            if(a.content.format==DL_ATTACHMENT_PNG&&p->images&&(!p->omit_history_images||current)){
+            if(a.content.format==DL_ATTACHMENT_PNG&&p->images&&dc_attachment_is_offloaded(p->store,p->chat,seq)){
+                J *note=json_object_new_string("[Image omitted by durable offload; original attachment remains in local chat.]");
+                int ok=note&&append(m,"\n",note);json_object_put(note);if(!ok)goto invalid_image;
+            }else if(a.content.format==DL_ATTACHMENT_PNG&&p->images&&(!p->omit_history_images||current)){
                 void *data=NULL;size_t n=0;char *url=NULL;
                 if(!resource(p,canonical,seq,&a,&data,&n)||dl_png_data_url(data,n,&url)!=DL_IMAGE_OK){free(data);goto invalid_image;}free(data);
                 J *parts=image_parts(get(m,"content"),url);free(url);if(!parts)goto invalid_image;
@@ -445,7 +449,7 @@ static dunlin_model_status project(void *ctx,const dunlin_model_config *model,co
         }
         int primary_image=tool&&canonical&&get(canonical,"_dunlin_tool_image")&&!cancelled_return(canonical);
         if(batch&&primary_image&&
-           (!p->omit_history_images||seq>=last_user)){
+           (!p->omit_history_images||seq>=last_user)&&!dc_attachment_is_offloaded(p->store,p->chat,seq)){
             image=tool_image_message(p,canonical,seq);if(!image)goto invalid_image;
             images++;
         }else if(primary_image){

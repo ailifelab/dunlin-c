@@ -89,6 +89,12 @@ dl_process_jobs *dl_process_jobs_open_head_tail(sqlite3 *, unsigned active_limit
 dl_process_jobs *dl_process_jobs_open_spooled(sqlite3 *, unsigned active_limit,
     unsigned record_limit, int directory_fd, size_t limit, unsigned *removed);
 dl_job_status dl_process_jobs_collect(dl_process_jobs *, unsigned *removed);
+/* Host storage lifecycle: when persisted records reach the configured limit,
+ * reclaim the oldest completed/failed/cancelled records down to half the limit.
+ * Running/cancelling/unknown records are never evicted; if no reclaimable rows
+ * exist (or capacity is still full), return DL_JOB_CAPACITY. On macOS spooled
+ * mode, orphan logs are removed as part of the same locked pass. */
+dl_job_status dl_process_jobs_prune_terminal(dl_process_jobs *);
 
 #endif
 dl_job_status dl_process_jobs_close(dl_process_jobs *);

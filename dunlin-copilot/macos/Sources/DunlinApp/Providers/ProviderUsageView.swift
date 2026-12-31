@@ -7,39 +7,28 @@ struct ProviderUsageSnapshot: Decodable, Sendable {
     let amount: String
     let kind: String
 
+    func credit(_ output: UnsafeMutableBufferPointer<CChar>? = nil) -> Int32 {
+      guard currency.utf8.count == 3, currency.utf8.allSatisfy({ (65...90).contains($0) })
+      else { return -1 }
+      return amount.withCString {
+        dc_agent_balance_amount($0, amount.utf8.count, output?.baseAddress, output?.count ?? 0)
+      }
+    }
+
     var displayText: String? {
-      guard currency.utf8.count == 3, currency.utf8.allSatisfy({ (65...90).contains($0) }),
-        !amount.isEmpty, amount.utf8.count <= 64
-      else { return nil }
-      let magnitude = amount.hasPrefix("-") ? amount.dropFirst() : amount[...]
-      let components = magnitude.split(separator: ".", omittingEmptySubsequences: false)
-      guard !magnitude.isEmpty, components.count <= 2,
-        components.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } })
-      else { return nil }
       let label: String
       switch kind {
-      case "available": label = "可用余额"
-      case "recharge": label = "充值余额"
-      case "cash": label = "现金余额"
-      case "voucher": label = "代金券余额"
-      case "bonus": label = "赠送余额"
+      case "available": label = appText("quota_recovery.available_balance_ffcbda29a")
+      case "recharge": label = appText("provider_usage.residual_balance_19dd57394")
+      case "cash": label = appText("provider_usage.cash_balance_46a87496a")
+      case "voucher": label = appText("provider_usage.balance_vouchers_f8bb2f6b5")
+      case "bonus": label = appText("provider_usage.balance_gifts_f782c45ad")
       default: return nil
       }
-      // Round the decimal spelling directly, including balances beyond Double precision.
-      let fraction = components.count == 2 ? String(components[1]) : ""
-      let padded = fraction + "000"
-      var digits = Array((String(components[0]) + padded.prefix(2)).utf8)
-      if padded.utf8.dropFirst(2).first! >= 53 {
-        var carry = true
-        for index in digits.indices.reversed() {
-          if digits[index] < 57 { digits[index] += 1; carry = false; break }
-          digits[index] = 48
-        }
-        if carry { digits.insert(49, at: 0) }
+      return withUnsafeTemporaryAllocation(of: CChar.self, capacity: 68) { buffer in
+        guard credit(buffer) >= 0, let value = buffer.baseAddress else { return nil }
+        return "\(label) \(currency) \(String(cString: value))"
       }
-      let sign = amount.hasPrefix("-") && digits.contains(where: { $0 != 48 }) ? "-" : ""
-      digits.insert(46, at: digits.count - 2)
-      return "\(label) \(currency) \(sign)\(String(decoding: digits, as: UTF8.self))"
     }
   }
 
@@ -52,6 +41,12 @@ struct ProviderUsageSnapshot: Decodable, Sendable {
     var resetAt: String?
     var resetEpoch: Int64?
 
+    var assessment: dc_agent_window {
+      window.withCString {
+        dc_agent_quota_window($0, window.utf8.count, remainingPercent, minutes ?? 0, remaining == 0)
+      }
+    }
+
     var resetDate: Date? {
       if let resetEpoch, resetEpoch > 0 { return Date(timeIntervalSince1970: Double(resetEpoch)) }
       guard let resetAt else { return nil }
@@ -60,23 +55,23 @@ struct ProviderUsageSnapshot: Decodable, Sendable {
     }
 
     var displayText: String? {
-      guard (0...100).contains(remainingPercent) else { return nil }
+      guard assessment.valid else { return nil }
       let label: String
       switch window {
-      case "5h": label = "5 小时"
-      case "7d": label = "7 天"
-      case "1h": label = "1 小时"
-      case "1d": label = "24 小时"
-      case "30d": label = "30 天"
-      case "month": label = "每月"
-      case "plan": label = "套餐"
+      case "5h": label = appText("quota_recovery.hours_78d5c1060")
+      case "7d": label = appText("quota_recovery.days_38eefacbb")
+      case "1h": label = appText("quota_recovery.hour_5482d1abc")
+      case "1d": label = appText("quota_recovery.hours_924835674")
+      case "30d": label = appText("quota_recovery.days_84ad2952a")
+      case "month": label = appText("provider_usage.monthly_68b21af94")
+      case "plan": label = appText("quota_recovery.packages_c1cfa1340")
       case "timed":
-        guard let minutes, (1...525600).contains(minutes) else { return nil }
-        if minutes % 1440 == 0 { label = "\(minutes / 1440) 天" }
-        else if minutes % 60 == 0 { label = "\(minutes / 60) 小时" }
-        else { label = "\(minutes) 分钟" }
-      case "monthTotal": label = "本月会员"
-      case "monthCode": label = "本月 Kimi Code"
+        guard let minutes else { return nil }
+        if minutes % 1440 == 0 { label = appText("media_views.days_84b058156", "\(minutes / 1440)") }
+        else if minutes % 60 == 0 { label = appText("provider_usage.hours_2a1d9519d", "\(minutes / 60)") }
+        else { label = appText("quota_recovery.minutes_c65627ead", "\(minutes)") }
+      case "monthTotal": label = appText("quota_recovery.membership_month_3ef5057bb")
+      case "monthCode": label = appText("quota_recovery.month_ad37fcea7")
       default: return nil
       }
       let percentStyle = FloatingPointFormatStyle<Double>.Percent().precision(.fractionLength(0...2))
@@ -93,9 +88,9 @@ struct ProviderUsageSnapshot: Decodable, Sendable {
         value = (remainingPercent / 100).formatted(percentStyle)
       }
       if let remaining, let limit, limit > 0, remaining <= limit {
-        return "\(label)剩余 \(value) · \(remaining.formatted()) / \(limit.formatted())"
+        return appText("provider_usage.remaining_c17952fcc", "\(label)", "\(value)", "\(remaining.formatted())", "\(limit.formatted())")
       }
-      return "\(label)剩余 \(value)"
+      return appText("provider_usage.remaining_4b7f3daa7", "\(label)", "\(value)")
     }
   }
 
@@ -106,7 +101,7 @@ struct ProviderUsageSnapshot: Decodable, Sendable {
   var displayRows: [String] {
     var rows = (windows ?? []).compactMap(\.displayText)
     if let remainingTokens {
-      rows.append("剩余 \(remainingTokens.formatted()) Token")
+      rows.append(appText("provider_usage.remaining_token_600da0d10", "\(remainingTokens.formatted())"))
     }
     rows.append(contentsOf: (balances ?? []).compactMap(\.displayText))
     return rows
@@ -209,7 +204,7 @@ struct ProviderUsageView: View {
               VStack(alignment: .leading) {
                 Text(receipt.issue).fixedSize(horizontal: false, vertical: true)
                 if provider.authentication == "chatgpt-account" {
-                  Link("查看 ChatGPT 套餐用量", destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                  Link(appText("provider_usage.view_chatgpt_sets_meals_eb9ecc322"), destination: URL(string: "https://chatgpt.com/settings/usage")!)
                 }
               }
             }
@@ -221,13 +216,13 @@ struct ProviderUsageView: View {
             Image(systemName: "arrow.clockwise")
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("刷新服务商额度")
+          .accessibilityLabel(appText("provider_usage.update_service_provider_level_507b78168"))
           .accessibilityIdentifier("provider.usage.refresh." + provider.id)
           .disabled(isPlan && (plan.working || plan.state.phase == "waiting-browser"))
-          .help(isPlan ? "刷新套餐额度，必要时使用现有授权续期" : "刷新服务商额度")
+          .help(isPlan ? appText("provider_usage.update_package_level_184256322") : appText("provider_usage.update_service_provider_level_507b78168"))
         }
       } else {
-        ProgressView("正在读取额度…").controlSize(.small)
+        ProgressView(appText("provider_usage.reading_amount_77fb457aa")).controlSize(.small)
       }
     }
     .font(.caption).foregroundStyle(.secondary)
@@ -265,20 +260,20 @@ struct ProviderUsageView: View {
       Receipt(query: request, snapshot: nil, issue: message)
     }
     if let current = request.currentAccountCredential, !current.isEmpty, current != request.credential {
-      return failure("登录账号已更改，请重新保存账号连接")
+      return failure(appText("provider_usage.login_number_7377db879"))
     }
     guard dc_provider_usage_supported(request.authentication, request.endpoint) != 0,
       case .success(let credential) = modelCredential(
         profile, directory: request.directory, allowInteraction: false, allowAccountRefresh: refreshAccount),
       !credential.isEmpty else {
       if request.authentication == "kimi-account" || request.authentication == "chatgpt-account" {
-        return failure("登录凭据不可用，点击刷新尝试续期，失败后请重新登录")
+        return failure(appText("provider_usage.login_documents_available_5838981ec"))
       }
       return failure(request.authentication.hasSuffix("-account")
-        ? "无法读取有效登录凭据，请检查账号授权" : "无法读取密钥，请检查服务商凭据")
+        ? appText("provider_usage.could_read_valid_login_cfabbadc6") : appText("provider_usage.couldnt_read_key_check_provider_a428aa341"))
     }
     guard let raw = dc_provider_usage_query(request.authentication, request.endpoint, credential)
-    else { return failure("额度暂不可用") }
+    else { return failure(appText("provider_usage.amount_available_78b583daf")) }
     defer { dc_free(raw) }
     let reply = try? JSONDecoder().decode(
       WorkspaceReply<ProviderUsageSnapshot>.self, from: Data(String(cString: raw).utf8))
@@ -286,18 +281,18 @@ struct ProviderUsageView: View {
       return Receipt(query: request, snapshot: data, issue: "")
     }
     switch reply?.error {
-    case "provider_usage_no_windows": return failure("ChatGPT 套餐未返回周期余量或重置时间")
-    case "provider_usage_transport": return failure("未收到额度响应，请检查网络后刷新")
-    case "provider_usage_unauthorized": return failure("额度查询未获授权，请核对账号或密钥")
-    case "provider_usage_limited": return failure("额度查询已限流，请稍后刷新")
-    default: return failure("暂未取得额度，请稍后刷新")
+    case "provider_usage_no_windows": return failure(appText("provider_usage.chatgpt_unreturned_cycle_balan_3a2482dc2"))
+    case "provider_usage_transport": return failure(appText("provider_usage.response_received_check_bac62f330"))
+    case "provider_usage_unauthorized": return failure(appText("provider_usage.amount_search_da540d845"))
+    case "provider_usage_limited": return failure(appText("provider_usage.level_check_restricted_379bab9fd"))
+    default: return failure(appText("provider_usage.amount_available_a04bc1509"))
     }
   }
 }
 
 struct OpenAIBillingLink: View {
   var body: some View {
-    Link("API 余额请在 OpenAI 账单中查看", destination: URL(string: "https://platform.openai.com/settings/organization/billing/overview")!)
+    Link(appText("provider_usage.api_balance_should_viewed_f0e4d7704"), destination: URL(string: "https://platform.openai.com/settings/organization/billing/overview")!)
       .font(.caption)
   }
 
@@ -319,7 +314,7 @@ struct UsageSummary: View {
               Text(verbatim: label).foregroundStyle(.primary).monospacedDigit()
               Spacer(minLength: 6)
               if let date = window.resetDate {
-                Text("\(date.formatted(.dateTime.month().day().hour().minute())) 重置")
+                Text(appText("provider_usage.reset_b0d55d695", "\(date.formatted(.dateTime.month().day().hour().minute()))"))
               }
             }.fixedSize(horizontal: false, vertical: true)
             ProgressView(value: window.remainingPercent, total: 100)
@@ -328,7 +323,7 @@ struct UsageSummary: View {
           }
         }
       }
-      if let tokens = snapshot.remainingTokens { Text("剩余 \(tokens.formatted()) Token") }
+      if let tokens = snapshot.remainingTokens { Text(appText("provider_usage.remaining_token_600da0d10", "\(tokens.formatted())")) }
       ForEach(Array((snapshot.balances ?? []).enumerated()), id: \.offset) { _, balance in
         if let text = balance.displayText { Text(verbatim: text).monospacedDigit() }
       }
@@ -370,6 +365,6 @@ struct ModelRateWait {
   }
   func label(at date: Date) -> String {
     let seconds = max(0, Int(ceil(deadline.timeIntervalSince(date))))
-    return seconds > 0 ? "服务商限流 · \(seconds) 秒后进行第 \(attempt) 次重试" : "正在准备第 \(attempt) 次重试…"
+    return seconds > 0 ? appText("provider_usage.service_limit_retry_521a5611c", "\(seconds)", "\(attempt)") : appText("provider_usage.preparing_retests_d849b1e4a", "\(attempt)")
   }
 }

@@ -45,4 +45,8 @@ int dc_attachment_model_images(struct json_object *settings);
 /* 1=image requests, 0=explicit text-only projection, -1=invalid storage. */
 int dc_attachment_policy(dc_store *,const char *chat);
 int dc_attachment_set_policy(dc_store *,const char *chat,int images);
+/* DSH image-offload 候选：按请求顺序持久选择最旧的输入图片消息（user/tool），
+ * 返回新选中数量；无法处理时返回 -1 并写 error。 */
+int dc_attachment_offload_oldest(dc_store *,const char *chat,size_t count,char *error,size_t size);
+int dc_attachment_is_offloaded(dc_store *,const char *chat,int64_t seq);
 #endif

@@ -25,33 +25,33 @@ struct ConfigImportView: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
-      Label("静态检查通过", systemImage: "checkmark.circle.fill")
+      Label(appText("config_import.static_check_passed_cb4d0e26d"), systemImage: "checkmark.circle.fill")
         .font(.callout.weight(.medium)).foregroundStyle(store.themeTint)
         .padding(.horizontal, 12).padding(.vertical, 7)
         .background(store.themeTint.opacity(0.10), in: Capsule())
-      Text("字段映射 · 原配置 → Dunlin C").font(.headline)
+      Text(appText("config_import.field_map_original_configurati_63860f938")).font(.headline)
       VStack(alignment: .leading, spacing: 12) {
         ForEach(plan.providers) { provider in
           let source = plan.sourceProviders?[provider.id]
-          mapping(source?.path ?? "服务商", "新服务商：" + provider.name + " · " + (provider.routeID ?? provider.id))
+          mapping(source?.path ?? appText("settings.providers"), appText("config_import.new_service_provider_d04b5070e") + provider.name + " · " + (provider.routeID ?? provider.id))
           if let source {
-            mapping(source.api, "协议：" + protocolLabel(provider.protocolName))
+            mapping(source.api, appText("config_import.agreement_c62cf427b") + protocolLabel(provider.protocolName))
           }
-          mapping("连接地址", provider.endpoint)
+          mapping(appText("config_import.connection_address_dc1132540"), provider.endpoint)
           if let reference = provider.keyEnvironment {
-            mapping("apiKeyEnv = " + reference, "不读取环境变量，稍后关联钥匙串")
+            mapping("apiKeyEnv = " + reference, appText("config_import.do_read_1a08d5e24"))
           }
           ForEach(Array(plan.models.filter { $0.providerID == provider.id }.enumerated()), id: \.element.id) { index, model in
-            mapping(source == nil ? model.model : "models[\(index)].id = \(model.model)", "新模型：" + model.name)
+            mapping(source == nil ? model.model : "models[\(index)].id = \(model.model)", appText("config_import.new_model_66fadfbe3") + model.name)
           }
         }
         ForEach(plan.models.filter { $0.providerID == nil }) { model in
-          mapping(model.model, "新模型：" + model.name)
+          mapping(model.model, appText("config_import.new_model_66fadfbe3") + model.name)
           mapping(protocolLabel(model.protocolName), model.endpoint)
         }
         if !plan.warnings.isEmpty {
           VStack(alignment: .leading, spacing: 6) {
-            Text("导入说明").font(.headline)
+            Text(appText("config_import.import_description_4cb2c8c43")).font(.headline)
             ForEach(Array(plan.warnings.enumerated()), id: \.offset) { _, warning in
               Text(configImportWarning(warning)).font(.callout).foregroundStyle(.secondary)
             }
@@ -60,8 +60,8 @@ struct ConfigImportView: View {
       }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 10))
       VStack(alignment: .leading, spacing: 6) {
-        Text("导入后仍需完成连接设置").font(.headline)
-        Text("已有聊天与默认模型保留原配置。导入后可关联凭据并单独测试新模型。").font(.callout).foregroundStyle(.secondary)
+        Text(appText("config_import.connection_settings_still_1c66b475b")).font(.headline)
+        Text(appText("config_import.there_chats_default_b28e90b34")).font(.callout).foregroundStyle(.secondary)
       }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
       if !error.isEmpty {
@@ -69,8 +69,8 @@ struct ConfigImportView: View {
       }
       HStack {
         Spacer()
-        Button("返回检查") { store.configImportPlan = nil }.keyboardShortcut(.cancelAction).accessibilityIdentifier("config.import.back")
-        Button(store.configSaving ? "正在应用…" : "确认导入") {
+        Button(appText("config_import.back_check_84eef12f2")) { store.configImportPlan = nil }.keyboardShortcut(.cancelAction).accessibilityIdentifier("config.import.back")
+        Button(store.configSaving ? appText("config_import.applying_7c6fb681d") : appText("skills.confirm_import_4a8d6841b")) {
           store.applyConfiguration(plan) { message in
             if let message { error = message }
           }

@@ -1,0 +1,9 @@
+# 多处出现同一名称时指向接收动作的处理分支，避开无关客户端、白名单和长度判断。
+desktop/agents.c agents.create agents.forkActive
+desktop/extensions.c compat.enable python.configure extensions.bind extensions.command
+desktop/schedules.c schedule.create schedule.update schedule.delete
+desktop/workspace.c projects.list projects.create projects.update chats.update
+modules/providers/registry.c config.list config.preview config.save
+modules/knowledge/index_outbox.c knowledge.index.status
+modules/knowledge/knowledge.c graph.get graph.neighbors knowledge.list knowledge.search.page knowledge.source memory.list memory.subjects
+modules/catalog/catalog.c catalog.npm.install catalog.npm.versions

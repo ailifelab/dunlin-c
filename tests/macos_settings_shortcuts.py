@@ -92,14 +92,14 @@ def exercise(ax, evidence, first_launch):
     on_page("身份与家庭")
     print("PASS 管理身份… → 身份与家庭", flush=True)
 
-    for section in ("商店与来源", "Skills", "插件"):
+    for section in ("商店与来源", "技能", "插件"):
         general()
         press(section, "AXButton")
         if section == "插件":
             press("添加插件", "AXMenuButton")
             assert ax("press", "打开插件商城") == "0"
         else:
-            if section == "Skills":
+            if section == "技能":
                 press("skills.shop")
             press("插件商城", "AXRadioButton")
         shortcut("查看兼容环境", "DSH 兼容环境")

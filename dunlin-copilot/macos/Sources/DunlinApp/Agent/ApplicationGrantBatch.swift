@@ -1,3 +1,4 @@
+import CDesktop
 import Foundation
 import Combine
 
@@ -37,7 +38,7 @@ enum ApplicationGrantTarget: Identifiable {
     switch self {
     case .tool(let row): return row.tool
     case .platform(let row): return row.protocolName == "oauth-revocation" ? row.scope
-      : row.id.hasSuffix("-speech") ? "本地语音识别" : row.id.hasSuffix("-camera") ? "摄像头" : "麦克风"
+      : row.id.hasSuffix("-speech") ? appText("application_grant_batch.local_voice_recognition_6f46260ad") : row.id.hasSuffix("-camera") ? appText("application_grant_batch.camera_fac308fba") : appText("application_grant_batch.microphone_714cac30e")
     }
   }
   var chat: String {
@@ -45,8 +46,8 @@ enum ApplicationGrantTarget: Identifiable {
   }
   var detail: String {
     switch self {
-    case .tool(let row): return "工具调用 #\(row.id) · 参数版本 \(row.argsHash.prefix(8))…"
-    case .platform(let row): return "\(row.protocolName) · \(row.id) · 版本 \(row.generation.map(String.init) ?? "未记录")"
+    case .tool(let row): return appText("application_grant_batch.tool_call_parameter_version_78ddeeb1b", "\(row.id)", "\(row.argsHash.prefix(8))")
+    case .platform(let row): return appText("application_grant_batch.version_aad060ebc", "\(row.protocolName)", "\(row.id)", "\(row.generation.map(String.init) ?? appText("application_grant_batch.unrecorded_7450cc5b1"))")
     }
   }
 }
@@ -72,11 +73,13 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
   private(set) var scopedRecovery = false
   private let host: ApplicationGrantBatchHost
   private var token = UUID()
-  private var seen = Set<String>()
+  private var toolCursor: Int64 = 0
+  private var platformIDs = Set<String>()
   private var index = 0
   private var alive = true
   private var preparing = false
   private var pending: UUID?
+  private weak var parentBatch: ApplicationGrantBatch?
 
   init(host: ApplicationGrantBatchHost) { self.host = host }
 
@@ -84,37 +87,36 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
     let next = ApplicationGrantBatch(host: host)
     next.scopedRecovery = true
     next.preparing = true
-    guard phase == .done, valid(token), case .platform(let original) = target else {
-      next.fail("请返回授权记录重新核对。"); return next
+    guard phase == .done, valid(token), case .platform(let original) = target,
+      let prior = results.first(where: { $0.id == target.id }), prior.retryable,
+      case .platform(let recorded) = prior.target, Self.samePlatform(original, recorded),
+      recorded.generation == original.generation, recorded.state == original.state else {
+      next.fail(appText("application_grant_batch.return_authorization_record_655945839")); return next
     }
-    let id = next.token, request = next.beginRead()
-    host.platforms(0, original.id) { [weak next] reply in
-      guard let next, next.accept(request, token: id) else { return }
-      switch reply {
-      case .failure(let error): next.fail(error.message)
-      case .success(let page):
-        guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
-              ["retry", "needs_user"].contains(row.state), row.generation != nil else {
-          next.fail("这项授权已变化或不能安全重试，请核对原记录。未知结果不会重放。"); return
-        }
-        next.targets = [.platform(row)]
-        next.phase = .review
+    next.parentBatch = self
+    next.read(host.platforms, 0, original.id) { next, page in
+      guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
+            ["retry", "needs_user"].contains(row.state), row.state == original.state,
+            row.generation != nil, row.generation == original.generation else {
+        next.fail(appText("application_grant_batch.authorization_changed_a43e89e38")); return
       }
+      next.targets = [.platform(row)]
+      next.phase = .review
     }
     return next
   }
 
   var summary: String {
-    let settled = results.filter { $0.disposition == .settled }.count
-    let review = results.filter { $0.disposition == .needsReview }.count
-    let skipped = results.filter { $0.disposition == .skipped }.count
-    return "已结算 \(settled) / \(targets.count) 项 · 待核对 \(review) 项 · 未执行 \(skipped) 项"
+    let settled = results.lazy.filter { $0.disposition == .settled }.count
+    let review = results.lazy.filter { $0.disposition == .needsReview }.count
+    let skipped = results.lazy.filter { $0.disposition == .skipped }.count
+    return appText("application_grant_batch.closed_unreconciled_unexecuted_a0da99578", "\(settled)", "\(targets.count)", "\(review)", "\(skipped)")
   }
 
   func prepare() {
     guard phase == .preparing, !preparing, alive, host.isCurrent() else { return }
     preparing = true
-    readTools(before: 0, token: token)
+    readTools(token: token)
   }
 
   // Only an explicit confirm dispatches effects; preparation is read-only.
@@ -133,12 +135,12 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
   func endWaiting() {
     guard phase == .running, stopped else { return }
     if let current {
-      results.append(.init(target: current, disposition: .needsReview,
-        message: "已结束等待；当前操作的结果尚未确认，请稍后在授权记录核对。不会重新发起。"))
+      record(.init(target: current, disposition: .needsReview,
+        message: appText("application_grant_batch.completed_pending_results_a8c3f3bc6")))
       index += 1
     }
     token = UUID()
-    finishSkipped("未执行 · 已停止后续项目")
+    finishSkipped(appText("application_grant_batch.skipped_no_further_actions_taken_9faf02c1b"))
   }
 
   func invalidate() { alive = false; stopped = true; token = UUID() }
@@ -151,61 +153,64 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
     return true
   }
 
-  private func fail(_ message: String) { issue = message; phase = .failed; token = UUID() }
-
-  private func readTools(before: Int64, token id: UUID) {
-    guard valid(id) else { return }
-    let request = beginRead()
-    host.tools(before, nil) { [weak self] reply in
+  // One main-queue delivery gate for both host readers. Do not retain the batch
+  // while waiting, or treat a failed read during execution as an empty page.
+  private func read<Key, Page>(
+    _ fetch: (Int64, Key?, @escaping (Result<Page, GrantBatchError>) -> Void) -> Void,
+    _ before: Int64, _ key: Key?, _ consume: @escaping (ApplicationGrantBatch, Page) -> Void
+  ) {
+    let id = token, request = beginRead(), preparingList = phase == .preparing
+    fetch(before, key) { [weak self] reply in
       guard let self, self.accept(request, token: id) else { return }
       switch reply {
-      case .failure(let error): self.fail(error.message)
-      case .success(let rows):
-        var previous: Int64? = before == 0 ? nil : before
-        for row in rows {
-          guard row.id > 0, previous == nil || row.id < previous!, self.seen.insert("tool:\(row.id)").inserted else {
-            self.fail("授权分页发生变化，尚未执行撤销。请重新准备清单。"); return
-          }
-          previous = row.id
-          if Self.active(row) { self.targets.append(.tool(row)) }
-        }
-        if rows.count == 200, let last = rows.last {
-          self.host.schedule { [weak self] in self?.readTools(before: last.id, token: id) }
-        } else { self.readPlatforms(before: 0, token: id) }
+      case .success(let page): consume(self, page)
+      case .failure(let error):
+        if preparingList { self.fail(error.message) }
+        else { self.storageFailure(error.message) }
       }
+    }
+  }
+
+  private func fail(_ message: String) { issue = message; phase = .failed; token = UUID() }
+
+  private func readTools(token id: UUID) {
+    guard valid(id) else { return }
+    read(host.tools, toolCursor, nil) { batch, rows in
+      for row in rows {
+        guard dl_grant_page_advance(&batch.toolCursor, row.id) != 0 else {
+          batch.fail(appText("application_grant_batch.re_preparate_list_1e89f0056")); return
+        }
+        if grantIsActive(row.status) { batch.targets.append(.tool(row)) }
+      }
+      if rows.count == 200 {
+        batch.host.schedule { [weak batch] in batch?.readTools(token: id) }
+      } else { batch.readPlatforms(before: 0, token: id) }
     }
   }
 
   private func readPlatforms(before: Int64, token id: UUID) {
     guard valid(id) else { return }
-    let request = beginRead()
-    host.platforms(before, nil) { [weak self] reply in
-      guard let self, self.accept(request, token: id) else { return }
-      switch reply {
-      case .failure(let error): self.fail(error.message)
-      case .success(let page):
-        var previous: Int64? = before == 0 ? nil : before
-        for row in page.items {
-          guard let sequence = row.sequence, sequence > 0, previous == nil || sequence < previous!,
-                self.seen.insert("platform:\(row.id)").inserted else {
-            self.fail("系统或账号授权分页发生变化，尚未执行撤销。请重新准备清单。"); return
-          }
-          previous = sequence
-          if row.state != "revoked" { self.targets.append(.platform(row)) }
+    read(host.platforms, before, nil) { batch, page in
+      var previous = before
+      for row in page.items {
+        guard let sequence = row.sequence, dl_grant_page_advance(&previous, sequence) != 0,
+              batch.platformIDs.insert(row.id).inserted else {
+          batch.fail(appText("application_grant_batch.system_account_break_ef96953f2")); return
         }
-        if let cursor = page.nextCursor {
-          guard cursor == page.items.last?.sequence, cursor > 0, before == 0 || cursor < before else {
-            self.fail("系统或账号授权游标无效，尚未执行撤销。"); return
-          }
-          self.host.schedule { [weak self] in self?.readPlatforms(before: cursor, token: id) }
-        } else { self.phase = .review }
+        if row.state != "revoked" { batch.targets.append(.platform(row)) }
       }
+      if let cursor = page.nextCursor {
+        guard !page.items.isEmpty, cursor == previous else {
+          batch.fail(appText("application_grant_batch.system_account_authorization_df807f051")); return
+        }
+        batch.host.schedule { [weak batch] in batch?.readPlatforms(before: cursor, token: id) }
+      } else { batch.phase = .review }
     }
   }
 
   private func advance(_ id: UUID) {
     guard valid(id), phase == .running else { return }
-    if stopped { finishSkipped("未执行 · 已停止后续项目"); return }
+    if stopped { finishSkipped(appText("application_grant_batch.skipped_no_further_actions_taken_9faf02c1b")); return }
     guard index < targets.count else { current = nil; phase = .done; return }
     let target = targets[index]
     current = target
@@ -215,7 +220,6 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
     }
   }
 
-  private static func active(_ row: StoredGrant) -> Bool { ["awaiting", "issued_once"].contains(row.status) }
   private static func sameTool(_ lhs: StoredGrant, _ rhs: StoredGrant) -> Bool {
     lhs.id == rhs.id && lhs.chat == rhs.chat && lhs.tool == rhs.tool && lhs.argsHash == rhs.argsHash
       && lhs.started == rhs.started
@@ -224,33 +228,27 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
 
   private func readTool(_ original: StoredGrant, token id: UUID, requested: Bool) {
     guard valid(id) else { return }
-    let request = beginRead()
-    host.tools(0, original) { [weak self] reply in
-      guard let self, self.accept(request, token: id) else { return }
-      switch reply {
-      case .failure(let error): self.storageFailure(error.message)
-      case .success(let rows):
-        guard rows.count == 1, let row = rows.first, Self.sameTool(original, row) else {
-          self.finish(.needsReview, "记录已变化或不可读，未停止其他调用。", token: id); return
-        }
-        if !Self.active(row) {
-          if ["proposed", "validating", "awaiting", "running", "returned"].contains(row.execution?.stage ?? "") {
-            self.host.schedule { [weak self] in self?.readTool(original, token: id, requested: true) }
-          } else {
-            let uncertain = ["unknown", "interrupted", "unconfirmed", "unrecorded"].contains(row.execution?.status ?? "unrecorded")
-            self.finish(uncertain ? .needsReview : .settled,
-              uncertain ? "授权已失效；执行结果待核对，不会重放。" : "授权已失效 · \(row.execution?.label ?? "执行情况未记录")。历史效果保留。", token: id)
-          }
-          return
-        }
-        if !requested {
-          guard !self.stopped else { self.finishSkipped("未执行 · 已停止后续项目"); return }
-          guard self.host.cancel(row) else {
-            self.finish(.needsReview, "原执行器已结束或已变化，未停止其他调用。", token: id); return
-          }
-        }
-        self.host.schedule { [weak self] in self?.readTool(original, token: id, requested: true) }
+    read(host.tools, 0, original) { batch, rows in
+      guard rows.count == 1, let row = rows.first, Self.sameTool(original, row) else {
+        batch.finish(.needsReview, appText("application_grant_batch.records_changed_5f93e054e"), token: id); return
       }
+      if !grantIsActive(row.status) {
+        if ["proposed", "validating", "awaiting", "running", "returned"].contains(row.execution?.stage ?? "") {
+          batch.host.schedule { [weak batch] in batch?.readTool(original, token: id, requested: true) }
+        } else {
+          let uncertain = ["unknown", "interrupted", "unconfirmed", "unrecorded"].contains(row.execution?.status ?? "unrecorded")
+          batch.finish(uncertain ? .needsReview : .settled,
+            uncertain ? appText("application_grant_batch.authorization_longer_8c7b24b9d") : appText("application_grant_batch.authorization_longer_35b1e5565", "\(row.execution?.label ?? appText("application_grant_batch.status_implementation_recorded_a5ce67a7a"))"), token: id)
+        }
+        return
+      }
+      if !requested {
+        guard !batch.stopped else { batch.finishSkipped(appText("application_grant_batch.skipped_no_further_actions_taken_9faf02c1b")); return }
+        guard batch.host.cancel(row) else {
+          batch.finish(.needsReview, appText("application_grant_batch.original_implementer_closed_900bdc8c7"), token: id); return
+        }
+      }
+      batch.host.schedule { [weak batch] in batch?.readTool(original, token: id, requested: true) }
     }
   }
 
@@ -261,78 +259,69 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
 
   private func readPlatform(_ original: PlatformGrant, token id: UUID, expectedGeneration: Int64?) {
     guard valid(id) else { return }
-    let request = beginRead()
-    host.platforms(0, original.id) { [weak self] reply in
-      guard let self, self.accept(request, token: id) else { return }
-      switch reply {
-      case .failure(let error): self.storageFailure(error.message)
-      case .success(let page):
-        guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
-              let generation = row.generation, generation >= 0 else {
-          self.finish(.needsReview, "记录已变化，未再次发起撤销。", token: id); return
-        }
-        if let expectedGeneration {
-          guard generation == expectedGeneration else {
-            self.finish(.needsReview, "撤销版本已变化，结果待核对；不会重新发起。", token: id); return
-          }
-          if row.state == "revoking" {
-            self.host.schedule { [weak self] in self?.readPlatform(original, token: id, expectedGeneration: generation) }
-          } else { self.finishPlatform(row, token: id) }
-          return
-        }
-        guard row.generation == original.generation else {
-          self.finish(.needsReview, "授权在确认后已变化，未再次发起撤销。", token: id); return
-        }
-        if row.state == "revoked" { self.finishPlatform(row, token: id); return }
-        if row.state == "unknown" {
-          self.finish(.needsReview, "已有撤销的结果未知，未重放。请核对系统或服务商状态。", token: id); return
+    read(host.platforms, 0, original.id) { batch, page in
+      guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
+            let generation = row.generation, generation >= 0 else {
+        batch.finish(.needsReview, appText("application_grant_batch.records_changed_019336837"), token: id); return
+      }
+      if let expectedGeneration {
+        guard generation == expectedGeneration else {
+          batch.finish(.needsReview, appText("application_grant_batch.withdrawal_version_changed_02ff93d9c"), token: id); return
         }
         if row.state == "revoking" {
-          self.host.schedule { [weak self] in self?.readPlatform(original, token: id, expectedGeneration: generation) }
-          return
-        }
-        guard !self.stopped else { self.finishSkipped("未执行 · 已停止后续项目"); return }
-        guard generation < Int64.max else {
-          self.finish(.needsReview, "撤销版本无效，未发起请求。", token: id); return
-        }
-        let revokeRequest = self.beginRead()
-        self.host.revoke(row) { [weak self] ok in
-          guard let self, self.accept(revokeRequest, token: id) else { return }
-          // Even an error may follow a durable revocation intent. Always re-read;
-          // never replay based on the transport callback or a truncated list.
-          self.readPlatformAfterRequest(original, token: id, generation: generation, replyOK: ok)
-        }
+          batch.host.schedule { [weak batch] in batch?.readPlatform(original, token: id, expectedGeneration: generation) }
+        } else { batch.finishPlatform(row, token: id) }
+        return
+      }
+      guard row.generation == original.generation else {
+        batch.finish(.needsReview, appText("application_grant_batch.authorization_changed_after_c78b68a39"), token: id); return
+      }
+      if row.state == "revoked" { batch.finishPlatform(row, token: id); return }
+      if row.state == "unknown" {
+        batch.finish(.needsReview, appText("application_grant_batch.result_revocation_a3cc1f80a"), token: id); return
+      }
+      if row.state == "revoking" {
+        batch.host.schedule { [weak batch] in batch?.readPlatform(original, token: id, expectedGeneration: generation) }
+        return
+      }
+      guard !batch.stopped else { batch.finishSkipped(appText("application_grant_batch.skipped_no_further_actions_taken_9faf02c1b")); return }
+      guard generation < Int64.max else {
+        batch.finish(.needsReview, appText("application_grant_batch.revoking_version_invalid_767510a8a"), token: id); return
+      }
+      let revokeRequest = batch.beginRead()
+      batch.host.revoke(row) { [weak batch] ok in
+        guard let batch, batch.accept(revokeRequest, token: id) else { return }
+        // Even an error may follow a durable revocation intent. Always re-read;
+        // never replay based on the transport callback or a truncated list.
+        batch.readPlatformAfterRequest(original, token: id, generation: generation, replyOK: ok)
       }
     }
   }
 
   private func readPlatformAfterRequest(_ original: PlatformGrant, token id: UUID, generation: Int64, replyOK: Bool) {
     guard valid(id) else { return }
-    let request = beginRead()
-    host.platforms(0, original.id) { [weak self] reply in
-      guard let self, self.accept(request, token: id) else { return }
-      switch reply {
-      case .failure(let error): self.storageFailure(error.message)
-      case .success(let page):
-        guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
-              row.generation == generation + 1 else {
-          self.finish(.needsReview, replyOK ? "撤销结果未能关联到本次版本，请重新核对。"
-            : "撤销未获确认；请先结束相关通话并核对系统、账号或存储状态。", token: id); return
-        }
-        if row.state == "revoking" {
-          self.host.schedule { [weak self] in self?.readPlatform(original, token: id, expectedGeneration: generation + 1) }
-        } else { self.finishPlatform(row, token: id) }
+    read(host.platforms, 0, original.id) { batch, page in
+      guard page.items.count == 1, let row = page.items.first, Self.samePlatform(original, row),
+            row.generation == generation + 1 else {
+        batch.finish(.needsReview, replyOK ? appText("application_grant_batch.result_revocation_32ab932dd")
+          : appText("application_grant_batch.unreconfirmed_terminate_call_f559b39fb"), token: id); return
       }
+      if row.state == "revoking" {
+        batch.host.schedule { [weak batch] in batch?.readPlatform(original, token: id, expectedGeneration: generation + 1) }
+      } else { batch.finishPlatform(row, token: id) }
     }
   }
 
   private func finishPlatform(_ row: PlatformGrant, token id: UUID) {
+    // 核对通过后保留实际结算版本，后续确认只能针对这份回执。
+    guard valid(id), case .platform(let prior) = current, Self.samePlatform(prior, row) else { return }
+    current = .platform(row)
     let message: String
     switch row.state {
-    case "revoked": message = row.protocolName == "oauth-revocation" ? "服务商已确认撤销。" : "系统权限重置命令已成功返回；可在系统设置核对权限。"
-    case "needs_user": message = "本地授权已停用；需要在系统设置或服务商页面手动处理。"
-    case "retry": message = "本地授权已停用；撤销未成功，请核对后手动重试。"
-    default: message = "本地授权已停用；撤销结果待确认，不会自动重放。"
+    case "revoked": message = row.protocolName == "oauth-revocation" ? appText("application_grant_batch.provider_confirmed_7588e3741") : appText("application_grant_batch.system_permission_reset_comman_de8a4a252")
+    case "needs_user": message = appText("application_grant_batch.local_authorizations_disabled__a2effcd57")
+    case "retry": message = appText("application_grant_batch.local_authorization_disabled_f22911468")
+    default: message = appText("application_grant_batch.local_authorization_disabled_w_20fceafd9")
     }
     finish(row.state == "revoked" ? .settled : .needsReview, message, token: id,
            retryable: ["retry", "needs_user"].contains(row.state))
@@ -341,10 +330,28 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
   private func finish(_ disposition: ApplicationGrantBatchResult.Disposition, _ message: String, token id: UUID,
                       retryable: Bool = false) {
     guard valid(id), let current else { return }
-    results.append(.init(target: current, disposition: disposition, message: message, retryable: retryable))
+    let receipt = ApplicationGrantBatchResult(target: current, disposition: disposition, message: message, retryable: retryable)
+    record(receipt)
     self.current = nil
     index += 1
     host.schedule { [weak self] in self?.advance(id) }
+  }
+
+  private func record(_ receipt: ApplicationGrantBatchResult) {
+    results.append(receipt)
+    parentBatch?.applyRecovery(receipt)
+  }
+
+  // 单项重试有自己的确认和回执。仅将同一授权的新结果带回仍有效的上层清单，
+  // 保留原顺序和独立审计记录。返回上层时不得再次派发撤销。
+  private func applyRecovery(_ receipt: ApplicationGrantBatchResult) {
+    guard phase == .done, valid(token), case .platform(let updated) = receipt.target,
+      let slot = results.firstIndex(where: { $0.id == receipt.id }), results[slot].retryable,
+      case .platform(let original) = results[slot].target, Self.samePlatform(original, updated),
+      let previous = original.generation, let current = updated.generation, current >= previous
+    else { return }
+    results[slot] = receipt
+    parentBatch?.applyRecovery(receipt)
   }
 
   private func finishSkipped(_ message: String) {
@@ -356,10 +363,10 @@ final class ApplicationGrantBatch: ObservableObject, Identifiable {
   private func storageFailure(_ message: String) {
     issue = message
     if let current {
-      results.append(.init(target: current, disposition: .needsReview, message: "存储读取失败，无法确认当前操作：\(message)"))
+      record(.init(target: current, disposition: .needsReview, message: appText("application_grant_batch.storage_reading_failed_confirm_93717380f", "\(message)")))
       index += 1
     }
     token = UUID()
-    finishSkipped("未执行 · 存储读取失败")
+    finishSkipped(appText("application_grant_batch.unexecuted_storage_reading_fai_80bfadd80"))
   }
 }

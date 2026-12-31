@@ -1,0 +1,137 @@
+import Foundation
+import CDesktop
+import Darwin
+@Models@
+@MCP@
+@Share@
+@ExtensionEngines@
+@CatalogDestination@
+@Catalog@
+@Skills@
+
+// 独立宿主只提供视图状态、已绑定的合成身份和无凭据模型，不初始化应用单例。
+@propertyWrapper final class Box<T> {
+  var wrappedValue:T
+  init(wrappedValue:T){self.wrappedValue=wrappedValue}
+}
+final class NativeStoreReference {
+  let raw:OpaquePointer
+  init(raw:OpaquePointer){self.raw=raw}
+  deinit {dc_close(raw)}
+}
+struct ID {let id:String}
+final class Callbacks {
+  var cancelled=false
+  func isCancelled()->Bool{cancelled}
+}
+func modelCredential(_ profile:ID,directory:URL,allowInteraction:Bool)->Result<String?,NSError>{.success(nil)}
+final class WorkspaceStore {
+ let queue=DispatchQueue(label:"owned"),agentMailQueue=DispatchQueue(label:"mail")
+ var handle:NativeStoreReference?,currentIdentity:ID?=ID(id:"local")
+ var pendingIdentitySwitch:ID?,error="",identityEpoch:Int64=1,configRevision:Int64=0
+ let directory=URL(fileURLWithPath:CommandLine.arguments[1])
+ let profiles=[ID(id:"proposer")]
+ let terminating=false,configurationReady=true,configSaving=false,busy=false
+ func refreshThemes(){fatalError("unexpected theme refresh")}
+ @Workspace@
+}
+struct SkillPane {
+ let store:WorkspaceStore
+ var scope="global",scopeID=""
+ let scopeLocked=false
+ struct VersionReview {let skill:SkillRow;let version:String;let epoch:Int64}
+ @Box var versionReview:VersionReview?=nil
+ @Box var librarySelection=Set<String>()
+ @Box var applyingSelection=false
+ @Box var library=true
+ @Box var rows=[SkillRow]()
+ @Box var error=""
+ @Box var importingShared=false
+ @Box var sharedPackage:SharedSkillPackage?=nil
+ @Selection@
+ func importPath(_ url:URL){
+ @Import@
+}
+struct ManagePane {
+ let store:WorkspaceStore
+ @Box var items=[SkillDraftSummary]()
+ @Box var cursor:Int64?=nil
+ @Box var selectedDiscard:SkillDraftSummary?=nil
+ @Box var busy=false
+ @Box var status=""
+ @Manage@
+}
+struct SharePane {
+ let store:WorkspaceStore,draft:PrivateSkillDraft
+ let title="Public note",applicability="Owned fixture",steps=" Step one\n\n Step two ",checks=" Check "
+ @Box var status=""
+ @Box var busy=false
+ @Box var review:Review?=nil
+ @Box var closed=false
+ func dismiss(){closed=true}
+ @Export@
+}
+struct ServerPane {
+ let store:WorkspaceStore
+ @Box var settings:NativeMCPSettings?=nil
+ @Box var issue=""
+ @Box var probeIssue=""
+ @Box var tools=[NativeMCPTool]()
+ @Box var working=false
+ @Box var name="owned"
+ @Box var transport="stdio"
+ @Box var command=""
+ @Box var arguments=""
+ @Box var cwd=""
+ @Box var endpoint=""
+ @Box var allowedTools="local_check"
+ @Box var credential=""
+ @Box var bearer=false
+ @Box var enabled=false
+ @Box var limits=NativeMCPLimitFields()
+ @Box var explicitEmptyAllowlist=false
+ @Box var environment=["ELECTRON_RUN_AS_NODE":"1"]
+ @Box var credentialServer:NativeMCPServer?=nil
+ @Server@
+}
+func catalogReason(_ code:String)->String {code}
+struct CatalogPane {
+ let store:WorkspaceStore,source:CatalogSource,entry:CatalogEntry,archive:String
+ var selected:CatalogVersion?{entry.versions.first}
+ var review:CatalogDependencyReview{dependencyReview!}
+ @Box var dependencyReview:CatalogDependencyReview?=nil
+ @Box var dependencyReviewLoading=false
+ @Box var installed=false
+ @Box var busy=false
+ @Box var dependencyReviewError=""
+ @Box var status=""
+ @Box var error=""
+ @Box var request:Callbacks?=nil
+ @Box var cancel:Callbacks?=nil
+ func readJSON(max:Int)->String?{archive.utf8.count<=max ? archive:nil}
+ func reason(_ code:String)->String{code}
+ func reload(){}
+ func onInstalled(){}
+ @Install@
+}
+let a=CommandLine.arguments
+let store=WorkspaceStore()
+func waitFor(_ done:()->Bool){
+ let end=Date().addingTimeInterval(30)
+ while !done() {
+   precondition(Date()<end,"timeout")
+   RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+ }
+}
+func drain(){
+ for _ in 0..<4 {
+    store.queue.sync{}
+    RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+ }
+}
+func request<T:Decodable>(_ body:[String:Any],_:T.Type)->WorkspaceReply<T>{
+ var result:WorkspaceReply<T>?
+ store.workspaceRequest(body,as:T.self){result=$0}
+ waitFor{result != nil}
+ return result!
+}

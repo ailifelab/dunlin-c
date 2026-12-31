@@ -53,8 +53,14 @@ class Peer(BaseHTTPRequestHandler):
             scenario = fixture.scenario.removeprefix("exec-")
             repeated = scenario == "budget"
             if step == 1 or (step == 2 and repeated):
-                calls = proposals(step, repeated, exec_batch)
-                if scenario == "denied":
+                calls = proposals(step, repeated or scenario == "identical", exec_batch)
+                # Distinct observations exercise the round budget. The original
+                # three identical exec proposals exercise the earlier stop.
+                if exec_batch and repeated:
+                    for i, item in enumerate(calls):
+                        item["function"]["arguments"] = json.dumps(
+                            {"executable": "node", "argv": ["--check", f"owned-{i}.txt"]})
+                if scenario == "denied" or (scenario.startswith("save-") and scenario != "save-failure"):
                     calls[-1] = call("1-denied", "write_file", {
                         "path": "must-not-exist.txt", "text": "owned fixture", "expected_sha256": "new",
                     })
@@ -80,15 +86,13 @@ def worker(library, root, scenario, phase, port):
     store = lib.dc_open(os.fsencode(root / "state"))
     assert store
     starts, validated, approvals = [], [], []
-    exec_batch = scenario.startswith("exec-")
     scenario = scenario.removeprefix("exec-")
-    validation_event = b"tool.unavailable" if exec_batch and scenario != "single" else b"tool.invalid_arguments"
 
     @Event
     def event(_, name, payload):
         if name == b"tool.start":
             starts.append(payload.decode())
-        if name == validation_event:
+        if name == b"tool.invalid_arguments":
             validated.append(payload.decode())
             if phase == "start" and scenario == "crash":
                 # The loop emits this event after the validation receipt commit.
@@ -103,12 +107,14 @@ def worker(library, root, scenario, phase, port):
     try:
         if phase == "start":
             assert lib.dc_add_chat(store, CHAT, b"Owned batch", os.fsencode(root / "work"))
-            if scenario == "save-failure":
+            if scenario.startswith("save-"):
                 with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db, db:
                     db.execute("""CREATE TRIGGER reject_first_receipt BEFORE UPDATE OF state ON chats
                         WHEN json_array_length(NEW.state, '$.messages') = 3
                         BEGIN SELECT RAISE(ABORT, 'owned receipt fault'); END""")
+        # 这里直接提出 read_file 等旧协议调用，必须启用原工具，才能验证参数错误和批次恢复。
         profile = wire(dict(base_url=f"http://127.0.0.1:{port}/v1", model="fixture", protocol="chat",
+                            desktop_file_profile="dsh-rc3",
                             desktop_auth="none", desktop_tools="ask", timeout_ms=4000,
                             max_rounds=2, stream=False))
         result = sdk.take(lib.dc_run_with_secret(store, CHAT, profile,
@@ -118,12 +124,12 @@ def worker(library, root, scenario, phase, port):
         lib.dc_close(store)
 
 
-def saved(root):
+def saved(root, chat=CHAT, database=sqlite3):
     uri = (root / "state/conversations.sqlite").as_uri()
-    with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as db:
-        [(raw,)] = db.execute("SELECT state FROM chats WHERE id=?", (CHAT.decode(),)).fetchall()
+    with closing(database.connect(uri + "?mode=ro", uri=True)) as db:
+        [(raw,)] = db.execute("SELECT state FROM chats WHERE id=?", (chat.decode(),)).fetchall()
         records = db.execute("SELECT call_id,stage,result FROM tool_records WHERE chat=? ORDER BY id",
-                             (CHAT.decode(),)).fetchall()
+                             (chat.decode(),)).fetchall()
     return json.loads(raw), records
 
 
@@ -139,8 +145,9 @@ def run_case(library, root, name):
     initial_stat = target.stat()
     exec_batch = name.startswith("exec-")
     scenario = name.removeprefix("exec-")
-    feedback_failure = "cannot checkpoint unavailable tool feedback" if exec_batch else "cannot checkpoint validation feedback"
-    invalid_prefix = "Tool not executed. INVALID_ARGS:" if exec_batch else "INVALID_ARGS:"
+    feedback_failure = "cannot checkpoint validation feedback"
+    invalid_prefix = "Invalid arguments. " + (
+        "exec.executable must be an absolute path." if exec_batch else "path must stay within the bound working folder")
     with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
         peer.scenario, peer.requests, peer.errors = name, [], []
         thread = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -161,12 +168,21 @@ def run_case(library, root, name):
             first = invoke("start")
             checkpoint, receipts = saved(root)
             assert not peer.errors, peer.errors
-            if scenario == "single":
+            if scenario == "identical":
                 report = outcome(first)
-                assert report["result"]["status"] == "failed" and len(peer.requests) == 2, report
+                assert report["result"]["status"] == "failed" and len(peer.requests) == 1, report
+                assert "identical arguments 3 consecutive times" in report["result"]["text"]
+                assert not report["starts"] and report["validated"] == ["1-bad-type", "1-missing", "1-last"]
+                assert len(receipts) == 3 and all(stage == "not_executed" for _, stage, _ in receipts)
+                assert tool_pairs(checkpoint["messages"]) == [(k, v) for k, _, v in receipts]
+                print("PASS three identical invalid arguments stop without another request or effect.")
+            elif scenario == "single":
+                report = outcome(first)
+                assert report["result"] == {"status": "completed", "text": "The owned file was read."} and len(peer.requests) == 2, report
                 assert report["validated"] == ["1-bad-type"] and not report["starts"], report
                 pairs = tool_pairs(checkpoint["messages"])
-                assert len(pairs) == 1 and pairs[0][1].startswith("Invalid arguments."), pairs
+                assert len(pairs) == 1 and pairs[0][1].startswith(invalid_prefix), pairs
+                assert receipts == [(pairs[0][0], "not_executed", pairs[0][1])]
                 assert pairs == tool_pairs(peer.requests[1])
                 print("PASS single bare executable retained the original corrective model request.")
             elif scenario == "denied":
@@ -212,6 +228,39 @@ def run_case(library, root, name):
                     assert not report["starts"] and not report["validated"] and not before, report
                     with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db, db:
                         db.execute("DROP TRIGGER reject_first_receipt")
+                        # 保存故障只能复核本次原始提案。独立注入授权、已派发、未知结果和损坏证据。
+                        if scenario.startswith("save-") and scenario != "save-failure":
+                            assert db.execute("SELECT count(*) FROM desktop_validation_faults").fetchone()==(1,)
+                            if scenario == "save-dispatched":
+                                db.execute("INSERT INTO macos_dispatch_admissions(chat,run,proposal,call_id) "
+                                           "SELECT chat,run,proposal,call_id FROM tool_records WHERE name='write_file'")
+                            elif scenario == "save-unknown":
+                                db.execute("UPDATE tool_records SET outcome='unknown' WHERE name='write_file'")
+                            elif scenario == "save-grant":
+                                db.execute("UPDATE tool_records SET grant_id=17 WHERE name='write_file'")
+                            elif scenario == "save-mismatch":
+                                db.execute("UPDATE desktop_validation_faults SET checkpoint=zeroblob(64)")
+                            elif scenario == "save-missing":
+                                db.execute("DELETE FROM desktop_validation_faults")
+                            elif scenario == "save-changed":
+                                db.execute("UPDATE tool_records SET arguments='{}' WHERE name='write_file'")
+                if scenario.startswith("save-") and scenario != "save-failure":
+                    if scenario == "save-approval":
+                        process=invoke("resume")
+                        assert process.returncode == 0, process
+                        report=json.loads(process.stdout)
+                        assert report["result"]["status"] == "denied" and not report["starts"],report
+                        assert report["approvals"] == ["write_file"] and report["validated"] == ["1-bad-type", "1-missing"],report
+                        with closing(sqlite3.connect(root / "state/conversations.sqlite")) as db:
+                            assert db.execute("SELECT count(*) FROM desktop_validation_faults").fetchone()==(0,)
+                    else:
+                        for _ in range(2):
+                            report=outcome(invoke("resume"))
+                            assert report["result"]["status"] == "busy" and not report["starts"] and not report["validated"],report
+                    assert not (target.parent / "must-not-exist.txt").exists() and len(peer.requests)==1
+                    assert target.stat().st_mtime_ns==initial_stat.st_mtime_ns and target.read_text()==BODY
+                    print(f"PASS {name} kept the write unexecuted and granted no prior authority.")
+                    return
                 report = outcome(invoke("resume"))
                 assert report["result"]["status"] == "completed" and report["starts"] == ["1-last"], report
                 assert report["validated"] == (["1-missing"] if before else ["1-bad-type", "1-missing"]), report
@@ -234,8 +283,9 @@ def run_case(library, root, name):
 
 
 if __name__ == "__main__":
-    scenarios = ("budget", "crash", "save-failure")
-    exec_scenarios = ("exec-budget", "exec-crash", "exec-save-failure", "exec-mixed", "exec-denied", "exec-single")
+    scenarios = ("budget", "crash", "save-failure", "save-approval", "save-dispatched",
+                 "save-unknown", "save-grant", "save-mismatch", "save-missing", "save-changed")
+    exec_scenarios = ("exec-identical", "exec-budget", "exec-crash", "exec-save-failure", "exec-mixed", "exec-denied", "exec-single")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=lambda text: str(Path(text).resolve(strict=True)))
     parser.add_argument("--case", choices=scenarios + exec_scenarios)

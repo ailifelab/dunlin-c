@@ -10,6 +10,14 @@ import Foundation
   for invalid in [ModelParameterPatch(maxOutput:2049),ModelParameterPatch(contextBudget:8193),ModelParameterPatch(contextBudget:1500),ModelParameterPatch(reasoningEffort:"xhigh")] {
    do { _=try invalid.applying(to:model);preconditionFailure("Invalid patch accepted") } catch {}
   }
+  var declared = changed
+  declared.declareEfforts(["low"], enabled: false)
+  precondition(declared.availableEfforts == ["default","medium","high"] && declared.reasoningEffort == "high")
+  declared.declareEfforts(["high"], enabled: false)
+  precondition(declared.availableEfforts == ["default","medium"] && declared.selectedThinkingControl == "default")
+  declared.protocolName = "anthropic"
+  declared.declareEfforts(["xhigh","minimal","ultra","high"], enabled: true)
+  precondition(declared.reasoningCapabilities == ["medium","high"])
   var exact=model;exact.reasoningCapabilities=["low","high","max"]
   precondition(exact.availableEfforts==["default","low","high","max"])
   let maximum=try ModelParameterPatch(reasoningEffort:"max").applying(to:exact);precondition(maximum.reasoningEffort=="max")

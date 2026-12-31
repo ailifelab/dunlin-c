@@ -1,84 +1,3 @@
-static int switch_schema(dc_store *s)
-{
-    return sql(s,
-        "CREATE TABLE IF NOT EXISTS extension_switches("
-        "call TEXT PRIMARY KEY REFERENCES extension_calls(id), source TEXT NOT NULL, package TEXT NOT NULL,"
-        "previous_version TEXT NOT NULL, previous_digest TEXT NOT NULL, previous_config TEXT NOT NULL,"
-        "previous_instance TEXT NOT NULL, target_version TEXT NOT NULL, target_digest TEXT NOT NULL,"
-        "target_config TEXT NOT NULL, previous_dispose TEXT NOT NULL DEFAULT 'not_started',"
-        "target_activate TEXT NOT NULL DEFAULT 'not_started', outcome TEXT NOT NULL DEFAULT 'running',"
-        "rollback TEXT NOT NULL DEFAULT 'none', error TEXT NOT NULL DEFAULT '',"
-        "created INTEGER NOT NULL DEFAULT(unixepoch()));"
-        "CREATE INDEX IF NOT EXISTS extension_switch_history ON extension_switches(source,package,created);"
-        "UPDATE extension_switches SET outcome='unknown',error='interrupted_version_switch',"
-        "previous_dispose=CASE previous_dispose WHEN 'running' THEN 'unknown' ELSE previous_dispose END,"
-        "target_activate=CASE target_activate WHEN 'running' THEN 'unknown' ELSE target_activate END"
-        " WHERE outcome='running';"
-        "UPDATE extension_switches SET rollback='unknown' WHERE rollback='running';");
-}
-
-static void hash_configuration(const char *raw, char digest[65])
-{
-    const char *configuration = raw ? raw : "{}";
-    dc_sha256(configuration, strlen(configuration), digest);
-}
-
-static int switch_begin(dc_store *s, const char *call, const char *source, const char *package,
-    J *previous, const char *target_version, J *configuration)
-{
-    const char *previous_version = str(previous, "version");
-    const char *previous_instance = str(previous, "instance");
-    if (!previous_version || !previous_instance || !*previous_instance) return 0;
-    char target_hash[65];
-    hash_configuration(configuration ? json_object_to_json_string_ext(configuration, JSON_C_TO_STRING_PLAIN) : NULL,
-        target_hash);
-    sqlite3_stmt *read = prep(s, "SELECT old.digest,new.digest,coalesce(c.config,'{}')"
-        " FROM extension_versions old JOIN extension_versions new USING(source,package)"
-        " LEFT JOIN extension_configuration c ON c.source=old.source AND c.package=old.package AND c.version=old.version"
-        " WHERE old.source=? AND old.package=? AND old.version=? AND new.version=?");
-    if (!read) return 0;
-    bind(read, 1, source); bind(read, 2, package);
-    bind(read, 3, previous_version); bind(read, 4, target_version);
-    sqlite3_stmt *write = NULL;
-    if (sqlite3_step(read) == SQLITE_ROW) {
-        char previous_hash[65];
-        hash_configuration((const char *)sqlite3_column_text(read, 2), previous_hash);
-        write = prep(s, "INSERT INTO extension_switches(call,source,package,previous_version,"
-            "previous_digest,previous_config,previous_instance,target_version,target_digest,target_config)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)");
-        if (write) {
-            const char *values[] = {call, source, package, previous_version,
-                (const char *)sqlite3_column_text(read, 0), previous_hash, previous_instance,
-                target_version, (const char *)sqlite3_column_text(read, 1), target_hash};
-            for (size_t i = 0; i < sizeof values / sizeof values[0]; i++)
-                bind(write, (int)i + 1, values[i]);
-        }
-    }
-    sqlite3_finalize(read);
-    return step(write) && sqlite3_changes(s->db) == 1;
-}
-
-static int switch_stage(dc_store *s, const char *call, int target, const char *state)
-{
-    if (!call) return 1;
-    sqlite3_stmt *q = prep(s, target ?
-        "UPDATE extension_switches SET target_activate=? WHERE call=? AND outcome='running'" :
-        "UPDATE extension_switches SET previous_dispose=? WHERE call=? AND outcome='running'");
-    if (q) { bind(q, 1, state); bind(q, 2, call); }
-    return step(q) && sqlite3_changes(s->db) == 1;
-}
-
-static int switch_finish(dc_store *s, const char *call, const char *state, const char *error)
-{
-    if (!call) return 1;
-    sqlite3_stmt *q = prep(s, "UPDATE extension_switches SET outcome=?,error=?,"
-        "previous_dispose=CASE previous_dispose WHEN 'running' THEN 'unknown' ELSE previous_dispose END,"
-        "target_activate=CASE target_activate WHEN 'running' THEN 'unknown' ELSE target_activate END"
-        " WHERE call=? AND outcome='running'");
-    if (q) { bind(q, 1, state); bind(q, 2, error); bind(q, 3, call); }
-    return step(q) && sqlite3_changes(s->db) == 1;
-}
-
 static int switch_suspend_binding(dc_store *s, const char *transition, const char *source,
     const char *package, const char *instance)
 {
@@ -106,7 +25,7 @@ static int finish_lifecycle(dc_store *s, const char *call, const char *transitio
     if (q) { bind(q, 1, unknown ? "unknown" : "reported"); bind(q, 2, call); }
     int ok = step(q);
     if (!transition) return ok;
-    if (ok) ok = switch_finish(s, transition, unknown ? "unknown" : error ? "failed" : "committed", error);
+    if (ok) ok = dl_switch_finish(s->db, transition, unknown ? "unknown" : error ? "failed" : "committed", error);
     if (ok && sql(s, "COMMIT")) return 1;
     sql(s, "ROLLBACK");
     return 0;
@@ -124,9 +43,11 @@ static const char *switch_text(sqlite3_stmt *receipt, enum switch_column field)
     return (const char *)sqlite3_column_text(receipt, field);
 }
 
-static int switch_can_rollback(dc_store *s, sqlite3_stmt *receipt, const char **data_error)
+static int switch_can_rollback(dc_store *s, sqlite3_stmt *receipt, const char **data_error,
+    const char **required_host)
 {
     *data_error = NULL;
+    if (required_host) *required_host = NULL;
     const char *dispose = switch_text(receipt, SWITCH_PREVIOUS_DISPOSE);
     const char *activate_effect = switch_text(receipt, SWITCH_TARGET_ACTIVATE);
     if (!eq(dispose, "reported") ||
@@ -148,17 +69,26 @@ static int switch_can_rollback(dc_store *s, sqlite3_stmt *receipt, const char **
     int eligible = 0;
     if (sqlite3_step(q) == SQLITE_ROW) {
         char hash[65];
-        hash_configuration((const char *)sqlite3_column_text(q, 1), hash);
+        dl_switch_config_hash((const char *)sqlite3_column_text(q, 1), hash);
         const char *raw = (const char *)sqlite3_column_text(q, 2);
         J *manifest = raw ? dunlin_json_parse(raw, (size_t)sqlite3_column_bytes(q, 2)) : NULL;
         eligible = manifest && eq((const char *)sqlite3_column_text(q, 0),
             switch_text(receipt, SWITCH_PREVIOUS_DIGEST)) &&
-            eq(hash, switch_text(receipt, SWITCH_PREVIOUS_CONFIGURATION)) &&
-            !extension_manifest_gate(s, manifest) && !dc_catalog_dependencies_error(s, source, manifest);
+            eq(hash, switch_text(receipt, SWITCH_PREVIOUS_CONFIGURATION));
         if (eligible) {
-            *data_error = client_data_read(s, source, package,
-                (const char *)sqlite3_column_text(q, 0), manifest, NULL);
-            eligible = !*data_error;
+            const char *gate = extension_manifest_gate(s, manifest);
+            /* 只读快照没有借用写者的进程。仅当其他条件均满足时才提示需加载宿主。
+             * 实际回滚仍须通过原有宿主检查，不能拿查询结果替代。 */
+            const char *missing = eq(gate, "python_environment_not_ready") ? "python" :
+                eq(gate, "dsh_environment_not_ready") ? "node-dsh" : NULL;
+            eligible = (!gate || (required_host && missing)) &&
+                !dc_catalog_dependencies_error(s, source, manifest);
+            if (eligible) {
+                *data_error = client_data_read(s, source, package,
+                    (const char *)sqlite3_column_text(q, 0), manifest, NULL);
+                if (!*data_error && required_host) *required_host = missing;
+                eligible = !*data_error && !gate;
+            }
         }
         json_object_put(manifest);
     }
@@ -194,8 +124,10 @@ static J *switch_history(dc_store *s, J *request)
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
             json_object_object_add(row, keys[i], json_object_new_string((const char *)sqlite3_column_text(q, (int)i)));
         json_object_object_add(row, "created", json_object_new_int64(sqlite3_column_int64(q, SWITCH_CREATED)));
-        const char *data_error;
-        json_object_object_add(row, "rollbackAvailable", json_object_new_boolean(switch_can_rollback(s, q, &data_error)));
+        const char *data_error, *required_host;
+        int available = switch_can_rollback(s, q, &data_error, &required_host);
+        json_object_object_add(row, "rollbackAvailable", json_object_new_boolean(available));
+        if (required_host) json_object_object_add(row, "rollbackHost", json_object_new_string(required_host));
         if (data_error) json_object_object_add(row, "rollbackDataError", json_object_new_string(data_error));
         json_object_array_add(rows, row);
     }
@@ -231,7 +163,7 @@ static J *switch_rollback(dc_store *s, J *request, const dc_hooks *hooks)
     int row = q ? sqlite3_step(q) : SQLITE_ERROR;
     char previous[257] = "";
     const char *data_error = NULL;
-    if (row == SQLITE_ROW && switch_can_rollback(s, q, &data_error))
+    if (row == SQLITE_ROW && switch_can_rollback(s, q, &data_error, NULL))
         snprintf(previous, sizeof previous, "%s", switch_text(q, SWITCH_PREVIOUS_VERSION));
     sqlite3_finalize(q);
     if (row != SQLITE_ROW && row != SQLITE_DONE) return fail("extension_switch_history_unavailable");

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from macos_language_support import SIMPLIFIED, language_bridge, swift_label
 
 root = Path(__file__).resolve().parents[1]
 source = root / "dunlin-copilot/macos/Sources/DunlinApp/Agent/GrantStore.swift"
@@ -18,7 +19,7 @@ if not item.endswith("}"):
     item = text[text.index(item):].split("\n}", 1)[0] + "\n}"
 summary = re.search(r"^  private var batchSummary: String \{.*?^  \}", text, re.MULTILINE | re.DOTALL)
 label = re.search(r'^          Text\(([^\n]*?)\)\.foregroundStyle\(\.secondary\)$',
-                  text[text.index('Text("批量撤销结果")'):], re.MULTILINE)[1]
+                  text[text.index('Text(' + swift_label("批量撤销结果") + ')'):], re.MULTILINE)[1]
 
 scaffold = """
 import Foundation
@@ -95,6 +96,6 @@ with tempfile.TemporaryDirectory(prefix="stopped-grant-summary.", dir=scratch_ro
     print(f"GrantStore.swift SHA-256 {sha256(raw).hexdigest()}", flush=True)
     print(f"Extracted probe SHA-256 {sha256(generated.read_bytes()).hexdigest()}", flush=True)
     binary = scratch / "probe"
-    subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-warnings-as-errors",
+    subprocess.run(["xcrun", "swiftc", *language_bridge(scratch), "-swift-version", "5", "-warnings-as-errors",
                     str(generated), "-o", str(binary)], check=True)
-    raise SystemExit(subprocess.run([str(binary)]).returncode)
+    raise SystemExit(subprocess.run([str(binary), *SIMPLIFIED]).returncode)

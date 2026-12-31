@@ -1,0 +1,14 @@
+[knowledge]
+knowledge-graph-get doc
+knowledge-graph-neighbors doc:chunk:0 partOf
+knowledge-graph-neighbors doc:chunk:0 partOf 1
+knowledge-graph-neighbors doc:chunk:0 partOf 1 HASH
+[remote_settings]
+@mac command-environment-status
+[models]
+@mac --revision 1 profile-pricing-refresh m
+[helpers]
+helper-list
+helper-show SHORT
+--revision 1 helper-run SHORT
+--revision 1 helper-cancel SHORT

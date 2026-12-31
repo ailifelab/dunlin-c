@@ -460,7 +460,7 @@ def checks(f):
     f.case('binding-revision-archived-active-pending-unknown-chat', binding)
 
     for key, value in [('modelLimit', -1), ('deploymentLimit', '16384'), ('reserve', True),
-                       ('requestedOutput', 0), ('requestedOutput', 2**64), ('reserve', 2**64),
+                       ('requestedOutput', -1 if sys.platform=='darwin' else 0), ('requestedOutput', 2**64), ('reserve', 2**64),
                        ('inputLimit', -1), ('automatic', 'true'), ('retainTurns', 0),
                        ('summaryOutput', 0), ('threshold', .99), ('strategy', 'invalid'),
                        ('selectedLimit', -1), ('selectedLimit', '8192'), ('selectedLimit', 2**64)]:
@@ -469,6 +469,8 @@ def checks(f):
                    policy=dict(f.policy, **{key:value}), available=False,
                    wire_error='invalid_json' if value == 2**64 else None))
 
+    if sys.platform=='darwin':
+        f.case('automatic-output-budget', lambda: f.preview('connection', policy=dict(f.policy, requestedOutput=0)))
     f.case('oversized-draft', lambda: f.preview('connection', text='x' * 1048577, available=False))
     f.case('embedded-NUL-draft', lambda: f.preview('connection', text='a\0b',
                                                available=False, wire_error='invalid_json'))
@@ -566,7 +568,7 @@ def checks(f):
             require(len(actual_receipts) == 1, wire)
             require(preview['protectedInput'] == f.wire_cost(wire), preview, f.wire_cost(wire))
             if shorten:
-                require('Tool output shortened.' in actual_receipts[0] and
+                require('[... tool result middle pruned ...]' in actual_receipts[0] and
                         len(actual_receipts[0].encode()) < len(receipt.encode()), actual_receipts)
             else:
                 require(actual_receipts == [receipt], actual_receipts)
@@ -579,15 +581,16 @@ def checks(f):
                 'fullInput must retain raw unshortened cost', observed)
     f.case('settled-receipt-shorten-on-off-automatic-false-exact-native-wire', excerpts)
 
-    def schemas():
-        f.project = f.ok('projects.update', **dict(f.project, policy='readOnly'))
+    def schemas(policy='readOnly'):
+        f.project = f.ok('projects.update', **dict(f.project, policy=policy))
         try:
-            chat = f.chat('schemas')
+            chat = f.chat('schemas-'+policy)
             text = 'Return a short response without tools.'
-            a = f.preview(chat, text)
+            window = dict(f.policy, selectedLimit=16384) if policy=='ask' else f.policy
+            a = f.preview(chat, text, policy=window)
             require(a['toolCount'] > 0, 'expected real nonempty wrapper schemas', a)
             start = len(f.seen)
-            outcome, _ = f.run(chat, text)
+            outcome, _ = f.run(chat, text, policy=window)
             require(outcome['status'] == 'completed' and len(f.seen) == start + 1, outcome)
             wire = json.loads(f.seen[-1]['raw'])
             require(a['toolCount'] == len(wire.get('tools', [])), a, wire)
@@ -597,6 +600,9 @@ def checks(f):
         finally:
             f.project = f.ok('projects.update', **dict(f.project, policy='noTools'))
     f.case('nonempty-final-wrapper-schemas-and-system-equal-native-HTTP', schemas)
+
+    if sys.platform=='darwin':
+        f.case('writable-wrapper-schemas-and-system-equal-native-HTTP', lambda: schemas('ask'))
 
     def mcp():
         f.project = f.ok('projects.update', **dict(f.project, policy='ask'))

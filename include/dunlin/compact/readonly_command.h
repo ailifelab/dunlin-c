@@ -16,6 +16,8 @@ struct json_object *dc_literal_command_argv(const char *tool,struct json_object 
  * are inferred read-only; arbitrary operators/expansions/redirects are not. */
 struct json_object *dc_readonly_command(const char *tool,struct json_object *arguments);
 #ifdef __APPLE__
+/* 只借用命令文本，线程独立。遇到重定向或变量返回 NULL，成功返回自有参数数组。 */
+struct json_object *dc_literal_broker_words(const char *);
 /* macOS host policy, with explicit trusted path roots. Returns an owned bounded
  * pipeline of literal argv arrays (pinned system programs), or NULL. Execute
  * the plan, never the source. No expansion, assignments or arbitrary filters.

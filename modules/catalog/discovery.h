@@ -15,9 +15,9 @@ static int discovery_write(dc_store *s,J *o){
  while(ok&&used<len){ssize_t n=write(fd,raw+used,len-used);if(n<0&&errno==EINTR)continue;if(n<=0){ok=0;break;}used+=(size_t)n;}
  if(ok)ok=fsync(fd)==0;if(close(fd))ok=0;if(!ok||rename(tmp,path)){unlink(tmp);return 0;}return 1;
 }
-static J *discovery_read(dc_store *s){
+static J *discovery_read(dc_store *s,int initialize){
  char path[PATH_MAX];if(!discovery_path(s,path))return NULL;int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
- if(fd<0){if(errno!=ENOENT)return NULL;J *o=dunlin_json_parse(discovery_defaults,strlen(discovery_defaults));if(!discovery_write(s,o)){json_object_put(o);return NULL;}return o;}
+ if(fd<0){if(errno!=ENOENT)return NULL;J *o=dunlin_json_parse(discovery_defaults,strlen(discovery_defaults));if(!o||(initialize&&!discovery_write(s,o))){json_object_put(o);return NULL;}return o;}
  struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||st.st_size<=0||st.st_size>SOURCE_CONFIG_LIMIT){close(fd);return NULL;}
  size_t len=(size_t)st.st_size,used=0;char *raw=malloc(len+1);if(!raw){close(fd);return NULL;}
  while(used<len){ssize_t n=read(fd,raw+used,len-used);if(n<0&&errno==EINTR)continue;if(n<=0)break;used+=(size_t)n;}
@@ -34,16 +34,31 @@ static J *discovery_entries(const char *raw,size_t len){
  }
  done:json_object_put(o);return out;
 }
+static const char *community_npm_name(const char *repo);
+
+/* 旧清单用仓库名代替 npm 包名。读取时仅修正已登记仓库的这一对旧名，
+ * 不改缓存原文，也不接受索引提供的任意重定向。两个宿主使用相同名称。 */
+static void discovery_package_names(J *entries){
+ if(!json_object_is_type(entries,json_type_array))return;
+ for(size_t i=0;i<json_object_array_length(entries);i++){
+  J *entry=json_object_array_get_idx(entries,i);
+  const char *url=str(entry,"url"),*name=str(entry,"name");
+  if(!url||!name||!eq(name,"Catppuccin-dsh-theme"))continue;
+  const char *known=community_npm_name(url);
+  if(known&&eq(known,"dsh-catppuccin"))json_object_object_add(entry,"name",json_object_new_string(known));
+ }
+}
 static J *discovery_list(dc_store *s,J *config){
  J *rows=get(config,"sources"),*out=json_object_new_array();for(size_t i=0;i<json_object_array_length(rows);i++){
   J *r=json_object_array_get_idx(rows,i),*e=json_object_new_object();const char *keys[]={"id","title","url"};for(int k=0;k<3;k++)json_object_object_add(e,keys[k],json_object_new_string(str(r,keys[k])));
   sqlite3_stmt *q=prep(s,"SELECT payload,updated FROM community_indexes WHERE url=?");if(q)db_bind(q,1,str(r,"url"));J *a=NULL;int64_t at=0;
   if(q&&sqlite3_step(q)==SQLITE_ROW){const char *raw=(const char*)sqlite3_column_text(q,0);a=raw?dunlin_json_parse(raw,strlen(raw)):NULL;at=sqlite3_column_int64(q,1);}sqlite3_finalize(q);
+  discovery_package_names(a);
   json_object_object_add(e,"entries",a?a:json_object_new_array());json_object_object_add(e,"updatedAt",json_object_new_int64(at));json_object_array_add(out,e);
  }return reply(1,NULL,out);
 }
 static J *discovery_request(dc_store *s,J *r,const dc_hooks *hooks){
- const char *op=str(r,"op"),*id=str(r,"id");J *config=discovery_read(s);if(!config)return fail("community_config_invalid");J *out=NULL,*rows=get(config,"sources");
+ const char *op=str(r,"op"),*id=str(r,"id");J *config=discovery_read(s,1);if(!config)return fail("community_config_invalid");J *out=NULL,*rows=get(config,"sources");
  if(eq(op,"catalog.community.list"))out=discovery_list(s,config);
  else if(eq(op,"catalog.community.add")){
   J *row=json_object_new_object();const char *keys[]={"id","title","url"};for(int k=0;k<3;k++)json_object_object_add(row,keys[k],json_object_new_string(str(r,keys[k])?str(r,keys[k]):""));json_object_array_add(rows,row);

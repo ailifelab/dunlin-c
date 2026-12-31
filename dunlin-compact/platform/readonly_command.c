@@ -32,21 +32,39 @@ static int suppression(const char *s) {
 /* Literal words plus an explicit list of echo's unescaped $? byte positions.
  * No variable is ever evaluated by this parser. Single-quoted/escaped text
  * stays literal. Parsing alone is not read-only admission. */
-static J *literal(const char *s,J **variables) {
+static J *parse_words(const char *s,J **variables,int strict);
+static J *literal(const char *s,J **variables){
+    return parse_words(s,variables,0);
+}
+#ifdef __APPLE__
+J *dc_literal_broker_words(const char *s){
+    return parse_words(s,NULL,1);
+}
+#endif
+static J *parse_words(const char *s,J **variables,int strict) {
     if(variables)*variables=NULL;
     if(!s || strlen(s)>16384) return NULL;
+#ifdef __APPLE__
+    const char *first=s+strspn(s," \t");
+    int search=strict&&!strncmp(first,"rg",2)&&(first[2]==' '||first[2]=='\t');
+#endif
     char quote=0;size_t length=strlen(s);int status_variable=0;
     for(size_t i=0;i<length;i++) {
         char ch=s[i];
         if(ch=='\n' || ch=='\r' || ((unsigned char)ch<32 && ch!='\t')) return NULL;
         if(quote=='\'') {if(ch=='\'') quote=0;continue;}
         if(ch=='\\') {if(!s[++i] || s[i]=='\n' || s[i]=='\r') return NULL;continue;}
-        if(ch=='$'&&s[i+1]=='?'){status_variable=1;i++;continue;}
+        if(ch=='$'&&s[i+1]=='?'){if(strict)return NULL;status_variable=1;i++;continue;}
+#ifdef __APPLE__
+        /* 双引号内的行尾锚点在分支、分组结尾或闭引号前不会触发 shell 展开。
+         * 限定为严格解析的 rg，不放行变量、特殊参数、运算或命令替换。 */
+        if(search&&quote=='"'&&ch=='$'&&(s[i+1]=='|'||s[i+1]==')'||s[i+1]=='"'))continue;
+#endif
         if(ch=='$' || ch=='`') return NULL;
         if(quote=='"') {if(ch=='"') quote=0;continue;}
         if((ch=='>'||(ch=='2'&&s[i+1]=='>'))&&
            (i==0||s[i-1]==' '||s[i-1]=='\t')){
-            if(!suppression(s+i))return NULL;
+            if(strict||!suppression(s+i))return NULL;
             length=i;break;
         }
         if(ch=='\'' || ch=='"') quote=ch;
@@ -102,7 +120,7 @@ static J *literal(const char *s,J **variables) {
 invalid:free(word);json_object_put(out);json_object_put(positions);return NULL;
 }
 
-J *dc_literal_shell_segments(const char *command) {
+static J *literal_segments(const char *command,int strict) {
     if(!command||!*command||strlen(command)>16384)return NULL;
     char *copy=strdup(command);
     J *segments=json_object_new_array();
@@ -118,7 +136,7 @@ J *dc_literal_shell_segments(const char *command) {
             if(next_requires_success&&p[1]!='&')goto invalid_segments;
             *p=0;
             if(!ch&&!requires_success&&begin!=copy&&!begin[strspn(begin," \t")])break;
-            J *variables=NULL,*argv=literal(begin,&variables);
+            J *variables=NULL,*argv=parse_words(begin,&variables,strict);
             J *item=json_object_new_object();
             J *condition=json_object_new_boolean(requires_success);
             if(!argv||!item||!condition){json_object_put(argv);json_object_put(item);json_object_put(condition);json_object_put(variables);goto invalid_segments;}
@@ -151,6 +169,14 @@ invalid_segments:
     json_object_put(segments);
     return NULL;
 }
+J *dc_literal_shell_segments(const char *command){
+    return literal_segments(command,0);
+}
+#ifdef __APPLE__
+J *dc_literal_broker_segments(const char *command){
+    return literal_segments(command,1);
+}
+#endif
 static const char *system_program(const char *name,const char *program,char selected[256]) {
     const char *dirs[]={"/usr/bin","/bin"
 #ifdef __APPLE__

@@ -1,3 +1,4 @@
+import CDesktop
 import CryptoKit
 import Foundation
 
@@ -46,12 +47,10 @@ struct ChatRestart: Codable, Equatable {
   }
 
   func permits(_ outcome: AgentTurnOutcome, active: Bool) -> Bool {
-    guard !outcome.needsReceiptCheck, outcome.requiresRecovery != true else { return false }
-    if quota != nil {
-      return !active && outcome.isRateLimit && outcome.canContinue && outcome.retryRun == run &&
-        !outcome.changedModel(profile)
-    }
-    if active { return outcome.resumeRun == run }
-    return exiting && outcome.status == 2 && outcome.canContinue && outcome.retryRun == run
+    dc_agent_restart_matches(.init(
+      quota: quota != nil, active: active, exiting: exiting, paused: outcome.isPaused,
+      can_continue: outcome.canContinue, review: outcome.needsReview,
+      current_limit: quota != nil && outcome.limitView(profile).current,
+      retry_matches: outcome.retryRun == run, resume_matches: outcome.resumeRun == run))
   }
 }

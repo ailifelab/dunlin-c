@@ -2,6 +2,40 @@ import Foundation
 
 @main struct HTMLChecks {
   static func main() {
+    for text in ["DONE_CHECK_ALPHA", "Ready & waiting", "任务已经完成。", "已完成檢查。", "¡Prueba superada!",
+                 "OK 👋", String(repeating: "x", count: 4096)] {
+      let simple = ChatHTMLDocument(text, dark: false, fontSize: 16,
+                                    palette: ["text": "#123abc", "surface": "#F1e2D3"])
+      precondition(simple.plain?.text.utf8.elementsEqual(text.utf8) == true)
+      precondition(simple.plain?.size == 16 && simple.plain?.foreground == 0x123abc)
+      precondition(simple.plain?.background == 0xf1e2d3)
+    }
+    let fallback = ChatHTMLDocument("结束", dark: true, fontSize: .infinity,
+                                    palette: ["text": "red", "surface": "#ffcc/2"])
+    precondition(fallback.plain?.foreground == 0xeceef2 && fallback.plain?.background == 0x2a2e35)
+    precondition(fallback.plain?.size == 14)
+    for text in ["", "**bold**", "~~old~~", "`code`", "[site](https://example.com)",
+                 "https://example.com/guide", "- item", "# title", "> quote", "---", "a\nb", "a\r\nb",
+                 "a\n\nb", "```swift\nx\n```", "<svg></svg>", String(repeating: "x", count: 4097)] {
+      precondition(ChatHTMLDocument(text, dark: false, fontSize: 16).plain == nil, text)
+    }
+    precondition(ChatHTMLDocument("ok", dark: false, fontSize: 16, blocks: [.paragraph("ok")]).plain == nil)
+    let natural = ["版本 3.2 & 编号 <42>", "Español y 中文 👩🏽‍💻", "This reply contains several rendered lines. "]
+    let series = ChatHTMLDocument(natural.joined(separator: "\n\n"), dark: true, fontSize: 16)
+    precondition(series.plain == nil && series.paragraphs.map(\.text) == natural)
+    precondition(series.paragraphs.allSatisfy { $0.size == 16 && $0.foreground == 0xeceef2 })
+    let two = ChatHTMLDocument("a\n\nb", dark: false, fontSize: 16)
+    precondition(two.plain == nil && two.paragraphs.map(\.text) == ["a", "b"])
+    for text in ["**bold**", "# title", "`code`", "[site](https://example.com)", "https://example.com",
+                 "> quote", "- item", "a\nb", "\nb", "b\n", "---", "```c\nf()\n```", "<svg></svg>",
+                 String(repeating: "a\n\n", count: 16) + "b", String(repeating: "x", count: 4094)] {
+      let rich = ChatHTMLDocument("one\n\n" + text, dark: false, fontSize: 16)
+      precondition(rich.plain == nil && rich.paragraphs.isEmpty, text)
+    }
+    precondition(ChatHTMLDocument("a\n\nb", dark: true, fontSize: 16,
+                                  blocks: [.paragraph("a"), .paragraph("b")]).paragraphs.isEmpty)
+    print("PASS byte-exact multiple paragraphs with unchanged rich fallbacks")
+    print("PASS exact plain replies, language, theme, limits and rich formatting")
     let exact = "let x = \"<&>\"\r\n  保留缩进\r\n"
     let source = "# 清楚的回复\n\n**重点** 与 `code`\n\n- 第一项\n- 第二项\n\n| 项目 | 结果 |\n| --- | --- |\n| 文件 | 已完成 |\n\n> 引用原文\n\n```swift\r\n" + exact + "```\r\n"
     let doc = ChatHTMLDocument(source, dark: false, fontSize: 16)

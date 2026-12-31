@@ -100,6 +100,7 @@ def worker(library, root, mode, rounds, port):
     lib.dc_run_with_secret.argtypes, lib.dc_run_with_secret.restype = [P, S, S, S, P, S], P
     profile = wire(dict(base_url=f"http://127.0.0.1:{port}/v1", protocol="chat",
                         model="fixture", desktop_auth="none", desktop_tools="ask",
+                        desktop_file_profile="dsh-rc3",
                         max_rounds=int(rounds), timeout_ms=10000, stream=True))
     starting = mode in ("start", "native-start")
     target = root / "work/owned.txt"

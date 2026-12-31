@@ -76,7 +76,22 @@ static int settle(void *user,const char *id,const char *state,const char *detail
  }
  if(!ok||!sql(s,"COMMIT")){sql(s,"ROLLBACK");return 0;}return 1;
 }
-dc_file_journal_v1 dc_file_history_journal(dc_file_history_run *run){return (dc_file_journal_v1){run,prepare,settle};}
+static int prepare_path(void *user,const char *operation,int index,const char *path,J *arguments,
+    int existed,const char *before,const char *after,const char *device,const char *inode,char id[65]){
+ dc_file_history_run *r=user;
+ if(!r)return 0;
+ if(index<=0)return prepare(r,operation,path,arguments,existed,before,after,device,inode,id);
+ /* file_operations 的唯一键包含 call_id；同一 shell 调用的后续目标使用稳定索引后缀，
+  * 保留首目标的原始 call_id 供工具记录关联。 */
+ dc_file_history_run copy=*r;
+ size_t used=strlen(copy.call);
+ char suffix[24];
+ int length=snprintf(suffix,sizeof suffix,"#%d",index+1);
+ if(length<0||used+(size_t)length>=sizeof copy.call)return 0;
+ memcpy(copy.call+used,suffix,(size_t)length+1);
+ return prepare(&copy,operation,path,arguments,existed,before,after,device,inode,id);
+}
+dc_file_journal_v1 dc_file_history_journal(dc_file_history_run *run){return (dc_file_journal_v1){run,prepare,settle,prepare_path};}
 
 static int stored_text_matches(sqlite3_stmt *q,int column,const char *value){
  if(!value||sqlite3_column_type(q,column)!=SQLITE_TEXT)return 0;

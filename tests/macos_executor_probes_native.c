@@ -1,7 +1,7 @@
 #define _DARWIN_C_SOURCE
 #include "dunlin/desktop.h"
 #include "project_files.h"
-#include "workspace_guest.h"
+#include "workspace_commands.h"
 #include "internal.h"
 #include <assert.h>
 #include <json-c/json.h>
@@ -28,7 +28,7 @@ static void run(ah_tool_service *s,const char *name,J *args,ah_status expected){
  ah_status status=s->call(s->ctx,name,args,&hooks,65536,10000,&raw);
  printf("RESULT tool=%s status=%d receipt=%s\n",name,status,raw?raw:"(null)");fflush(stdout);
  assert(status==expected&&raw);
- if(status==AH_TOOL_REPORTED_FAILURE)assert(strstr(raw,"可通过 设置 → 命令执行环境 启用本机执行器"));
+ if(status==AH_TOOL_REPORTED_FAILURE)assert(strstr(raw,"请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用"));
  else{
   J *r=json_tokener_parse(raw);assert(r);
   if(strcmp(name,"inspect_environment")){
@@ -46,18 +46,16 @@ static void run(ah_tool_service *s,const char *name,J *args,ah_status expected){
  free(raw);json_object_put(args);
 }
 int main(int argc,char **argv){
- assert(argc==5);const char *state=argv[1];
+ assert(argc==4);const char *state=argv[1];
  dc_store *owner=dc_open(argv[2]);assert(owner);
- if(!strcmp(state,"guest"))assert(dc_configure_workspace_guest(owner,argv[4]));
  J *status=dc_workspace_command_environment_status(owner);assert(status);
  printf("ENVIRONMENT %s\n",json_object_to_json_string(status));
  int local=json_object_get_boolean(get(get(status,"local"),"available"));
- int guest=json_object_get_boolean(get(get(status,"guest"),"configured"));
- assert(guest==!strcmp(state,"guest"));assert(local==(strcmp(state,"absent")!=0));
+ assert(!json_object_object_get_ex(status,"guest",NULL));assert(local==(strcmp(state,"absent")!=0));
  json_object_put(status);
  ah_tool_service tools={0};assert(dc_project_tools_open(&tools,argv[3],"ask"));
- dc_project_tools_require_isolated_commands(&tools,guest?1:local?0:-1);
- dc_workspace_guest_route route={.guest=owner->workspace_guest,.project=&tools,.local_state=local?argv[2]:NULL};
+ dc_project_tools_require_isolated_commands(&tools,local?0:-1);
+ dc_workspace_local_route route={.project=&tools,.local_state=local?argv[2]:NULL};
  dc_project_tools_probes(&tools,&route,local?dc_workspace_local_probe:NULL,NULL);
  run(&tools,"inspect_environment",json_tokener_parse("{\"programs\":[\"node\"]}"),AH_DONE);
  for(int exec=0;exec<=1;exec++){
@@ -66,5 +64,5 @@ int main(int argc,char **argv){
   run(&tools,name,arguments("node --check x.js; echo \"check-exit=$?\"; node --version",exec),local?AH_DONE:AH_TOOL_REPORTED_FAILURE);
  }
  dc_project_tools_close(&tools);dc_close(owner);
- puts("PASS actual host signature status and C shell/exec tools; installed Node executes only in authenticated private helper. Configured Guest admission is tested, NOT VM boot/service health. No model or SwiftUI acceptance.");
+ puts("PASS actual host signature status and C shell/exec tools; installed Node executes only in authenticated private helper. No model or SwiftUI acceptance.");
 }

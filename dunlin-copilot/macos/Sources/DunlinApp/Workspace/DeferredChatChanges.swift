@@ -130,7 +130,7 @@ extension WorkspaceStore {
           self.applyDeferredChatChanges(chat: chat, epoch: epoch, shouldContinue: shouldContinue,
                                         completion: completion)
         } else {
-          if self.selected == chat { self.error = "待处理的定时变更未保存，请核对当前任务或撤回变更。" }
+          if self.selected == chat { self.error = appText("deferred_chat_changes.time_change_049c3f1cf") }
           completion(false)
         }
       }
@@ -158,7 +158,7 @@ extension WorkspaceStore {
                                         completion: completion)
         } else {
           if !ok && self.selected == chat {
-            self.error = "待处理的计划操作未提交，请核对草稿修订或撤回变更。"
+            self.error = appText("deferred_chat_changes.pending_plan_operation_574271092")
           }
           completion(false)
         }

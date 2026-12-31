@@ -2,10 +2,10 @@
 /* Isolated C host. Real Loop/session checkpoints, project/approved-process seam,
  * route body and SSH transport; deterministic proposal/approval and bundle fact.
  * This is NOT native UI approval or positive App signature acceptance. */
-#include "../desktop/workspace_guest.h"
+#include "../desktop/workspace_commands.h"
 #include "../desktop/project_files.h"
 #include "../desktop/remote_ssh.h"
-#include "../dunlin-compact/platform/macos/workspace_guest_host_execute.h"
+#include "../dunlin-compact/platform/macos/workspace_local_execute.h"
 #include "../dunlin-compact/platform/macos/workspace_local_bundle.h"
 #include "dunlin/compact/session.h"
 #include <assert.h>
@@ -23,20 +23,15 @@ static ah_status fixture_local(void *,int,const char *,const char *const [],int,
     const ah_hooks *,size_t,unsigned,char **);
 static ah_status fixture_ssh(void *,int,const char *,const char *const [],int,
     const ah_hooks *,size_t,unsigned,char **);
-static ah_status fixture_guest(const workspace_guest_host_store *,workspace_guest_admit_process,
-    const ah_tool_service *,const char *,const char *,struct json_object *,
-    const ah_hooks *,size_t,unsigned,char **);
 #define workspace_local_bundle_resolve fixture_resolve
 #define dc_remote_ssh_request fixture_classify
 #define workspace_local_host_execute fixture_local
 #define dc_remote_ssh_execute fixture_ssh
-#define workspace_guest_host_dispatch fixture_guest
-#include "../desktop/workspace_guest.c"
+#include "../desktop/workspace_commands.c"
 #undef workspace_local_bundle_resolve
 #undef dc_remote_ssh_request
 #undef workspace_local_host_execute
 #undef dc_remote_ssh_execute
-#undef workspace_guest_host_dispatch
 
 typedef struct json_object J;
 typedef struct {
@@ -45,7 +40,7 @@ typedef struct {
     ah_approved_effects_v1 route;
     const char *mode,*tool,*arguments;
     char *approved,*receipt;
-    unsigned proposals,approvals,dispatches,ssh,local,guest,resolutions,pending_saves;
+    unsigned proposals,approvals,dispatches,ssh,local,resolutions,pending_saves;
     ah_status transport,dispatch_status;
     uint64_t ssh_start;
     long cancel_after;
@@ -111,13 +106,6 @@ static ah_status fixture_local(void *p,int fd,const char *operation,const char *
     verify_pending(operation);active->local++;
     *out=strdup("{\"exit_code\":0,\"cwd\":\"/fixture/local\",\"output\":\"local routing fixture\"}");return AH_DONE;
 }
-static ah_status fixture_guest(const workspace_guest_host_store *store,workspace_guest_admit_process admit,
-    const ah_tool_service *tools,const char *operation,const char *tool,J *args,
-    const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
-    (void)store;(void)admit;(void)tools;(void)tool;(void)args;(void)hooks;(void)cap;(void)timeout;
-    verify_pending(operation);active->guest++;
-    *out=strdup("{\"exit_code\":0,\"cwd\":\"/fixture/guest\",\"output\":\"guest routing fixture, not VM acceptance\"}");return AH_DONE;
-}
 static ah_status dispatch(void *p,const ah_tool_service *tools,const char *operation,const char *tool,J *args,
     const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
     host *h=p;verify_pending(operation);h->dispatches++;
@@ -161,12 +149,16 @@ int main(int argc,char **argv) {
     ah_tool_service tools={0};assert(dc_project_tools_open(&tools,workspace,argv[3]));
     assert(dc_project_tools_bound_reads(&tools,workspace));
     dc_project_tools_require_isolated_commands(&tools,!strcmp(h.mode,"none")?-1:0);
+    int approval=0,effect=0;
+    char admission_reason[384]="";
+    J *arguments=json_tokener_parse(h.arguments);
+    assert(arguments);
+    ah_status admission=tools.check(tools.ctx,h.tool,arguments,&approval,&effect,admission_reason,sizeof admission_reason);
+    json_object_put(arguments);
     assert(!ah_linux_sessions(&h.disk,sessions));
     ah_session_service session={&h,session_open,session_save,session_close};
-    struct dc_workspace_guest guest={0};
-    dc_workspace_guest_route route={.project=&tools,.local_state=state,
-        .guest=!strcmp(h.mode,"guest")?&guest:NULL};
-    h.route=dc_workspace_guest_effects(&route);
+    dc_workspace_local_route route={.project=&tools,.local_state=!strcmp(h.mode,"missing")?NULL:state};
+    h.route=dc_workspace_local_effects(&route);
     ah_approved_effects_v1 effects={&h,entropy,dispatch};
     ah_limits limits=ah_default_limits();limits.max_context_bytes=262144;limits.max_message_bytes=32768;
     limits.max_rounds=4;limits.max_calls=4;limits.max_output_bytes=4096;
@@ -189,10 +181,11 @@ int main(int argc,char **argv) {
     json_object_object_add(o,"transport",json_object_new_int(h.transport));
     json_object_object_add(o,"dispatchStatus",json_object_new_int(h.dispatch_status));
     json_object_object_add(o,"approvals",json_object_new_int((int)h.approvals));
+    json_object_object_add(o,"admission",json_object_new_int(admission));
+    json_object_object_add(o,"admissionReason",json_object_new_string(admission_reason));
     json_object_object_add(o,"dispatches",json_object_new_int((int)h.dispatches));
     json_object_object_add(o,"ssh",json_object_new_int((int)h.ssh));
     json_object_object_add(o,"local",json_object_new_int((int)h.local));
-    json_object_object_add(o,"guest",json_object_new_int((int)h.guest));
     json_object_object_add(o,"resolutions",json_object_new_int((int)h.resolutions));
     json_object_object_add(o,"pendingSaves",json_object_new_int((int)h.pending_saves));
     json_object_object_add(o,"noReplay",json_object_new_boolean(no_replay));

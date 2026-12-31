@@ -22,10 +22,17 @@ static void bind(sqlite3_stmt *q,int i,const char *v){sqlite3_bind_text(q,i,v?v:
 static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;}
 static J *reply(int ok,const char *error,J *data){J *r=json_object_new_object();json_object_object_add(r,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(r,"error",json_object_new_string(error));if(data)json_object_object_add(r,"data",data);return r;}
 static int ident(const char *s){return s&&*s&&strlen(s)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")==strlen(s);}
+#ifdef __APPLE__
+#include "guest_internal.h"
+static int guest_row(dc_identity_catalog *c,J *o);
+#endif
 static J *list(dc_identity_catalog *c){
  sqlite3_stmt *q=prep(c,"SELECT id,name,kind,members,hidden,(id=(SELECT selected FROM identity_state)),(SELECT epoch FROM identity_state) FROM identities ORDER BY hidden,name,id");if(!q)return NULL;J *a=json_object_new_array();int rc;
  while((rc=sqlite3_step(q))==SQLITE_ROW){J *o=json_object_new_object();const char *keys[]={"id","name","kind","members","hidden","selected","epoch"};for(int i=0;i<7;i++){const char *s=(const char*)sqlite3_column_text(q,i);J *v=i==3?json_tokener_parse(s):i==4||i==5?json_object_new_boolean(sqlite3_column_int(q,i)):i==6?json_object_new_int64(sqlite3_column_int64(q,i)):json_object_new_string(s);json_object_object_add(o,keys[i],v);}
 #ifdef __APPLE__
+ if(!strcmp(str(o,"kind"),"guest")&&!guest_row(c,o)){
+  json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;
+ }
  if(sqlite3_column_int(q,4)==2)json_object_object_add(o,"deletionPending",json_object_new_boolean(1));
 #endif
  char path[PATH_MAX];const char *id=str(o,"id");int n=!strcmp(id,"local")?snprintf(path,sizeof path,"%s",c->root):snprintf(path,sizeof path,"%s/Identities/%s",c->root,id);if(n<0||n>=(int)sizeof path){json_object_put(o);json_object_put(a);sqlite3_finalize(q);return NULL;}json_object_object_add(o,"directory",json_object_new_string(path));json_object_array_add(a,o);}
@@ -33,11 +40,22 @@ static J *list(dc_identity_catalog *c){
 }
 #ifdef __APPLE__
 #include "purge_macos.inc"
+#include "guest_macos.inc"
 #endif
 static J *request(dc_identity_catalog *c,J *r){
  const char *op=str(r,"op");if(!op)return reply(0,"invalid_request",NULL);
  if(!strcmp(op,"list")){J *a=list(c);return reply(a!=NULL,a?NULL:"storage_error",a);}
  const char *id=str(r,"id");if(!ident(id))return reply(0,"invalid_identity",NULL);
+#ifdef __APPLE__
+ /* 访客不能经旧选择路径打开拥有完整工具的工作区。 */
+ if(strcmp(op,"create")){
+  sqlite3_stmt *q=prep(c,"SELECT 1 FROM identities WHERE id=? AND kind='guest'");
+  if(q)bind(q,1,id);
+  int allowed=q&&sqlite3_step(q)==SQLITE_DONE;
+  sqlite3_finalize(q);
+  if(!allowed)return reply(0,"guest_requires_host",NULL);
+ }
+#endif
  if(!strcmp(op,"create")){
   /* members: reserved: robot platform routing; no delivery or routing here. */
   const char *name=str(r,"name"),*kind=str(r,"kind");J *members=get(r,"members");

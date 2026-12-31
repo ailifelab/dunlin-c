@@ -4,10 +4,19 @@
 #include <assert.h>
 #include <json-c/json.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+
+static void observe(void *user, const char *kind, const char *bytes, size_t size) {
+    if (!strcmp(kind, "output")) {
+        assert(bytes && size);
+        *(size_t *)user += size;
+    }
+    errno = EIO; /* A terminal callback cannot change the supervisor's read result. */
+}
 
 static void classify(const char *command,int expected) {
     struct json_object *args=json_object_new_object();
@@ -50,6 +59,9 @@ int main(void) {
     ah_tool_service base;cli_tools ui;
     assert(!ah_linux_tools(&base,temp));assert(!ah_linux_tool_enable(&base,"shell",1));
     assert(cli_tools_open(&ui,&base,temp,1));
+    size_t preview = 0;
+    ui.activity = observe;
+    ui.activity_user = &preview;
     struct json_object *args=json_tokener_parse("{\"command\":\"pwd\"}");
     int approval=1,effect=0;char error[128];char *out=NULL;
     assert(ui.service.check(&ui,"shell",args,&approval,&effect,error,sizeof error)==AH_DONE);
@@ -61,6 +73,12 @@ int main(void) {
     ah_hooks hooks={.now_ms=ah_linux_now_ms};
     assert(ui.service.call(&ui,"shell",args,&hooks,1024,5000,&out)==AH_DONE);
     assert(strstr(out,temp) && !strncmp(out,"exit_code=0\n",12));
+#ifdef __APPLE__
+    assert(!preview); /* In-process lookup, no process output. */
+#else
+    assert(preview == strlen(out + 12));
+#endif
+    ui.activity = NULL;
     free(out);out=NULL;
     assert(ui.service.call(&ui,"shell",args,&hooks,1024,5000,&out)==AH_FAILED);
     free(out);json_object_put(args);
@@ -115,7 +133,7 @@ int main(void) {
     out=NULL;
 #ifdef __APPLE__
     assert(ui.service.call(&ui,"shell",missing,&hooks,1024,5000,&out)==AH_DENIED);
-    assert(strstr(out,"requires a configured Dunlin guest"));
+    assert(strstr(out,"requires an authenticated local executor"));
 #else
     assert(ui.service.call(&ui,"shell",missing,&hooks,1024,5000,&out)==AH_EXEC_FAILED);
     assert(strstr(out,"exit_code=127\n") && strstr(out,script) && strstr(out,"not executed"));
@@ -131,7 +149,7 @@ int main(void) {
     out=NULL;
 #ifdef __APPLE__
     assert(ui.service.call(&ui,"shell",wrapped,&hooks,1024,5000,&out)==AH_DENIED);
-    assert(strstr(out,"requires a configured Dunlin guest"));
+    assert(strstr(out,"requires an authenticated local executor"));
 #else
     assert(ui.service.call(&ui,"shell",wrapped,&hooks,1024,5000,&out)==AH_DONE && strstr(out,"legitimate"));
 #endif

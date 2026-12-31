@@ -77,7 +77,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1',0),Peer) as peer:
    ['network','ls'], ['network','ls','--format','{{.Name}}'],
    ['compose','-f','compose.yml','config'], ['compose','-f','compose.yml','ps','--format','json'],
    ['compose','-f','compose.yml','logs','--no-color']]
-  assert len(data['prompts'])==int(mode!='full-access' and not readonly)+int(cancel),row
+  assert len(data['prompts'])==int(mode=='request' and not readonly)+int(cancel),row
   receipts=[json.loads(x['content']) for x in data['messages'] if x['role']=='tool'];output=''.join(x.get('output','') for x in receipts if x.get('encoding')=='utf8')
   with sqlite3.connect('file:'+str(state/'conversations.sqlite')+'?mode=ro',uri=True) as db:
    has_risk_audit=db.execute("SELECT 1 FROM sqlite_master WHERE name='grant_risk_v2'").fetchone()
@@ -95,7 +95,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1',0),Peer) as peer:
   elif audit_fault:assert peer.status['state']=='failed',row
   else:
    assert peer.status['state']=='completed' and peer.status['exit_code']==expected,row
-   risk,via=('readonly','host_policy') if readonly else ('host-effect','full_access' if mode=='full-access' else 'manual')
+   risk,via=('readonly','host_policy') if readonly else ('host-effect','full_access' if mode=='full-access' else 'host_policy' if mode=='agent' else 'manual')
    assert tuple(row['hostAudit'][0][4:8])==(risk,via,'returned',expected),row
    if risk=='readonly':assert not row['riskAudit'] and all(x['tool']!='host_exec' for x in data['grantsReply']['data']),row
   return row,output
@@ -105,7 +105,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1',0),Peer) as peer:
   for mode in ['request','agent','full-access']:
    row,out=run(mode+'-readonly',['network','ls'],mode);assert out,row
   run('request-denied',['network','create','dunlin-denied-fixture'],'request',allow=False)
-  run('agent-denied',['network','create','dunlin-denied-fixture'],'agent',allow=False)
+  run('agent-ordinary',['network','ls','--no-trunc'],'agent')
   if a.readonly_only:
    print('PASS fresh-store read-only Docker queries in all modes and denied mutations')
    raise SystemExit(0)

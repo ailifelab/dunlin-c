@@ -99,10 +99,28 @@ typedef struct {
  void (*finish)(void *,void *ticket,const ah_tool_reservation_finish_v1 *);
 } ah_tool_reservation_v1;
 
+/* Opt in on the builtin Loop by passing &service.base. Initialize base with
+ * AH_TOOL_RESERVATION_ABI_V2, sizeof service and the same three mandatory
+ * callbacks. Keep the complete object immutable for the v1 borrow lifetime.
+ * Only the service changes version. Options and callback views remain v1.
+ * Older libraries reject this binding. Never retry with a weaker policy.
+ *
+ * Require the full effect timeout before prepare and again after approval,
+ * before writing pending. A short window returns AH_BUDGET without dispatch.
+ * shell/exec may specify a bounded timeout_ms. job_start owns its deadline.
+ * Read-only calls may still be clipped. No change to approval or time limits.
+ * macOS already enforces this policy for v1 and unbound callers. */
+#define AH_TOOL_RESERVATION_ABI_V2 2u
+#define AH_RESERVE_EFFECT_WINDOW 1u
+typedef struct {
+ ah_tool_reservation_v1 base;
+ unsigned flags; /* Must be AH_RESERVE_EFFECT_WINDOW. */
+} ah_tool_reservation_v2;
+
 /* New wrapper; existing public structs/entry points keep their layouts.
  * Each non-NULL versioned pointer must reference readable storage covering
  * abi_version and struct_size; sizes do not validate arbitrary pointers.
- * Wrapper/service version must be AH_TOOL_RESERVATION_ABI. Size must cover
+ * Wrapper version must be AH_TOOL_RESERVATION_ABI. Size must cover
  * the last declared field before it is read. Larger sizes are accepted, with
  * unknown trailing fields ignored. All three service callbacks are required.
  * NULL reservation explicitly selects legacy behavior; valid(NULL) returns1.

@@ -63,6 +63,21 @@ SIGKILL 或断电试验。
 
 ## 运行及证据
 
+`make test` 和 `make check` 都运行 `test-cli-integration`。双平台验收要在两端分别执行，
+保留同一提交的两份日志。测试只使用隔离的 HOME、TMPDIR、配置与回环模型。
+
+| 执行环境 | 命令与检查范围 |
+| --- | --- |
+| Linux 原生进程 | `make test-posix-cli` 运行安装意图、进程心跳、实时终端及完整 `model_e2e.py`，包括已派发写入后强制退出与重开不重放。两个聚合目标都包含该组。 |
+| macOS 独立命令 | 用真实 PTY 和回环模型验证系统探测、审批、等待与拒绝。无执行器时不得派发或报告执行进度。 |
+| macOS 项目命令 | 使用完整签名客户端和隔离项目验证本机 helper、App Sandbox、进度、取消、文件效果与重启不重放。缺件和签名异常必须拒绝。 |
+
+macOS 上 `make test-intent-progress test-shell-live-ui` 共用独立命令行测试。签名组件单独运行 `sh tests/macos_local_command_route.sh "/绝对路径/Dunlin Copilot.app" "/绝对路径/libdunlin-test.dylib"`，使用同源 Debug 包、独立测试库与新建目录。此检查覆盖真实子进程、写回、取消和拒绝，不覆盖 SwiftUI 人工审批。Linux 仍分别执行原脚本。
+
+`make test-cli-integration` 在两端用真实 PTY 验证首包前的等待提示及五秒心跳。
+`make test-cli-view` 用固定时钟检查首段输出、150 毫秒内的合并刷新、控制字符、
+空行与结束后的迟到输出。
+
 构建入口为 `make BUILD=<独占目录> test-agent-contracts`；其可执行文件为
 `<独占目录>/agent-contracts-test`。本轮聚合入口为 `test-agent-suite`。需要现有桌面开发
 依赖 json-c、curl 和 C11 工具链，无新增 Agent 框架或 Python 生产依赖。
@@ -109,3 +124,22 @@ C 应用组装和精确保存故障。真实模型兼容性、文件系统断电
 这些来源支持方法选择，不是 DUNLIN 行为的测试证据。未来可补独立固定的 v1/v2
 检查点语料；本文件中的新测试并未实现这项格式兼容性语料，也不替代固定
 DSH/Cordis oracle。
+
+### macOS 验收包的 Worker 冷恢复
+
+在仓根使用专属临时 HOME、TMPDIR 和 XDG 目录。准备已核验的
+`org.dunlin.desktop.acceptance` 副本和同源测试宿主。构建宿主时可将该副本
+放在 `$OUT/mount/Dunlin Copilot.app`，使用
+`MAKEFLAGS=-j1 python3 -B scripts/build-desktop-test-macos.py "$OUT" --worker-guest-fixture`。
+`$OUT` 位于仓内 `build/`，确认验收包的签名和 Worker 资产摘要后执行
+
+```sh
+python3 -B tests/macos_packaged_worker.py "$OUT/mount/Dunlin Copilot.app" \
+  "$OUT/libdunlin-test.dylib" "$OUT/cold-start"
+```
+
+最后一个目录必须尚未创建。测试宿主只负责准备和禁用隔离插件。验收应用从自身签名包
+恢复 Worker，两次启动各有一个助手，正常退出后助手消失。冷禁用只更新绑定，第三次启动
+无助手。数据库应有三次绑定、两次退出结算，均为已报告，且没有模型工具调用或故障。
+另用 `scripts/test-macos-worker-guest.sh` 核验固定
+正式资源的角色、沙箱和客户端测试。两种测试均不覆盖真实窗口内的授权操作。

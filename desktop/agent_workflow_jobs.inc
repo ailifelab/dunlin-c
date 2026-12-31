@@ -5,6 +5,49 @@ static char *workflow_engine_pin(dc_store *s){
     return pin;
 }
 
+#ifdef __APPLE__
+/* 后台任务恢复时宿主可能已经更换。只持久化已准入的范围和上限，
+ * 不保存完整模型配置、凭据或任何一次性授权。旧记录不补授文件工具。 */
+static int workflow_restore_policy(J *cfg,J *basis,J *descriptor,unsigned *slots){
+    const char *policy=str(descriptor,"policy"),*current=str(basis,"desktop_tools");
+    J *budget=get(descriptor,"budget");
+    if(!policy||(current&&strcmp(current,"ask")&&strcmp(current,"readOnly"))||
+       !json_object_is_type(budget,json_type_int)||json_object_get_int64(budget)<1||
+       json_object_get_int64(budget)>=DC_AGENT_MAX_CHILDREN||
+       json_object_get_boolean(get(basis,"desktop_ptc_only")))return 0;
+    J *scope=NULL;
+    unsigned limit=1;
+    int dsh=0,review=0;
+    if(strcmp(policy,"ask")&&strcmp(policy,"readOnly")){
+        scope=dunlin_json_parse(policy,strlen(policy));
+        J *version=get(scope,"v"),*count=get(scope,"slots");
+        policy=str(scope,"tools");
+        if(!policy||(strcmp(policy,"ask")&&strcmp(policy,"readOnly"))||
+           json_object_object_length(scope)!=5||!json_object_is_type(version,json_type_int)||
+           json_object_get_int64(version)!=1||!json_object_is_type(count,json_type_int)||
+           json_object_get_int64(count)<1||json_object_get_int64(count)>DC_AGENT_MAX_CHILDREN||
+           !json_object_is_type(get(scope,"dsh"),json_type_boolean)||
+           !json_object_is_type(get(scope,"review"),json_type_boolean)){
+            json_object_put(scope);
+            return 0;
+        }
+        dsh=json_object_get_boolean(get(scope,"dsh"));
+        review=json_object_get_boolean(get(scope,"review"));
+        limit=(unsigned)json_object_get_int(count);
+    }
+    if(current&&!strcmp(current,"readOnly"))policy=current;
+    review=review||json_object_get_boolean(get(basis,"desktop_terminal_review"));
+    *slots=limit;
+    text(cfg,"desktop_tools",policy);
+    if(dsh)text(cfg,"desktop_file_profile","dsh-rc3");
+    if(review)json_object_object_add(cfg,"desktop_terminal_review",json_object_new_boolean(1));
+    int ok=str(cfg,"desktop_tools")&&!strcmp(str(cfg,"desktop_tools"),policy)&&
+        (!dsh||str(cfg,"desktop_file_profile"))&&(!review||json_object_get_boolean(get(cfg,"desktop_terminal_review")));
+    json_object_put(scope);
+    return ok;
+}
+#endif
+
 static ah_status workflow_background_submit(agent_tools *t,J *args,size_t cap,char **out){
     if(cap<256)return AH_BUDGET;
     dc_store *s=t->store;
@@ -17,6 +60,19 @@ static ah_status workflow_background_submit(agent_tools *t,J *args,size_t cap,ch
     if(!policy|| (strcmp(policy,"ask")&&strcmp(policy,"readOnly"))){
         json_object_put(settings);*out=strdup("Workflow background requires an admitted project tool policy.");return AH_DENIED;
     }
+#ifdef __APPLE__
+    char scope[128];
+    const char *files=str(settings,"desktop_file_profile");
+    int length=snprintf(scope,sizeof scope,
+        "{\"v\":1,\"tools\":\"%s\",\"dsh\":%s,\"review\":%s,\"slots\":%u}",policy,
+        files&&!strcmp(files,"dsh-rc3")?"true":"false",
+        json_object_get_boolean(get(settings,"desktop_terminal_review"))?"true":"false",d->budget->concurrency);
+    if(length<0||(size_t)length>=sizeof scope||!d->budget->concurrency||
+       d->budget->concurrency>DC_AGENT_MAX_CHILDREN){
+        json_object_put(settings);*out=strdup("Workflow policy unavailable.");return AH_DENIED;
+    }
+    policy=scope;
+#endif
     J *registry=agent_registry(s),*revision=get(get(registry,"data"),"revision");
     char *pin=workflow_engine_pin(s);
     unsigned char random[24];
@@ -124,7 +180,13 @@ static int workflow_job_load(dc_store *s,const char *job,J **out){
         json_object_object_add(value,"revision",json_object_new_int64(sqlite3_column_int64(q,1)));
         text(value,"engine",(const char *)sqlite3_column_text(q,2));
         json_object_object_add(value,"deadline",json_object_new_int64(sqlite3_column_int64(q,3)));
+#ifdef __APPLE__
+        /* 不允许损坏的持久额度经 32 位截断或负数转无符号后重新获得预算。 */
+        if(sqlite3_column_type(q,4)==SQLITE_INTEGER)
+            json_object_object_add(value,"budget",json_object_new_int64(sqlite3_column_int64(q,4)));
+#else
         json_object_object_add(value,"budget",json_object_new_int(sqlite3_column_int(q,4)));
+#endif
         text(value,"policy",(const char *)sqlite3_column_text(q,5));
         text(value,"request",(const char *)sqlite3_column_text(q,6));
         *out=value;
@@ -153,17 +215,41 @@ static char *workflow_job_execute(dc_store *s,delivery *d,J *descriptor){
     json_object_put(configuration);
     J *cfg=json_object_get_boolean(get(registered,"ok"))?get(registered,"data"):NULL;
     J *basis=dunlin_json_parse(d->settings,strlen(d->settings));
+#ifdef __APPLE__
+    unsigned slots=0;
+    if(cfg&&basis)inherit_child_settings(cfg,basis);
+    int policy_ok=cfg&&basis&&workflow_restore_policy(cfg,basis,descriptor,&slots);
+#endif
+#ifdef __APPLE__
+    int64_t expires=json_object_get_int64(get(descriptor,"deadline")),wall=(int64_t)time(NULL);
+    int64_t remaining=wall>=0&&expires>wall?expires-wall:0;
+#else
     int64_t remaining=json_object_get_int64(get(descriptor,"deadline"))-(int64_t)time(NULL);
+#endif
     if(remaining<=0){
         status=AH_TIMEOUT;
         output=strdup("Background Workflow deadline expired before execution.");
-    }else if(pin&&expected&&!strcmp(pin,expected)&&generation>0&&request&&cfg&&basis&&workflow_route_current(s,descriptor)){
+    }else if(pin&&expected&&!strcmp(pin,expected)&&generation>0&&request&&cfg&&basis&&
+#ifdef __APPLE__
+            policy_ok&&
+#endif
+            workflow_route_current(s,descriptor)){
+#ifndef __APPLE__
         inherit_child_settings(cfg,basis);
         text(cfg,"desktop_tools",str(descriptor,"policy"));
+#endif
         const char *run_settings=d->settings;
         d->settings=json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN);
         delegation_budget admitted={.remaining=(unsigned)json_object_get_int(get(descriptor,"budget")),
             .deadline=now_ms()+1000*(uint64_t)(remaining<300?remaining:300),.vault=d->budget->vault};
+#ifdef __APPLE__
+        /* 当前身份若已收紧资源预算，重启不得恢复为更大的旧额度。 */
+        admitted.concurrency=slots<d->budget->concurrency?slots:d->budget->concurrency;
+        admitted.seconds=d->budget->seconds;
+        if(admitted.deadline>d->budget->deadline)admitted.deadline=d->budget->deadline;
+        if(admitted.remaining>=d->budget->remaining)
+            admitted.remaining=d->budget->remaining?d->budget->remaining-1:0;
+#endif
         delegation_budget *shared=d->budget;d->budget=&admitted;
         json_object_object_del(request,"run_in_background");
         observer origin={.delivery=d,.outer=d->hooks,.store=s};

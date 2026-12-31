@@ -7,7 +7,37 @@ static dl_agent_job job(const char *id,const char *chat,const char *resource,int
     dl_agent_job j={0};snprintf(j.id,sizeof j.id,"%s",id);snprintf(j.chat,sizeof j.chat,"%s",chat);snprintf(j.resource,sizeof j.resource,"%s",resource);snprintf(j.parent,sizeof j.parent,"%s",parent);strcpy(j.project,"project");strcpy(j.model,"model");j.task="保留原意；不要覆盖其他 Agent 的文件。";j.write_access=write;return j;
 }
 static unsigned external_load(void *raw){return *(unsigned*)raw;}
+static void offered_claim(void){
+    sqlite3 *db=NULL;
+    assert(sqlite3_open(":memory:",&db)==SQLITE_OK);
+    assert(!dl_agent_job_live(db,"target",1,0)); /* schema absent */
+    dl_agent_scheduler *s=dl_agent_scheduler_open(db,"owner",1);
+    dl_agent_job a=job("first","chat1","r1",1,""), b=job("target","chat2","r2",0,""), out={0};
+    assert(s && dl_agent_enqueue(s,&a)==DL_SCHED_OK && dl_agent_enqueue(s,&b)==DL_SCHED_OK);
+    assert(dl_agent_claim_offer(s,b.id,a.chat,b.project,2,0,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_claim_offer(s,b.id,b.chat,"other",2,0,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_claim_offer(s,b.id,b.chat,b.project,1,0,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_claim_offer(s,b.id,b.chat,b.project,2,1,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_claim_offer(s,b.id,b.chat,b.project,2,0,&out)==DL_SCHED_OK);
+    assert(!strcmp(out.id,b.id) && out.generation==1);
+    assert(dl_agent_job_live(db,b.id,1,0));
+    assert(!dl_agent_job_live(db,b.id,1,2));
+    assert(!dl_agent_job_live(db,b.id,2,0));
+    assert(!dl_agent_job_live(db,a.id,1,0));
+    dl_agent_job_clear(&out);
+    assert(dl_agent_claim_id(s,a.id,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_finish(s,b.id,1,"queued")==DL_SCHED_INVALID);
+    assert(dl_agent_finish(s,b.id,1,"succeeded")==DL_SCHED_OK);
+    assert(dl_agent_claim_offer(s,b.id,b.chat,b.project,2,0,&out)==DL_SCHED_EMPTY);
+    assert(dl_agent_claim(s,&out)==DL_SCHED_OK && !strcmp(out.id,a.id) && out.generation==2);
+    dl_agent_job_clear(&out);
+    dl_agent_scheduler_close(s);
+    assert(sqlite3_close(db)==SQLITE_OK);
+    puts("PASS offered claim rechecks scope, row and generation without consuming another slot");
+}
+
 int main(int argc,char **argv){
+    offered_claim();
     sqlite3 *db=NULL,*other=NULL;const char *path=argc>1?argv[1]:":memory:";assert(sqlite3_open(path,&db)==SQLITE_OK);
     dl_agent_scheduler *s=dl_agent_scheduler_open(db,"owner",2);assert(s);
     assert(!dl_agent_scheduler_open(db,"another-owner",2));assert(!dl_agent_scheduler_open(db,"owner",1));

@@ -213,6 +213,9 @@ static char *probe_key(const char *name,J *args) {
     json_object_put(words);return key;
 }
 void cli_tools_begin_turn(cli_tools *tools,const char *input) {
+#ifdef __APPLE__
+    tools->executor_missing=0;
+#endif
     free(tools->last_probe);tools->last_probe=NULL;tools->guard_probes=tools->automatic;
     if(!input) return;
     const char *repeat[]={"重复","轮询","每隔","连续","两次","三次","四次","五次","十次","repeat","twice","poll"};
@@ -330,15 +333,11 @@ static ah_status check(void *ctx,const char *name,J *args,int *approval,int *eff
 #ifdef __APPLE__
     t->system_probe=t->native_commands?classify_system_probe(name,args,t->probe_name):PROBE_NONE;
     if(t->system_probe) *approval=*effect=0;
-    else if(t->native_commands && t->guest && (!strcmp(name,"shell") || !strcmp(name,"exec"))) *approval=*effect=1;
 #endif
     return status;
 }
-static ah_status dispatch(cli_tools *t,const char *operation,const char *name,J *args,
+static ah_status dispatch(cli_tools *t,const char *name,J *args,
     const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
-#ifndef __APPLE__
-    (void)operation;
-#endif
     if(!t->checked_name || strcmp(name,t->checked_name) || args!=t->checked) {
         *out=strdup("CLI tool dispatch does not match its checked request");return AH_FAILED;
     }
@@ -348,22 +347,37 @@ static ah_status dispatch(cli_tools *t,const char *operation,const char *name,J 
     t->last_args=strdup(json_object_to_json_string_ext(actual,JSON_C_TO_STRING_PLAIN));
     free(t->last_probe);t->last_probe=probe_key(name,args);
     const char *label=!strcmp(name,"shell")?text(actual,"command"):t->last_args;
-    if(t->activity) t->activity(t->activity_user,"start",label?label:name,strlen(label?label:name));
-    cli_live_scope scope;cli_live_enter(&scope,t->activity,t->activity_user);
+    int process=!strcmp(name,"shell") || !strcmp(name,"exec");
+    ah_process_preview activity=t->activity;
+#ifdef __APPLE__
+    /* The adapter must still return its denial receipt. No process will run. */
+    int needs_executor=process && t->native_commands && !t->system_probe;
+    if(needs_executor) activity=NULL;
+#endif
+    if(activity) activity(t->activity_user,"start",label?label:name,strlen(label?label:name));
     ah_status status;
 #ifdef __APPLE__
     if(t->system_probe) status=system_observation(t,name,hooks,cap,out);
-    else if(operation && t->guest && (!strcmp(name,"shell") || !strcmp(name,"exec")))
-        status=workspace_guest_host_dispatch(t->guest,ah_posix_approved_process,t->base,
-            operation,name,args,hooks,cap,timeout,out);
     else
 #endif
-    if(t->normalized) status=t->runner.call(t->runner.ctx,"shell",actual,hooks,cap,timeout,out);
-    else if(t->native_commands && (!strcmp(name,"shell") || !strcmp(name,"exec")))
-        status=t->runner.call(t->runner.ctx,name,args,hooks,cap,timeout,out);
+    if(t->normalized || (t->native_commands && process)) {
+        const char *tool=t->normalized?"shell":name;
+#ifdef __APPLE__
+        status=t->runner.call(t->runner.ctx,tool,actual,hooks,cap,timeout,out);
+#else
+        status=ah_posix_preview_call(&t->runner,tool,actual,hooks,cap,timeout,out,t->activity,t->activity_user);
+#endif
+    }
     else status=t->base->call(t->base->ctx,name,args,hooks,cap,timeout,out);
-    cli_live_leave(&scope);
-    if(t->activity) t->activity(t->activity_user,"finish",ah_status_name(status),strlen(ah_status_name(status)));
+#ifdef __APPLE__
+    /* A missing workspace executor cannot be repaired by another proposal.
+     * Preserve the refusal receipt, but settle the turn before any model retry. */
+    if(status==AH_DENIED && t->fail_unconfigured_turn && needs_executor) {
+        t->executor_missing=1;
+        status=AH_FAILED;
+    }
+#endif
+    if(activity) activity(t->activity_user,"finish",ah_status_name(status),strlen(ah_status_name(status)));
     if(t->normalized && !strcmp(name,"exec") && status==AH_DONE && *out &&
        !strncmp(*out,"exit_code=0\n",12)) memmove(*out,*out+12,strlen(*out+12)+1);
     if(t->automatic && !strcmp(name,"shell") && status==AH_EXEC_FAILED) missing_executable_feedback(t,args,cap,out);
@@ -372,30 +386,8 @@ static ah_status dispatch(cli_tools *t,const char *operation,const char *name,J 
 }
 static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *hooks,
     size_t cap,unsigned timeout,char **out) {
-    return dispatch(ctx,NULL,name,args,hooks,cap,timeout,out);
+    return dispatch(ctx,name,args,hooks,cap,timeout,out);
 }
-#ifdef __APPLE__
-static int guest_random(void *user,void *bytes,size_t size) {
-    (void)user;
-    arc4random_buf(bytes,size);
-    return 1;
-}
-
-static ah_status guest_effect(void *user,const ah_tool_service *service,const char *operation,
-    const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out) {
-    cli_tools *t=user;
-    if(service!=&t->service) {
-        *out=strdup("Guest dispatch does not match the checked Command service");
-        return AH_FAILED;
-    }
-    return dispatch(t,operation,name,args,hooks,cap,timeout,out);
-}
-
-ah_approved_effects_v1 cli_tools_guest_effects(cli_tools *tools,const workspace_guest_host_store *store) {
-    tools->guest=store;
-    return (ah_approved_effects_v1){tools,guest_random,guest_effect};
-}
-#endif
 static int parallel_readonly(void *ctx,const ah_tool_service *service,const char *name,const J *args) {
     const cli_tools *t=ctx;
     (void)args;
@@ -418,12 +410,9 @@ static void parallel_settled(void *ctx,const char *name,const J *args,ah_status 
 int cli_tools_open(cli_tools *t,const ah_tool_service *base,const char *workspace,int automatic) {
     memset(t,0,sizeof *t);t->base=base;t->automatic=automatic;t->workspace=workspace;
     if(!base) return 0;
-    ah_tool_service reference;
-    if(ah_linux_tools(&reference,workspace)) return 0;
-    t->native_commands=base->call==reference.call;
-    ah_linux_tools_close(&reference);
-    if(cli_live_tools(&t->runner,workspace)) return 0;
-    cli_live_tool_enable(&t->runner,"shell",1);
+    if(ah_linux_tools(&t->runner,workspace)) return 0;
+    t->native_commands=base->call==t->runner.call;
+    ah_linux_tool_enable(&t->runner,"shell",1);
     t->service=(ah_tool_service){t,schema,check,call};
     t->parallel=(ah_parallel_tools_v1){.user=t,.readonly=parallel_readonly,.capacity=2,
         .execute=parallel_call,.settled=parallel_settled};
@@ -431,5 +420,5 @@ int cli_tools_open(cli_tools *t,const ah_tool_service *base,const char *workspac
 }
 void cli_tools_close(cli_tools *t) {
     clear_checked(t);free(t->last_name);free(t->last_args);free(t->last_result);free(t->last_probe);
-    cli_live_tools_close(&t->runner);
+    ah_linux_tools_close(&t->runner);
 }

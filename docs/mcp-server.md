@@ -19,7 +19,7 @@ identity directory. The selected identity contains `mcp-server.json`; switching
 identities removes the old endpoint. Without `--mcp-server` no listener starts.
 
 Configure a standard stdio MCP client with command
-`/Users/sherard/workspace/ailifelab/dunlin-c/dist/mcp-server-20261115/dunlin-mcp`
+`/absolute/path/to/dunlin-c/dist/mcp-server-20261115/dunlin-mcp`
 and arguments `--descriptor`, `/absolute/selected-identity/mcp-server.json`.
 The bridge accepts no key, model configuration or approval option. It prints only
 newline-delimited MCP JSON-RPC to stdout. Build separately with

@@ -72,7 +72,8 @@ static entry *service(ak_context *c, const char *name, unsigned version) {
 const void *ak_get(ak_scope *s, const char *name, unsigned version) {
     if (!s || !name) return NULL;
     entry *e = service(s->ctx, name, version);
-    return e && (e->owner->state == AK_ACTIVE || e->owner == s) ? e->iface : NULL;
+    /* 与 Node Cordis 一致：提供者只有在激活后才对 strict get 可见，启动中的自身输出尚未可见。 */
+    return e && e->owner->state == AK_ACTIVE ? e->iface : NULL;
 }
 static int ready(ak_scope *s) {
     if (s->parent->state != AK_ACTIVE) return 0;
@@ -372,7 +373,10 @@ static void finish(ak_event *op, ak_value v) {
     if (v.tag == AK_ERROR && !op->result.errors) op->result.errors = 1;
 }
 static int matching(entry *e, const char *event) {
-    return e->type == LISTENER && e->owner->state == AK_ACTIVE && !strcmp(e->name, event);
+    /* Node Cordis 在插件 start/加载期间即可接收刚注册的监听器事件。 */
+    return e->type == LISTENER &&
+           (e->owner->state == AK_ACTIVE || e->owner->state == AK_STARTING) &&
+           !strcmp(e->name, event);
 }
 static void launch(ak_event *op) {
     if (op->mode == AK_WATERFALL) {
@@ -394,7 +398,9 @@ static void launch(ak_event *op) {
 }
 ak_event *ak_begin(ak_context *c, ak_mode mode, const char *event, const void *payload,
                    ak_listener inner, void *inner_user) {
-    if (!c || !event || mode < AK_EMIT || mode > AK_WATERFALL ||
+    /* 停止、卸载和清理回调不能再借出将被回收的监听器或上下文。
+     * start 内仍可通知已就绪的服务，普通事件中的嵌套派发不受影响。 */
+    if (!c || (c->busy && !c->starting) || !event || mode < AK_EMIT || mode > AK_WATERFALL ||
         (mode == AK_WATERFALL && !inner)) return NULL;
     size_t n = 0;
     for (entry *e = c->entries; e; e = e->next) n += matching(e, event);

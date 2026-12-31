@@ -2,7 +2,7 @@
 def board(slug,title,sub):
  s=SVG(slug,title,sub,'架构');s.rect(40,98,1360,830,'#FAFBFD',14);return s
 s=board('00-architecture','软件架构 / Dunlin C 的共享能力底座','V2 提案：同一聊天跨模型、项目执行、多人记忆进入共享 Runtime；媒体与插件经平台端口接入。')
-for x,w,t,ls in [(73,405,'macOS 原生界面',['SwiftUI / AppKit · 科技白 / 科技黑','项目树 · 聊天 · Diff · 命令 · 设置']), (503,405,'应用协调层',['Chat / Project / Run / Surface Coordinator','会话 owner 由可信宿主注入']), (933,405,'平台与凭据',['macOS：SQLite / Keychain / 文件书签','望仔：设备身份 / 本地或网关适配'])]:s.card(x,139,w,137,t,ls)
+for x,w,t,ls in [(73,405,'macOS 原生界面',['SwiftUI / AppKit · 科技白 / 科技黑','项目树 · 聊天 · Diff · 命令 · 设置']), (503,405,'应用协调层',['Chat / Project / Run / Surface Coordinator','会话 owner 由可信宿主注入']), (933,405,'平台与凭据',['macOS：SQLite / Keychain / 文件书签','设备端：设备身份 / 本地或网关适配'])]:s.card(x,139,w,137,t,ls)
 s.route([(478,207),(501,207)]);s.route([(706,276),(706,315)]);s.route([(933,207),(910,207)])
 s.card(73,315,1265,115,'RuntimeBridge · 版本化 C 服务接口',['串行 worker / 回调值复制 / 原子取消 / runID + epoch；UI 不直接操作模型私有状态或会话文件','迁移期间兼容桥隐藏旧符号与旧文件名；所有产品名称、界面与新接口文档统一为 Dunlin C'])
 s.route([(706,430),(706,467)])
@@ -39,7 +39,7 @@ s=board('03-components','目录与组件 / 原生客户端与可移植模块','�
 s.card(76,140,566,713,'macos/ · 原生客户端（计划）')
 s.lines(101,209,['App/Scenes              窗口 / 设置','Features/Chat           聊天 / 媒体入口','Features/Projects       项目树 / Diff / 命令','Features/Settings       模型 / 记忆 / 皮肤','Packages/DunlinUI       原生主题与组件','Packages/RuntimeBridge  C 接口 / worker','Packages/PluginSurface  WKWebView / 原生贡献','Packages/MediaAdapter   麦克风 / 摄像头','BuildSupport            构建 / 签名 / 依赖','Tests                   UI / 接缝 / 行为','design                  本次评审稿'],16,'#43546A',47)
 s.card(671,140,668,208,'共享 Runtime 服务（计划新增）',['ConversationStore / ContextProjector / ModelRouter','IdentityContext / MemoryStore / SkillRegistry','ProjectToolAdapter / ExecService / MediaSessionPort','微内核只提供 Scope / Service / Event，不承载业务库'])
-s.card(671,376,668,208,'平台适配',['macOS：SQLite / Keychain / AVFoundation / Process','望仔 Linux：SQLite 或网关 / 音视频设备 / 身份适配','小设备：有界缓存 + 网关服务，不假定本地 Node/大数据库','服务不可用时明确降级，个人身份与访问约束不降级'])
+s.card(671,376,668,208,'平台适配',['macOS：SQLite / Keychain / AVFoundation / Process','设备端 Linux：SQLite 或网关 / 音视频设备 / 身份适配','小设备：有界缓存 + 网关服务，不假定本地 Node/大数据库','服务不可用时明确降级，个人身份与访问约束不降级'])
 s.card(671,612,668,241,'extensions/ · DSH 兼容子系统',['node-host/：固定 Cordis / 服务适配 / RPC','web-capsule/：固定 React / slots / store / renderer','native-adapters/：已适配的原生贡献协议','compatibility/：逐包版本、依赖、权限、已测场景','compat/：旧二进制接口保留在内部迁移层'])
 s.save()
 
@@ -53,14 +53,14 @@ s.card(76,582,604,154,'模型请求投影 / 活动续接状态',['已结束回�
 s.card(710,582,631,154,'切换失败 / 历史执行未知',['保留聊天、草稿与当前模型；显示具体能力冲突','pending / unknown 不被切换清除；不自动回退重发'])
 s.rect(76,773,1265,102,'#F0F4FA',12);s.text(100,808,'迁移：完整旧快照 → 影子导入 → 对照 → 原子切换新格式',19,weight=600);s.text(100,843,'不同模型已有的独立旧历史不自动混合；旧文件与回滚入口保留，展示投影不能作为完整迁移源。',14,s.mute);s.save()
 
-s=board('05-household-memory','越用越懂你们 / 以身份和证据为边界的记忆模块','当前 Mac 自动绑定本机用户；未来望仔注入家庭成员身份。未确定说话者时，不归入某个成员的个人印象。')
-for x,t,ls in [(76,'可信身份输入',['macOS：稳定 local principal UUID','望仔：household / member / participant','身份由宿主确认，不能由模型文本指定']), (504,'观察与历史',['已提交聊天 / 明确反馈 / 工具结果','sourceID / speaker / 时间 / 可见范围','媒体默认只取选定转录，不存原始录音']), (932,'候选与审核',['事实 / 偏好 / 暂定印象分开','置信度、反例、有效期与修订','技能草稿需校验，不自动扩大权限'])]:s.card(x,145,404,170,t,ls)
+s=board('05-household-memory','越用越懂你们 / 以身份和证据为边界的记忆模块','当前 Mac 自动绑定本机用户；未来设备端注入家庭成员身份。未确定说话者时，不归入某个成员的个人印象。')
+for x,t,ls in [(76,'可信身份输入',['macOS：稳定 local principal UUID','设备端：household / member / participant','身份由宿主确认，不能由模型文本指定']), (504,'观察与历史',['已提交聊天 / 明确反馈 / 工具结果','sourceID / speaker / 时间 / 可见范围','媒体默认只取选定转录，不存原始录音']), (932,'候选与审核',['事实 / 偏好 / 暂定印象分开','置信度、反例、有效期与修订','技能草稿需校验，不自动扩大权限'])]:s.card(x,145,404,170,t,ls)
 s.route([(480,230),(502,230)]);s.route([(908,230),(930,230)]);s.route([(1134,315),(1134,339),(278,339),(278,362)]);s.route([(706,339),(706,362)]);s.route([(1134,339),(1134,362)]);s.text(76,343,'按主体与范围路由',12,'#63758B')
 for x,t,ls in [(76,'成员 A · 私有',['偏好 / 事实 / 可撤销的印象','默认仅 A 的允许会话可检索']), (504,'成员 B · 私有',['独立记忆与来源集合','不能由家庭共享范围反向读取']), (932,'家庭共享 / 项目 / 通用技能',['共享条目需要明确作用域','私人事实不得混入可共享 Skill'])]:s.card(x,362,404,150,t,ls)
 s.route([(278,512),(278,553),(706,553),(706,593)]);s.route([(706,512),(706,593)]);s.route([(1134,512),(1134,553),(706,553)])
 s.card(76,593,1260,129,'检索边界：先授权过滤，再检索 / 排序 / 注入',['IdentityContext + visibility ACL + project → 允许集合 → 相关记忆与 Skill 引用 → 本轮上下文','默认 agent 有明确 owner；多人会话按参与者可见交集与显式共享策略，不把所有人的记忆合并。'])
 s.card(76,761,604,119,'纠正 / 忘记 / 删除来源',['来源失效 → 索引撤销 → 派生印象重算或移除','聊天删除可默认同步移除仅来自该聊天的记忆'])
-s.card(710,761,626,119,'C 接口可移植 · 平台存储可替换',['MemoryStore / IdentityProvider / SkillRegistry','macOS 与望仔适配；无 UI 也必须执行身份隔离'])
+s.card(710,761,626,119,'C 接口可移植 · 平台存储可替换',['MemoryStore / IdentityProvider / SkillRegistry','macOS 与设备端适配；无 UI 也必须执行身份隔离'])
 s.save()
 
 s=board('06-plugin-ui','DSH 插件如何接入 / Node 与 UI 运行时缺一不可','固定 rc.3 的 UI 使用 React + Cordis slots；任意 React 插件不能自动翻译为 SwiftUI。兼容性需逐包验证。')
@@ -76,7 +76,7 @@ s.card(710,726,626,151,'失效与卸载',['取消注册 / dispose / 终止订阅
 s.save()
 
 s=board('07-media-ports','语音与视频 AI 聊天 / 预留独立媒体会话端口','接口预留，不在本轮实现。语音、视频输入、视频输出分别协商；连接成功不代表服务具备全部能力。')
-s.card(76,141,404,170,'平台采集与播放',['macOS：AVFoundation / Audio Engine','望仔：摄像头 / 麦克风 / 播放器适配','权限 / 静音 / 摄像头开关 / 设备丢失'])
+s.card(76,141,404,170,'平台采集与播放',['macOS：AVFoundation / Audio Engine','设备端：摄像头 / 麦克风 / 播放器适配','权限 / 静音 / 摄像头开关 / 设备丢失'])
 s.card(504,141,404,170,'MediaSessionCoordinator',['建立 / 连接 / 监听 / 播放 / 打断','trackID / speaker binding / timestamp','有界队列、背压、丢帧与取消'])
 s.card(932,141,404,170,'Realtime Provider Adapter',['独立能力清单与短期凭据','WebRTC 或服务商 WebSocket 协议','ASR → 文本模型 → TTS 可作降级链'])
 s.route([(480,226),(502,226)]);s.route([(908,226),(930,226)])
@@ -191,4 +191,4 @@ s=SVG('49-memory-controls','40 / 记忆控制 · 默认本机用户','不要求�
 s.card(355,266,988,108,'本机用户',['此身份由应用创建并持续保存，不依赖模型配置或服务商账户。']);s.text(355,425,'保存的记忆',18,weight=600)
 for i,(t,source,state) in enumerate([('偏好简短、先给结论的回答','本人说明 · 来自「产品方向」','已确认'),('通常希望先审阅设计，再开始开发','系统推测 · 依据 3 次反馈','待确认')]):
  yy=454+i*135;s.card(355,yy,988,112,t,[source]);s.pill(1050,yy+16,100,state);s.btn(1175,yy+52,143,'更正 / 忘记');s.btn(1050,yy+52,100,'确认') if i==1 else None
-s.text(355,771,'印象是可撤销的概括，不会作为新的事实证据反复强化。',14,s.mute);s.text(355,811,'家庭成员管理由未来望仔的身份适配界面提供，底层范围隔离从第一版建立。',13,s.mute);s.save()
+s.text(355,771,'印象是可撤销的概括，不会作为新的事实证据反复强化。',14,s.mute);s.text(355,811,'家庭成员管理由未来设备端的身份适配界面提供，底层范围隔离从第一版建立。',13,s.mute);s.save()

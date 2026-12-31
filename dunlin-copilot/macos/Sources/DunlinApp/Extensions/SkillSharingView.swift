@@ -43,11 +43,11 @@ struct SharedSkillPreview: View {
       VStack(alignment: .leading, spacing: 9) {
         Text(package.content.title).font(.headline)
         Text(package.content.applicability)
-        Text("执行步骤").font(.subheadline.bold())
+        Text(appText("skill_sharing.implementation_steps_97017fc05")).font(.subheadline.bold())
         Text(package.content.steps.joined(separator: "\n"))
-        Text("验证方式").font(.subheadline.bold())
+        Text(appText("skill_sharing.authentication_method_52373e434")).font(.subheadline.bold())
         Text(package.content.checks.joined(separator: "\n"))
-        Text("内容摘要 · \(package.digest)").font(.caption.monospaced()).foregroundStyle(.secondary)
+        Text(appText("skill_sharing.executive_summary_03d1af703", "\(package.digest)")).font(.caption.monospaced()).foregroundStyle(.secondary)
       }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
     }
   }
@@ -72,30 +72,30 @@ struct SkillShareEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("分享 Skill 副本").font(.title2)
+      Text(appText("skill_sharing.share_skill_copy_3db97c925")).font(.title2)
       if let review {
         SharedSkillPreview(package: review.package)
       } else {
-        Text("请填写可以分享的内容，并检查是否含有个人或项目资料。")
+        Text(appText("skill_sharing.fill_information_4bab5af25"))
           .foregroundStyle(.secondary)
         Form {
-          TextField("公开名称", text: $title).accessibilityIdentifier("skills.share.title")
-          TextField("公开适用条件", text: $applicability).accessibilityIdentifier("skills.share.applicability")
-          TextField("公开执行步骤（每行一项）", text: $steps, axis: .vertical).lineLimit(3...5)
+          TextField(appText("skill_sharing.public_name_2dabfa0f7"), text: $title).accessibilityIdentifier("skills.share.title")
+          TextField(appText("skill_sharing.conditions_public_application_6379a66a1"), text: $applicability).accessibilityIdentifier("skills.share.applicability")
+          TextField(appText("skill_sharing.public_implementation_steps_on_d678c0ce0"), text: $steps, axis: .vertical).lineLimit(3...5)
             .accessibilityIdentifier("skills.share.steps")
-          TextField("公开验证方式（每行一项）", text: $checks, axis: .vertical).lineLimit(3...5)
+          TextField(appText("skill_sharing.public_means_validation_one_1ee813dcb"), text: $checks, axis: .vertical).lineLimit(3...5)
             .accessibilityIdentifier("skills.share.checks")
         }
       }
       if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
       HStack {
-        SheetDismissButton("取消", dismiss: dismiss)
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss)
         Spacer()
         if let review {
-          Button("返回修改") { self.review = nil; status = "" }
-          Button("确认并保存文件…") { export(review) }.buttonStyle(.borderedProminent)
+          Button(appText("skill_sharing.returns_changes_3160fc915")) { self.review = nil; status = "" }
+          Button(appText("skill_sharing.confirm_save_files_0641443f3")) { export(review) }.buttonStyle(.borderedProminent)
         } else {
-          Button("预览分享内容") { preview() }.buttonStyle(.borderedProminent)
+          Button(appText("skill_sharing.preview_share_content_3c6f86b12")) { preview() }.buttonStyle(.borderedProminent)
         }
       }
     }.disabled(busy).padding(24).frame(width: 600, height: 440)
@@ -117,7 +117,7 @@ struct SkillShareEditor: View {
       busy = false
       review = result.data
       if review == nil { status = result.error == "invalid_shared_skill"
-        ? "请检查分享内容的名称、适用条件、步骤和验证方式。" : "草稿或来源已变化，请重新打开草稿。" }
+        ? appText("skill_sharing.check_name_conditions_dcc89beac") : appText("skill_sharing.draft_source_58128cb4e") }
     }
   }
 
@@ -138,12 +138,12 @@ struct SkillShareEditor: View {
                             "revision": draft.revision, "content": review.package.content.request,
                             "reviewDigest": review.reviewDigest], as: SharedSkillPackage.self) { result in
       busy = false
-      guard let package = result.data else { status = "来源已变化，请重新预览后再保存。"; return }
+      guard let package = result.data else { status = appText("skill_sharing.source_changed_779d2c115"); return }
       do {
         try JSONEncoder().encode(package).write(to: url, options: .atomic)
         dismiss()
       } catch {
-        status = "无法保存分享文件，请检查目标目录。"
+        status = appText("skill_sharing.couldnt_save_shared_file_check_f589af45e")
       }
     }
   }

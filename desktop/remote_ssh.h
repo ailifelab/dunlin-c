@@ -40,6 +40,8 @@ extern "C" {
  */
 int dc_remote_ssh_request(const char *tool, struct json_object *arguments);
 #ifdef __APPLE__
+/* 仅检查已识别的 SSH 请求是否缺少显式文件引用，用于批准和派发之前。 */
+const char *dc_remote_ssh_reference_error(const char *tool,struct json_object *arguments);
 /* Envelope only: explicit references, strict known-host checking and a fixed
  * connection probe. Arbitrary remote payloads require manual host review. */
 int dc_remote_ssh_reviewable(const char *tool,struct json_object *arguments);
@@ -79,7 +81,14 @@ ah_status dc_remote_ssh_execute(void *user, int workspace_fd,
 ah_status dc_remote_ssh_execute_observed(void *,int,const char *,const char *const [],int,
  const ah_hooks *,size_t,unsigned,char **,int *spawned,
  int (*emit)(void *,const char *,size_t),void *emit_context);
+/* 仅签名代理使用。同步借用已核验的输入描述符，负值表示空输入。 */
+ah_status dc_remote_ssh_execute_input(int input_fd,int workspace_fd,const char *operation,
+    const char *const argv[],int include_exit_status,const ah_hooks *hooks,
+    size_t cap,unsigned timeout,char **out,int *spawned,
+    int (*emit)(void *,const char *,size_t),void *emit_context);
 /* Borrow registered fields, reuse exact existing literal/destination validation. */
+/* 借用登记快照和字面参数，唯一匹配时返回调用方持有的代理参数。 */
+struct json_object *dc_registered_command(struct json_object *,struct json_object *,unsigned);
 int dc_remote_ssh_target_valid(struct json_object *);
 #endif
 

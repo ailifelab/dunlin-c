@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from macos_language_support import language_bridge
 
 p = argparse.ArgumentParser()
 p.add_argument("stage", type=Path)
 p.add_argument("report", type=Path)
+p.add_argument("--sdk", type=Path, default=Path("build/q22-f/libdunlin-test.dylib"))
 a = p.parse_args()
 root = Path(__file__).resolve().parents[1]
 stage, report = a.stage.resolve(), a.report.resolve()
@@ -22,14 +24,30 @@ env = dict(os.environ, HOME=str(stage / "home"), TMPDIR=str(stage / "tmp"))
 ui = root / "dunlin-copilot/macos/Sources/DunlinApp"
 workspace = ui / "Workspace/WorkspaceView.swift"
 text = workspace.read_text()
-layout = text[text.index("private struct ComposerControlsLayout: Layout"):text.index("struct NavigationSymbol: View")]
-# Keep the private production layout and checks in one file, preserving Swift's
-# file-private visibility without changing production access or the algorithm.
+layout = text[text.index("struct ComposerControlsLayout: Layout"):text.index("struct NavigationSymbol: View")]
+# 直接抽取实际布局，避免测试另写一份计算规则。
 combined = stage / "layout.swift"
 combined.write_text("import SwiftUI\n" + layout + (root / "tests/macos_chat_ui_layout.swift").read_text())
 sources = [workspace, ui / "Agent/ToolApprovalPanel.swift", ui / "Agent/ApprovalArgumentsView.swift",
            ui / "Settings/GeneralPreferences.swift", root / "tests/macos_chat_ui_layout.swift",
            root / "tests/macos_approval_arguments.swift", Path(__file__)]
+def section(path, start, end):
+    source = ui / path
+    sources.append(source)
+    body = source.read_text()
+    return body[body.index(start):body.index(end, body.index(start))]
+
+# 审批面板已使用原生回调。抽取当前定义，避免测试替身掩盖接口变更。
+callbacks = stage / "Callbacks.swift"
+callbacks.write_text("\n".join([
+    "import Foundation", "import CDesktop",
+    section("Providers/Models.swift", "struct ToolApprovalAudit:", "struct StoredGrant:"),
+    section("Agent/GrantCancellation.swift", "final class NativeGrantCancellation", "struct GrantCancellationOwner"),
+    section("Platform/CredentialAndCallbacks.swift", "final class NativeApproval:", "enum ModelCredentialError:"),
+]))
+sources += [root / "tests/macos_language_support.py", ui / "App/AppLanguage.swift",
+            root / "scripts/compile-macos-languages.py", root / "modules/desktop_language/macos.c",
+            *sorted((root / "catalogs/languages").glob("*.json")), a.sdk.resolve(strict=True)]
 digest = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
 inputs = {str(f.relative_to(root)): digest(f) for f in sources}
 runs = []
@@ -49,8 +67,12 @@ def run(label, command):
     print(label, code, flush=True)
     return code
 
-base = ["swiftc", "-swift-version", "5", "-parse-as-library", "-module-cache-path", str(stage / "modules"), "-framework", "AppKit"]
-if run("layout-fixed-build", base + ["-framework", "SwiftUI", str(sources[1]), str(sources[2]), str(sources[3]), str(combined), "-o", str(stage / "layout")]) == 0:
+base = ["swiftc", "-swift-version", "5", "-parse-as-library", "-module-cache-path", str(stage / "modules"),
+        "-framework", "AppKit", *map(str, language_bridge(stage, env))]
+if run("layout-fixed-build", base + ["-framework", "SwiftUI", "-I", str(ui.parent / "CDesktop"),
+        "-Xcc", "-Iinclude", "-Xcc", "-Ibuild/native-deps/macos26/include",
+        str(sources[1]), str(sources[2]), str(sources[3]), str(callbacks), str(combined),
+        str(sources[-1]), "-o", str(stage / "layout")]) == 0:
     run("layout-fixed-run", [str(stage / "layout")])
 if run("arguments-build", base + [str(sources[2]), str(sources[5]), "-o", str(stage / "arguments")]) == 0:
     for case in ("patch", "edit-alias", "write", "exec", "shell", "generic", "secrets", "malformed", "headers", "key-collision", "layout"):

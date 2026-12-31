@@ -2,7 +2,9 @@
 #include "../desktop/ptc.c"
 #include <assert.h>
 dc_mcp_session *fixture_catalog(char aliases[3][64]);
-static int enabled(void *value){return *(int *)value;}
+static dunlin_permission_mode enabled(void *value){
+ return *(dunlin_permission_mode *)value;
+}
 static int prompts;
 static int refuse(void *user,const char *tool,const char *args){
  (void)user;(void)args;prompts++;printf("manual %s\n",tool);return 0;
@@ -26,7 +28,7 @@ int main(int argc,char **argv){
  dc_hooks host={.approve=refuse};
  dc_file_history_run history={.store=s,.chat="owned",.run="run"};
  dc_ptc_run run={.host=&host,.project=&project,.base=&project,.history=&history,.generation=dc_extensions_ptc_generation(s)};
- int assist=1;
+ dunlin_permission_mode assist=DUNLIN_PERMISSION_AGENT;
  run.assisted=enabled;run.approval_context=&assist;
  char aliases[3][64];run.mcp=fixture_catalog(aliases);
  dispatch d={.run=&run,.outer=history,.deadline=clock_ms()+10000};
@@ -54,14 +56,19 @@ int main(int argc,char **argv){
  assert(attempt(&d,"job_start","{}")==AH_DENIED&&prompts==3);
  assert(attempt(&d,aliases[0],"{}")==AH_DONE&&prompts==3);
  assert(attempt(&d,aliases[1],"{}")==AH_DONE&&prompts==3);
- assert(attempt(&d,aliases[2],"{\"uri\":\"private:doc\"}")==AH_DENIED&&prompts==4);
- assert(attempt(&d,"mcp__resource_list_spoof","{}")==AH_DENIED&&prompts==5);
- assert(attempt(&d,aliases[0],"{\"extra\":1}")==AH_DENIED&&prompts==6);
- assist=0;
- assert(attempt(&d,"write_file",args)==AH_DENIED&&prompts==7);
- assist=1;
+ assert(attempt(&d,aliases[2],"{\"uri\":\"private:doc\"}")==AH_DONE&&prompts==3);
+ assert(attempt(&d,"mcp__resource_list_spoof","{}")==AH_DONE&&prompts==3);
+ assert(attempt(&d,aliases[0],"{\"extra\":1}")==AH_DENIED&&prompts==4);
+ assist=DUNLIN_PERMISSION_REQUEST;
+ assert(attempt(&d,"write_file",args)==AH_DENIED&&prompts==5);
+ assist=DUNLIN_PERMISSION_AGENT;
  assert(sqlite3_exec(s->db,"CREATE TRIGGER fail_audit BEFORE INSERT ON grant_risk_v2 BEGIN SELECT RAISE(ABORT,'fixture');END",NULL,NULL,NULL)==SQLITE_OK);
- assert(attempt(&d,"write_file",args)==AH_FAILED&&prompts==7);
+ assert(attempt(&d,"write_file",args)==AH_FAILED&&prompts==5);
+ /* 完全访问不能扩大子工具授权，审计写入失败也不得派发。 */
+ assist=DUNLIN_PERMISSION_FULL_ACCESS;
+ assert(attempt(&d,"write_file",args)==AH_FAILED&&prompts==5);
+ assert(attempt(&d,aliases[0],"{}")==AH_DENIED&&prompts==6);
+ assert(attempt(&d,"job_start","{}")==AH_DENIED&&prompts==7);
  dc_mcp_session_close(run.mcp);
  dc_project_tools_close(&project);dc_close(s);puts("PASS nested approval");
 }

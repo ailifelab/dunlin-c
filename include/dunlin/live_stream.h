@@ -2,6 +2,9 @@
 #define DUNLIN_LIVE_STREAM_H
 #include <stddef.h>
 #include <json-c/json.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct dl_live_stream dl_live_stream;
 /* Process-local, visible-text-only derived snapshots. Never a journal or an
  * executor. Each store owns one reference; readers never acquire host/DB locks.
@@ -17,4 +20,7 @@ void dl_live_stream_end(dl_live_stream *,const char *chat,const char *run);
 /* Owned {available,active,text?,attemptId?,time?,omitted?}. No cross-process
  * recovery. UTF-8 split across callback boundaries is hidden until complete. */
 struct json_object *dl_live_stream_snapshot(dl_live_stream *,const char *chat);
+#ifdef __cplusplus
+}
+#endif
 #endif

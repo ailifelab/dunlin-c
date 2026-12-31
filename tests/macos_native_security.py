@@ -19,6 +19,11 @@ code+=c[c.index('private func readModelVaultItem('):c.index('// An explicit auth
 code+=c[c.index('func writeCredential('):c.index('func deleteProviderCredential(')]
 panel=root/'dunlin-copilot/macos/Sources/DunlinApp/Agent/ToolApprovalPanel.swift'
 renderer=panel.with_name('ApprovalArgumentsView.swift')
+# 保留原有审批面板与钥匙串断言，补齐生产面板引入的审计类型和模块。
+models=panel.parents[1]/'Providers/Models.swift'
+module=panel.parents[2]/'CDesktop'
+declarations=models.read_text()
+code+=declarations[declarations.index('struct ToolApprovalAudit:'):declarations.index('struct StoredGrant:')]
 approval=w[w.index('  private func toolReviewAlert('):w.index('  func renameChat(')]
 code+='\n'+panel.read_text()+'\n@MainActor final class ApprovalProbe {\n'+approval.replace('  private func toolReviewAlert(', '  func toolReviewAlert(', 1)+'}\n'
 code+=r'''
@@ -34,7 +39,7 @@ if args[1]=="ui" {
  let _=NSApplication.shared;let probe=ApprovalProbe()
  for (tool,arguments) in [("mcp__owned__status","{}"),("mcp__owned__command","{\"command\":\"echo fixture\"}"),("ext_owned","{\"x\":1}"),
                           ("mcp__owned__nested",#"{"text":"中文\\n\"quoted\"","nested":{"enabled":true,"items":[1,null,"a/b"]}}"#)] {
-  let alert=probe.toolReviewAlert(tool,arguments,workspace:"/isolated-test-workspace");let text=labels(alert.accessoryView!)
+  let alert=probe.toolReviewAlert(tool,arguments,workspace:"/isolated-test-workspace",review:nil);let text=labels(alert.accessoryView!)
   precondition(alert.messageText=="允许调用这个外部工具？")
   precondition(text.contains(tool)&&text.contains("调用参数"))
   let expectedObject=try! JSONSerialization.jsonObject(with:Data(arguments.utf8))
@@ -89,10 +94,10 @@ for implementation in (vault,deallocator):
  object_path=out/(implementation.stem+'.o')
  subprocess.run(['xcrun','clang','-std=c11','-Wall','-Wextra','-Werror','-I',str(root/'include'),'-c',str(implementation),'-o',str(object_path)],check=True)
  objects.append(str(object_path))
-inputs=[dict(path=str(x.resolve().relative_to(root)),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in [credentials,session,workspace,panel,renderer,vault,vault_header,desktop,desktop_header,pathlib.Path(__file__)]]
+inputs=[dict(path=str(x.resolve().relative_to(root)),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in [credentials,session,workspace,panel,renderer,models,module/'module.modulemap',vault,vault_header,desktop,desktop_header,pathlib.Path(__file__)]]
 for revision in ['A','B']:
  source=out/'main.swift';source.write_text(code+'\nprint("probe build '+revision+'")\n')
  subprocess.run(['xcrun','swiftc','-swift-version','5','-O','-framework','AppKit','-framework','Security',
-                 '-Xcc','-I'+str(root/'include'),'-import-objc-header',str(bridge),
+                 '-I',str(module),'-Xlinker','-dead_strip','-Xcc','-I'+str(root/'include'),'-import-objc-header',str(bridge),
                  str(source),str(session),str(renderer),*objects,'-o',str(out/('probe'+revision))],check=True)
 (out/'inputs.json').write_text(json.dumps(dict(inputs=inputs,limits='Exact production functions in native probe, owned fixture account only. Does not migrate historical Keychain ACL or establish locked-keychain behavior.'),indent=2)+'\n')

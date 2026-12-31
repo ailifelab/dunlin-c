@@ -2,12 +2,12 @@ import Combine
 import AppKit
 import SwiftUI
 
-private let companionTitles = [
-  "dsh-pet-live2d": "Live2D 看板娘",
-  "dsh-pet": "蓝色大肥鱼",
-  "dsh-pet-sayaka": "美树沙耶香",
-  "dsh-pet-dafeiyu": "Fairy 桌宠"
-]
+private var companionTitles: [String: String] { [
+  "dsh-pet-live2d": appText("plugin_workbench.live_look_princess_5db8d1620"),
+  "dsh-pet": appText("plugin_workbench.blue_big_fat_fish_5078edeb2"),
+  "dsh-pet-sayaka": appText("plugin_workbench.sae_heung_trees_8274dbf80"),
+  "dsh-pet-dafeiyu": appText("plugin_workbench.faery_table_pet_f64ed439c")
+] }
 
 struct ChatCompanions: View {
   @EnvironmentObject var store: WorkspaceStore
@@ -19,22 +19,22 @@ struct ChatCompanions: View {
   var body: some View {
     let clients = store.pluginClients.filter { ($0.slots?.contains("shell.overlay") ?? false) || companionTitles[$0.package] != nil }
     if let first = clients.first {
-      Button { showing.toggle() } label: { Label("桌宠", systemImage: "pawprint") }
+      Button { showing.toggle() } label: { Label(appText("plugin_workbench.table_pet_6ccce1536"), systemImage: "pawprint") }
         .accessibilityIdentifier("chat.companions")
         .onChange(of: openRequest) { _, request in if request != nil { showing = true } }
-        .popover(isPresented: $showing) {
+        .workspacePopover(isPresented: $showing) {
           let client = clients.first { $0.ownerID == selection } ?? first
           VStack(spacing: 0) {
             HStack {
-              Picker("桌宠", selection: Binding(get: { client.ownerID }, set: { selection = $0 })) {
+              Picker(appText("plugin_workbench.table_pet_6ccce1536"), selection: Binding(get: { client.ownerID }, set: { selection = $0 })) {
                 ForEach(clients) { pet in Text(pluginWorkbenchTitle(pet.package)).tag(pet.ownerID) }
               }
               Spacer()
-              Button("桌面悬浮") {
+              Button(appText("plugin_workbench.desktop_floating_9b19bc5aa")) {
                 showing = false
                 store.companionPanel.show(store: store, client: client, chat: chat)
               }.accessibilityIdentifier("companion.float")
-              Button("完成") { showing = false }
+              Button(appText("common.done")) { showing = false }
             }.padding(12)
             Divider()
             CompanionSurface(client: client, chat: chat).id(client.ownerID + chat)
@@ -187,32 +187,155 @@ private struct CompanionSurface: View {
 
 func pluginWorkbenchTitle(_ package:String)->String {
   if let title = companionTitles[package] { return title }
-  switch package {case "dsh-better-sidebar":return "文件与侧栏";case "dsh-project-manager":return "项目看板";case "dsh-image-gen":return "图像工作台";case "dshmarket":return "DSH 市场";case "dsh-checkpoint-rewind":return "检查点";default:return package}
+  switch package {case "dsh-better-sidebar":return appText("plugin_workbench.file_sidebar_5dcc0d8d4");case "dsh-project-manager":return appText("plugin_workbench.project_board_a82e3d856");case "dsh-image-gen":return appText("plugin_workbench.image_workstation_7ae0b38f5");case "dshmarket":return appText("plugin_workbench.dsh_market_baea13773");case "dsh-checkpoint-rewind":return appText("plugin_workbench.checkpoints_199a0dbda");default:return package}
 }
+// 只有共享服务核对过的声明才能进入菜单。实例、配置和参数发生变化时需要重新选择。
+struct PluginWorkbenchMenu: Decodable {
+  struct Item: Decodable, Identifiable {
+    struct Parameter: Decodable {
+      let name: String
+      let type: String?
+      let required: Bool
+    }
+    let command, arguments, declarationHash: String
+    let parameters: [Parameter]?
+    var id: String { command }
+    var title: String {
+      if command.hasPrefix("slash:") { return "/" + command.dropFirst(6) }
+      if command.hasPrefix("tool:") { return appText("plugin_workbench.tools_f4c479395") + command.dropFirst(5) }
+      return command
+    }
+    var guidance: String {
+      if arguments == "empty" { return appText("plugin_workbench.command_only_accepts_empty_b0a392641") }
+      let fields = (parameters ?? []).map {
+        $0.name + ($0.type.map { " (\($0))" } ?? "") + ($0.required ? appText("plugin_workbench.shall_fill_c36e90edc") : "")
+      }
+      return fields.joined(separator: "，")
+    }
+  }
+  let configurationHash: String
+  let commands: [Item]
+
+  func selection(_ item: Item, client: PluginClient, epoch: Int64, chat: String?) -> ExtensionCommandSelection {
+    ExtensionCommandSelection(source:client.source,package:client.package,command:item.command,title:item.title,
+      version:client.version,instance:client.instance,
+      workbench:.init(owner:client.ownerID,digest:client.digest,epoch:epoch,chat:chat,
+                      configurationHash:configurationHash,item:item))
+  }
+}
+
+struct PluginPageSummary: Decodable {
+  struct Storage: Decodable {
+    let managedStorage, browserStorage: Bool
+    let items, bytes: Int
+    let hash, scope: String
+  }
+  struct Presentation: Decodable {
+    struct Glass: Decodable {
+      let enabled: Bool
+      let mode: String
+      let blur, frost, brightness: Double
+    }
+    let published: Bool
+    let glow: Bool?
+    let glass: Glass?
+    let hash: String?
+    let selectedBytes, globalBytes: Int?
+  }
+  let storage: Storage
+  let presentation: Presentation
+}
+
+private struct PluginPageDetails: View {
+  let value: PluginPageSummary
+  var body: some View {
+    let storage = value.storage, style = value.presentation
+    VStack(alignment:.leading,spacing:10) {
+      Text(appText("plugin_workbench.page_storage_bd8d0c80c")).font(.headline)
+      if storage.managedStorage {
+        Text(appText("plugin_workbench.trusted_storage_items_bytes_b99b46006", "\(storage.items)", "\(storage.bytes)"))
+        Text(storage.scope == "schema" ? appText("plugin_workbench.segregate_data_structure_versi_a3b2bf731") : appText("plugin_workbench.segregate_summary_7144de6d9"))
+        Text(storage.hash).font(.caption.monospaced()).textSelection(.enabled)
+      }
+      if storage.browserStorage { Text(appText("plugin_workbench.workstations_floating_layer_br_9fc03b43e")) }
+      Divider()
+      Text(appText("plugin_workbench.show_settings_7ce72c08f")).font(.headline)
+      if style.published, let glass=style.glass, let glow=style.glow, let hash=style.hash {
+        Text(appText("plugin_workbench.optimus_glass_c1fbc4b34", "\(glow ? appText("plugin_workbench.text_39eae64cf") : appText("plugin_workbench.text_5d0ae622f"))", "\(glass.enabled ? appText("plugin_workbench.text_39eae64cf") : appText("plugin_workbench.text_5d0ae622f"))", "\(glass.mode)"))
+        Text(appText("plugin_workbench.blur_sand_brightness_dfbafda77", "\(glass.blur.formatted())", "\(glass.frost.formatted())", "\(glass.brightness.formatted())"))
+        Text(appText("plugin_workbench.selected_style_bytes_global_st_a631c0175", "\(style.selectedBytes ?? 0)", "\(style.globalBytes ?? 0)"))
+        Text(hash).font(.caption.monospaced()).textSelection(.enabled)
+      } else { Text(appText("plugin_workbench.version_yet_f9419175b")) }
+    }.font(.callout).padding(18).frame(width:350,alignment:.leading)
+  }
+}
+
 struct PluginWorkbenchView:View {
   @EnvironmentObject var store:WorkspaceStore
   @Environment(\.colorScheme) private var colorScheme
   let client:PluginClient
-  @State private var commands:[NativeContribution]=[]
+  @State private var menu:PluginWorkbenchMenu?
+  @State private var summary:PluginPageSummary?
+  @State private var showingSummary=false
+  @State private var menuFailed=false
   @State private var commandsOwner=""
   @State private var selectedCommand:ExtensionCommandSelection?
   var body:some View {
     let chat=store.selected ?? store.chats.first(where:{!$0.archived})?.id
     VStack(alignment:.leading,spacing:0){
-      HStack {Text(pluginWorkbenchTitle(client.package)).font(.title2.bold());Spacer();if !commands.isEmpty {Menu("命令") {ForEach(commands){item in Button(item.title ?? item.command ?? "命令"){selectedCommand=ExtensionCommandSelection(source:client.source,package:client.package,command:item.command ?? "",title:item.title ?? client.package,version:client.version,instance:client.instance)}}}.fixedSize().accessibilityIdentifier("plugin.commands")};Text(client.version).font(.caption).foregroundStyle(.secondary)}.padding(.horizontal,24).padding(.vertical,14)
+      HStack {
+        Text(pluginWorkbenchTitle(client.package)).font(.title2.bold())
+        Spacer()
+        if let menu, commandsOwner == client.ownerID, !menu.commands.isEmpty {
+          Menu(appText("plugin_workbench.command_928f87d45")) {
+            ForEach(menu.commands) { item in
+              Button(item.title) {
+                selectedCommand = menu.selection(item,client:client,epoch:store.identityEpoch,chat:chat)
+              }.disabled(item.arguments == "slash" && chat == nil)
+            }
+          }.fixedSize().accessibilityIdentifier("plugin.commands")
+        }
+        if menuFailed { Text(appText("plugin_workbench.command_available_192cf17c9")).font(.caption).foregroundStyle(.secondary) }
+        Button { refreshMenu() } label: { Image(systemName:"arrow.clockwise") }
+          .help(appText("plugin_workbench.refresh_public_commands_d448afd79")).accessibilityLabel(appText("plugin_workbench.refresh_public_commands_d448afd79"))
+        Button(appText("plugin_workbench.page_status_a0e35b3f1")) { refreshSummary() }
+          .accessibilityIdentifier("plugin.page.summary")
+          .workspacePopover(isPresented:$showingSummary) {
+            if let summary { PluginPageDetails(value:summary) }
+            else { Text(appText("plugin_workbench.page_status_bd0e515ba")).padding() }
+          }
+        Text(client.version).font(.caption).foregroundStyle(.secondary)
+      }.padding(.horizontal,24).padding(.vertical,14)
       Divider()
       PluginClientSurface(client:client,chat:chat ?? "workbench",onFault:{ diagnostic in
         store.extensionRequest(client.owner.merging(["op":"extensions.clientFault","diagnostic":diagnostic]){_,new in new},as:[ExtensionRow].self){_ in store.refreshPluginPages();store.pollExtensionHealth()}
       },storageIdentity:store.directory.path,slot:"dunlin.workbench",theme:(store.themeScheme ?? colorScheme) == .dark ? "dark":"light",themeDefinition:store.pluginThemeDefinition,presentations:store.pluginPresentationValues,onRequest:{command,args,reply in
         store.pluginClientRequest(client,chat:chat,command:command,args:args,reply:reply)
       }).id("\(store.identityEpoch):workbench:\(chat ?? "none"):\(client.ownerID)")
-    }.task(id:client.ownerID) {
-      let owner=client.ownerID;commandsOwner=owner;commands=[];selectedCommand=nil
-      store.extensionRequest(["op":"extensions.contributions"],as:[NativeContribution].self){r in
-        guard commandsOwner==owner else{return};commands=(r.data ?? []).filter{$0.plugin==client.runtimeID && $0.kind=="command" && ($0.command?.hasPrefix("slash:") ?? false)}
-      }
+    }.task(id:"\(store.identityEpoch):\(client.ownerID)") {
+      selectedCommand=nil;summary=nil;showingSummary=false
+      refreshMenu()
     }
-      .sheet(item:$selectedCommand,onDismiss:{store.reload();store.reloadProjects()}) {selection in ExtensionCommandSheet(selection:selection)}
+      .sheet(item:$selectedCommand,onDismiss:{store.reload();store.reloadProjects();refreshMenu()}) {selection in ExtensionCommandSheet(selection:selection)}
+  }
+  private func refreshMenu() {
+    let owner=client.ownerID
+    commandsOwner=owner;menu=nil;menuFailed=false
+    store.extensionRequest(client.owner.merging(["op":"extensions.workbenchCommands","digest":client.digest]){_,new in new},
+                           as:PluginWorkbenchMenu.self) { response in
+      guard owner==commandsOwner,store.pluginClients.contains(where:{$0.ownerID==owner}) else{return}
+      menu=response.ok ? response.data:nil
+      menuFailed=menu==nil
+    }
+  }
+  private func refreshSummary() {
+    let owner=client.ownerID
+    store.extensionRequest(client.owner.merging(["op":"extensions.clientSummary","digest":client.digest]){_,new in new},
+                           as:PluginPageSummary.self) { response in
+      guard owner==commandsOwner,store.pluginClients.contains(where:{$0.ownerID==owner}) else{return}
+      summary=response.ok ? response.data:nil
+      showingSummary=true
+    }
   }
 }
 extension WorkspaceStore {
@@ -220,28 +343,28 @@ extension WorkspaceStore {
     let owner=client.owner
     func request(_ op:String,_ extra:[String:Any]=[:],done:@escaping(WorkspaceReply<JSONValue>)->Void){var body=owner;body["op"]=op;if let chat {body["chat"]=chat};body.merge(extra){_,new in new};extensionRequest(body,as:JSONValue.self,completion:done)}
     func object(_ value:JSONValue?)->Any? {guard let value,let bytes=try? JSONEncoder().encode(value) else{return nil};return try? JSONSerialization.jsonObject(with:bytes,options:.fragmentsAllowed)}
-    func finish(_ result:WorkspaceReply<JSONValue>){guard result.ok else {reply(nil,result.error ?? "插件操作失败");return};reply(object(result.data),nil)}
+    func finish(_ result:WorkspaceReply<JSONValue>){guard result.ok else {reply(nil,result.error ?? appText("plugin_workbench.plugin_operation_failed_995992736"));return};reply(object(result.data),nil)}
     if command=="native.snapshot" {request("extensions.clientContext",done:finish);return}
     if command=="config.set" {
-      guard let field=args["field"] as? String,!field.isEmpty,field.count<=128,!["__proto__","constructor","prototype"].contains(field),let value=args["value"] else{reply(nil,"无效的设置字段");return}
+      guard let field=args["field"] as? String,!field.isEmpty,field.count<=128,!["__proto__","constructor","prototype"].contains(field),let value=args["value"] else{reply(nil,appText("plugin_workbench.invalid_settings_field_ca4b4af9a"));return}
       request("extensions.config.get"){loaded in
-        guard loaded.ok,let data=object(loaded.data) as? [String:Any],var config=data["config"] as? [String:Any],let hash=data["hash"] as? String else{reply(nil,"配置读取失败");return}
+        guard loaded.ok,let data=object(loaded.data) as? [String:Any],var config=data["config"] as? [String:Any],let hash=data["hash"] as? String else{reply(nil,appText("extensions.configure_reading_failed_e5ed04984"));return}
         config[field]=value
         request("extensions.settings.apply",["config":config,"expectedHash":hash]){saved in
-          guard saved.ok else{reply(nil,saved.error ?? "配置保存失败");return};if (object(saved.data) as? [String:Any])?["rebound"] as? Bool == true {self.refreshPluginPages()};reply(config,nil)
+          guard saved.ok else{reply(nil,saved.error ?? appText("extensions.configure_save_failed_472c5529b"));return};if (object(saved.data) as? [String:Any])?["rebound"] as? Bool == true {self.refreshPluginPages()};reply(config,nil)
         }
       };return
     }
     // UI-only actions also validate the current active owner/version in C.
     request("extensions.clientContext"){validated in
-      guard validated.ok,let snapshot=object(validated.data) as? [String:Any] else{reply(nil,validated.error ?? "插件已停用");return}
+      guard validated.ok,let snapshot=object(validated.data) as? [String:Any] else{reply(nil,validated.error ?? appText("plugin_workbench.plugin_disabled_64781d85b"));return}
       if command=="native.clipboard.write" {
-        guard let text=args["text"] as? String,text.utf8.count<=65_536,!text.contains("\0") else{reply(nil,"复制内容超过限制或格式无效");return}
-        NSPasteboard.general.clearContents();guard NSPasteboard.general.setString(text,forType:.string) else{reply(nil,"无法写入剪贴板");return};reply(["copied":true],nil);return
+        guard let text=args["text"] as? String,text.utf8.count<=65_536,!text.contains("\0") else{reply(nil,appText("plugin_workbench.duplicate_content_beyond_limit_bc59b9cfe"));return}
+        NSPasteboard.general.clearContents();guard NSPasteboard.general.setString(text,forType:.string) else{reply(nil,appText("plugin_workbench.could_write_clipboard_61957ce5d"));return};reply(["copied":true],nil);return
       }
       if command=="native.directory.pick" {let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.allowsMultipleSelection=false;reply(panel.runModal() == .OK ? panel.url?.path:NSNull(),nil);return}
       if command=="native.session.open" {
-        guard let id=args["id"] as? String,let sessions=snapshot["sessions"] as? [String:Any],let byId=sessions["byId"] as? [String:Any],byId[id] != nil else{reply(nil,"会话不存在");return}
+        guard let id=args["id"] as? String,let sessions=snapshot["sessions"] as? [String:Any],let byId=sessions["byId"] as? [String:Any],byId[id] != nil else{reply(nil,appText("plugin_workbench.chat_does_exist_2d98325ea"));return}
         if let selected=self.selected {self.persistDraft(selected)};self.selected=id;self.route="chat";reply(["value":true,"snapshot":snapshot],nil);return
       }
       if command=="native.plugin.open" {let name=args["name"] as? String ?? "";if let page=self.pluginPages.first(where:{$0.package==name}){self.pluginPageID=page.id;self.route="plugin"};reply(["value":true,"snapshot":snapshot],nil);return}
@@ -255,7 +378,17 @@ extension WorkspaceStore {
         }
         method="session."+remoteMethod;arguments=values.first as? [String:Any] ?? [:]
       }
-      if method=="workspace.create",arguments["cwd"]==nil,arguments["path"]==nil {let panel=NSOpenPanel();panel.canChooseFiles=false;panel.canChooseDirectories=true;if panel.runModal() != .OK {reply(nil,"已取消选择文件夹");return};arguments["cwd"]=panel.url?.path}
+      if method=="workspace.create" {
+        // 即使页面给出了目录也让用户亲自选择，不把页面字符串当作目录授权。
+        let panel=NSOpenPanel(),epoch=self.identityEpoch
+        panel.message=appText("plugin_workbench.creates_item_select_bff964430", "\(client.package)")
+        panel.canChooseFiles=false;panel.canChooseDirectories=true;panel.allowsMultipleSelection=false
+        guard panel.runModal() == .OK,let path=panel.url?.path,epoch==self.identityEpoch,
+              self.pluginClients.contains(where:{$0.ownerID==client.ownerID}) else {
+          reply(nil,appText("plugin_workbench.unselected_folders_plugins_cha_af719d451"));return
+        }
+        arguments.removeValue(forKey:"path");arguments["cwd"]=path
+      }
       request("extensions.clientAction",["method":method,"arguments":arguments]){result in
         if result.ok {self.reload();self.reloadProjects();if method=="session.prompt" {self.startNativePluginJobs()}};finish(result)
       }

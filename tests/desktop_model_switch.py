@@ -308,6 +308,8 @@ try:
   # requests ask for this bounded file-effect fixture. Project policy cannot
   # override the mapper's noTools restriction.
   config=ok('config.model',id='a',revision=registry['revision']);config['stream']=False;config['desktop_tools']='ask'
+  # 本场景明确测试兼容文件工具的历史回执；默认收敛面不提供 write_file。
+  if sys.platform=='darwin':config['desktop_file_profile']='dsh-rc3'
   result=value(lib.dc_run_with_secret(db,b'chat',enc(config),b'Create and verify the owned greeting file',C.byref(hooks),b''));assert result['status']=='completed',(result,errors);assert not errors and len(approvals)==1
   original=(work/'greeting.txt').read_bytes();assert original==b'Actual switch fixture effect';rows=value(lib.dc_messages(db,b'chat'));assert all(m.get('modelName')=='fixture-a' for m in rows if m['role']=='assistant')
   with fixture_sqlite.connect(state/'conversations.sqlite') as sql:source=sql.execute("SELECT state FROM chats WHERE id='chat'").fetchone()[0]

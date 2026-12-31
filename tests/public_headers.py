@@ -26,7 +26,7 @@ int main(void) {
  assert(ak_destroy(c)==AK_OK);return 0;
 }
 ''')
- extra=['/opt/homebrew/opt/json-c/lib/libjson-c.a','-lcurl','-lm'] if sys.platform=='darwin' else subprocess.check_output(['pkg-config','--libs','json-c','libcurl']).decode().split()+['-lm']
+ extra=['/opt/homebrew/opt/json-c/lib/libjson-c.a','-lcurl','-lm'] if sys.platform=='darwin' else subprocess.check_output(['pkg-config','--libs','json-c','libcurl']).decode().split()+['-lm','-pthread']
  subprocess.run(['cc','-std=c11','-Werror=implicit-function-declaration','-I'+str(root/'include'),str(source),str(build/'libdunlin.a'),str(build/'libdunlin-kernel.a')]+extra+['-o',str(p/'host')],check=True)
  subprocess.run([str(p/'host')],check=True)
 print('PASS all public headers standalone C11/C++11 and external linked C host')

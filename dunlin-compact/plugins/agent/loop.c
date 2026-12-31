@@ -11,6 +11,7 @@
 #endif
 #include "dunlin/compact/agent.h"
 #include "dunlin/compact/agent_reservation.h"
+#include "dunlin/compact/local_action.h"
 #include "dunlin/compact/json.h"
 #include "../png.h"
 #include <json-c/json.h>
@@ -76,7 +77,15 @@ static void async_boundary(ah_async_run *job,ah_async_phase next){
 #define async_phase(job,phase) ((void)(job))
 #endif
 typedef struct {
+    const ah_local_action_v1 *policy;
+    const char *owner,*conversation;
+    J *expected;
+    int pending_saved;
+} local_action;
+
+typedef struct {
     const ah_agent *agent;
+    local_action *local;
     const ah_tool_pipeline_v1 *pipeline;
     const ah_tool_result_pipeline_v2 *result_pipeline;
     const ah_parallel_tools_v1 *parallel;
@@ -120,6 +129,10 @@ static ah_result reply(ah_status status,const char *message) {
     return r;
 }
 const char *ah_status_name(ah_status st) {
+#ifdef __APPLE__
+    if(st==AH_TOOL_TIMEOUT_BEFORE_EFFECT)return "timeout";
+    if(st==AH_TOOL_SEARCH_MISS)return "execution_failed";
+#endif
     static const char *const labels[]={"completed","failed","cancelled","denied","budget","unknown","busy","timeout","invalid_arguments","execution_failed","failed","round_paused","concluded","concludes_batch","execution_failed","tool_unavailable"};
     return (unsigned)st<sizeof labels/sizeof *labels?labels[st]:"invalid";
 }
@@ -294,9 +307,12 @@ static int fits(turn *t,J *addition) {
 }
 int ah_tool_reservation_valid(const ah_tool_reservation_v1 *service) {
     if(!service)return 1;
-    return service->abi_version==AH_TOOL_RESERVATION_ABI&&
-        service->struct_size>=offsetof(ah_tool_reservation_v1,finish)+sizeof service->finish&&
-        service->prepare&&service->returned&&service->finish;
+    if(service->abi_version==AH_TOOL_RESERVATION_ABI_V2){
+        if(service->struct_size<sizeof(ah_tool_reservation_v2)||
+           ((const ah_tool_reservation_v2 *)service)->flags!=AH_RESERVE_EFFECT_WINDOW)return 0;
+    }else if(service->abi_version!=AH_TOOL_RESERVATION_ABI||
+             service->struct_size<offsetof(ah_tool_reservation_v1,finish)+sizeof service->finish)return 0;
+    return service->prepare&&service->returned&&service->finish;
 }
 typedef struct { turn *turn; const char *id; } reservation_evaluation;
 static ah_status reservation_evaluate(void *ctx,const J *candidate) {
@@ -370,7 +386,13 @@ static J *initial(turn *t) {
     if(*t->allocation_failed){json_object_put(o);return NULL;}
     return o;
 }
+#ifdef __APPLE__
+static int task_state_valid(J *state);
+#endif
 static int valid_state(J *o) {
+#ifdef __APPLE__
+    if(!task_state_valid(o))return 0;
+#endif
     J *observed=get(o,"verified_observation");
     if(observed&&!json_object_is_type(observed,json_type_boolean))return 0;
     const char *keys[]={"repair","required_retry"};
@@ -436,7 +458,12 @@ static int share_message(J *array,J *msg) {
     J *view=NULL;
     const char *observation=str(msg,"_dunlin_observation");
     if(get(msg,"_dunlin_result_failure")||get(msg,"_dunlin_execution_attempt")||get(msg,TOOL_CONCLUDES_BATCH)||
+#ifdef __APPLE__
+       /* 分段恢复会剥离宿主观察标记，首次投影也必须一致。原始日志仍保留标记。 */
+       observation) {
+#else
        (observation&&!strcmp(observation,"cancelled_after_return"))) {
+#endif
         if(json_object_deep_copy(msg,&view,NULL))return 0;
         json_object_object_del(view,"_dunlin_result_failure");
         json_object_object_del(view,"_dunlin_execution_attempt");
@@ -522,6 +549,8 @@ static ah_result terminal_with_partial_save(turn *t,ah_status status,const char 
     return reply(status,detail);
 }
 static ah_result terminal_result(turn *t,ah_status status,const char *detail,const char *skipped) {
+    /* 本机提案在 pending 之前仅存在于本次租约内，拒绝时不保存未批准的参数。 */
+    if(t->local&&!t->local->pending_saved)return reply(status,detail);
     if(*t->allocation_failed)return reply(AH_FAILED,"cannot allocate session state");
     if (!ah_utf8_text(detail,strlen(detail))) detail="invalid UTF-8 from plugin";
     /* Complete unused IDs with explicit non-execution records for the next user turn. */
@@ -767,6 +796,11 @@ static dunlin_model_status complete_attempt(turn *t,const dunlin_model_config *c
 #ifdef DUNLIN_POSIX_TOOL_WORKERS
     if(t->async) {
         async_model_request *request=NULL;
+        /* 协调线程已轮询宿主取消与截止时间，模型线程只读原子取消信号。
+         * 避免两个线程同时回调同一个非线程安全的宿主。 */
+        dunlin_model_events worker_events=*events;
+        worker_events.cancelled=NULL;
+        events=&worker_events;
         if(async_model_start(t->agent->model,cfg,history,t->schemas,events,&request)!=AH_DONE) {
             snprintf(error,size,"cannot start asynchronous model request");
             return DUNLIN_MODEL_INVALID;
@@ -801,6 +835,9 @@ static dunlin_model_status complete_attempt(turn *t,const dunlin_model_config *c
     return t->agent->model(cfg,history,t->schemas,events,answer,error,size);
 }
 
+#include "read_progress.h"
+#include "task_stop.inc"
+
 /* Durable tool rows carry their own additions. Group them only in the request
  * view so a partially committed batch cannot inject a user message. */
 static dunlin_model_status complete_with_contexts(turn *t,const dunlin_model_config *cfg,
@@ -808,7 +845,7 @@ static dunlin_model_status complete_with_contexts(turn *t,const dunlin_model_con
     size_t n=count(t->history),first=0;
     for(;first<n;first++) {
         J *item=json_object_array_get_idx(t->history,first);
-        if(cancelled_input(item)||get(item,"_dunlin_tool_contexts"))break;
+        if(cancelled_input(item)||get(item,"_dunlin_tool_contexts")||has_wrapped_read(item))break;
     }
     if(first==n)return complete_attempt(t,cfg,t->history,events,answer,error,size);
     J *request=json_object_new_array(),*queue=json_object_new_array();
@@ -830,7 +867,8 @@ static dunlin_model_status complete_with_contexts(turn *t,const dunlin_model_con
             J *batch=get(item,"tool_calls");
             if(json_object_is_type(batch,json_type_array))remaining=count(batch);
         }
-        if(!contexts)push(t,request,json_object_get(item));
+        /* 普通请求和纠正请求都只在模型视图中修复已有配对回执的读路径。 */
+        if(!contexts)push(t,request,project_read_calls(t,i,1));
         else {
             const char *call=str(item,"tool_call_id");
             J *model_item=NULL;
@@ -862,8 +900,6 @@ static dunlin_model_status complete_with_contexts(turn *t,const dunlin_model_con
     json_object_put(request);
     return status;
 }
-#include "read_progress.h"
-
 static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
         const dunlin_model_events *events,const char *required,int omitted,J **answer,char *error,size_t size) {
     J *repair=get(t->state,"repair");
@@ -874,6 +910,9 @@ static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
     int use_observations=required&&repair&&!recovery&&!omitted&&recover_observations(t);
     if(!required && !finalizing && !regenerating) {
         J *note=read_next_context(t);
+#ifdef __APPLE__
+        if(!note)note=task_note(t);
+#endif
         if(*t->allocation_failed) {
             json_object_put(note);
             snprintf(error,size,"cannot allocate read continuation context");
@@ -883,7 +922,7 @@ static dunlin_model_status request_model(turn *t,const dunlin_model_config *cfg,
         turn request=*t;
         request.history=json_object_new_array();
         for(size_t i=0;request.history&&i<count(t->history);i++)
-            push(t,request.history,project_read_calls(t,i));
+            push(t,request.history,project_read_calls(t,i,0));
         /* DSH continues with next-step input after the settled batch, not a
          * different leading prompt. Keep the reusable model prefix intact. */
         push(t,request.history,note);
@@ -1152,6 +1191,18 @@ static ah_status wait_for_retry(turn *t,unsigned delay) {
 static int empty_completion(J *assistant) {
     const char *role=str(assistant,"role"),*text=str(assistant,"content");
     J *calls=get(assistant,"tool_calls");
+#ifdef __APPLE__
+    /* 只有空白且没有工具的回复不构成答案。保留实际答案首尾空白，不改变原文。 */
+    if(text)for(;;){
+        text+=strspn(text," \t\r\n\v\f");
+        if(!strncmp(text,"\xc2\xa0",2)){text+=2;continue;}
+        if(!strncmp(text,"\xe3\x80\x80",3)||!strncmp(text,"\xef\xbb\xbf",3)||
+           (!strncmp(text,"\xe2\x80",2)&&(unsigned char)text[2]>=0x80&&(unsigned char)text[2]<=0x8a)){
+            text+=3;continue;
+        }
+        break;
+    }
+#endif
     return role&&!strcmp(role,"assistant")&&
         ((!text&&json_object_is_type(get(assistant,"content"),json_type_null))||(text&&!*text))&&
         (!calls||(json_object_is_type(calls,json_type_array)&&!count(calls)));
@@ -1198,7 +1249,11 @@ static ah_result model_step(turn *t,const dunlin_model_events *events,const char
         t->model_started=t->model_progress=t->model_checkpoint=a->hooks.now_ms(a->hooks.user);
         snprintf(error,size,"model request failed");
         *status=request_model(t,&cfg,events,required,omitted,assistant,error,size);
-        if(t->retry&&*status==DUNLIN_MODEL_OK&&empty_completion(*assistant)) {
+        if(*status==DUNLIN_MODEL_OK&&
+#ifndef __APPLE__
+           t->retry&&
+#endif
+           empty_completion(*assistant)) {
             *status=DUNLIN_MODEL_EMPTY_RESPONSE;
             snprintf(error,size,"model returned a complete empty response");
         }
@@ -1223,6 +1278,8 @@ static ah_result model_step(turn *t,const dunlin_model_events *events,const char
         assign(t,scheduled,"remaining_ms",json_object_new_int64(remaining==UINT_MAX?-1:(int64_t)remaining));
         assign(t,scheduled,"status",json_object_new_int(*status));
 #ifdef __APPLE__
+        if(get(t->state,"task_receipts"))
+            assign(t,t->state,"task_retry_through",json_object_new_int64((int64_t)count(t->journal)));
         if(*status==DUNLIN_MODEL_RATE_LIMIT)assign(t,scheduled,"rateLimited",json_object_new_boolean(1));
 #endif
         assign(t,t->state,"model_retry",scheduled);
@@ -1237,6 +1294,34 @@ static ah_result append_step_input(turn *t,int *claimed) {
     const ah_step_input_v1 *step=t->step_input;
     const char *input=NULL;
     ah_status prepared=step->prepare(step->user,&input);
+#ifdef __APPLE__
+    /* 仅允许在最后一个工具回执已提交后切换自然回合。不得截断待配对的调用、
+     * 正文、修复请求或抢在取消前完成。是否再派发由宿主重新核对。 */
+    if(prepared==AH_STEP_END_TURN&&!input){
+        J *last=count(t->journal)?json_object_array_get_idx(t->journal,count(t->journal)-1):NULL;
+        const char *role=str(last,"role");
+        size_t done=0;
+        J *calls=NULL;
+        if(!role||strcmp(role,"tool")||outstanding(t,&calls,&done,NULL)||!calls||done!=count(calls))
+            return terminal(t,AH_FAILED,"invalid step boundary");
+        ah_status stop=interrupted(t);
+        if(stop!=AH_DONE)return terminal(t,stop,ah_status_name(stop));
+        /* 不能让换轮丢弃尚未核销的变更失败，后续无关读取也不构成修复证明。 */
+        if(dl_agent_goal_session(t->agent->sessions)){
+            task_evidence evidence=task_inspect(t);
+            if(*t->allocation_failed)return reply(AH_FAILED,"cannot verify task progress");
+            if(evidence.effect_failed||evidence.rejected||evidence.children>evidence.returned){
+                char labels[2048]={0},summary[2049];
+                size_t done,total=task_counts(t,&done,labels,sizeof labels);
+                task_report(summary,sizeof summary,labels,done,total,&evidence,evidence.effect_failed?
+                    "变更操作失败，尚无对应的成功回执。":"最近一次操作失败或未执行，缺少后续成功回执。");
+                assign(t,t->state,"task_reported",json_object_new_boolean(1));
+                return terminal(t,AH_FAILED,summary);
+            }
+        }
+        return terminal(t,AH_DONE,"");
+    }
+#endif
     if(prepared!=AH_DONE)return reply(prepared,"cannot prepare step input");
     if(!input)return (ah_result){AH_DONE,NULL};
     ah_status stop=interrupted(t);
@@ -1259,6 +1344,13 @@ static ah_result append_step_input(turn *t,int *claimed) {
         return reply(settled==AH_DONE?AH_FAILED:settled,"cannot append step input");
     }
     *claimed=1;
+#ifdef __APPLE__
+    /* 用户在回合中补充的新指令可改变原来的目标，不沿用上一条自动续跑边界。 */
+    json_object_object_del(t->state,"todo_stop");
+    json_object_object_del(t->state,"todo_frontier");
+    json_object_object_del(t->state,"task_retry_through");
+    json_object_object_del(t->state,"task_reported");
+#endif
     return (ah_result){AH_DONE,NULL};
 }
 static ah_result ask_model(turn *t) {
@@ -1289,6 +1381,10 @@ static ah_result ask_model(turn *t) {
     if (!resumed_step&&round_limit) {
         if(!t->round_slicing)return terminal(t,AH_BUDGET,"model round limit reached");
         /* ask_model runs only once all preceding tool replies are durable. */
+#ifdef __APPLE__
+        if(get(t->state,"task_receipts"))
+            assign(t,t->state,"task_retry_through",json_object_new_int64((int64_t)count(t->journal)));
+#endif
         assign(t,t->state,"rounds",json_object_new_int(0));
         if(!save(t))return reply(AH_FAILED,"cannot checkpoint model round pause");
         return reply(AH_ROUND_PAUSED,"model round budget paused; explicit continuation required");
@@ -1302,8 +1398,26 @@ static ah_result ask_model(turn *t) {
         }
         if(tail&&!claimed)return terminal(t,AH_DONE,tail);
         if(!claimed&&!correcting&&!regenerating&&prior&&!strcmp(prior,"tool")) {
+#ifdef __APPLE__
+            if(task_repeating_plan(t)){
+                char labels[2048]={0},summary[2049];
+                size_t done,total=task_counts(t,&done,labels,sizeof labels);
+                task_evidence evidence=task_inspect(t);
+                task_report(summary,sizeof summary,labels,done,total,&evidence,
+                    "模型连续提交相同清单，未能继续推进。");
+                assign(t,t->state,"task_reported",json_object_new_boolean(1));
+                return terminal(t,AH_FAILED,summary);
+            }
+#endif
             J *report=read_statistics_report(t);
             if(*t->allocation_failed)return terminal_with_partial_save(t,AH_FAILED,"cannot allocate read report");
+#ifdef __APPLE__
+            if(report){
+                size_t completed;
+                size_t total=task_counts(t,&completed,NULL,0);
+                if(total){json_object_put(report);report=NULL;}
+            }
+#endif
             if(report) {
                 ah_status stop=interrupted(t);
                 if(stop!=AH_DONE){json_object_put(report);return terminal(t,stop,ah_status_name(stop));}
@@ -1471,6 +1585,58 @@ static ah_result ask_model(turn *t) {
             return (ah_result){AH_DONE,NULL};
         }
     }
+#ifdef __APPLE__
+    if(!batch&&content){
+        char labels[2048]={0};
+        size_t done,total=task_counts(t,&done,labels,sizeof labels);
+        if(*t->allocation_failed){json_object_put(assistant);return reply(AH_FAILED,"cannot project task progress");}
+        task_evidence evidence=task_inspect(t);
+        if(*t->allocation_failed){json_object_put(assistant);return reply(AH_FAILED,"cannot verify task progress");}
+        int partial=task_partial(&evidence);
+        if(evidence.dropped||evidence.check_only||*evidence.unread||(total&&(total>done||evidence.unresolved))||
+           (partial&&dl_agent_goal_session(t->agent->sessions))){
+            /* 已提交的不同工具回执可推进同一清单项，单纯改名和复读不算进度。 */
+            J *prior=get(t->state,"todo_stop");
+            size_t previous=(size_t)json_object_get_int64(prior);
+            if((!prior||(!evidence.unresolved&&done>previous)||task_new_result(t))&&!correcting&&
+               (t->round_slicing||!a->limits.max_rounds||json_object_get_int64(get(t->state,"rounds"))<a->limits.max_rounds)){
+                json_object_put(assistant);
+                assign(t,t->state,"todo_stop",json_object_new_int64((int64_t)(previous>done?previous:done)));
+                assign(t,t->state,"todo_frontier",json_object_new_int64((int64_t)count(t->journal)));
+                if(!save(t))return reply(AH_FAILED,"cannot checkpoint task continuation");
+                emit(t,"agent.turn_stopping","unfinished todo_write",strlen("unfinished todo_write"));
+                return (ah_result){AH_DONE,NULL};
+            }
+            char reason[2049];
+            task_report(reason,sizeof reason,labels,done,total,&evidence,evidence.effect_failed?
+                "变更操作失败，尚无对应的成功回执。":evidence.unresolved?
+                "最近一次操作失败或未执行，缺少后续成功回执。":"模型未继续推进。");
+            json_object_put(assistant);
+            /* 只标记本地根据已提交回执生成的报告。服务端错误和模型草稿不复用此标记。 */
+            assign(t,t->state,"task_reported",json_object_new_boolean(1));
+            return terminal(t,AH_FAILED,reason);
+        }
+        if(total||partial){
+            char header[4096];
+            task_report(header,sizeof header,labels,done,total,&evidence,
+                        evidence.effect_failed?"变更操作失败，尚无对应的成功回执。":NULL);
+            /* 有明确失败时不能把模型给出的相反结论附在回执后面。 */
+            const char *answer=partial?"":content;
+            /* 只交给宿主本轮刚生成的摘要，正文与原始工具回执保持原样。 */
+            char *localized=dl_agent_render_task_header(t->agent->sessions,header);
+            const char *prefix=localized?localized:header;
+            size_t n=strlen(answer)+strlen(prefix)+1;
+            char *summary=malloc(n);
+            if(summary)snprintf(summary,n,"%s%s",prefix,answer);
+            free(localized);
+            if(!summary){json_object_put(assistant);return reply(AH_FAILED,"cannot allocate task summary");}
+            set_text(t,assistant,"content",summary);
+            free(summary);
+            content=str(assistant,"content");
+            if(!content||!fits(t,assistant)){json_object_put(assistant);return terminal(t,AH_BUDGET,"task summary exceeds context limit");}
+        }
+    }
+#endif
     if(!append_message(t,assistant)) return reply(AH_FAILED,"cannot append assistant message");
     if(!batch){
         if(!t->step_input||(a->limits.max_rounds&&json_object_get_int64(get(t->state,"rounds"))>=a->limits.max_rounds))
@@ -1501,7 +1667,19 @@ static ah_result invalid_arguments(turn *t,const char *name,const char *id,const
         return terminal(t,AH_BUDGET,"tool validation feedback exceeds budget");
     }
     if(!append_message(t,m)) return reply(AH_FAILED,"cannot append validation feedback");
-    return recoverable_failure(t,name,id,feedback,AH_FAILED,"cannot checkpoint validation feedback","tool.invalid_arguments",1);
+#ifdef __APPLE__
+    task_record(t,name,"not_executed");
+#endif
+    /* No dispatch occurred. Persist this pair before independently admitting
+     * the next call, including its normal approval and resource checks. */
+    ah_result failure=recoverable_failure(t,name,id,feedback,AH_FAILED,"cannot checkpoint validation feedback","tool.invalid_arguments",0);
+#ifdef __APPLE__
+    /* 仅在验参阶段未派发且保存失败时提示宿主，能否重新验参还须核对原批次和独立派发证据。 */
+    if(failure.status==AH_FAILED&&!t->checkpoint_saved&&failure.text&&
+       !strcmp(failure.text,"cannot checkpoint validation feedback"))
+        emit(t,"tool.validation_save_failed",id,strlen(id));
+#endif
+    return failure;
 }
 static ah_result unavailable_tool(turn *t,const char *name,const char *id,const char *reason,const char *event){
     ah_status stop=interrupted(t);
@@ -1517,6 +1695,10 @@ static ah_result unavailable_tool(turn *t,const char *name,const char *id,const 
         return terminal(t,AH_BUDGET,"unavailable tool feedback exceeds budget");
     }
     if(!append_message(t,m))return reply(AH_FAILED,"cannot append unavailable tool feedback");
+#ifdef __APPLE__
+    task_record(t,name,!strcmp(event,"tool.rejected")?"rejected":
+                       !strcmp(event,"tool.unavailable")?"unavailable":"not_executed");
+#endif
     return recoverable_failure(t,name,id,feedback,AH_FAILED,"cannot checkpoint unavailable tool feedback",event,1);
 }
 static void projection_error(const ah_hooks *hooks,const char *id) {
@@ -1627,7 +1809,26 @@ void ah_tool_projection_dispose(ah_tool_projection *projection) {
 }
 static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status rc,char *output,int effect,J *worker_args,int returned) {
     const ah_agent *a=t->agent;
+#ifdef __APPLE__
+    /* 只有串行适配器明确证明效果尚未派发时才能结算为已知超时。 */
+    int before_effect=returned&&!worker_args&&rc==AH_TOOL_TIMEOUT_BEFORE_EFFECT;
+    if(rc==AH_TOOL_TIMEOUT_BEFORE_EFFECT)rc=AH_TIMEOUT;
+    /* 只有显式标记的同步只读观察可以把“没有匹配”作为已取得的答案。
+     * 保留底层非零退出事实，不能把普通错误、写操作或任意输出转成成功。 */
+    int search_miss=rc==AH_TOOL_SEARCH_MISS&&returned&&!effect&&!worker_args&&
+        !t->local&&output&&*output&&(!strcmp(name,"shell")||!strcmp(name,"exec"));
+    if(rc==AH_TOOL_SEARCH_MISS)rc=effect?AH_UNKNOWN:AH_EXEC_FAILED;
+#endif
     if(returned&&t->reservation_call)reservation_returned(t,t->reservation_call,rc,output);
+    /* 无模型动作只接受确定的回读或明确的未执行拒绝。回执丢失、超时和
+     * 不能公开的输出保留原 pending，绝不把原始诊断返回给调用者。 */
+    if(t->local) {
+        int known=rc==AH_DONE||rc==AH_EXEC_FAILED||rc==AH_TOOL_REPORTED_FAILURE||
+            rc==AH_TOOL_CONCLUDE||rc==AH_TOOL_CONCLUDE_BATCH;
+        if(rc!=AH_DENIED&&(!known||!output||!*output||
+           ah_tool_output_status(output,a->limits.max_output_bytes)!=AH_DONE))rc=AH_UNKNOWN;
+        if(rc==AH_UNKNOWN||rc==AH_DENIED){free(output);output=NULL;}
+    }
     int batched=worker_args!=NULL;
     int concludes_batch=rc==AH_TOOL_CONCLUDE_BATCH;
     int reported_failure=rc==AH_TOOL_REPORTED_FAILURE;
@@ -1636,11 +1837,14 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
 #ifdef __APPLE__
     /* Once dispatched, a timed-out effect cannot be confirmed or replayed.
      * Keep the existing unknown/pending settlement path below. */
-    int effect_timeout=effect&&rc==AH_TIMEOUT;
+    int effect_timeout=effect&&rc==AH_TIMEOUT&&!before_effect;
     if(effect_timeout)rc=AH_UNKNOWN;
 #endif
     if(rc==AH_READ_FAILED&&effect)rc=AH_UNKNOWN; /* Contract misuse cannot confirm an effect. */
     ah_status execution_status=rc==AH_TOOL_CONCLUDE?AH_DONE:rc;
+#ifdef __APPLE__
+    if(search_miss)rc=AH_DONE;
+#endif
     if(batched&&(rc==AH_UNKNOWN||rc==AH_EXEC_FAILED))rc=AH_FAILED;
     if(rc==AH_UNKNOWN) {
         /* pending remains durable; never dispatch this ID again. */
@@ -1667,7 +1871,7 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
      * still follow, so observers must not treat this as a committed result. */
     if(returned)emit(t,"tool.post_execute",id,strlen(id));
     const ah_tool_result_pipeline_v2 *pipeline=t->result_pipeline;
-    const char *fallback=rc==AH_TIMEOUT?
+    const char *fallback=t->local&&rc==AH_DENIED?"permission denied":rc==AH_TIMEOUT?
 #ifdef __APPLE__
         "tool_timeout: tool execution deadline reached":
 #else
@@ -1676,7 +1880,7 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
         "tool returned no result";
     ah_tool_projection projection;
     result_stop stop_after_post=project_tool_result(&a->limits,&a->hooks,batched?NULL:t->pipeline,pipeline,id,name,
-        execution_status,output,fallback,returned&&execution_status==AH_DONE&&output,&projection);
+        execution_status,output,fallback,!t->local&&returned&&execution_status==AH_DONE&&output,&projection);
     if(stop_after_post)rc=AH_CANCELLED;
     ah_tool_result_view view=projection.view;
     J *contexts=projection.owned_contexts;
@@ -1718,6 +1922,10 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
         ah_tool_projection_dispose(&projection); free(output);
         return reply(effect?AH_UNKNOWN:AH_FAILED,"cannot append tool result");
     }
+#ifdef __APPLE__
+    task_record(t,name,rc==AH_DONE&&!view.failure_stage?(effect?"effect":"ok"):
+                       effect?"effect_failed":"failed");
+#endif
     if(t->reservation_call&&t->reservation_call->dispatched) {
         t->reservation_call->pair=json_object_get(m);
         t->reservation_call->sequence=count(t->journal)-1;
@@ -1738,7 +1946,11 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
      * Other failures still settle skipped IDs atomically; effects never replay. */
     ah_result r={AH_DONE,NULL};
     t->checkpoint_saved=0;
-    if(batched) {
+    if(t->local) {
+        /* 配对、清除 pending 和整次动作终态共用一次提交，不进入模型纠错或续轮。 */
+        ah_status outcome=rc==AH_TOOL_CONCLUDE?AH_DONE:rc==AH_EXEC_FAILED?AH_FAILED:rc;
+        r=terminal(t,outcome,value);
+    } else if(batched) {
         if(rc==AH_READ_FAILED&&!view.failure_stage&&!observation_limit(t))
             r=recoverable_failure(t,name,id,value,AH_FAILED,"cannot checkpoint parallel tool result","tool.read_failed",-1);
         else if(!save(t))r=reply(AH_FAILED,"cannot checkpoint parallel tool result");
@@ -1776,6 +1988,19 @@ static ah_result settle_tool(turn *t,const char *id,const char *name,ah_status r
     ah_tool_projection_dispose(&projection);free(output);
     return r;
 }
+static int local_current(turn *t,const char *id,const char *name,const char *wire,J *args,int recheck) {
+    local_action *local=t->local;
+    const ah_agent *a=t->agent;
+    if(recheck) {
+        char error[256];
+        ah_tool_admission admission;
+        if(ah_tool_admit(a->tools,NULL,id,name,&args,&admission,error,sizeof error)!=AH_DONE||
+           admission.approval!=1||admission.effect!=1)return 0;
+    }
+    return json_object_equal(local->expected,args)&&
+        local->policy->current(a->hooks.user,local->owner,local->conversation,id,name,wire)==1;
+}
+
 static ah_result invoke_core(turn *t,J *call) {
     const ah_agent *a=t->agent;
     const char *id=str(call,"id");
@@ -1786,12 +2011,18 @@ static ah_result invoke_core(turn *t,J *call) {
         int malformed=args==NULL;
         const char *why=args?"arguments must be a JSON object":"arguments must be valid JSON with unique keys";
         json_object_put(args);
+        if(t->local)return reply(AH_INVALID_ARGUMENTS,why);
         if(tool_schema(t,name)) return invalid_arguments(t,name,id,why,malformed);
         return terminal(t,AH_FAILED,"unknown or disabled tool");
     }
     char error[256]="invalid tool";
     ah_tool_admission admission;
     ah_status rc=ah_tool_admit(a->tools,t->pipeline,id,name,&args,&admission,error,sizeof error);
+    if(t->local&&(rc!=AH_DONE||admission.approval!=1||admission.effect!=1||
+       !local_current(t,id,name,arguments,args,0))) {
+        json_object_put(args);
+        return reply(rc==AH_INVALID_ARGUMENTS?rc:AH_DENIED,"local action not admitted");
+    }
     if(admission.initial_status==AH_INVALID_ARGUMENTS) {
         json_object_put(args);
         return invalid_arguments(t,name,id,error,0);
@@ -1810,14 +2041,25 @@ static ah_result invoke_core(turn *t,J *call) {
     }
     if(admission.rewritten)arguments=json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN);
     int approval=admission.approval,effect=admission.effect;
+#ifdef __APPLE__
+    if(rc==AH_DONE&&effect&&task_repeated_effect(t,f)){
+        json_object_put(args);
+        return unavailable_tool(t,name,id,"This effect already has a committed receipt. Do not replay it.",
+                                "tool.already_committed");
+    }
+#endif
     const char *alternative=str(get(t->state,"repair"),"alternative");
     if(rc==AH_DONE&&alternative&&!strcmp(id,alternative)&&(approval||effect||!workspace_read(t,name,args))) {
         json_object_put(args);
         return terminal(t,AH_FAILED,"tool correction alternative is not an admitted read-only workspace operation");
     }
 #ifdef __APPLE__
+    const int windowed=1;
+#else
+    const int windowed=t->reservation&&t->reservation->abi_version==AH_TOOL_RESERVATION_ABI_V2;
+#endif
     unsigned call_timeout=a->limits.tool_timeout_ms;
-    J *individual=get(args,"timeout_ms");
+    J *individual=windowed?get(args,"timeout_ms"):NULL;
     if(rc==AH_DONE&&individual&&(!strcmp(name,"shell")||!strcmp(name,"exec"))){
         int64_t value=json_object_get_int64(individual);
         if(!json_object_is_type(individual,json_type_int)||value<1||(uint64_t)value>call_timeout){
@@ -1826,12 +2068,17 @@ static ah_result invoke_core(turn *t,J *call) {
         }
         call_timeout=(unsigned)value;
     }
-    if(rc==AH_DONE&&effect&&strcmp(name,"job_start")&&task_remaining(t)<call_timeout){
+    const int reserve=windowed&&effect&&strcmp(name,"job_start");
+    const char *reserved="turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start";
+#ifdef __APPLE__
+    if(reserve&&!tool_schema(t,"job_start"))
+        reserved="turn_budget_reserved: allow the full tool timeout plus time for model responses and approval";
+#endif
+    if(rc==AH_DONE&&reserve&&task_remaining(t)<call_timeout){
         json_object_put(args);
         if(a->hooks.cancelled&&a->hooks.cancelled(a->hooks.user))return terminal_cancelled_tools(t);
-        return terminal(t,AH_BUDGET,"turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start");
+        return terminal(t,AH_BUDGET,reserved);
     }
-#endif
     const char *detail=error;
     J *envelope=message(t,"tool","");
     if(!envelope){json_object_put(args);return terminal_with_partial_save(t,AH_FAILED,"cannot allocate tool admission envelope");}
@@ -1842,22 +2089,30 @@ static ah_result invoke_core(turn *t,J *call) {
     if(rc==AH_DONE&&t->reservation)rc=reservation_prepare(t,t->reservation_call,call,args,
         arguments,approval,effect,0,envelope,error,sizeof error);
     json_object_put(envelope);
-    if(rc==AH_DONE && approval &&
-       (!a->hooks.approve || !a->hooks.approve(a->hooks.user,name,arguments))) {
-        rc=AH_DENIED; detail="permission denied";
+    if(t->local&&rc==AH_DONE) {
+        /* 预留也可能等待资源，不能把已经撤销的提案送入审批。 */
+        rc=interrupted(t);
+        if(rc==AH_DONE&&!local_current(t,id,name,arguments,args,1))rc=AH_DENIED;
+        if(rc!=AH_DONE)detail=ah_status_name(rc);
+    }
+    if(rc==AH_DONE&&approval) {
+        int yes=a->hooks.approve?a->hooks.approve(a->hooks.user,name,arguments):0;
+        if(!yes||(t->local&&yes!=1)){rc=AH_DENIED;detail="permission denied";}
     }
     ah_status stop=interrupted(t);
     if(stop!=AH_DONE) { rc=stop; detail=ah_status_name(stop); }
     if(rc!=AH_DONE) { json_object_put(args); return terminal(t,rc,detail); }
+    if(t->local&&!local_current(t,id,name,arguments,args,1)) {
+        json_object_put(args);
+        return reply(AH_DENIED,"stale local action approval");
+    }
 
-#ifdef __APPLE__
     /* Approval can consume time: reserve the full effect window again before
      * pending is written. job_start owns its separate process deadline. */
-    if(effect&&strcmp(name,"job_start")&&task_remaining(t)<call_timeout){
+    if(reserve&&task_remaining(t)<call_timeout){
         json_object_put(args);
-        return terminal(t,AH_BUDGET,"turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start");
+        return terminal(t,AH_BUDGET,reserved);
     }
-#endif
     const ah_approved_effects_v1 *dispatch=effect&&approval?t->approved_effects:NULL;
     char operation_id[65];
     if(dispatch) {
@@ -1878,6 +2133,7 @@ static ah_result invoke_core(turn *t,J *call) {
         set_text(t,t->state,"pending",id);
         set_text(t,t->state,"pending_arguments",arguments);
         if(!save(t)) { json_object_put(args); return reply(AH_FAILED,"cannot checkpoint pending effect"); }
+        if(t->local)t->local->pending_saved=1;
     }
     /* This event means validation, approval and (for effects) the durable
      * pending guard all succeeded. It never means the tool was called. */
@@ -1887,14 +2143,14 @@ static ah_result invoke_core(turn *t,J *call) {
         emit(t,"tool.start",id,strlen(id));
         stop=interrupted(t);
     }
+    if(t->local&&stop==AH_DONE) {
+        if(!local_current(t,id,name,arguments,args,1))stop=AH_DENIED;
+        else stop=interrupted(t);
+    }
     unsigned remaining=task_remaining(t);
-#ifdef __APPLE__
+    if(t->local&&stop==AH_DONE&&remaining<call_timeout)stop=AH_BUDGET;
     unsigned timeout=call_timeout;
-    if(!effect&&timeout>remaining)timeout=remaining;
-#else
-    unsigned timeout=a->limits.tool_timeout_ms;
-    if(timeout>remaining) timeout=remaining;
-#endif
+    if((!windowed||!effect)&&timeout>remaining)timeout=remaining;
     if(stop!=AH_DONE||!remaining) {
         json_object_put(args);
         if(stop==AH_DONE)stop=AH_TIMEOUT;
@@ -1943,8 +2199,9 @@ struct parallel_batch {
     J *calls;
     size_t first;
     parallel_job *jobs;
+    size_t active;
     atomic_bool halt;
-    int barrier;
+    int barrier,streaming;
     ah_status interrupted;
     ah_result terminal, commit_failure, admission_failure;
 };
@@ -1997,16 +2254,9 @@ static void *parallel_body(void *context)
     atomic_store(&job->worker.done,1);
     return NULL;
 }
-static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void **ticket)
+static int admit_parallel(parallel_batch *b,size_t index)
 {
-    parallel_batch *b=user;
     turn *t=b->turn;
-    const char *requested=str(json_object_array_get_idx(b->calls,index),"id");
-    if(observation_limit(t)&&!get(get(t->state,"parallel_reads"),requested))return 0;
-    if(mode==DL_TOOL_BATCH_EXCLUSIVE) {
-        b->barrier=1;
-        return 0; /* All earlier results have committed. Invoke the barrier serially. */
-    }
     parallel_job *job=&b->jobs[index-b->first];
     J *call=json_object_array_get_idx(b->calls,index);
     const char *id=str(call,"id");
@@ -2029,6 +2279,7 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
         char error[256]="parallel tool audit did not accept the call";
         ah_status status=audit->admit(audit->user,id,job->name,job->args,error,sizeof error);
         if(status!=AH_DONE) {
+            free(b->terminal.text);
             b->terminal=reply(status,error);
             return 0;
         }
@@ -2043,13 +2294,62 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
     if(attempt==INT_MAX)return 0;
     assign(t,reads,id,json_object_new_int(attempt+1));
     if(!save(t)) {
+        /* 补位失败时先前的工作线程可能还会提交结果。新槽位未派发，
+         * 不能借其他结果的保存把这次未确认的尝试一并写回。 */
+        if(b->active&&!*t->allocation_failed) {
+            if(attempt)assign(t,reads,id,json_object_new_int(attempt));
+            else json_object_object_del(reads,id);
+        }
         b->admission_failure=reply(AH_FAILED,"cannot checkpoint parallel read admission");
         return 0;
     }
     emit(t,"tool.pre_execute",id,strlen(id));
     b->interrupted=interrupted(t);
-    if(b->interrupted!=AH_DONE)return 0;
-    emit(t,"tool.start",id,strlen(id));
+    return b->interrupted==AH_DONE;
+}
+static size_t parallel_window(parallel_batch *b,size_t index)
+{
+    turn *t=b->turn;
+    /* 预留服务允许后一票同步等待前一项开始，不能预先收齐这些票。 */
+    if(t->reservation||b->streaming)return index+1;
+    size_t slots=t->parallel->capacity-b->active;
+    size_t end=index+1;
+    while(end<count(b->calls)&&end-index<slots) {
+        const char *id=str(json_object_array_get_idx(b->calls,end),"id");
+        if(observation_limit(t)&&!get(get(t->state,"parallel_reads"),id))break;
+        if(classify_parallel(b,end)!=DL_TOOL_BATCH_PARALLEL)break;
+        ++end;
+    }
+    /* 限时且余下全是一次能发完的读时，保留逐项推进。即使后续保存耗尽
+     * 预算，已准入的读仍有机会返回。独占屏障或排队的后续项不走此路径。 */
+    if(end==count(b->calls)&&t->agent->limits.task_timeout_ms) {
+        b->streaming=1;
+        return index+1;
+    }
+    return end;
+}
+static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void **ticket)
+{
+    parallel_batch *b=user;
+    turn *t=b->turn;
+    J *call=json_object_array_get_idx(b->calls,index);
+    const char *requested=str(call,"id");
+    if(observation_limit(t)&&!get(get(t->state,"parallel_reads"),requested))return 0;
+    if(mode==DL_TOOL_BATCH_EXCLUSIVE) {
+        b->barrier=1;
+        return 0; /* All earlier results have committed. Invoke the barrier serially. */
+    }
+    parallel_job *job=&b->jobs[index-b->first];
+    /* 先逐笔完成本次空槽的持久准入，再启动第一项。后续槽位仍由调度器
+     * 逐项派发，每次执行前重新核对实时权限、取消和剩余时间。 */
+    if(!job->args) {
+        size_t end=parallel_window(b,index);
+        for(size_t i=index;i<end;i++) {
+            b->interrupted=interrupted(t);
+            if(b->interrupted!=AH_DONE||!admit_parallel(b,i))return 0;
+        }
+    }
+    emit(t,"tool.start",requested,strlen(requested));
     b->interrupted=interrupted(t);
     if(b->interrupted!=AH_DONE)return 0;
     J *checked=parallel_args(t,call);
@@ -2067,9 +2367,9 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
         if(status!=AH_DONE) {
             free(b->terminal.text);b->terminal=reply(status,error);return 0;
         }
-        b->interrupted=interrupted(t);
-        if(b->interrupted!=AH_DONE)return 0;
     }
+    b->interrupted=interrupted(t);
+    if(b->interrupted!=AH_DONE)return 0;
     unsigned remaining=task_remaining(t);
     if(!remaining) {
         b->interrupted=AH_TIMEOUT;
@@ -2078,6 +2378,7 @@ static int start_parallel(void *user,size_t index,dl_tool_batch_mode mode,void *
     job->timeout=t->agent->limits.tool_timeout_ms;
     if(job->timeout>remaining)job->timeout=remaining;
     if(!dunlin_tool_worker_start(&job->worker,parallel_body,job))return 0;
+    ++b->active;
     *ticket=job;
     return 1;
 }
@@ -2095,8 +2396,9 @@ static int wait_parallel(void *user)
 }
 static void join_parallel(void *user,void *ticket)
 {
-    (void)user;
+    parallel_batch *b=user;
     dunlin_tool_worker_join(&((parallel_job *)ticket)->worker);
+    --b->active;
 }
 static dl_tool_batch_commit commit_parallel(void *user,size_t index)
 {
@@ -2266,6 +2568,13 @@ static ah_result run(turn *t,const char *input,const ah_png *image) {
         json_object_object_del(t->state,"required_retry");
         json_object_object_del(t->state,"proposal_retry");
         json_object_object_del(t->state,"read_stop");
+        json_object_object_del(t->state,"todo_stop");
+#ifdef __APPLE__
+        json_object_object_del(t->state,"todo_frontier");
+        json_object_object_del(t->state,"task_retry_through");
+        json_object_object_del(t->state,"task_receipts");
+        json_object_object_del(t->state,"task_reported");
+#endif
         json_object_object_del(t->state,"verified_observation");
         /* A newly accepted question has no terminal result yet. Retaining the
          * preceding turn's error mislabels an interrupted new turn on recovery.
@@ -2324,6 +2633,19 @@ static ah_result run(turn *t,const char *input,const ah_png *image) {
         if(r.status!=AH_DONE || r.text) return r;
     }
 }
+static ah_result close_turn(turn *t,ah_result r) {
+    if(*t->allocation_failed&&(r.status==AH_DONE||r.status==AH_BUDGET)) {
+        free(r.text);
+        r=reply(AH_FAILED,"cannot allocate session state");
+    }
+    json_object_put(t->schemas);json_object_put(t->history);json_object_put(t->state);
+    t->agent->sessions->close(t->lease);
+    return r;
+}
+#if defined(__APPLE__) || defined(__linux__)
+#include "local_action.inc"
+#endif
+
 static ah_result run_agent_core(const ah_agent *a,const ah_tool_pipeline_v1 *pipeline,const char *id,const char *input,const ah_png *image,int round_slicing,const ah_model_retry_v1 *retry,const ah_tool_result_pipeline_v2 *results,const ah_parallel_tools_v1 *parallel,const ah_step_input_v1 *step,const ah_approved_effects_v1 *effects,ah_async_run *async,const ah_tool_reservation_v1 *reservation) {
     if ((image && !input) || !a || !a->hooks.now_ms || !a->sessions || !a->sessions->open || !a->sessions->save ||
         !a->sessions->close || !a->tools || !a->tools->schema || !a->tools->check || !a->tools->call ||
@@ -2336,13 +2658,7 @@ static ah_result run_agent_core(const ah_agent *a,const ah_tool_pipeline_v1 *pip
     if (rc!=AH_DONE) return reply(rc,rc==AH_BUSY?"session locked":"cannot open session");
     if (!t.state) t.state=initial(&t);
     ah_result r=t.state?run(&t,input,image):reply(AH_FAILED,"cannot allocate initial session");
-    if(allocation_failed && (r.status==AH_DONE || r.status==AH_BUDGET)) {
-        free(r.text);
-        r=reply(AH_FAILED,"cannot allocate session state");
-    }
-    json_object_put(t.schemas); json_object_put(t.history); json_object_put(t.state);
-    a->sessions->close(t.lease);
-    return r;
+    return close_turn(&t,r);
 }
 static ah_result run_agent(const ah_agent *a,const ah_tool_pipeline_v1 *pipeline,const char *id,const char *input,const ah_png *image,int round_slicing,const ah_model_retry_v1 *retry,const ah_tool_result_pipeline_v2 *results,const ah_parallel_tools_v1 *parallel,const ah_step_input_v1 *step,const ah_approved_effects_v1 *effects) {
     return run_agent_core(a,pipeline,id,input,image,round_slicing,retry,results,parallel,step,effects,NULL,NULL);

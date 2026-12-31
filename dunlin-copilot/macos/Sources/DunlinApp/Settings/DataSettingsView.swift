@@ -29,6 +29,7 @@ struct DataSettingsView: View {
   @Environment(\.openWindow) private var openWindow
   @State private var maintenance = false
   @State private var deletion: DeletionReview?
+  @State private var reviewingDeletion = false
   @State private var transcript: TranscriptImportReview?
   @State private var readingTranscript = false
   @State private var feedback = ""
@@ -36,90 +37,105 @@ struct DataSettingsView: View {
   private struct DeletionReview: Identifiable {
     let id = UUID()
     let epoch: Int64
-    let chats: [Chat]
+    let chats: [ReviewedChat]
+    let total: Int
     let identity: String
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 26) {
-      card("文件访问", height: 151, lines: [
-        "普通聊天：接收你主动添加的附件，二进制原件保存在本机。",
-        "项目聊天：支持编辑文件与执行命令，授权范围可以独立调整。",
-        "修改有差异记录，命令展示工作目录、参数、输出与退出码。",
+      card(appText("data_settings.file_access_1c41b4c3a"), height: 151, lines: [
+        appText("data_settings.normal_chat_accepts_attachment_e12c1f19a"),
+        appText("data_settings.project_chat_supports_editing_1ee94ff34"),
+        appText("data_settings.changes_recorded_1c26d064d"),
       ]) { EmptyView() }
-      card("本机存储", height: 138, lines: [
-        "聊天、项目与索引保存在此 Mac，发送时内容交给所选模型服务。",
-        "模型 API Key 保存在 macOS 钥匙串。导出日志前可预览内容。",
+      card(appText("data_settings.local_storage_1c9ade48f"), height: 138, lines: [
+        appText("data_settings.chats_items_indexes_eb79ecc22"),
+        appText("data_settings.model_api_key_saves_0f3be27c1"),
       ]) {
-        action("在 Finder 中显示", id: "data.reveal") {
+        action(appText("catalog.show_finder_1280364b7"), id: "data.reveal", hint: appText("data_settings.local_data_directories_50f33cc82")) {
           NSWorkspace.shared.activateFileViewerSelecting([store.directory])
         }
       }
-      card("数据管理", height: 186, lines: [
-        "聊天正文可导出为 Markdown 或 JSON。JSON 可恢复为新的普通聊天。",
-        "清除搜索索引后可从已提交历史重建，原始聊天保留。",
+      card(appText("data_settings.data_management_9bb882c62"), height: 186, lines: [
+        appText("data_settings.chat_body_exported_bbea530a1"),
+        appText("data_settings.after_clearing_search_index_c411d50d0"),
       ]) {
         VStack(spacing: 10) {
-          action("重建搜索索引", id: "data.rebuildIndex") { store.confirmIndexRebuild() }
-          action("查看归档", id: "data.archive", action: showArchive)
-          action("从 JSON 恢复聊天…", id: "data.transcript.import", action: chooseTranscript)
+          action(appText("data_settings.rebuild_search_index_a71015b71"), id: "data.rebuildIndex", hint: appText("data_settings.searching_missing_historical_273e2e71b")) {
+            store.confirmIndexRebuild()
+          }
+          action(appText("data_settings.view_archive_6afa666f0"), id: "data.archive", hint: appText("data_settings.close_settings_go_309dddcf7"), action: showArchive)
+          action(appText("data_settings.restart_chat_json_be64ce3e8"), id: "data.transcript.import",
+                 hint: appText("data_settings.select_chat_body_backup_9a11d68d7"), action: chooseTranscript)
             .disabled(readingTranscript || !store.canRestoreTranscript)
         }
       }
       if !store.indexWarning.isEmpty { Text(store.indexWarning).foregroundStyle(.orange) }
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Button("删除全部本机聊天…", role: .destructive) {
-            deletion = DeletionReview(epoch: store.identityEpoch, chats: store.chats,
-              identity: store.currentIdentity?.name ?? "当前身份")
+          Button(appText("data_settings.remove_all_local_chats_3062c8282"), role: .destructive) {
+            let snapshot = store.chats
+            reviewingDeletion = true
+            store.reviewChatDeletions(snapshot) { eligible in
+              reviewingDeletion = false
+              deletion = DeletionReview(epoch: store.identityEpoch, chats: eligible, total: snapshot.count,
+                identity: store.currentIdentity?.name ?? appText("skills.identity_febfae60a"))
+            }
           }.buttonStyle(.plain).foregroundStyle(.red)
-            .disabled(!store.chatCatalogLoaded || store.chats.isEmpty || store.deletingChats)
+            .disabled(reviewingDeletion || !store.chatCatalogLoaded || store.chats.isEmpty || store.deletingChats)
+            .help(appText("data_settings.check_first_number_db9a4e254"))
+            .accessibilityHint(appText("data_settings.opens_second_confirmation_wind_5076c953e"))
             .accessibilityIdentifier("data.deleteAll")
           Spacer()
-          Button("数据维护…") { maintenance = true }.buttonStyle(.link)
+          if reviewingDeletion { ProgressView(appText("data_settings.checking_chats_2efffb372")).controlSize(.small) }
+          Button(appText("data_settings.data_maintenance_bf0213178")) { maintenance = true }.buttonStyle(.link)
+            .help(appText("data_settings.views_history_fae36bf8b"))
+            .accessibilityHint(appText("data_settings.view_copy_document_d7349e4ae"))
             .accessibilityIdentifier("data.maintenance")
         }
-        Text("需要二次确认。仅清理当前身份的聊天，项目目录中的文件保留。")
+        Text(appText("data_settings.reconfirmation_required_only_c_a92f3489e"))
           .font(.callout).foregroundStyle(.secondary)
         if !feedback.isEmpty { Text(feedback).font(.callout).textSelection(.enabled) }
       }.padding(.top, 14)
     }.padding(.top, 8)
     .sheet(isPresented: $maintenance) {
       VStack(alignment: .leading) {
-        HStack { Text("数据维护").font(.title2.bold()); Spacer(); Button("完成") { maintenance = false } }
+        HStack { Text(appText("data_settings.data_maintenance_89327228f")).font(.title2.bold()); Spacer(); Button(appText("common.done")) { maintenance = false } }
         DataMaintenanceView()
       }.padding(24).frame(width: 660, height: 560).settingsSheetSurface(store)
     }
     .sheet(item: $deletion) { plan in
       VStack(alignment: .leading, spacing: 16) {
-        Text("删除全部本机聊天？").font(.title2.bold())
-        Text("将从「\(plan.identity)」清理已列出的 \(plan.chats.count) 个聊天，包括已归档的聊天。")
-        Text("聊天原文、草稿及其派生记录将被清理。项目文件保留。仍在运行的聊天会保留并列入结果。")
+        Text(appText("data_settings.delete_all_local_chats_f946fdea8")).font(.title2.bold())
+        Text(appText("data_settings.chats_including_archived_chats_9848619f5", "\(plan.identity)", "\(plan.total)", "\(plan.chats.count)"))
+        Text(appText("data_settings.original_chat_draft_902d94168"))
         HStack {
-          Button("取消") { deletion = nil }.keyboardShortcut(.cancelAction)
+          Button(appText("common.cancel")) { deletion = nil }.keyboardShortcut(.cancelAction)
           Spacer()
-          Button("确认删除 \(plan.chats.count) 个聊天", role: .destructive) {
+          Button(appText("data_settings.confirm_delete_chats_1e71b3b65", "\(plan.chats.count)"), role: .destructive) {
             deletion = nil
             guard store.identityEpoch == plan.epoch else { return }
             store.deleteReviewedChats(plan.chats) { count in
-              feedback = "已清理 \(count) 个聊天。"
-              if count < plan.chats.count { feedback += "另有 \(plan.chats.count-count) 个未清理，请核对任务或存储状态后重试。" }
+              feedback = appText("data_settings.cleared_chats_dfd3579a3", "\(count)")
+              if count < plan.total { feedback += appText("data_settings.further_cleared_f65b8e592", "\(plan.total-count)") }
             }
-          }.accessibilityIdentifier("data.confirmDelete")
+          }.disabled(plan.chats.isEmpty || store.identityEpoch != plan.epoch || store.workspaceTransitioning)
+            .accessibilityIdentifier("data.confirmDelete")
         }
       }.padding(24).frame(width: 480)
     }
     .sheet(item: $transcript) { review in
       VStack(alignment: .leading, spacing: 16) {
-        Text("确认恢复聊天正文").font(.title2.bold())
-        Text("将在「\(review.identity.name)」中创建新的普通聊天，共 \(review.summary.messages) 段正文。")
+        Text(appText("data_settings.confirm_recovery_chat_body_604ff9a06")).font(.title2.bold())
+        Text(appText("data_settings.new_regular_chat_2d2de3840", "\(review.identity.name)", "\(review.summary.messages)"))
         Text(verbatim: review.summary.title).font(.headline).lineLimit(3)
-        Text("只恢复用户和助手文本。附件、项目关联、工具记录及授权不会导入。")
+        Text(appText("data_settings.only_user_assistant_04205f7d2"))
           .foregroundStyle(.secondary)
         HStack {
-          Button("取消") { transcript = nil }.keyboardShortcut(.cancelAction)
+          Button(appText("common.cancel")) { transcript = nil }.keyboardShortcut(.cancelAction)
           Spacer()
-          Button("恢复聊天") {
+          Button(appText("data_settings.restart_chat_d3d3a9c8e")) {
             transcript = nil
             store.restoreTranscript(review) { feedback = $0 }
           }.accessibilityIdentifier("data.transcript.confirm")
@@ -128,6 +144,9 @@ struct DataSettingsView: View {
       }.padding(24).frame(width: 480)
     }
     .onChange(of: store.identityEpoch) { _, _ in
+      deletion = nil
+      reviewingDeletion = false
+      maintenance = false
       transcript = nil
       readingTranscript = false
       feedback = ""
@@ -138,8 +157,8 @@ struct DataSettingsView: View {
     guard store.canRestoreTranscript, let identity = store.currentIdentity else { return }
     let epoch = store.identityEpoch
     let panel = NSOpenPanel()
-    panel.title = "从 JSON 恢复聊天正文"
-    panel.prompt = "预览"
+    panel.title = appText("data_settings.restore_chat_body_json_918856f4c")
+    panel.prompt = appText("data_settings.preview_13d61fea9")
     panel.allowedContentTypes = [.json]
     guard panel.runModal() == .OK, let url = panel.url, store.identityEpoch == epoch else { return }
     readingTranscript = true
@@ -150,7 +169,7 @@ struct DataSettingsView: View {
         guard store.identityEpoch == epoch else { return }
         readingTranscript = false
         if let review { transcript = review }
-        else { feedback = "请选择格式有效、大小不超过 8 MiB 的 UTF-8 JSON 聊天正文备份。" }
+        else { feedback = appText("data_settings.select_utf_json_c2e679dd2") }
       }
     }
   }
@@ -163,9 +182,9 @@ struct DataSettingsView: View {
     } else { openWindow(id: "workspace") }
   }
 
-  private func action(_ title: String, id: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) { Text(title).frame(width: 144) }
-      .controlSize(.large).accessibilityIdentifier(id)
+  private func action(_ title: String, id: String, hint: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) { Text(title).frame(minWidth: 144, maxWidth: .infinity) }
+      .controlSize(.large).help(hint).accessibilityHint(hint).accessibilityIdentifier(id)
   }
 
   private func card<Actions: View>(_ title: String, height: CGFloat, lines: [String],
@@ -175,7 +194,8 @@ struct DataSettingsView: View {
         Text(title).font(.title3.weight(.semibold)).padding(.bottom, 4)
         ForEach(lines, id: \.self) { Text($0).font(.body).foregroundStyle(.secondary) }
       }.frame(maxWidth: .infinity, alignment: .leading)
-      actions()
+      // 让同一组按钮按最长译文等宽排列，说明文字在剩余空间内换行。
+      actions().fixedSize(horizontal: true, vertical: false)
     }.padding(.horizontal, 22).padding(.vertical, 16).frame(minHeight: height, alignment: .topLeading)
       .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 12))
       .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.55)) }
@@ -218,25 +238,28 @@ private struct DataMaintenanceView: View {
   @State private var working = false
   @State private var error = ""
   @State private var migration: WorkspaceMigration?
+  @State private var requestID = UUID()
   var body: some View {
     Form {
-      Section("项目文件历史") {
+      Section(appText("data_settings.project_file_history_bb6d80476")) {
         if let status {
-          LabeledContent("文件操作记录", value: "\(status.operations) 条")
+          LabeledContent(appText("data_settings.file_operations_records_ce735e02d"), value: appText("data_settings.text_376dc4cad", "\(status.operations)"))
           LabeledContent(
-            "去重后的快照文本",
+            appText("data_settings.let_get_back_5a225dbb2"),
             value: ByteCountFormatter.string(fromByteCount: status.blobBytes, countStyle: .file))
-          Text("完整前后快照用于查看与回退；数据库页面和日志占用另计。删除聊天会清理它的历史，已执行的文件修改和命令效果保留。").font(.caption)
+          Text(appText("data_settings.full_front_back_snapshots_383bfa365")).font(.caption)
             .foregroundStyle(.secondary)
         }
       }
-      Section("临时文件清理") {
-        LabeledContent("待核对与清理", value: "\(status?.pendingStages ?? 0) 项")
-        Button("重试临时文件清理") { cleanup() }.disabled(working || store.busy).accessibilityIdentifier(
-          "data.cleanupStages")
+      Section(appText("data_settings.temporary_file_cleanup_f8281de2d")) {
+        LabeledContent(appText("data_settings.pending_reconciliation_cleanup_f83386804"), value: status.map { appText("extensions.items_8af892e81", "\($0.pendingStages)") } ?? appText("data_settings.read_yet_c4cf69f35"))
+        Button(appText("data_settings.retry_temporary_file_cleanup_15880f643")) { cleanup() }.disabled(working || store.busy)
+          .help(appText("data_settings.only_files_b74b3fc5c"))
+          .accessibilityHint(appText("data_settings.only_reconciled_application_su_75490d3f7"))
+          .accessibilityIdentifier("data.cleanupStages")
         if working { ProgressView().controlSize(.small) }
         if (status?.pendingStages ?? 0) > 0 {
-          Text("原目录不可用、文件不匹配或仍被使用时，会保留待办及验证所需快照。清理仅处理已验证属于应用的暂存文件。").font(.caption).foregroundStyle(
+          Text(appText("data_settings.original_directory_540c35bfc")).font(.caption).foregroundStyle(
             .secondary)
           ForEach(pending) { item in
             VStack(alignment: .leading, spacing: 5) {
@@ -245,61 +268,72 @@ private struct DataMaintenanceView: View {
             }
           }
           if (status?.pendingStages ?? 0) > 100 {
-            Text("这里展示前 100 项，清理按批次继续。").font(.caption).foregroundStyle(.secondary)
+            Text(appText("data_settings.show_here_first_items_1d6e1b82b")).font(.caption).foregroundStyle(.secondary)
           }
         }
       }
-      Section("授权与本地数据") {
-        Button("查看对话授权记录") { store.settingsSection = "授权记录" }
-        Button("管理聊天检索索引") { store.settingsSection = "聊天检索" }
-        Button("管理运行轨迹缓存") { store.settingsSection = "运行轨迹" }
-        Button("打开系统设置…") {
+      Section(appText("data_settings.authorization_local_data_64491f7a1")) {
+        Button(appText("data_settings.check_records_fafdfd54c")) { store.settingsSection = "授权记录" }
+        Button(appText("data_settings.manage_chat_search_index_2ad735c92")) { store.settingsSection = "聊天检索" }
+        Button(appText("data_settings.manage_running_track_caches_87411e738")) { store.settingsSection = "运行轨迹" }
+        Button(appText("data_settings.open_system_settings_2235adea8")) {
           if let url = NSWorkspace.shared.urlForApplication(
             withBundleIdentifier: "com.apple.systempreferences")
           {
             NSWorkspace.shared.openApplication(at: url, configuration: .init())
           }
         }
-        Text("系统设备权限在系统设置中管理。模型密钥在系统钥匙串保存，可从对应模型配置中管理。").font(.caption).foregroundStyle(.secondary)
+        Text(appText("data_settings.system_device_privileges_manag_f0abc839a")).font(.caption).foregroundStyle(.secondary)
       }
-      Section("数据格式与回滚") {
-        Text("旧客户端写入此数据会被阻止。回滚时请保留当前数据，并在另一个数据目录中使用升级前副本。")
+      Section(appText("data_settings.data_format_rollback_967602976")) {
+        Text(appText("data_settings.writing_data_2cb7cfc0e"))
           .font(.callout)
         if let migration {
           if migration.kind == "upgrade_backup" {
-            LabeledContent("升级前数据副本", value: ByteCountFormatter.string(fromByteCount: migration.backupBytes, countStyle: .file))
+            LabeledContent(appText("data_settings.copy_data_before_upgrade_3d498584e"), value: ByteCountFormatter.string(fromByteCount: migration.backupBytes, countStyle: .file))
             Text(migration.backup).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if migration.backupExists {
-              Button("在访达中显示数据副本") {
+              Button(appText("data_settings.show_copy_data_1d17edf7b")) {
                 NSWorkspace.shared.activateFileViewerSelecting([store.directory.appendingPathComponent(migration.backup)])
               }.accessibilityIdentifier("data.upgradeBackup")
             } else {
-              Text("副本已不在原位置，请核对已另存的数据。").font(.caption).foregroundStyle(.orange)
+              Text(appText("data_settings.copies_longer_ea4f9e6d8")).font(.caption).foregroundStyle(.orange)
             }
           } else {
-            Text(migration.kind == "initial_format" ? "此身份从当前格式创建，没有升级前副本。" : "未找到早期升级记录；当前数据保留。")
+            Text(migration.kind == "initial_format" ? appText("data_settings.identity_created_83f8d0467") : appText("data_settings.early_upgrade_records_found_96c5e6d65"))
               .font(.caption).foregroundStyle(.secondary)
           }
         }
-        Text("数据副本包含聊天和配置引用；恢复副本不会撤销文件修改或已执行命令。").font(.caption).foregroundStyle(.secondary)
+        Text(appText("data_settings.copy_data_contains_7a0bb11b4")).font(.caption).foregroundStyle(.secondary)
       }
       if !error.isEmpty { Section { Text(error).foregroundStyle(.orange) } }
     }.formStyle(.grouped).scrollContentBackground(.hidden).onAppear { reload() }
   }
   private func reload() {
+    // 清理会触发新一轮读取，旧回执不能把已清理的文件重新显示为待办。
+    let request = UUID()
+    let epoch = store.identityEpoch
+    requestID = request
+    pending = []
     store.readLocalView(["op": "chats.workspace.migration"], as: WorkspaceMigration.self) { r in
-      if r.ok { migration = r.data } else { error = "数据升级记录暂不可读。" }
+      guard requestID == request, store.identityEpoch == epoch else { return }
+      if r.ok { migration = r.data } else { error = appText("data_settings.records_data_upgrades_8a0b538db") }
     }
     store.readLocalView(["op": "receipts.status"], as: FileHistoryStatus.self) { r in
+      guard requestID == request, store.identityEpoch == epoch else { return }
       if r.ok { status = r.data } else { error = fileHistoryError(r.error) }
     }
     store.readLocalView(["op": "receipts.pending"], as: [PendingFileStage].self) { r in
-      if r.ok { pending = r.data ?? [] }
+      guard requestID == request, store.identityEpoch == epoch else { return }
+      if r.ok { pending = r.data ?? [] } else { error = fileHistoryError(r.error) }
     }
   }
   private func cleanup() {
+    guard !working, !store.busy else { return }
+    let epoch = store.identityEpoch
     working = true
     store.workspaceRequest(["op": "receipts.cleanup"], as: FileHistoryStatus.self) { r in
+      guard store.identityEpoch == epoch else { return }
       working = false
       if r.ok {
         status = r.data
@@ -319,7 +353,7 @@ enum TranscriptFormat: CaseIterable {
 
   static func markdownContents(title: String, messages: [Message]) -> Data {
     let sections = messages.filter { $0.role == "user" || $0.role == "assistant" }.map {
-      "## " + ($0.role == "user" ? "用户" : "助手") + "\n\n" + $0.content
+      "## " + ($0.role == "user" ? appText("common.user") : appText("common.assistant")) + "\n\n" + $0.content
     }
     return Data((["# " + title] + sections).joined(separator: "\n\n").appending("\n").utf8)
   }
@@ -333,7 +367,7 @@ extension WorkspaceStore {
   fileprivate func restoreTranscript(_ review: TranscriptImportReview, completion: @escaping (String) -> Void) {
     guard canRestoreTranscript, let handle, identityEpoch == review.epoch,
       currentIdentity?.id == review.identity.id
-    else { completion("身份或任务状态已变化，请重新预览。"); return }
+    else { completion(appText("data_settings.status_status_025eff76c")); return }
 
     let id = UUID().uuidString
     creatingChat = true
@@ -343,20 +377,30 @@ extension WorkspaceStore {
         guard self.identityEpoch == review.epoch else { return }
         self.creatingChat = false
         if saved { self.reload() }
-        completion(saved ? "聊天正文已恢复到新的普通聊天。" : "恢复失败，原有聊天保留。")
+        completion(saved ? appText("data_settings.chat_body_returned_0a3ded28a") : appText("data_settings.resume_failed_original_chat_re_75ef079e5"))
       }
     }
   }
 
   func exportTranscript(_ chat: Chat, format: TranscriptFormat) {
-    guard !busy, !workspaceTransitioning, let handle else { return }
+    guard !busy, !workspaceTransitioning, handle != nil else { return }
     let epoch = identityEpoch
     let panel = NSSavePanel()
-    panel.title = "导出聊天"
-    panel.message = "保存聊天中的用户和助手文本。请在分享前检查正文。"
+    panel.title = appText("data_settings.export_chat_fa8b4d9b8")
+    panel.message = appText("data_settings.saves_user_assistant_text_33d0c8d33")
     panel.allowedContentTypes = [format == .json ? .json : UTType(filenameExtension: "md") ?? .plainText]
     panel.nameFieldStringValue = chat.title.replacingOccurrences(of: "/", with: "-") + "." + format.suffix
-    guard panel.runModal() == .OK, let url = panel.url, identityEpoch == epoch else { return }
+    // 从嵌套菜单进入时，先让 AppKit 结束菜单跟踪，避免保存面板截留键盘和取消事件。
+    panel.begin { response in
+      guard response == .OK, let url = panel.url, self.identityEpoch == epoch,
+            !self.workspaceTransitioning, !self.terminating else { return }
+      self.writeTranscript(chat, format: format, to: url)
+    }
+  }
+
+  private func writeTranscript(_ chat: Chat, format: TranscriptFormat, to url: URL) {
+    guard let handle else { return }
+    let epoch = identityEpoch
     queue.async {
       do {
         let contents: Data
@@ -364,7 +408,7 @@ extension WorkspaceStore {
         case .json:
           guard let raw = dc_transcript_export(handle.raw, chat.id) else {
             DispatchQueue.main.async {
-              if self.identityEpoch == epoch { self.error = "无法导出可恢复的 JSON：聊天不可读或超出正文备份限制。" }
+              if self.identityEpoch == epoch { self.error = appText("data_settings.could_export_recoverable_json_6d77cc216") }
             }
             return
           }
@@ -377,7 +421,7 @@ extension WorkspaceStore {
         }
         try contents.write(to: url, options: .atomic)
       } catch {
-        DispatchQueue.main.async { if self.identityEpoch == epoch { self.error = "聊天导出失败：" + error.localizedDescription } }
+        DispatchQueue.main.async { if self.identityEpoch == epoch { self.error = appText("data_settings.chat_export_failed_058fcb567") + error.localizedDescription } }
       }
     }
   }

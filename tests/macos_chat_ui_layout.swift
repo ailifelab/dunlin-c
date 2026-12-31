@@ -24,6 +24,7 @@ private struct ControlsProbe:View {
 }
 @main private struct ChatUILayoutChecks {
   @MainActor static func main() throws {
+    AppLanguage.shared.apply("zh-Hans")
     _=NSApplication.shared
     let panel=ToolApprovalPanel()
     panel.messageText=String(repeating:"请核对这次文件修改与参数。",count:8)

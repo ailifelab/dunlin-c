@@ -32,6 +32,8 @@ with tempfile.TemporaryDirectory(prefix='dunlin-frozen-') as tmp:
  def req(op,**kw):return val(lib.dc_workspace_request(db,json.dumps(dict(op=op,**kw)).encode()))
  imported=req('skills.import',path=str(skill))['data'];assert req('skills.bind',scope='global',scopeID='',source=imported['source'],package=imported['package'],version=imported['version'],mode='enable')['ok'];lib.dc_close(db)
  original={'base_url':f'http://127.0.0.1:{server.server_port}/v1','model':'original-model','protocol':'chat','stream':False,'system_prompt':'Original system instruction.','max_tokens':256,'desktop_tools':'noTools','desktop_profile_id':'profile-1','desktop_credential_revision':0,'show_reasoning':True}
+ if "--explicit" in sys.argv[2:]:
+  original["timeout_ms"]=120000
  process=subprocess.Popen([sys.executable,__file__,libpath,'--child',str(state),json.dumps(original)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  assert started.wait(10),'owned child did not reach model request';process.kill();process.communicate(timeout=5);release.set()
  db=lib.dc_open(str(state).encode());assert db
@@ -47,8 +49,22 @@ with tempfile.TemporaryDirectory(prefix='dunlin-frozen-') as tmp:
  assert requests[-1]['max_tokens']==256 and any('Original system instruction.' in m.get('content','') and 'Frozen original Skill instruction.' in m.get('content','') for m in requests[-1]['messages'])
  messages=val(lib.dc_messages(db,b'chat'));assert [m['content'] for m in messages if m['role']=='user']==['Original user question'];assert messages[-1]['content']=='fixture answer'
  segments=req('trace.segments',chat='chat')['data']['items'];assert len(segments)==2 and len({s['run'] for s in segments})==1;assert {s['status'] for s in segments}=={'interrupted','completed'},segments
- sql=sqlite3.connect(state/'conversations.sqlite');rows=sql.execute('SELECT snapshot,status FROM run_records').fetchall();assert len(rows)==1 and rows[0][1]=='completed';snapshot=json.loads(rows[0][0]);assert snapshot['timeout_ms']==120000 and 'timeout_ms' not in snapshot['_public_settings'];assert snapshot['_public_settings']['show_reasoning'] is True;assert snapshot['_public_settings']['max_tokens']==256 and snapshot['_frozen_skills'][0]['enabled'];sql.close();lib.dc_close(db)
+ sql=sqlite3.connect(state/'conversations.sqlite');rows=sql.execute('SELECT snapshot,status FROM run_records').fetchall();assert len(rows)==1 and rows[0][1]=='completed';snapshot=json.loads(rows[0][0])
+ # 2f25d1c keeps the macOS first-byte/idle policy for new uncapped turns.
+ public=snapshot['_public_settings']
+ if 'timeout_ms' in original:
+  assert snapshot['timeout_ms']==public['timeout_ms']==120000
+ else:
+  assert 'timeout_ms' not in public
+  if sys.platform=='darwin':
+   assert 'timeout_ms' not in snapshot
+  else:
+   assert snapshot['timeout_ms']==120000
+ assert snapshot['_public_settings']['show_reasoning'] is True;assert snapshot['_public_settings']['max_tokens']==256 and snapshot['_frozen_skills'][0]['enabled'];sql.close();lib.dc_close(db)
  print('PASS owned process crash, durable original run, frozen prompt/output/Skill versions despite changed defaults, one original user message, same run ID and completed recovery')
  print('PASS display visibility changed while pending without altering original frozen request or admitting duplicate user input')
  print('PASS interrupted and resumed trajectory segments link to the same original durable run')
 server.shutdown();server.server_close()
+if len(sys.argv)==2:
+ subprocess.run([sys.executable,"-B",__file__,libpath,"--explicit"],check=True)
+ print("PASS default and explicit frozen model deadlines")

@@ -3,6 +3,7 @@
 Not an OS pointer-injection or live-window-hover claim.
 """
 import pathlib,subprocess,sys
+from macos_language_support import SIMPLIFIED, language_bridge
 root=pathlib.Path.cwd();out=pathlib.Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=True)
 source=(root/'dunlin-copilot/macos/Sources/DunlinApp/Workspace/SidebarSectionHeader.swift').read_text()
 source+=r'''
@@ -28,5 +29,5 @@ MainActor.assumeIsolated {
 }
 '''
 (out/'main.swift').write_text(source)
-subprocess.run(['swiftc','-swift-version','5','-framework','AppKit','-framework','SwiftUI',str(out/'main.swift'),'-o',str(out/'sidebar-probe')],check=True)
-subprocess.run([str(out/'sidebar-probe'),str(out)],check=True)
+subprocess.run(['swiftc', *language_bridge(out), '-swift-version','5','-framework','AppKit','-framework','SwiftUI',str(out/'main.swift'),'-o',str(out/'sidebar-probe')],check=True)
+subprocess.run([str(out/'sidebar-probe'),str(out), *SIMPLIFIED],check=True)

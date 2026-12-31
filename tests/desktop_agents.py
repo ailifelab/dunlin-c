@@ -16,6 +16,7 @@ def value(p):
  finally:lib.dc_free(p)
 EV=C.CFUNCTYPE(None,P,S,S);AP=C.CFUNCTYPE(C.c_int,P,S,S);CA=C.CFUNCTYPE(C.c_int,P)
 class Hooks(C.Structure):_fields_=[('user',P),('event',EV),('approve',AP),('cancelled',CA)]
+child_counts=[]
 requests=[];approvals=[];approval_origins=[];latest_origin=None;allow=True;stop=False
 active_mail=None
 cancel_claim=False
@@ -42,6 +43,7 @@ def event(_,name,data):
  if '--crash-settlement' in sys.argv and name==b"model.request":os._exit(76)
  if auto_boundary and name==b"agent.inbox.claimed" and auto_exit=='claim':os._exit(82)
  if auto_boundary and name==b"model.request" and auto_exit=='committed':os._exit(83)
+ if name==b"agent.children":child_counts.append(json.loads(data))
  if name==b"agent.approval":latest_origin=json.loads(data)
  if cancel_claim and name==b"agent.inbox.claimed":stop=True
  if cancel_settlement and name==b"model.request":stop=True
@@ -101,7 +103,16 @@ class Model(http.server.BaseHTTPRequestHandler):
    retry_mail=None
    self.send_response(429);self.send_header('Retry-After','1');self.send_header('Content-Length','0');self.end_headers()
    return
-  if last['role']=='user' and last['content']=='exercise live text inbox':
+  if last['role']=='user' and last['content']=='project parallel delegation':
+   assert any(t['function']['name']=='delegate_parallel' for t in r['tools'])
+   message=dict(role='assistant',content=None,tool_calls=[dict(id='pair',type='function',
+       function=dict(name='delegate_parallel',arguments=json.dumps(dict(tasks=['left project','right project']))))])
+   finish='tool_calls'
+  elif last['role']=='user' and last['content'] in ('left project','right project'):
+   assert not r.get('tools')
+   project_pair.wait(timeout=6)
+   message=dict(role='assistant',content=last['content']+' result');finish='stop'
+  elif last['role']=='user' and last['content']=='exercise live text inbox':
    assert active_mail is not None
    active_mail()
    message=dict(role='assistant',content='First plain reply');finish='stop'
@@ -163,9 +174,38 @@ try:
   def create(id,task='hello',model='a',project='project',chat='',parent=''):
    ok('agents.create',id=id,project=project,model=model,task=task,revision=revision,chat=chat,parent=parent)
   def run(id,model='a'):
-   cfg=ok('config.model',id=model,revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask'
+   cfg=ok('config.model',id=model,revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask';cfg['desktop_file_profile']='dsh-rc3'
    return value(lib.dc_agent_execute(db,id.encode(),enc(cfg),b'',C.byref(hooks)))
   def jobs():return {x['id']:x for x in ok('agents.list')}
+  def verify_recursive_children():
+   child_counts.clear()
+   create('recursive','recursive delegation');before_jobs=set(jobs());prior_approvals=len(approvals);assert run('recursive')['status']=='completed'
+   recursive_children=[j for j in jobs().values() if j['id'] not in before_jobs];assert len(recursive_children)==8
+   assert any(x['waiting']==7 and x['running']==1 for x in child_counts),child_counts
+   assert child_counts[-1]['running']==child_counts[-1]['waiting']==0 and sum(child_counts[-1].values())==8
+   assert len(approvals)-prior_approvals==8 and all(a[0]=='delegate_agent' for a in approvals[prior_approvals:])
+   assert not any(j['state'] in ('running','waiting') for j in jobs().values())
+  if '--project-parallel' in sys.argv:
+   project_pair=threading.Barrier(2)
+   create('parallel','project parallel delegation')
+   result=run('parallel')
+   assert result['status']=='completed',result
+   assert jobs()['parallel']['state']=='succeeded'
+   children=[x for x in jobs().values() if x['parent']=='parallel']
+   assert len(children)==2 and all(x['state']=='succeeded' for x in children),children
+   assert any(x['running']==2 for x in child_counts),child_counts
+   assert child_counts[-1]['succeeded']==2
+   receipt=requests[-1]['messages'][-1]['content']
+   assert receipt.index('left project result') < receipt.index('right project result')
+   assert [a[1]['task'] for a in approvals]==['left project','right project']
+   lib.dc_close(db)
+   print('PASS project parallel barrier=2, ordered results, parent resumed')
+   sys.exit(0)
+  if '--recursive-children' in sys.argv:
+   verify_recursive_children()
+   lib.dc_close(db)
+   print('PASS nested child counts and eight separate approvals')
+   sys.exit(0)
   if '--auto-inbox-live-permissions' in sys.argv:
    create('auto-permissions-sender')
    create('auto-permissions-receiver',model='b')
@@ -668,7 +708,7 @@ try:
    seq,digest=sql.execute('SELECT ack_sequence,ack_hash FROM agent_mailbox_messages WHERE message_id=?',('msg',)).fetchone();source=json.loads(sql.execute('SELECT state FROM chats WHERE id=?',('agent-second',)).fetchone()[0])['messages'][seq];text=source.get('_dunlin_display',source['content']);assert hashlib.sha256(text.encode()).hexdigest()==digest
    assert sql.execute("SELECT state FROM agent_mailbox_claims c JOIN agent_mailbox_messages m ON c.sequence=m.sequence WHERE m.message_id='msg'").fetchone()==('consumed',)
   ok('agents.send',project='project',sender='agent-first',receiver='agent-second',id='regular',text='Normal chat also receives peer context')
-  cfg=ok('config.model',id='b',revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask';committed=C.c_int()
+  cfg=ok('config.model',id='b',revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask';cfg['desktop_file_profile']='dsh-rc3';committed=C.c_int()
   ok('chats.update',id='agent-second',field='draft',value='normal chat turn')
   response=value(lib.dc_run_message_with_secret(db,b'agent-second',enc(cfg),b'normal chat turn',C.byref(hooks),b'',None,C.byref(committed)))
   assert response['status']=='completed' and committed.value==1
@@ -809,7 +849,7 @@ try:
   with fixture_sqlite.connect(state/'conversations.sqlite') as sql:
    sql.execute("UPDATE agent_jobs SET write_access=0 WHERE id IN ('wake-live-child','wake-live-sender')")
   worker=lib.dc_open_agent_worker(db);assert worker
-  live_cfg=ok('config.model',id='a',revision=revision);live_cfg.update(stream=False,desktop_tools='ask')
+  live_cfg=ok('config.model',id='a',revision=revision);live_cfg.update(stream=False,desktop_tools='ask',desktop_file_profile='dsh-rc3')
   done=[]
   thread=threading.Thread(target=lambda:done.append(value(lib.dc_agent_execute(
       worker,b'wake-live-child',enc(live_cfg),b'',C.byref(hooks)))),daemon=True)
@@ -917,7 +957,7 @@ try:
   create('fork-denied','active-fork denied');allow=False;count=len(requests)
   assert run('fork-denied')['status']!='completed';allow=True
   assert len(requests)==count+1 and not any(j['parent']=='fork-denied' for j in jobs().values())
-  cfg=ok('config.model',id='a',revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask'
+  cfg=ok('config.model',id='a',revision=revision);cfg['stream']=False;cfg['desktop_tools']='ask';cfg['desktop_file_profile']='dsh-rc3'
   assert value(lib.dc_run_message_with_secret(db,b'agent-first',enc(cfg),b'new parent only',C.byref(hooks),b'',None,None))['status']=='completed'
   lib.dc_close(db);db=lib.dc_open(str(state).encode());assert db
   for child,trace in ((first_fork,first_trace),(later_fork,later_trace)):
@@ -927,10 +967,7 @@ try:
    assert trace['cold']==trace['users']+['child cold followup']
    if '--active-fork-comparison' in sys.argv:print(json.dumps(trace,separators=(',',':')))
   print('PASS approved active-parent fork seeds completed turns only, survives reopen and excludes new parent history')
-  create('recursive','recursive delegation');before_jobs=set(jobs());prior_approvals=len(approvals);assert run('recursive')['status']=='completed'
-  recursive_children=[j for j in jobs().values() if j['id'] not in before_jobs];assert len(recursive_children)==8
-  assert len(approvals)-prior_approvals==8 and all(a[0]=='delegate_agent' for a in approvals[prior_approvals:])
-  assert not any(j['state'] in ('running','waiting') for j in jobs().values())
+  verify_recursive_children()
   create('peer','send peer message');before_peer=len(approvals)
   assert run('peer')['status']=='completed'
   assert approvals[before_peer][0]=='send_agent_message'
@@ -1173,7 +1210,7 @@ try:
                   forkChat='agent-first',revision=revision)
   assert not req('agents.create',**dict(fork_args,id='bad-source',forkChat='agent-foreign'))['ok']
   assert not req('agents.create',**dict(fork_args,id='empty-source',forkChat='agent-cancel',parent=''))['ok']
-  cfg_a=ok('config.model',id='a',revision=revision);cfg_a['stream']=False;cfg_a['desktop_tools']='ask'
+  cfg_a=ok('config.model',id='a',revision=revision);cfg_a['stream']=False;cfg_a['desktop_tools']='ask';cfg_a['desktop_file_profile']='dsh-rc3'
   payload=b'FORK_FIXTURE_ATTACHMENT_BYTES'
   att=value(lib.dc_attachment_stage(db,b'agent-first',None,b'fork-source.txt',b'file',2,payload,len(payload)))
   assert att['ok'],att

@@ -9,8 +9,12 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from macos_workspace_runner import (RUNTIME_TOOL, WORKSPACE_HELPERS, digest_file, seal_helper,
+from macos_workspace_runner import (RUNTIME_TOOL, Helper, WORKER, digest_file, seal_helper,
                                     verify_digest, verify_helper)
+
+
+FIXTURE = Helper("fixture-runner", "org.dunlin.test.runner",
+                 Path(__file__).resolve().parents[1] / "dunlin-copilot/macos/Configuration/ProjectCommandRunner.entitlements")
 
 
 def sign(path, identifier, entitlements, *, runtime=True):
@@ -37,7 +41,7 @@ def check_flag_tokens():
 
 def main():
     check_flag_tokens()
-    policy, guest = WORKSPACE_HELPERS
+    policy, guest = FIXTURE, WORKER
     with tempfile.TemporaryDirectory(prefix="macos-helper-runtime-") as folder:
         app = Path(folder).resolve() / "Synthetic product.app"
         helper = app / "Contents/Helpers" / policy.name

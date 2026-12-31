@@ -162,12 +162,12 @@ def change_versions(driver, state, evidence):
 
     assert driver("front") == "0"
     press("settings.open")
-    press("Skills")
+    press("技能")
     view("未满足依赖", EXACT_DEPENDENCY, f"skill.version.{ACTIVE}")
     for package in (ACTIVE, DISABLED):
         press(f"skill.version.{package}")
         press("skill.use.2.0.0")
-        view("切换 Skills 版本？", "2.0.0")
+        view("切换技能版本？", "2.0.0")
         press("应用版本")
         deadline = time.monotonic() + 9
         while time.monotonic() < deadline:

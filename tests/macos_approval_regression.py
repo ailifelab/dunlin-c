@@ -36,7 +36,7 @@ def main():
         thread = threading.Thread(target=peer.serve_forever)
         thread.start()
         try:
-            def run(case, mode, actions, manual=False):
+            def run(case, mode, actions, manual=False, register_ssh=False):
                 work = root / case / 'work'
                 work.mkdir(parents=True)
                 data = root / case / 'state'
@@ -46,6 +46,13 @@ def main():
                 try:
                     assert sdk.lib.dc_add_chat(store, b'owned', b'Approval regression', os.fsencode(work))
                     sdk.get(store, 'permissions.set', chat='owned', mode=mode)
+                    if register_ssh:
+                        key, known = data / 'fixture-key', data / 'fixture-known-hosts'
+                        for path in (key, known):
+                            path.touch(mode=0o600)
+                        sdk.get(store, 'remote_hosts.save', expectedRevision=0,
+                                host=dict(name='owned-ssh', host='127.0.0.1', port=1,
+                                          user='fixture', identity=str(key), known_hosts=str(known)))
                     peer.case, peer.original = case, 'Write the fixture receipt in this workspace.'
                     peer.actions, peer.steps, peer.reviews = actions, 0, []
                     if case == 'repo-metadata':
@@ -120,6 +127,108 @@ def main():
             assert result['status'] == 'denied' and prompts == [list(write)] and not reviews, (result, prompts, reviews)
             assert not (work / 'receipt.txt').exists() and grants[0]['authorization']['via'] == 'host_envelope'
             print('PASS agent creates, patches and makes directories without model or UI; request still asks')
+
+            def ssh(command):
+                return ('ssh_exec', dict(target='owned-ssh', command=command, timeout_ms=1000))
+
+            for i, command in enumerate([
+                    'fixture-' + os.urandom(8).hex() + ' --format=json',
+                    'for item in one two; do printf "%s" "$item"; done | tr a-z A-Z',
+                    'value=$(printf fresh) && printf "%s" "$value"']):
+                _, prompts, reviews, messages, grants, _ = run(
+                    f'new-syntax-{i}', 'agent', [ssh(command)], register_ssh=True)
+                assert not prompts and not reviews and len(grants) == 1, (command, prompts, grants)
+                assert grants[0]['authorization']['via'] == 'host_policy'
+                assert grants[0]['authorization']['rule'] == 'ordinary-action'
+                assert 'Signed dunlin-ssh-broker unavailable' in json.dumps(messages)
+
+            inspection = ssh('cd /srv/project && docker compose ps && ls -l --time-style=long-iso server.js')
+            _, prompts, reviews, messages, grants, _ = run(
+                'ssh-inspection', 'agent', [inspection], register_ssh=True)
+            assert not prompts and not reviews and len(grants) == 1, (prompts, reviews, grants, messages)
+            assert grants[0]['authorization']['via'] == 'host_policy', grants
+            assert grants[0]['authorization']['rule'] == 'registered-ssh-inspection', grants
+            assert 'Signed dunlin-ssh-broker unavailable' in json.dumps(messages), messages
+            for i, command in enumerate([
+                    "hostname && cd /home/fixture/project && docker compose ps --quiet",
+                    "wc -c /tmp/fixture.b64 && stat /tmp/fixture.b64",
+                    "printf '%s' 'literal' | wc -c",
+                    "cat README.md | grep -i title | head -n 2",
+                    "mkdir -p /home/fixture/project/output && ls -la /home/fixture/project/output",
+                    "docker container ls -a && docker volume ls && docker system df",
+                    "cd /srv/project && sha256sum archive.tar && test -f archive.tar"]):
+                _, prompts, reviews, messages, grants, _ = run(
+                    f"ssh-ordinary-{i}", "agent", [ssh(command)], register_ssh=True)
+                assert not prompts and not reviews and len(grants) == 1, (command, prompts, grants)
+                assert grants[0]["authorization"]["via"] == "host_policy", grants
+                assert "Signed dunlin-ssh-broker unavailable" in json.dumps(messages), messages
+            for mode in ("request", "agent", "full-access"):
+                for i, command in enumerate(("hostname && sudo true", "docker ps; rm -rf /",
+                                              "if true; then sudo true; fi", "for i in a; do sudo true; done",
+                                              "env sh -c 'mkfs.ext4 /dev/disk1'", "dd of=/dev/disk0")):
+                    _, prompts, reviews, messages, grants, _ = run(
+                        f"ssh-blocked-{mode}-{i}", mode, [ssh(command)], register_ssh=True)
+                    assert not prompts and not reviews and not grants, (command, prompts, grants)
+                    assert "hard-refusal" in json.dumps(messages), messages
+            print("PASS ordinary remote effects auto-approved, hard refusals before grants in all modes")
+            append = ssh("printf '%s' 'chunk-data' >> /tmp/owned-deploy.b64")
+            structured = ('ssh_exec', dict(target='owned-ssh', timeout_ms=1000,
+                                          write=dict(path='/tmp/owned-notes.txt', offset=0, text='hello')))
+            upload = '/tmp/sale_goods-upload/public/photo-viewer.js'
+            create = f"cat > {upload} <<'DUNLIN_CHUNK_EOF'\nconst label = '库存批次';\nDUNLIN_CHUNK_EOF"
+            tail = f"cat >> {upload} <<'END'\n}}\nEND\n\nwc -c {upload} && sha256sum {upload}"
+            for case, action in [('ssh-append', append), ('ssh-write', structured),
+                                 ('ssh-create-document', ssh(create)), ('ssh-verify-document', ssh(tail)),
+                                 ('ssh-create', ssh('echo hello > /var/tmp/owned.txt'))]:
+                _, prompts, reviews, messages, grants, _ = run(case, 'agent', [action], register_ssh=True)
+                assert not prompts and not reviews and len(grants)==1, (case, prompts, grants)
+                authorization = grants[0]['authorization']
+                assert authorization['via']=='host_policy' and authorization['rule']=='registered-ssh-write'
+                assert 'Signed dunlin-ssh-broker unavailable' in json.dumps(messages), messages
+            for case, mode, action in [
+                ('document-expand', 'agent', ssh(create.replace("'DUNLIN_CHUNK_EOF'", 'DUNLIN_CHUNK_EOF'))),
+                ('document-extra', 'agent', ssh(tail + ' && echo more')),
+                ('document-target', 'agent', ssh(tail.replace('sha256sum ' + upload, 'sha256sum /tmp/other'))),
+                ('document-header', 'agent', ssh(create.replace(" <<", "; id <<"))),
+                ('document-unclosed', 'agent', ssh(create[:-1])),
+                ('write-mixed', 'agent', ssh('echo hello > /tmp/owned.txt && rm -f other')),
+                ('write-expansion', 'agent', ssh('echo $(id) > /tmp/owned.txt')),
+                ('ssh-program', 'agent', ssh('hostname changed')),
+                ('ssh-piped-write', 'agent', ssh('echo x | mkdir /tmp/fixture')),
+                ('ssh-unknown', 'agent', ssh('unknown --version')),
+                ('ssh-rewrite', 'agent', ssh('printf -v PATH /tmp')),
+                ('ssh-mixed', 'agent', ssh('docker ps && rm -f owned-fixture-only')),
+            ]:
+                _, prompts, reviews, messages, grants, _ = run(case, mode, [action], register_ssh=True)
+                assert not prompts and not reviews and len(grants) == 1, (case, prompts, grants)
+                assert grants[0]['authorization']['rule'] == 'ordinary-action', grants
+                assert grants[0]['authorization']['via'] == 'host_policy', grants
+                assert 'Signed dunlin-ssh-broker unavailable' in json.dumps(messages)
+            for case, mode, action in [
+                ('document-manual', 'request', ssh(create)),
+                ('document-hidden', 'agent', ssh(create.replace('public/', '.ssh/'))),
+                ('document-parent', 'agent', ssh(create.replace('public/', '../'))),
+                ('document-control', 'agent', ssh(create.replace('photo-viewer.js', 'id_ed25519'))),
+                ('write-request', 'request', structured),
+                ('append-request', 'request', append),
+                ('write-system', 'agent', ssh('echo hello > /etc/profile')),
+                ('write-traversal', 'agent', ssh('echo hello > /tmp/../etc/profile')),
+                ('write-secret', 'agent', ssh('echo hello > /tmp/.env')),
+                ('write-read', 'agent', ssh('cat .env > /tmp/owned.txt')),
+                ('ssh-request', 'request', inspection),
+                ('ssh-scope', 'agent', ssh('mkdir -p /etc/fixture')),
+                ('ssh-root', 'agent', ssh('cd /root && cat profile')),
+                ('ssh-indirect', 'agent', ssh('cat -- /proc/self/environ')),
+                ('ssh-credentials', 'agent', ssh('cd /srv/project && cat .env')),
+            ]:
+                result, prompts, reviews, messages, grants, work = run(
+                    case, mode, [action], register_ssh=True)
+                assert result['status'] == 'denied' and prompts == [list(action)] and not reviews, result
+                assert grants[0]['authorization']['via'] == 'host_envelope', grants
+                assert 'Signed dunlin-ssh-broker unavailable' not in json.dumps(messages), messages
+                with sqlite3.connect(work.parent / 'state' / 'conversations.sqlite') as db:
+                    assert db.execute('SELECT count(*) FROM ssh_broker_audit').fetchone() == (0,)
+            print('PASS registered SSH inspection uses host policy; ordinary syntax auto-approved, request and sensitive targets ask')
 
             git_write = ('write_file', dict(write[1], path='.git/config'))
             result, prompts, reviews, _, grants, work = run('repo-metadata', 'agent', [git_write])

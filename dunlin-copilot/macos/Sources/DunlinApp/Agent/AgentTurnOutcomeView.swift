@@ -2,16 +2,10 @@ import SwiftUI
 
 extension WorkspaceStore {
   func loadTurnOutcomes(chat: String, through: Int? = nil) {
-    let request = UUID()
-    turnOutcomesRequest = request
-    let stamp = chatStreamRunID
-    var query: [String: Any] = ["op": "chat.outcomes", "chat": chat]
-    if let through { query["through"] = through }
-    readLocalView(query, as: [AgentTurnOutcome].self) { reply in
-      guard self.selected == chat, self.turnOutcomesRequest == request,
-        self.chatStreamRunID == stamp else { return }
+    readTurnView("chat.outcomes", chat: chat, through: through, request: \.turnOutcomesRequest,
+      as: [AgentTurnOutcome].self) { reply in
       self.turnOutcomes = reply.ok ? (reply.data ?? []) : []
-      self.turnOutcomesError = reply.ok ? nil : "本轮结果记录暂不可读，原始聊天仍保留。"
+      self.turnOutcomesError = reply.ok ? nil : appText("agent_turn_outcome.record_cce805468")
     }
   }
 
@@ -22,10 +16,10 @@ extension WorkspaceStore {
     if let draftText {
       draft = draftText
     } else if outcome.isOutputLimit && outcome.hasToolResults != true {
-      draft = "请继续回答上一条请求。先给出最重要的结论，剩余内容分成简短的几部分，每次只回答一部分。"
+      draft = appText("agent_turn_outcome.continue_previous_5144630f8")
     } else {
-      draft = "请依据前面已经实际完成的工具结果，继续尚未完成的部分。不要重做已经完成的操作。如果当前工具缺少必要的宿主授权能力，请明确说明阻碍和可行下一步，不要绕过限制或声称已经完成。"
-      if outcome.isOutputLimit { draft += "请把剩余内容分段，每次只完成一小部分。" }
+      draft = appText("agent_turn_outcome.do_redo_what_82bf4f555")
+      if outcome.isOutputLimit { draft += appText("agent_turn_outcome.complete_only_small_part_3f82e211a") }
     }
   }
 }
@@ -56,8 +50,8 @@ struct AgentTurnOutcomeView: View {
   @State private var previousLogin: KimiRetryCheck?
 
   private var retryCheck: KimiRetryCheck? {
-    guard let run = outcome.retryRun, outcome.canContinue, !outcome.needsReceiptCheck,
-      outcome.requiresRecovery != true, let chat = store.selected,
+    guard let run = outcome.retryRun, outcome.canContinue, !outcome.needsReview,
+      let chat = store.selected,
       store.selectedChat?.active == false,
       let profile = store.profiles.first(where: { $0.id == store.profileID }),
       profile.authentication == "kimi-account" else { return nil }
@@ -84,7 +78,7 @@ struct AgentTurnOutcomeView: View {
   }
   private var historicalLimit: Bool {
     guard outcome.isRateLimit, outcome.retryRun == nil, outcome.resumeRun == nil,
-          !outcome.canContinue, !outcome.needsReceiptCheck, outcome.requiresRecovery != true,
+          !outcome.canContinue, !outcome.needsReview,
           outcome.commandIssue == nil, outcome.canSkipBlockedCommand != true else { return false }
     return store.messages.contains {
       $0.role == "assistant" && ($0.sequence ?? -1) > outcome.through && !$0.content.isEmpty
@@ -94,11 +88,10 @@ struct AgentTurnOutcomeView: View {
   var body: some View {
     Group {
       if historicalLimit {
-        DisclosureGroup("此前的限流记录") { outcomeCard }
+        DisclosureGroup(appText("agent_turn_outcome.previous_restricted_flow_recor_a885c55d5")) { outcomeCard }
           .font(.callout).foregroundStyle(.secondary)
           .accessibilityIdentifier("chat.quota.history")
-      } else if outcome.isRateLimit && outcome.retryRun != nil && !outcome.changedModel(store.profileID)
-          && !outcome.needsReceiptCheck && outcome.requiresRecovery != true && previousLogin == nil {
+      } else if outcome.limitView(store.profileID).show_notice && previousLogin == nil {
         QuotaLimitBanner(store: store, outcome: outcome)
       } else {
         outcomeCard
@@ -108,112 +101,115 @@ struct AgentTurnOutcomeView: View {
 
   private var outcomeCard: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Label(outcome.requiresRecovery == true ? "工具结果尚未确认" :
-              outcome.needsReceiptCheck ? (outcome.isOutputLimit ? "输出续跑待核对" : "工具纠错续跑待核对") :
-              outcome.isOutputLimit ? "回复达到输出上限，已截断" :
-              outcome.isFileConflict ? "文件版本冲突" :
-              outcome.interruptionKind == "tool_batch" ? "工具批次中断" :
-              outcome.resumeRun != nil ? "模型请求中断" :
-              outcome.isPaused ? "任务已暂停" :
-              outcome.isRateLimit ? "额度不足或请求受限" :
-              outcome.retryRun != nil ? "本轮请求未完成" : "本轮结果 · 系统记录",
-            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil ||
-              outcome.requiresRecovery == true || outcome.needsReceiptCheck
+      Label(outcome.requiresRecovery == true ? appText("agent_turn_outcome.results_tool_29cde3ab5") :
+              outcome.needsReceiptCheck ? (outcome.isOutputLimit ? appText("agent_turn_outcome.output_continues_checked_eea11e203") : appText("agent_turn_outcome.tool_scrambling_pending_check_e2445cc4e")) :
+              outcome.isOutputLimit ? appText("agent_turn_outcome.reply_reached_output_limit_cut_efb9bd45f") :
+              outcome.isFileConflict ? appText("agent_turn_outcome.document_version_conflict_ec499ea91") :
+              outcome.interruptionKind == "tool_batch" ? appText("agent_turn_outcome.tool_batch_interrupted_a90cff123") :
+              outcome.resumeRun != nil ? appText("agent_turn_outcome.model_request_aborted_43bd1687a") :
+              outcome.isPaused ? appText("agent_turn_outcome.task_suspended_26a6ba96c") :
+              outcome.isRateLimit ? appText("agent_turn_outcome.inadequate_restricted_requests_e0c442af6") :
+              outcome.retryRun != nil ? appText("agent_turn_outcome.request_completed_79122c085") : appText("agent_turn_outcome.results_round_4606300f3"),
+            systemImage: outcome.retryRun != nil || outcome.resumeRun != nil || outcome.needsReview
               ? "exclamationmark.circle" : "info.circle")
         .font(.caption).foregroundStyle(.secondary)
       if outcome.isRateLimit, let wait = store.quotaWait(for: outcome), !wait.blocked.isEmpty {
-        Text(wait.limitTitle + "。已保存任务进度。")
-        DisclosureGroup("查看本轮记录") {
-          Text(verbatim: outcome.text).textSelection(.enabled)
+        Text(appText("task.limit_saved", wait.limitTitle))
+        DisclosureGroup(appText("agent_turn_outcome.view_records_f0d717054")) {
+          Text(verbatim: outcome.displayText).textSelection(.enabled)
+            .accessibilityRepresentation { Text(verbatim: outcome.displayText).textSelection(.disabled) }
         }
       } else {
-        Text(verbatim: outcome.text).textSelection(.enabled)
+        // macOS 可选文本会在同一位置暴露两份静态正文。保留鼠标选取，读屏只提供一个文本节点。
+        Text(verbatim: outcome.displayText).textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .accessibilityRepresentation { Text(verbatim: outcome.displayText).textSelection(.disabled) }
       }
-      if outcome.isOutputLimit && outcome.retryRun != nil
-          && outcome.requiresRecovery != true && !outcome.needsReceiptCheck {
-        Text("点击“继续本轮”会重新请求模型，未保存的截断文本不会带入；已保存的聊天和工具结果保留。")
+      ChatCopyButton(text: outcome.displayText, label: appText("agent_turn_outcome.copy_roundtip_3c2e13f3e"))
+        .accessibilityIdentifier("chat.outcome.copy")
+      if outcome.isOutputLimit && outcome.retryRun != nil && !outcome.needsReview {
+        Text(appText("agent_turn_outcome.click_continue_round_53c9425fd"))
           .font(.callout).foregroundStyle(.secondary)
       }
       if outcome.commandIssue == "permission" && outcome.requiresRecovery != true {
-        Text("可核对原命令及已有结果，调整目标位置后再继续。")
+        Text(appText("agent_turn_outcome.original_order_its_769e18eab"))
           .font(.callout).foregroundStyle(.secondary)
         HStack {
           if !outcome.needsReceiptCheck {
-            Button("查看工具记录", action: store.openToolRecords)
+            Button(appText("agent_turn_outcome.view_tool_records_36ba28662"), action: store.openToolRecords)
               .disabled(store.selectedChatBusy)
               .accessibilityIdentifier("chat.outcome.command-records")
           }
           if outcome.canSkipBlockedCommand == true {
             Group {
-              Button("我已处理…") {
+              Button(appText("agent_turn_outcome.ve_taken_care_5f5905ca8")) {
                 store.prepareOutcomeContinuation(outcome, draftText:
-                  "我已处理刚才因系统权限受阻的步骤。请先核对当前状态，依据已保存的工具结果继续剩余事项。不要重跑刚才的命令或重复已完成的操作。")
+                  appText("agent_turn_outcome.addressed_steps_1b69155ea"))
               }.accessibilityIdentifier("chat.outcome.command-handled")
-              Button("跳过受阻步骤…") {
+              Button(appText("agent_turn_outcome.skip_block_steps_e4641545b")) {
                 store.prepareOutcomeContinuation(outcome, draftText:
-                  "请跳过刚才因系统权限受阻的命令，依据已保存的工具结果继续其他未完成事项。先核对这条命令是否已产生部分效果，不要重跑它或重复已完成的操作。")
+                  appText("agent_turn_outcome.skip_command_5333f7971"))
               }.accessibilityIdentifier("chat.outcome.skip-command")
             }.disabled(store.busy || store.messagesLoading || store.attachmentInteraction
               || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
           }
         }
       }
-      if let detail = outcome.detail, !detail.isEmpty {
+      if let detail = outcome.visibleDetail {
         if outcome.status == 4 { // AH_BUDGET from the shared C outcome projection.
           ScrollView { Text(verbatim: detail).font(.callout).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
             .accessibilityIdentifier("chat.outcome.budget-detail")
         } else {
-          DisclosureGroup("技术详情") {
+          DisclosureGroup(appText("agent_turn_outcome.technical_details_c26fb419d")) {
             ScrollView { Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
               .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
           }
         }
       }
       if outcome.requiresRecovery == true {
-        Button("核对未决结果", action: openRecovery)
+        Button(appText("agent_turn_outcome.reconciliation_outstanding_res_ca9bff3b3"), action: openRecovery)
           .disabled(store.selectedChatBusy || store.selectedChat?.active != true)
           .accessibilityIdentifier("chat.outcome.recovery")
       } else if outcome.needsReceiptCheck {
-        Button("查看工具记录", action: store.openToolRecords)
+        Button(appText("agent_turn_outcome.view_tool_records_36ba28662"), action: store.openToolRecords)
           .disabled(store.selectedChatBusy)
           .accessibilityIdentifier("chat.outcome.receipt-check")
       } else if outcome.resumeRun != nil {
-        Button("继续本轮") { store.resumeInterruptedTurn(outcome) }
+        Button(appText("agent_turn_outcome.continue_round_6bb58b485")) { store.resumeInterruptedTurn(outcome) }
           .disabled(!store.canResumeInterruptedTurn(outcome))
           .accessibilityIdentifier("chat.outcome.resume")
       } else if outcome.retryRun != nil && outcome.changedModel(store.profileID) {
-        Button("用当前模型继续…") {
+        Button(appText("agent_turn_outcome.continue_model_166d6260a")) {
           guard canPrepare else { return }
           store.prepareOutcomeContinuation(outcome)
         }
         .disabled(!canPrepare)
-        .help("填入继续请求，核对后发送给当前模型。已有聊天和工具结果保留。")
+        .help(appText("agent_turn_outcome.fill_continuing_request_2b5d0bd81"))
         .accessibilityIdentifier("chat.outcome.switch.continue")
       } else if let previousLogin, previousLogin == retryCheck {
-        Text("原回合使用了之前的 Kimi 登录。可以用当前 Kimi 开始下一轮，保留已有记录。")
+        Text(appText("agent_turn_outcome.original_round_uses_5ee149803"))
           .font(.callout).foregroundStyle(.secondary)
-        Button("用当前 Kimi 继续…") {
+        Button(appText("agent_turn_outcome.continue_kimi_6a3188690")) {
           guard previousLogin == retryCheck, canPrepare else { return }
           store.prepareOutcomeContinuation(outcome)
         }
         .disabled(!canPrepare)
-        .help("填入继续请求，核对后再发送。不会覆盖草稿或重放原回合。")
+        .help(appText("agent_turn_outcome.fill_continuing_request_check_3b84b79d1"))
         .accessibilityIdentifier("chat.outcome.kimi.continue")
       } else if outcome.retryRun != nil {
         if !outcome.isRateLimit {
-          Button(outcome.isPaused ? "继续任务" : outcome.expandContext == true ? "使用模型上限继续本轮" :
-                  outcome.isOutputLimit || outcome.isFileConflict ? "继续本轮" : "重试") { store.retryTurn(outcome) }
+          Button(outcome.isPaused ? appText("agent_collaboration.continue_mission_f00c443e1") : outcome.expandContext == true ? appText("agent_turn_outcome.use_model_ceilings_continue_543fbffef") :
+                  outcome.isOutputLimit || outcome.isFileConflict ? appText("agent_turn_outcome.continue_round_6bb58b485") : appText("common.retry")) { store.retryTurn(outcome) }
             .disabled(!store.canRetryTurn(outcome))
             .accessibilityIdentifier("chat.outcome.retry")
         }
       } else if outcome.canContinue && !outcome.isOutputLimit && outcome.status == 3
         && outcome.canSkipBlockedCommand != true {
-        Button("继续未完成部分…") { store.prepareOutcomeContinuation(outcome) }
+        Button(appText("agent_turn_outcome.continue_uncompleted_portion_5bf8d233c")) { store.prepareOutcomeContinuation(outcome) }
           .disabled(store.busy || store.messagesLoading || store.attachmentInteraction
             || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          .help("填入继续请求，确认后发送；保留已保存的执行结果。")
+          .help(appText("agent_turn_outcome.enter_request_continuation_96eaeb91c"))
       }
     }.padding(14).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
       .accessibilityElement(children: .contain)

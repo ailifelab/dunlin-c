@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 import traceback
@@ -86,8 +87,12 @@ def check_source_receipt(mode, index, path, text, raw):
         check_receipt(path, text, raw)
         return
     lines = [dict(number=number, text=line) for number, line in enumerate(text.splitlines(), 1)]
-    assert json.loads(raw) == dict(path=path, offset=1, lines=lines, totalLines=len(lines),
-                                  truncated=False, nextOffset=None)
+    expected = dict(path=path, offset=1, lines=lines, totalLines=len(lines),
+                    truncated=False, nextOffset=None)
+    if sys.platform == "darwin":
+        expected["eof"] = True
+        assert json.loads(raw)["eof"] is True
+    assert json.loads(raw) == expected
 
 
 def check_prefix(messages, count, observed, mode):
@@ -156,7 +161,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
             peer.original_system = [row for row in messages if row["role"] == "system"]
             assert any(SYSTEM in row["content"] for row in peer.original_system)
             peer.overflow_size = size
-            return 400, "overflow", overflow
+            return (403 if peer.mode == "recover-403" else 400), "overflow", overflow
         if summary:
             assert peer.mode not in ("unknown", "disabled", "disabled-unknown"), "unexpected context recovery"
             assert not request.get("tools") and not request.get("tool_choice"), request.keys()
@@ -262,8 +267,15 @@ class Peer(http.server.BaseHTTPRequestHandler):
                 peer.summary_finished.set()
 
 
+def receipt_reader(state):
+    # A writable observer can remove the WAL and SHM on close, breaking the
+    # desktop's next read-only trajectory query before it sees any receipts.
+    uri = (state / "conversations.sqlite").absolute().as_uri() + "?mode=ro"
+    return closing(sqlite3.connect(uri, uri=True))
+
+
 def receipt_state(state, observed, mode):
-    with closing(sqlite3.connect(state / "conversations.sqlite")) as db:
+    with receipt_reader(state) as db:
         state_json, = db.execute("SELECT state FROM chats WHERE id='owned'").fetchone()
         runs = db.execute("SELECT id,status FROM run_records WHERE chat='owned'").fetchall()
         rows = db.execute("""SELECT run,call_id,name,arguments,stage,outcome,result
@@ -384,7 +396,7 @@ def fixture(sdk, root, mode):
             if mode == "recover-file-pages":
                 assert result["status"] == "completed" and result["text"] == ANSWER, result
                 assert phases[5:] == ["final"], phases
-            elif mode in ("recover", "recover-known", *REASONING_CASES):
+            elif mode in ("recover", "recover-known", "recover-403", *REASONING_CASES):
                 assert result["status"] == "completed" and result["text"] == ANSWER, result
                 assert phases[-1] == "final" and all(phase == "summary" for phase in phases[5:-1]), phases
                 assert phases.count("summary") >= 2, phases
@@ -466,7 +478,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
-    modes = ("recover", "recover-file-pages", "recover-known", *REASONING_CASES, "unknown", "disabled", "disabled-unknown",
+    modes = ("recover", "recover-file-pages", "recover-known", "recover-403", *REASONING_CASES, "unknown", "disabled", "disabled-unknown",
              "summary-failure", "second-overflow", "deadline", "reduced-output-limit", *REDUCED_FAILURES,
              "ordinary-retry")
     parser.add_argument("--case", choices=modes, action="append")

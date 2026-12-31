@@ -1,0 +1,45 @@
+// 仅用于全新合成目录。只检查截图入口，不打开菜单。
+expect composer.add 1 AXMenuButton
+info composer.add
+check
+requests 0 GET
+press settings.open
+expect settings.completion-notice 1 AXCheckBox
+info settings.completion-notice
+press settings.verify
+expect settings.verify.result 1 已核对，本页所查选项与从本机文件读出的设置一致。
+info settings.verify.result
+press 服务商
+expect provider.list.page 1 "第 1 / 2 页"
+press provider.list.next
+expect provider.list.page 1 "第 2 / 2 页"
+press provider.edit.p9
+expect provider.name 1 "服务商 09"
+expect provider.authentication 1 无需认证
+expect provider.key 0
+expect provider.key.read 0
+expect provider.key.delete 0
+fill provider.name 验收未保存
+expect provider.name 1 验收未保存
+press provider.cancel
+expect provider.editor.title 0
+expect provider.edit.p9 1
+press provider.edit.p9
+expect provider.name 1 "服务商 09"
+press provider.cancel
+expect provider.editor.title 0
+press provider.add
+expect provider.editor.title 1 添加服务商
+expect provider.authentication 1 按协议选择
+expect provider.key 1 AXTextField
+expect provider.key.read 0
+expect provider.key.delete 0
+expect provider.key.authorizeCommand 0
+expect provider.key.migratePrivate 0
+press provider.cancel
+expect provider.editor.title 0
+check
+requests 0 GET
+closeSettings
+expect composer.add 1 AXMenuButton
+end

@@ -1,0 +1,29 @@
+// 新身份，默认关闭，签名已具有共享组。只查看设置。
+requests 0 GET
+press settings.open
+expect 网页搜索 1 AXButton
+press 网页搜索
+expect web-search.status 1 网页搜索未启用
+info web-search.status
+expect web-search.key 1 AXTextField
+expect web-search.save 1 "'disabled': True"
+info web-search.save
+expect web-search.configuration 0
+expect web-search.remove 0
+expect web-search.result 0
+expect web-search.retry 0
+expect 有已停用的凭据待从钥匙串清理。 0
+press 通用
+expect settings.completion-notice 1
+expect web-search.key 0
+press 网页搜索
+expect web-search.status 1 网页搜索未启用
+expect web-search.key 1 AXTextField
+expect web-search.save 1 "'disabled': True"
+expect web-search.remove 0
+expect web-search.result 0
+info web-search.status
+requests 0 GET
+check
+closeSettings
+end

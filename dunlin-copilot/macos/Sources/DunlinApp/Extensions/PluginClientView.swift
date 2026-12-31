@@ -41,7 +41,7 @@ struct PluginClientSurface:NSViewRepresentable {
   var presentations:JSONValue = .array([])
   var onTheme:(String)->Void = {_ in}
   var onContentHeight: ((CGFloat)->Void)? = nil
-  var onRequest:(String,[String:Any],@escaping(Any?,String?)->Void)->Void = {_,_,reply in reply(nil,"Plugin transport unavailable")}
+  var onRequest:(String,[String:Any],@escaping(Any?,String?)->Void)->Void = {_,_,reply in reply(nil,appText("plugin_client.transport"))}
   static func storageID(_ identity:String,client:PluginClient)->UUID {
     var hash = SHA256()
     // Older hosts only supplied the script digest. Include the version because
@@ -86,7 +86,9 @@ struct PluginClientSurface:NSViewRepresentable {
     coordinator.update("setThemeDefinition",arguments:String(decoding:definition,as:UTF8.self)+","+String(decoding:encodedTheme,as:UTF8.self),in:view)
   }
   static func dismantleNSView(_ view:WKWebView,coordinator:Coordinator){
-    coordinator.onRequest("ui.close",["_surface":coordinator.surfaceID]){_,_ in};coordinator.closed=true;coordinator.downloads.removeAll();for (_,handle) in coordinator.resourceHandles{coordinator.onRequest(handle.0,["id":handle.1,"release":true]){_,_ in}};coordinator.resourceHandles.removeAll();view.stopLoading();view.evaluateJavaScript("globalThis.surface?.dispose?.()",completionHandler:nil)
+    // 先关闭 WebKit 新请求入口，再让原生宿主回收同一页面已交付的回执。
+    coordinator.closed=true
+    coordinator.onRequest("ui.close",["_surface":coordinator.surfaceID]){_,_ in};coordinator.downloads.removeAll();for (_,handle) in coordinator.resourceHandles{coordinator.onRequest(handle.0,["id":handle.1,"release":true]){_,_ in}};coordinator.resourceHandles.removeAll();view.stopLoading();view.evaluateJavaScript("globalThis.surface?.dispose?.()",completionHandler:nil)
     view.configuration.userContentController.removeScriptMessageHandler(forName:"surfaceFault");view.configuration.userContentController.removeScriptMessageHandler(forName:"surfaceRPC");view.navigationDelegate=nil
   }
   final class Coordinator:NSObject,WKURLSchemeHandler,WKScriptMessageHandler,WKScriptMessageHandlerWithReply,WKNavigationDelegate {
@@ -156,7 +158,7 @@ struct PluginClientSurface:NSViewRepresentable {
       const fault=e=>window.webkit.messageHandlers.surfaceFault.postMessage(DunlinDSH.surfaceDiagnostic(e));
       window.addEventListener('error',fault);window.addEventListener('unhandledrejection',fault);
       const rpc=(command,args)=>window.webkit.messageHandlers.surfaceRPC.postMessage({command,args});
-      DunlinDSH.installTransport(rpc);
+      DunlinDSH.installTransport(rpc,\(literal(slot=="dunlin.workbench" ? client.digest : "")));
       \(measure)
       globalThis.__ModuleLoader__={load(value){if(registration)throw Error('duplicate client');registration=value}};
       try{\(client.code)\n}catch(e){fault(e);return}
@@ -194,7 +196,7 @@ struct PluginClientSurface:NSViewRepresentable {
           func poll(){
             guard !self.closed,self.tasks.contains(token) else{return}
             self.onRequest("http.pending",["id":handle]){value,error in
-              guard error==nil,let row=value as? [String:Any] else{consume(nil,error ?? "Plugin request failed");return}
+              guard error==nil,let row=value as? [String:Any] else{consume(nil,error ?? appText("plugin_client.request"));return}
               if row["ready"] as? Bool == true {self.resourceHandles.removeValue(forKey:token);self.onRequest("http.pending",["id":handle,"release":true]){_,_ in};consume(row["response"],nil)}
               else {DispatchQueue.main.asyncAfter(deadline:.now()+0.2){poll()}}
             }
@@ -212,41 +214,41 @@ struct PluginClientSurface:NSViewRepresentable {
       guard !closed,!failed,message.frameInfo.isMainFrame,let diagnostic=message.body as? String else{return};failed=true;onFault(String(diagnostic.prefix(128)))
     }
     func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage,replyHandler:@escaping(Any?,String?)->Void){
-      guard !closed,message.frameInfo.isMainFrame,let body=message.body as? [String:Any] else{replyHandler(nil,"Plugin surface unavailable");return}
+      guard !closed,message.frameInfo.isMainFrame,let body=message.body as? [String:Any] else{replyHandler(nil,appText("plugin_client.surface"));return}
       if let height = body["contentHeight"] as? Int, let onContentHeight, (32...420).contains(height) {
         onContentHeight(CGFloat(height)); replyHandler(true,nil); return
       }
       if body["surfaceReady"] as? Bool == true,let view=message.webView {mounted(in:view);replyHandler(true,nil);return}
       if let theme=body["theme"] as? String {onTheme(theme);replyHandler(true,nil);return}
       if let command=body["command"] as? String,command.hasPrefix("download."),let args=body["args"] as? [String:Any]{download(command,args,replyHandler);return}
-      guard let command=body["command"] as? String,(["http","http.pending","http.body","http.events","storage.read","storage.write","theme.presentation","rpc","reasoning.service","config.set","ui.close"].contains(command) || command.hasPrefix("native.") || command.hasPrefix("http.upload.") || command.hasPrefix("ws:")),command.count<300,let args=body["args"] as? [String:Any] else{replyHandler(nil,"Unsupported plugin request");return}
-      if command=="native.asset.read" {guard let path=args["path"] as? String else{replyHandler(nil,"Invalid asset path");return};onRequest("storage.read",[:]){_,error in guard !self.closed,error==nil,let asset=self.staticAsset(path) else{replyHandler(nil,"Static asset unavailable");return};replyHandler(["base64":asset.0.base64EncodedString(),"type":asset.1],nil)};return}
+      guard let command=body["command"] as? String,(["http","http.pending","http.body","http.events","storage.read","storage.write","theme.presentation","rpc","reasoning.service","config.set","ui.close"].contains(command) || command.hasPrefix("native.") || command.hasPrefix("http.upload.") || command.hasPrefix("ws:")),command.count<300,let args=body["args"] as? [String:Any] else{replyHandler(nil,appText("plugin_client.unsupported"));return}
+      if command=="native.asset.read" {guard let path=args["path"] as? String else{replyHandler(nil,appText("plugin_client.asset_path"));return};onRequest("storage.read",[:]){_,error in guard !self.closed,error==nil,let asset=self.staticAsset(path) else{replyHandler(nil,appText("plugin_client.static_asset"));return};replyHandler(["base64":asset.0.base64EncodedString(),"type":asset.1],nil)};return}
       onRequest(command,args,replyHandler)
     }
     func download(_ command:String,_ args:[String:Any],_ reply:@escaping(Any?,String?)->Void){
-      if command=="download.error" {let alert=NSAlert();alert.messageText="导出未完成";alert.informativeText=String((args["message"] as? String ?? "无法导出文件").prefix(300));if let window=NSApp.keyWindow{alert.beginSheetModal(for:window){_ in}};reply(false,nil);return}
+      if command=="download.error" {let alert=NSAlert();alert.messageText=appText("plugin_client.export_completed_908621d63");alert.informativeText=String((args["message"] as? String ?? appText("plugin_client.could_export_file_e1a7d260d")).prefix(300));if let window=NSApp.keyWindow{alert.beginSheetModal(for:window){_ in}};reply(false,nil);return}
       if command=="download.begin" {
-        guard downloads.isEmpty,let size=args["bytes"] as? Int,(0...16_777_216).contains(size),let name=args["name"] as? String,!name.contains("\0") else{reply(nil,"Invalid or excessive download");return}
+        guard downloads.isEmpty,let size=args["bytes"] as? Int,(0...16_777_216).contains(size),let name=args["name"] as? String,!name.contains("\0") else{reply(nil,appText("plugin_client.invalid_download"));return}
         let id=UUID().uuidString;let safe=String((name as NSString).lastPathComponent.prefix(160));downloads[id]=Download(name:safe.isEmpty || safe=="." || safe==".." ? "download":safe,size:size)
-        onRequest("storage.read",[:]){_,error in guard !self.closed,error==nil else{self.downloads.removeValue(forKey:id);reply(nil,"Plugin owner unavailable");return};reply(["id":id],nil)};return
+        onRequest("storage.read",[:]){_,error in guard !self.closed,error==nil else{self.downloads.removeValue(forKey:id);reply(nil,appText("plugin_client.owner"));return};reply(["id":id],nil)};return
       }
-      guard let id=args["id"] as? String,var row=downloads[id] else{reply(nil,"Download unavailable");return}
+      guard let id=args["id"] as? String,var row=downloads[id] else{reply(nil,appText("plugin_client.download"));return}
       if command=="download.cancel" {downloads.removeValue(forKey:id);reply(true,nil);return}
       if command=="download.append" {
-        guard !row.saving,let offset=args["offset"] as? Int,offset==row.data.count,let raw=args["base64"] as? String,raw.utf8.count<=65_536,let bytes=Data(base64Encoded:raw),!bytes.isEmpty,bytes.count<=row.size-row.data.count else{reply(nil,"Invalid download chunk");return}
+        guard !row.saving,let offset=args["offset"] as? Int,offset==row.data.count,let raw=args["base64"] as? String,raw.utf8.count<=65_536,let bytes=Data(base64Encoded:raw),!bytes.isEmpty,bytes.count<=row.size-row.data.count else{reply(nil,appText("plugin_client.chunk"));return}
         row.data.append(bytes);downloads[id]=row;reply(true,nil);return
       }
-      guard command=="download.finish",!row.saving,row.data.count==row.size else{reply(nil,"Incomplete download");return};row.saving=true;downloads[id]=row
+      guard command=="download.finish",!row.saving,row.data.count==row.size else{reply(nil,appText("plugin_client.incomplete"));return};row.saving=true;downloads[id]=row
       // The destination is chosen by the user. A second ownership check after
       // the panel closes prevents a disabled/replaced plugin from writing.
       let panel=NSSavePanel();panel.nameFieldStringValue=row.name;panel.canCreateDirectories=true
       panel.begin{result in
-        guard !self.closed,self.downloads[id] != nil else{reply(nil,"Plugin surface closed");return}
+        guard !self.closed,self.downloads[id] != nil else{reply(nil,appText("plugin_client.closed"));return}
         guard result == .OK,let url=panel.url else{self.downloads.removeValue(forKey:id);reply(["saved":false],nil);return}
         self.onRequest("storage.read",[:]){_,error in
           defer{self.downloads.removeValue(forKey:id)}
-          guard !self.closed,error==nil else{reply(nil,"Plugin owner changed");return}
-          do{try row.data.write(to:url,options:.atomic);reply(["saved":true],nil)}catch{reply(nil,"Unable to save the selected file")}
+          guard !self.closed,error==nil else{reply(nil,appText("plugin_client.changed"));return}
+          do{try row.data.write(to:url,options:.atomic);reply(["saved":true],nil)}catch{reply(nil,appText("plugin_client.save"))}
         }
       }
     }
@@ -284,7 +286,7 @@ extension WorkspaceStore {
   func pluginClientRequest(_ client:PluginClient,chat:String?,command:String,args:[String:Any],reply:@escaping(Any?,String?)->Void){
     if command=="theme.presentation" {
       var request=client.owner;request["op"]="extensions.presentation.write";request["value"]=args["value"]
-      extensionRequest(request,as:Bool.self){r in reply(r.data,r.ok ? nil:r.error ?? "主题效果保存失败");if r.ok {self.refreshPresentations()}};return
+      extensionRequest(request,as:Bool.self){r in reply(r.data,r.ok ? nil:r.error ?? appText("plugin_client.theme_effects_save_failed_42453b2cf"));if r.ok {self.refreshPresentations()}};return
     }
     if command.hasPrefix("native.") || command=="config.set" {pluginWorkbenchRequest(client,chat:chat,command:command,args:args,reply:reply);return}
     let storage=command.hasPrefix("storage.")
@@ -293,11 +295,11 @@ extension WorkspaceStore {
     if storage {if let value=args["value"] {request["value"]=value}}
     else {request["command"]=command;request["arguments"]=args;if let chat {request["chat"]=chat}}
     extensionRequest(request,as:JSONValue.self){result in
-      guard result.ok,let envelope=result.data else{reply(nil,extensionReason(result.error ?? "Plugin request failed"));self.pollExtensionHealth();return}
+      guard result.ok,let envelope=result.data else{reply(nil,extensionReason(result.error ?? appText("plugin_client.request")));self.pollExtensionHealth();return}
       let response:JSONValue
-      if storage {response=envelope} else if case .object(let fields)=envelope,let value=fields["data"] {response=value} else{reply(nil,"Invalid plugin response");return}
+      if storage {response=envelope} else if case .object(let fields)=envelope,let value=fields["data"] {response=value} else{reply(nil,appText("plugin_client.response"));return}
       if client.package=="dsh-project-manager",command=="http",(args["url"] as? String)?.contains("/session/bind")==true {self.reload()}
-      guard let bytes=try? JSONEncoder().encode(response),let object=try? JSONSerialization.jsonObject(with:bytes,options:.fragmentsAllowed) else{reply(nil,"Invalid plugin response");return}
+      guard let bytes=try? JSONEncoder().encode(response),let object=try? JSONSerialization.jsonObject(with:bytes,options:.fragmentsAllowed) else{reply(nil,appText("plugin_client.response"));return}
       if client.package=="dshmarket",command=="http",args["method"] as? String == "POST",let path=args["url"] as? String,["/dsh-market/toggle","/dsh-market/install","/dsh-market/update","/dsh-market/uninstall"].contains(path),let value=object as? [String:Any],let status=value["status"] as? Int,(200..<300).contains(status){self.refreshPluginPages();self.refreshThemes();self.pollExtensionHealth()}
       reply(object,nil)
       if !storage {self.startNativePluginJobs()}

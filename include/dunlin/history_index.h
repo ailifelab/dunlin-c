@@ -13,6 +13,9 @@ char *dl_index_terms(const char *text,int query);
  * English function words omitted. Same input and error contract as terms. */
 char *dl_index_hybrid_terms(const char *text);
 dl_index *dl_index_open(const char *path);
+/* 路径借用至返回，只打开既有索引，不新建或迁移。失败返回 NULL。
+ * 连接由宿主串行调用，所有者用 dl_index_close 释放，不能用来写入索引。 */
+dl_index *dl_index_open_readonly(const char *path);
 void dl_index_close(dl_index *);
 int dl_index_put(dl_index *,const char *scope,const char *chat,int sequence,const char *text);
 int dl_index_delete(dl_index *,const char *scope,const char *chat);

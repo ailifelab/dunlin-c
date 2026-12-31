@@ -18,13 +18,14 @@ sdk_path, host, root = (Path(p).resolve() for p in sys.argv[1:4])
 baseline = '--baseline' in sys.argv[4:]
 volume_regression = '--volumes' in sys.argv[4:]
 project_regression = '--project-scope' in sys.argv[4:]
+node_regression = '--node-arguments' in sys.argv[4:]
 root.mkdir()
 sdk = SDK(sdk_path)
 docker = '/usr/local/bin/docker'
 socket = Path.home() / '.docker/run/docker.sock'
 engine = [docker, '--host', 'unix://' + str(socket)]
 image = 'ubuntu:24.04'
-real_engine = not baseline and socket.is_socket() and subprocess.run(
+real_engine = not node_regression and not baseline and socket.is_socket() and subprocess.run(
     [*engine, 'image', 'inspect', image], stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL, timeout=10).returncode == 0
 
@@ -132,7 +133,46 @@ with http.server.ThreadingHTTPServer(('127.0.0.1',0),Peer) as peer:
     try:
         node=('shell',{'command':'node hello.js'})
         docker_up=('docker_compose_up',{'compose_file':'compose.yml'})
-        if project_regression:
+        if node_regression:
+            (work/'deploy').mkdir()
+            script = work/'deploy/pack-deploy.mjs'
+            script.write_text("""
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+if (existsSync('.env') || existsSync('deploy/.git') || existsSync('alias')) process.exit(42);
+writeFileSync('discard.txt', 'private');
+console.log(readFileSync('server.js','utf8') + ':' + process.argv.slice(2).join(','));
+""")
+            project_input = 'X' * 11998
+            (work/'server.js').write_text(project_input)
+            (work/'.env').write_text('PRIVATE')
+            (work/'deploy/.git').mkdir()
+            (work/'alias').symlink_to('server.js')
+            executable = '/opt/homebrew/bin/node'
+            command = ('exec',dict(executable=executable,argv=['deploy/pack-deploy.mjs','2']))
+            cases = [
+                ('relative',command,'2'),
+                ('absolute',('exec',dict(executable=executable,argv=[str(script),'--meta'])),'--meta'),
+                ('shell',('shell',dict(command=executable+' deploy/pack-deploy.mjs 2')),'2'),
+            ]
+            for label,action,expected in cases:
+                reply,_=run(peer,label,action,'agent',False,'workspace-command')
+                receipt=json.loads(next(m['content'] for m in reply['messages'] if m['role']=='tool'))
+                assert receipt['inputSnapshot'] and receipt['exit_code']==0,receipt
+                assert not receipt['outputLimitReached'] and receipt['output'].strip()==project_input+':'+expected
+                assert not (work/'discard.txt').exists()
+            run(peer,'request',command,'request',True)
+            (work/'sample.test.js').write_text("console.log('OWNED-TEST-OK')")
+            reply,_=run(peer,'tests',('exec',dict(executable=executable,argv=['--test'])),
+                        'agent',False,'workspace-command')
+            receipt=json.loads(next(m['content'] for m in reply['messages'] if m['role']=='tool'))
+            assert receipt['inputSnapshot'] and receipt['exit_code']==0 and 'OWNED-TEST-OK' in receipt['output'],receipt
+            for label,argv in [('inline',['-e','1']),('outside',['../outside.js','2']),
+                               ('credential',[str(script),'.env']),('traversal',[str(script),'../other']),
+                               ('preload',['--require','abc',str(script)])]:
+                run(peer,label,('exec',dict(executable=executable,argv=argv)),'agent',True)
+            reply,_=run(peer,'single',node,'agent',False,'workspace-command')
+            assert 'OWNED-NODE-OK' in json.dumps(reply) and not (work/'owned-snapshot.txt').exists()
+        elif project_regression:
             assert real_engine, 'requires Docker Desktop and a cached ubuntu:24.04'
             context=work/'src'
             context.mkdir()

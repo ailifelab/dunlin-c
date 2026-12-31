@@ -2,6 +2,7 @@
 The previous five rejection expectations are superseded by real effect checks;
 historical failure reports remain separate. This does not certify every DSH UI.
 """
+from desktop_plugin_http import plugin_http
 import ctypes as C,json,pathlib,sys,tempfile
 lib=C.CDLL(str(pathlib.Path(sys.argv[1]).resolve()));P=C.c_void_p;S=C.c_char_p
 for n,a,r in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_extensions_call',[P,S,P],P),('dc_add_chat',[P,S,S,S],C.c_int)]:f=getattr(lib,n);f.argtypes=a;f.restype=r
@@ -14,8 +15,10 @@ with tempfile.TemporaryDirectory(prefix='dunlin-real-dsh-') as tmp:
   finally:lib.dc_free(ptr)
  def ok(op,**kw):
   r=req(op,**kw);assert r['ok'],r;return r['data']
+ def command(action,args):
+  return ok('extensions.command',**ref,chat='chat',command=action,arguments=args)['data']
  def http(url,method='GET',body=None):
-  value=ok('extensions.command',**ref,chat='chat',command='http',arguments=dict(url=url,method=method,body=body or {}));r=value['data'];assert r['status']<400,r;return r['body']
+  return plugin_http(command,url,method,body)['body']
  try:
   assert lib.dc_add_chat(db,b'chat',b'Owned real plugins',str(workspace).encode());ok('extensions.assets',path=str(pathlib.Path(sys.argv[2]).resolve()));ok('compat.enable',node='/opt/homebrew/bin/node')
   for item in inputs:

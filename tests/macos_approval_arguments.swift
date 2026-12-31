@@ -304,6 +304,7 @@ private struct CheckFailure: Error, CustomStringConvertible {
   }
 
   @MainActor static func main() {
+    AppLanguage.shared.apply("zh-Hans")
     NSApplication.shared.setActivationPolicy(.prohibited)
     do {
       try require(CommandLine.arguments.count == 2, "exactly one named case required")

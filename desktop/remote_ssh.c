@@ -1,5 +1,8 @@
 #define _DARWIN_C_SOURCE 1
 #include "remote_ssh.h"
+#ifdef __APPLE__
+#include "../dunlin-compact/platform/destructive_guard.h"
+#endif
 #include <json-c/json.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +29,7 @@ typedef struct {
     size_t host;
 #ifdef __APPLE__
     int separator_after_host;
+    char *remote_command;
 #endif
     const char *options[10];
     size_t option_count;
@@ -212,6 +216,21 @@ static int validate(request *r) {
         snprintf(r->error,sizeof r->error,"Missing or invalid SSH remote command at argument %zu",i+1);return -1;
     }
     if(r->login && strchr(r->v[i],'@'))return bad_option(r,"-l");
+#ifdef __APPLE__
+    /* OpenSSH 用空格拼接目标后的参数。兼容入口和代理执行前检查同一段远端命令。 */
+    char command[REQUEST_BYTES+1];
+    size_t used=0;
+    for(size_t at=i+1;at<r->n;at++){
+        int n=snprintf(command+used,sizeof command-used,"%s%s",used?" ":"",r->v[at]);
+        if(n<0||(size_t)n>=sizeof command-used)return bad_option(r,"command length");
+        used+=(size_t)n;
+    }
+    if(mac_remote_refusal(command)){
+        snprintf(r->error,sizeof r->error,"hard-refusal: prohibited remote system operation");
+        return -1;
+    }
+    if(r->remote_command)memcpy(r->remote_command,command,used+1);
+#endif
     r->host=i;
     return 1;
 }
@@ -253,6 +272,14 @@ static int request_parse(const char *tool,J *args,request *r) {
     return from_argv(v,r);
 }
 #ifdef __APPLE__
+const char *dc_remote_ssh_reference_error(const char *tool,J *args){
+ request r={0};
+ int parsed=request_parse(tool,args,&r);
+ int missing=parsed==1&&(!r.identity||!r.known);
+ free(r.storage);
+ if(parsed<0&&!strncmp(r.error,"hard-refusal:",13))return "hard-refusal: prohibited remote system operation";
+ return missing?"SSH 未运行。请用 ssh_exec 和已登记别名，或显式提供 -i /绝对路径/私钥 与 -oUserKnownHostsFile=/绝对路径/known_hosts":NULL;
+}
 int dc_remote_ssh_reviewable(const char *tool,J *args){
  request r={0};int valid=request_parse(tool,args,&r)==1&&r.identity&&r.known&&r.n==r.host+2;
  if(valid){
@@ -379,7 +406,7 @@ static int above_stdio(int fd) {
 }
 #endif
 #ifdef __APPLE__
-ah_status dc_remote_ssh_execute_observed(void *user,int workspace_fd,const char *operation,
+ah_status dc_remote_ssh_execute_input(int input_fd,int workspace_fd,const char *operation,
     const char *const argv[],int include_exit_status,const ah_hooks *hooks,
     size_t cap,unsigned timeout,char **out,int *spawned,
     int (*emit)(void *,const char *,size_t),void *emit_context)
@@ -389,7 +416,10 @@ ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operatio
     size_t cap,unsigned timeout,char **out)
 #endif
 {
-    (void)user;(void)include_exit_status;
+#ifndef __APPLE__
+    (void)user;
+#endif
+    (void)include_exit_status;
 #ifdef __APPLE__
     if(!spawned)return AH_INVALID_ARGUMENTS;*spawned=0;
 #endif
@@ -426,7 +456,7 @@ ah_status dc_remote_ssh_execute(void *user,int workspace_fd,const char *operatio
     known=malloc(known_size);
     if(!output || !known)goto before_failure;
     snprintf(known,known_size,"UserKnownHostsFile=%s",known_path);
-    nullfd=above_stdio(open("/dev/null",O_RDONLY|O_CLOEXEC));
+    nullfd=input_fd<0?above_stdio(open("/dev/null",O_RDONLY|O_CLOEXEC)):fcntl(input_fd,F_DUPFD_CLOEXEC,3);
     if(nullfd<0 || pipe(pipes))goto before_failure;
     for(int i=0;i<2;i++)if((pipes[i]=above_stdio(pipes[i]))<0)goto before_failure;
     for(int i=0;i<2;i++)if(fcntl(pipes[i],F_SETFD,FD_CLOEXEC))goto before_failure;
@@ -552,12 +582,91 @@ cleanup:
 }
 
 #ifdef __APPLE__
+ah_status dc_remote_ssh_execute_observed(void *user,int workspace_fd,const char *operation,
+    const char *const argv[],int include_exit_status,const ah_hooks *hooks,
+    size_t cap,unsigned timeout,char **out,int *spawned,
+    int (*emit)(void *,const char *,size_t),void *emit_context)
+{
+ (void)user;
+ return dc_remote_ssh_execute_input(-1,workspace_fd,operation,argv,include_exit_status,hooks,cap,timeout,out,spawned,emit,emit_context);
+}
 ah_status dc_remote_ssh_execute(void *user,int fd,const char *operation,
  const char *const argv[],int include_exit_status,const ah_hooks *hooks,
  size_t cap,unsigned timeout,char **out){
  int spawned=0;return dc_remote_ssh_execute_observed(user,fd,operation,argv,include_exit_status,hooks,cap,timeout,out,&spawned,NULL,NULL);
 }
 /* Registered fields use exactly the existing SSH parser/target validator. */
+static J *registered_destination(J *targets,const request *r){
+    const char *dest=r->v[r->host],*at=strchr(dest,'@');
+    const char *host=at?at+1:dest;
+    J *match=NULL;
+    for(size_t i=0;i<json_object_array_length(targets);i++){
+        J *row=json_object_array_get_idx(targets,i);
+        const char *user=jstring(field(row,"user"));
+        if(strcmp(host,jstring(field(row,"name")))&&strcmp(host,jstring(field(row,"host"))))continue;
+        if(at&&(strlen(user)!=(size_t)(at-dest)||strncmp(user,dest,(size_t)(at-dest))))continue;
+        if(r->login&&strcmp(user,r->login))continue;
+        if(r->port&&atoi(r->port)!=json_object_get_int(field(row,"port")))continue;
+        if(r->identity&&strcmp(r->identity,jstring(field(row,"identity"))))continue;
+        if(r->known&&strcmp(r->known,jstring(field(row,"known_hosts"))))continue;
+        if(match)return NULL;
+        match=row;
+    }
+    return match;
+}
+
+J *dc_registered_command(J *targets,J *words,unsigned timeout){
+    if(!json_object_is_type(targets,json_type_array)||!json_object_is_type(words,json_type_array))return NULL;
+    size_t count=json_object_array_length(words);
+    if(count<3||count>ARG_MAX_COUNT)return NULL;
+    const char *argv[ARG_MAX_COUNT+1]={0};
+    for(size_t i=0;i<count;i++){
+        argv[i]=jstring(json_object_array_get_idx(words,i));
+        if(!argv[i])return NULL;
+    }
+    /* 仅转换单向单文件上传，源文件与远端新建约束由上传代理复核。 */
+    int upload=!strcmp(argv[0],"scp")||!strcmp(argv[0],"/usr/bin/scp");
+    const char *source=NULL,*path=NULL;
+    char destination_text[1200];
+    if(upload){
+        source=argv[count-2];
+        const char *colon=strchr(argv[count-1],':');
+        if(!colon||colon==argv[count-1]||(size_t)(colon-argv[count-1])>=sizeof destination_text||
+           !*source||*source=='-'||strchr(source,':')||colon[1]!='/')return NULL;
+        path=colon+1;
+        snprintf(destination_text,sizeof destination_text,"%.*s",(int)(colon-argv[count-1]),argv[count-1]);
+        argv[0]="ssh";
+        for(size_t i=1;i<count-2;i++){
+            if(!strcmp(argv[i],"--")&&i==count-3)break;
+            if(strcmp(argv[i],"-P")&&strcmp(argv[i],"-i")&&strcmp(argv[i],"-o"))return NULL;
+            if(!strcmp(argv[i],"-P"))argv[i]="-p";
+            if(++i>=count-2)return NULL;
+        }
+        argv[count-2]=destination_text;
+        argv[count-1]="upload";
+    }
+    if(!ssh_name(argv[0]))return NULL;
+    char command[REQUEST_BYTES+1];
+    request r={.remote_command=command};
+    if(from_argv(argv,&r)!=1)return NULL;
+    J *target=registered_destination(targets,&r);
+    if(!target)return NULL;
+    J *args=json_object_new_object();
+    if(!args)return NULL;
+    json_object_object_add(args,"target",json_object_get(field(target,"name")));
+    json_object_object_add(args,"timeout_ms",json_object_new_int64(timeout&&timeout<86400000?timeout:86400000));
+    if(upload){
+        J *body=json_object_new_object();
+        if(!body){json_object_put(args);return NULL;}
+        json_object_object_add(body,"source",json_object_new_string(source));
+        json_object_object_add(body,"path",json_object_new_string(path));
+        json_object_object_add(args,"upload",body);
+    }else{
+        json_object_object_add(args,"command",json_object_new_string(command));
+    }
+    return args;
+}
+
 int dc_remote_ssh_target_valid(J *target){
  const char *host=jstring(field(target,"host")),*user=jstring(field(target,"user")),*identity=jstring(field(target,"identity")),*known=jstring(field(target,"known_hosts"));
  J *port=field(target,"port");if(!host||!user||!identity||!known||!json_object_is_type(port,json_type_int))return 0;

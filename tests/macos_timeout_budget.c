@@ -44,7 +44,7 @@ static void finish(fixture *f,int executed) {
     else CHECK(access(path,F_OK)!=0);
     end_fixture(f);
 }
-static const char reserved[]="turn_budget_reserved: increase turn limit to at least tool timeout, or use job_start";
+static const char reserved[]="turn_budget_reserved: allow the full tool timeout plus time for model responses and approval";
 int main(void) {
     fixture f;
     CHECK(ah_default_limits().tool_timeout_ms==120000&&ah_default_limits().task_timeout_ms==0);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat_followups.h"
+#include "plan_review.h"
 #include "attachment_queue.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/content_hash.h"
@@ -192,7 +193,9 @@ static void attachment_scope(const char *chat,const char *id,char scope[112])
     snprintf(scope,112,"followup:%s:%s",chat,id);
 }
 
-static J *withdraw(dc_store *s,const char *chat,const char *id,const char *receipt)
+static int run_hash(const char *run);
+#include "chat_command_inbox.inc"
+static J *withdraw(dc_store *s,const char *chat,const char *id,const char *receipt,const char *version)
 {
     if(sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)
         return reply(NULL,"followup_storage_busy");
@@ -200,12 +203,12 @@ static J *withdraw(dc_store *s,const char *chat,const char *id,const char *recei
      * exclude every non-NULL sequence. Retain original routing and receipt. */
     sqlite3_stmt *stmt=query(s,
         "UPDATE chat_followups SET body=NULL,canonical_seq=-1,withdrawn=1"
-        " WHERE chat=?1 AND id=?2 AND CAST(seq AS TEXT)=?3"
+        " WHERE chat=?1 AND id=?2 AND CAST(seq AS TEXT)=?3 AND (?4 IS NULL OR digest=?4)"
         " AND canonical_seq IS NULL AND body IS NOT NULL"
         " AND EXISTS(SELECT 1 FROM chats c JOIN chat_properties p ON p.chat=c.id"
         " WHERE c.id=?1 AND p.archived=0)");
     int changed=0;
-    int ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)&&
+    int ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)&&bind(stmt,4,version)&&
         sqlite3_step(stmt)==SQLITE_DONE;
     if(ok)changed=sqlite3_changes(s->db)==1;
     sqlite3_finalize(stmt);
@@ -214,8 +217,8 @@ static J *withdraw(dc_store *s,const char *chat,const char *id,const char *recei
         /* A retry after a lost acknowledgment is successful only for the
          * exact withdrawn row, never for a row already in canonical history. */
         stmt=query(s,"SELECT 1 FROM chat_followups WHERE chat=? AND id=? AND CAST(seq AS TEXT)=?"
-            " AND withdrawn=1 AND canonical_seq=-1 AND body IS NULL");
-        ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)&&sqlite3_step(stmt)==SQLITE_ROW;
+            " AND withdrawn=1 AND canonical_seq=-1 AND body IS NULL AND (?4 IS NULL OR digest=?4)");
+        ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,id)&&bind(stmt,3,receipt)&&bind(stmt,4,version)&&sqlite3_step(stmt)==SQLITE_ROW;
         sqlite3_finalize(stmt);
     }
     if(ok&&changed){
@@ -224,7 +227,7 @@ static J *withdraw(dc_store *s,const char *chat,const char *id,const char *recei
         ok=dc_attachment_queue_delete_scope(s,scope);
         if(!ok)error="followup_storage_error";
     }
-    J *out=ok?listed(s,chat):NULL;
+    J *out=ok?(version?online_receipt(s,chat,id):listed(s,chat)):NULL;
     if(out&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return reply(out,NULL);
     json_object_put(out);
     sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
@@ -252,7 +255,7 @@ static void submission_signature(const char *body_digest,const char *run,char ou
 
 
 static J *edit_followup(dc_store *s,const char *chat,const char *id,const char *receipt,
-                       const char *version,const char *body)
+                       const char *version,const char *body,int online)
 {
     char digest[65];
     dc_sha256(body,strlen(body),digest);
@@ -282,7 +285,7 @@ static J *edit_followup(dc_store *s,const char *chat,const char *id,const char *
     int changed=ok&&sqlite3_changes(s->db)==1;
     sqlite3_finalize(stmt);
     const char *error=ok?"followup_changed":"followup_storage_error";
-    J *out=changed?listed(s,chat):NULL;
+    J *out=changed?(online?online_receipt(s,chat,id):listed(s,chat)):NULL;
     if(out&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return reply(out,NULL);
     json_object_put(out);
     sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
@@ -291,7 +294,7 @@ static J *edit_followup(dc_store *s,const char *chat,const char *id,const char *
 
 
 static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body,const char *run,
-    const char *attachment_revision,J *ids)
+    const char *attachment_revision,J *ids,int online)
 {
     char digest[65],signature[65];
     dc_sha256(body,strlen(body),digest);
@@ -325,6 +328,10 @@ static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body,c
     const char *error=rc==SQLITE_ROW&&!repeat?"followup_submission_conflict":"followup_storage_error";
     int ok=repeat;
     if(rc==SQLITE_DONE){
+        if(run&&online&&!online_current(s,chat,run)){
+            sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
+            return reply(NULL,"followup_run_changed");
+        }
         stmt=query(s,"INSERT INTO chat_followups(chat,id,body,digest,steer_run,submission_digest,attachment_revision,attachment_count)"
             " SELECT ?1,?2,?3,?4,?5,?6,?7,?8"
             " WHERE EXISTS(SELECT 1 FROM chats c JOIN chat_properties p ON p.chat=c.id WHERE c.id=?1 AND p.archived=0)"
@@ -347,13 +354,13 @@ static J *enqueue(dc_store *s,const char *chat,const char *id,const char *body,c
             sqlite3_finalize(stmt);
             error="followup_storage_error";
         }
-        if(ok){
+        if(ok&&!online){
             stmt=query(s,"UPDATE chat_properties SET draft='' WHERE chat=? AND draft=?");
             ok=stmt&&bind(stmt,1,chat)&&bind(stmt,2,body)&&sqlite3_step(stmt)==SQLITE_DONE;
             sqlite3_finalize(stmt);
         }
     }
-    J *snapshot=ok?listed(s,chat):NULL;
+    J *snapshot=ok?(online?online_receipt(s,chat,id):listed(s,chat)):NULL;
     if(snapshot&&sqlite3_exec(s->db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return reply(snapshot,NULL);
     json_object_put(snapshot);
     sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
@@ -370,11 +377,11 @@ J *dc_chat_followups_request(dc_store *s,J *request)
         const char *r=field(request,"receipt");
         if(!submission_id(id)||!r||!*r||strlen(r)>19||strspn(r,"0123456789")!=strlen(r))
             return reply(NULL,"followup_invalid_receipt");
-        if(!strcmp(op,"chat.followups.withdraw"))return withdraw(s,chat,id,r);
+        if(!strcmp(op,"chat.followups.withdraw"))return withdraw(s,chat,id,r,NULL);
         const char *version=field(request,"version");
         if(!run_hash(version)||!body||!*body||strlen(body)>65536||!ah_utf8_text(body,strlen(body)))
             return reply(NULL,"followup_invalid_text");
-        return edit_followup(s,chat,id,r,version,body);
+        return edit_followup(s,chat,id,r,version,body,0);
     }
     const char *run=field(request,"steerRun"),*revision=field(request,"attachmentRevision");
     J *ids=NULL;
@@ -396,7 +403,45 @@ J *dc_chat_followups_request(dc_store *s,J *request)
        !ah_utf8_text(body,strlen(body))||
        strspn(chat,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=strlen(chat))
         return reply(NULL,"followup_invalid_text");
-    return enqueue(s,chat,id,body,run,revision,ids);
+    return enqueue(s,chat,id,body,run,revision,ids,0);
+}
+
+J *dc_chat_queue_online(dc_store *s,J *request){
+    const char *op=field(request,"op"),*chat=field(request,"chat");
+    if(!s||!s->chat_inputs||!chat||!*chat||strlen(chat)>64||!op||
+       chat[strspn(chat,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")])
+        return reply(NULL,"followup_invalid_chat");
+    int n=json_object_object_length(request);
+    if(!strcmp(op,"plan.setActive")){
+        const char *run=field(request,"run");
+        /* 先核实当前宿主仍持有输入槽，再由计划事务复核检查点、修订和待审状态。 */
+        if(n!=5||!run_hash(run)||!online_current(s,chat,run))
+            return reply(NULL,"plan_live_scope_changed");
+        return dc_plan_review_request(s,request);
+    }
+    if(!strcmp(op,"queue.live")&&n==2){
+        char run[65];
+        int live=input_target(s,chat,run)&&online_current(s,chat,run);
+        J *data=json_object_new_object();
+        if(!data)return NULL;
+        json_object_object_add(data,"chat",json_object_new_string(chat));
+        json_object_object_add(data,"available",json_object_new_boolean(live));
+        if(live)json_object_object_add(data,"run",json_object_new_string(run));
+        return reply(data,NULL);
+    }
+    const char *id=field(request,"id"),*text=field(request,"text"),*run=field(request,"run");
+    const char *receipt=field(request,"receipt"),*version=field(request,"version");
+    if(!submission_id(id))return reply(NULL,"followup_invalid_submission");
+    if(receipt&&*receipt&&strlen(receipt)<=19&&!receipt[strspn(receipt,"0123456789")]&&run_hash(version)){
+        if(n==5&&!strcmp(op,"queue.withdraw"))return withdraw(s,chat,id,receipt,version);
+        if(n==6&&!strcmp(op,"queue.edit")&&text&&*text&&strlen(text)<=65536&&ah_utf8_text(text,strlen(text)))
+            return edit_followup(s,chat,id,receipt,version,text,1);
+    }
+    if(!text||!*text||strlen(text)>65536||!ah_utf8_text(text,strlen(text)))
+        return reply(NULL,"followup_invalid_text");
+    if((n==4&&!strcmp(op,"queue.post"))||(n==5&&!strcmp(op,"queue.insert")&&run_hash(run)))
+        return enqueue(s,chat,id,text,run,NULL,NULL,1);
+    return reply(NULL,"followup_invalid_request");
 }
 
 int dc_chat_followup_safe_failure(dc_store *s,const char *chat,J *checkpoint)

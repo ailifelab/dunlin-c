@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -109,11 +110,27 @@ def exercise(process, model, identity):
     assert ax("press", first).strip() == "0"
     expect("chat.input", "OWNED_FIRST_DRAFT")
     print("PASS sidebar button opened the first chat with its persisted draft", flush=True)
-    for label, pane in (("运行轨迹", "trajectory.refresh"), ("通话记录", "还没有通话记录")):
-        radio = next(line.split()[0] for line in ax("dump").splitlines()
-                     if f" AXRadioButton   {label} " in line)
-        assert ax("press", "#" + radio).strip() == "0"
-        expect(pane)
+    # 分段按钮现在带独立的辅助功能标识。按当前窗口的语言核对标签、选中状态和真实内容。
+    packs = Path(__file__).resolve().parents[1] / "catalogs/languages"
+    initial = ax("dump")
+    def selected(identifier, title, flag):
+        return f"AXRadioButton {identifier}  {title} {flag}"
+    matches = []
+    for code in ("en", "es", "zh-Hans", "zh-Hant"):
+        labels = json.loads((packs / (code + ".json")).read_bytes())["messages"]
+        if (selected("conversation.chat", labels["common.chat"], 1) in initial
+                and selected("trajectory.open", labels["settings.activity"], 0) in initial
+                and selected("conversation.calls", labels["media_views.phone_records_58a32667a"], 0) in initial):
+            matches.append((code, labels))
+    assert len(matches) == 1, [line for line in initial.splitlines() if "AXRadioButton" in line]
+    language, labels = matches[0]
+    for identifier, title, pane in (
+            ("trajectory.open", labels["settings.activity"], "trajectory.refresh"),
+            ("conversation.calls", labels["media_views.phone_records_58a32667a"],
+             labels["media_views.there_record_8faf4e073"])):
+        assert ax("press", identifier).strip() == "0"
+        expect(selected(identifier, title, 1), pane)
+    print("PASS selected tabs and localized titles", language, flush=True)
     print("PASS conversation picker opened the trajectory and call history panes", flush=True)
     assert ax("select", second).strip() == "0"
     expect("chat.input", "OWNED_SECOND_DRAFT")
@@ -128,7 +145,9 @@ def exercise(process, model, identity):
     expect("chat.input", "OWNED_FIRST_DRAFT")
     assert model.prompts == ["OWNED_SECOND_DRAFT"], model.prompts
     print("PASS switching from a running chat opened the ordinary composer without auto-sending the draft", flush=True)
-    assert ax("set", "输入消息", "OWNED_EDITED_DRAFT").strip() == "0"
+    # 滚动容器和文本框共用 chat.input，只能修改实际的文本框。
+    editor, = re.findall(r"(?m)^(\d+) AXTextArea chat\.input ", ax("dump"))
+    assert ax("set", "#" + editor, "OWNED_EDITED_DRAFT").strip() == "0"
     expect("chat.input", "OWNED_EDITED_DRAFT")
     deadline = time.monotonic() + 5
     while True:

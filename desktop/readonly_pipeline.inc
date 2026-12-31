@@ -2,7 +2,15 @@
  * system probes may use the existing sandboxed private probe runner. All
  * stages are validated before touching the filesystem.
  * The byte/window ceiling and cancellation apply to the entire observation. */
-typedef struct {char *data;size_t size,capacity;int truncated,exit_code,snapshot;} readonly_bytes;
+typedef struct {
+ char *data;
+ size_t size,capacity;
+ int truncated,exit_code,snapshot;
+ const char *failure;
+ /* 只标记未变换的单文件内容，不能把管道输出或截断前缀当作文件版本。 */
+ int single_stage;
+ char sha256[65];
+} readonly_bytes;
 static void readonly_append(readonly_bytes *b,const char *s,size_t n){
  size_t room=b->capacity-b->size;if(n>room){n=room;b->truncated=1;}
  memcpy(b->data+b->size,s,n);b->size+=n;b->data[b->size]=0;
@@ -52,6 +60,20 @@ static int readonly_open(const files *s,const char *path,int directory){
  return parent;
 }
 #include "macos_readonly_process.inc"
+/* 只用固定系统程序的等待结果判断，绝不从输出、模型声明或沙箱脚本文本推断。
+ * 退出码 2、未读完、其他程序和未知执行状态都不能说明没有匹配。 */
+static int readonly_grep_miss(J *words,const readonly_bytes *bytes){
+ return bytes->exit_code==1&&!bytes->snapshot&&!strcmp(probe_arg(words,0),"/usr/bin/grep");
+}
+static ah_status readonly_search_outcome(const files *s,const readonly_bytes *bytes,J *receipt,int miss){
+ if(!bytes->exit_code)return AH_DONE;
+ if(!miss||bytes->truncated||!s->search_outcomes)return AH_EXEC_FAILED;
+ J *matched=json_object_new_boolean(0);
+ if(!matched||json_object_object_add(receipt,"matched",matched)){
+  json_object_put(matched);return AH_FAILED;
+ }
+ return AH_TOOL_SEARCH_MISS;
+}
 static J *workspace_readonly_plan(const files *s,const char *name,J *args){
  if(!s->protect_credentials||!s->bound_read_path)return NULL;
  J *plan=dc_macos_readonly_plan(name,args,s->bound_read_path,getenv("HOME"));
@@ -67,7 +89,7 @@ static ah_status workspace_readonly_result_mode(files *s,J *plan,const ah_hooks 
   * The 4 MiB input ceiling matches the existing project file-read boundary. */
  size_t overhead=256,output_capacity=(cap-overhead)/6;
  size_t stages=json_object_array_length(plan);
- readonly_bytes bytes={.capacity=stages>1?4*1024*1024:output_capacity};
+ readonly_bytes bytes={.capacity=stages>1?4*1024*1024:output_capacity,.single_stage=stages==1};
  bytes.data=calloc(bytes.capacity+1,1);if(!bytes.data)return AH_FAILED;
  uint64_t start=ah_os_now_ms(NULL);
  ah_status status=readonly_interrupted(hooks,start,timeout);
@@ -82,7 +104,8 @@ static ah_status workspace_readonly_result_mode(files *s,J *plan,const ah_hooks 
   free(input.data);
  }
  if(status==AH_DONE)status=readonly_interrupted(hooks,start,timeout);
- if(status!=AH_DONE){free(bytes.data);return result(out,status,"Bounded read observation did not complete");}
+ if(status!=AH_DONE){free(bytes.data);return result(out,status,bytes.failure?bytes.failure:"Bounded read observation did not complete");}
+ size_t original_size=bytes.size;
  if(bytes.size>output_capacity){
   size_t length=output_capacity;
   while(length&&((unsigned char)bytes.data[length]&0xc0)==0x80)length--;
@@ -96,14 +119,20 @@ static ah_status workspace_readonly_result_mode(files *s,J *plan,const ah_hooks 
  if(memchr(bytes.data,0,bytes.size)||!ah_utf8_text(bytes.data,bytes.size)){free(bytes.data);return result(out,AH_READ_FAILED,"Read observation is not UTF-8 text");}
  J *receipt=json_object_new_object();
  if(!receipt){free(bytes.data);return AH_FAILED;}
+ ah_status outcome=readonly_search_outcome(s,&bytes,receipt,
+  stages==1&&!sandbox_only&&readonly_grep_miss(json_object_array_get_idx(plan,0),&bytes));
  json_object_object_add(receipt,"output",json_object_new_string_len(bytes.data,(int)bytes.size));
  json_object_object_add(receipt,"outputLimitReached",json_object_new_boolean(bytes.truncated));
+ if(bytes.sha256[0]){
+  json_object_object_add(receipt,"sha256",json_object_new_string(bytes.sha256));
+  json_object_object_add(receipt,"fileBytes",json_object_new_int64((int64_t)original_size));
+ }
  json_object_object_add(receipt,"effectApplied",json_object_new_boolean(0));
  if(bytes.snapshot)json_object_object_add(receipt,"inputSnapshot",json_object_new_boolean(1));
  json_object_object_add(receipt,"execution",json_object_new_string("bounded_read_observation"));
  json_object_object_add(receipt,"exit_code",json_object_new_int(bytes.exit_code));
  const char *encoded=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);
- status=encoded&&strlen(encoded)<=cap?result(out,bytes.exit_code?AH_EXEC_FAILED:AH_DONE,encoded):result(out,AH_BUDGET,"Read observation exceeds output budget");
+ status=encoded&&strlen(encoded)<=cap?result(out,outcome,encoded):result(out,AH_BUDGET,"Read observation exceeds output budget");
  json_object_put(receipt);free(bytes.data);return status;
 }
 

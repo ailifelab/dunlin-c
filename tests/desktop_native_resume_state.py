@@ -127,7 +127,8 @@ def scenario(library, root, mode, baseline=False):
                     peer.requests.clear()
                     peer.primary_wire.clear()
                     peer.seeding = False
-                    limit = 14000 if mode == "projection-crossing" else 16384
+                    crossing_limit = 16000 if sys.platform == "darwin" else 14000
+                    limit = crossing_limit if mode == "projection-crossing" else 16384
                     policy = dict(modelLimit=limit, deploymentLimit=0, selectedLimit=limit, outputLimit=512,
                                   requestedOutput=256, reserve=128, strategy="semantic", automatic=True,
                                   threshold=.42 if mode == "projection-crossing" else .25,
@@ -164,7 +165,7 @@ def scenario(library, root, mode, baseline=False):
                 if peer.overflow:
                     assert initial_auxiliary >= 1
                 else:
-                    assert initial_auxiliary == (0 if mode == "projection-crossing" else 1)
+                    assert initial_auxiliary == (0 if mode == "projection-crossing" else 1), (mode, initial_auxiliary)
                 if not baseline:
                     proof = saved[VIEW]
                     assert len(proposal[VIEW_DIGEST]) == 64 and OPAQUE not in json.dumps(proof)
@@ -215,7 +216,18 @@ def scenario(library, root, mode, baseline=False):
                 assert OPAQUE not in json.dumps(peer.requests[-1])
             elif mode in ("missing", "changed", "transient-stored", "incompatible", "retry", "legacy-retry-route",
                           "projection-missing", "projection-corrupt"):
+                expected_reason = {
+                    "missing": "第 1 个工具提案（消息 2，工具：read_file）缺少模型原生续接块",
+                    "changed": "已保存的续接内容与其摘要不一致",
+                    "transient-stored": "临时输入",
+                    "incompatible": "原生续接块协议与当前协议 responses 不一致",
+                    "retry": "缺少模型原生续接块",
+                    "legacy-retry-route": "当前请求协议为 chat",
+                    "projection-missing": "上下文投影快照缺失",
+                    "projection-corrupt": "上下文投影快照与保存的校验摘要不一致",
+                }[mode]
                 assert result["status"] == "failed" and DETAIL in result["text"], result
+                assert expected_reason in result["text"], (mode, expected_reason, result["text"])
                 assert len(peer.requests) == 2 and current == saved and len(peer.auxiliary) == initial_auxiliary
             elif mode == "projection-source":
                 assert result["status"] == "budget" and "视图与当前续接历史不匹配" in result["text"], result

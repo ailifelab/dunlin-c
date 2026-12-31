@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
+from macos_language_support import SIMPLIFIED, language_bridge
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -205,10 +206,10 @@ source = stage / "context-strategy.swift"
 source.write_text("import Foundation\nimport SwiftUI\n" + extension_types + inventory + harness + selection + manager_selection + driver)
 binary = stage / "context-strategy"
 command = [
-    "xcrun", "swiftc", "-parse-as-library", "-swift-version", "5",
+    "xcrun", "swiftc", *language_bridge(stage), "-parse-as-library", "-swift-version", "5",
     "-target", "arm64-apple-macos26.0",
     "-module-cache-path", str(stage / "swift-cache"), str(source), "-o", str(binary),
 ]
 print("+", *command, flush=True)
 subprocess.run(command, check=True)
-sys.exit(subprocess.run([str(binary)], check=False).returncode)
+sys.exit(subprocess.run([str(binary), *SIMPLIFIED], check=False).returncode)

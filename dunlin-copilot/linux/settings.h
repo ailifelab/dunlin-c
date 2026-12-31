@@ -5,6 +5,8 @@
 GtkWidget *copilot_settings_new(LinuxClient *client);
 void copilot_settings_section(LinuxClient *,const char *);
 void copilot_settings_refresh(LinuxClient *client);
+/* GTK 主线程通知运行状态或身份默认权限变化。只更新受影响控件，不重建模型列表。 */
+void copilot_settings_chat_state(LinuxClient *client,gboolean permission_changed);
 /* Take no client lock before calling. Both results belong to the caller. */
 gchar *copilot_model_config(LinuxClient *client, gchar **credential);
 gchar *copilot_settings_default_model(LinuxClient *client);
@@ -24,5 +26,6 @@ gboolean copilot_settings_apply_theme(LinuxClient *client,const gchar *preferenc
 void copilot_settings_refresh_themes(LinuxClient *client);
 /* Native UI only: caller wipes returned secret; no IPC/tool exposure. */
 gchar *copilot_provider_credential(LinuxClient *,struct json_object *provider);
-void copilot_settings_choose_model(LinuxClient *,const char *model,const char *effort);
+/* 借用选择器中的模型和强度，同步在 GTK 主线程核对显示时的配置版本。 */
+void copilot_settings_choose_model(LinuxClient *,const char *model,const char *effort,gint64 revision);
 #endif

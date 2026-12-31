@@ -1,0 +1,3 @@
+set -eu
+base=dunlin-copilot/macos/Sources/DunlinApp
+shasum -a 256 tests/q23-schedule/* tests/cli_desktop_{controls,plans,goal,schedules,schedule_owner}.py tests/{macos_goal_worker,desktop_goal,desktop_goal_tools,desktop_goal_round,desktop_live_goal_permissions,desktop_plan_review,desktop_schedule_catalog,desktop_schedule_delivery,desktop_skill_draft_management,desktop_fixture_sqlite,desktop_catalog_native_fixture}.py "$base"/Chat/Chat{Goal,Schedule}View.swift "$base"/Workspace/WorkspaceStore.swift include/dunlin/{desktop,desktop_schedule,knowledge}.h reports/q22/parity/MATRIX.md docs/q22-macos.md reports/q22/REPORT.md

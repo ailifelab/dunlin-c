@@ -162,7 +162,7 @@ static ah_status invoke(docker_job *job,const ah_hooks *hooks,size_t cap,char **
   J *receipt=json_object_new_object();text(receipt,"project",job->project);text(receipt,"action",job->action);text(receipt,"output",bytes);text(receipt,"outputSha256",digest);json_object_object_add(receipt,"exit_code",json_object_new_int(exit_code));json_object_object_add(receipt,"outputLimitReached",json_object_new_boolean(used==cap));
   if(!strcmp(job->action,"docker_compose_ps")){
    text(receipt,"projectActions",
-        "For stop or removal call capabilities query docker.version then host_exec with exactly two fields: program /usr/local/bin/docker and argv. Omit timeout_ms, cwd and env. "
+        "For stop or removal call host_exec with exactly two fields: program /usr/local/bin/docker and argv. Omit timeout_ms, cwd and env. "
         "Stop only: argv [compose,-f,ABSOLUTE_COMPOSE_PATH,stop,SERVICE]. "
         "Individual cleanup: use [dunlin-project,containers] or [dunlin-project,images] for full IDs then "
         "[dunlin-project,rm,FULL_CONTAINER_ID] or [dunlin-project,rmi,sha256:FULL_IMAGE_ID]. "

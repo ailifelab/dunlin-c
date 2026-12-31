@@ -55,9 +55,14 @@ if(recoveryStreams){
  const diagnostics=fsSync.createWriteStream(null,{fd:2,autoClose:false});
  globalThis.console=new Console({stdout:diagnostics,stderr:diagnostics});
 }else console.log=(...args)=>console.error(...args);
-function owned(scope,key,value,registry){
+function ownerOf(scope){
  let fiber=scope.fiber,owner=owners.get(fiber);while(!owner&&fiber.parent?.fiber&&fiber.parent.fiber!==fiber){fiber=fiber.parent.fiber;owner=owners.get(fiber)}
- if(!owner)throw Error('unowned contribution');const full=owner+':'+key;if(registry.has(full))throw Error('duplicate contribution');
+ if(!owner)throw Error('unowned contribution');
+ return owner;
+}
+function owned(scope,key,value,registry){
+ const owner=ownerOf(scope);
+ const full=owner+':'+key;if(registry.has(full))throw Error('duplicate contribution');
  registry.set(full,{owner,value});scope.fiber.effect(()=>()=>registry.delete(full));return full;
 }
 function descriptorValid(d){
@@ -99,12 +104,14 @@ class NativeThemes extends Service {
 }
 new NativeThemes(root);
 const {installRoutes}=await import('./routes.mjs');
-const routes=installRoutes(root,{owned,commands,contributions,observe:id=>services.observe(id)});
+const routes=installRoutes(root,{owned,ownerOf,commands,contributions,observe:id=>services.observe(id),
+ drainLookup:(owner,args)=>macCommands?.isMarketLookup(metadata.get(owner),args)});
 
 const {installQuestions}=await import('./questions.mjs');
 const questions=installQuestions(root);
 const {nativeBridge}=await import('./native_bridge.mjs');
 const native=nativeBridge();
+const macCommands=process.platform==='darwin'&&native.available?await import('./macos_commands.mjs'):null;
 const {composeServices}=await import('./services.mjs');
 const {toolAttachmentTransport}=await import('./tool_attachments.mjs');
 const services=await composeServices(root,{owned,commands,contributions,native});
@@ -154,13 +161,18 @@ const methods={
      const definition=JSON.parse(fsSync.readFileSync(file,'utf8'));ctx.theme.register(definition);
     }
    };
-   const result=shape.apply(ctx,config);if(result&&typeof result.then==='function')return result.then(value=>{projectThemes();return value});projectThemes();return result;
+   const finish=value=>{
+    projectThemes();
+    macCommands?.register(ctx,{root,routes,contributions,owner:p.id,digest:p.packageDigest});
+    return value;
+   };
+   const result=shape.apply(ctx,config);return result&&typeof result.then==='function'?result.then(finish):finish(result);
   }};
   // The reviewed plugin is installed by Dunlin’s immutable package store.
   // Its own documented managed mode leaves package updates with that owner.
   const config=descriptor?.name==='dsh-our-free-model'&&['2.8.9','2.9.0','2.9.1'].includes(descriptor.version)
    ? {...p.config,distribution:'managed'} : p.config ?? {};
-  let fiber;try {fiber=await root.plugin(wrapped,config);if(!fiber||fiber.state!==FiberState.ACTIVE)throw Error('plugin did not activate');let packageName='';try{packageName=JSON.parse(await fs.readFile(path.join(base,'package.json'),'utf8')).name}catch{}metadata.set(p.id,{name:packageName});plugins.set(p.id,fiber);return {id:p.id,state:'active'}}catch(error){if(fiber)await fiber.dispose();throw error}
+  let fiber;try {fiber=await root.plugin(wrapped,config);if(!fiber||fiber.state!==FiberState.ACTIVE)throw Error('plugin did not activate');let packageName='';try{packageName=JSON.parse(await fs.readFile(path.join(base,'package.json'),'utf8')).name}catch{}metadata.set(p.id,{name:packageName,digest:p.packageDigest});plugins.set(p.id,fiber);return {id:p.id,state:'active'}}catch(error){if(fiber)await fiber.dispose();throw error}
  },
  // Native lifecycle bookkeeping only. Never dispatch through a plugin command
  // or return its response, error message, headers, or body.

@@ -28,8 +28,14 @@ static J *client_jobs(dc_store *s,J *r){
   const char *state=(const char*)sqlite3_column_text(q,0);int live=eq(state,"queued")||eq(state,"running")||eq(state,"waiting")||eq(state,"cancel_requested");
   if(eq(method,"jobs.observe")){value=json_object_new_object();json_object_object_add(value,"text",json_object_new_string((const char*)sqlite3_column_text(q,1)));json_object_object_add(value,"gapBefore",json_object_new_boolean(sqlite3_column_int(q,2)));json_object_object_add(value,"streaming",json_object_new_boolean(live));if(eq(state,"failed")||eq(state,"interrupted"))json_object_object_add(value,"error",json_object_new_string(eq(state,"interrupted")?"执行已中断，请核对原始会话":(const char*)sqlite3_column_text(q,3)));sqlite3_finalize(q);}
   else if(eq(method,"jobs.kill")){
-   sqlite3_finalize(q);char call[65]="";if(!terminal_audit_begin(s,r,method,call))return fail("invocation_audit_unavailable");dl_agent_scheduler *queue=dl_agent_scheduler_open(s->db,"local",2);int ok=queue&&dl_agent_cancel(queue,job)==DL_SCHED_OK;dl_agent_scheduler_close(queue);
-   q=prep(s,"UPDATE extension_calls SET status=?,finished=unixepoch() WHERE id=? AND status='running'");if(q){bind(q,1,ok?"reported":"reported_failure");bind(q,2,call);}if(!step(q))return fail("invocation_finalization_failed");if(!ok)return fail("job_cancel_failed");value=json_object_new_boolean(1);
+   /* 调度器接受幂等取消。页面必须区分已结束、正在停止与本次新请求。 */
+   if(!live||eq(state,"cancel_requested")){sqlite3_finalize(q);return fail("job_not_cancellable");}
+   sqlite3_finalize(q);char call[65]="";if(!terminal_audit_begin(s,r,method,call))return fail("invocation_audit_unavailable");dl_agent_scheduler *queue=dc_desktop_scheduler(s);int ok=queue&&dl_agent_cancel(queue,job)==DL_SCHED_OK;dl_agent_scheduler_close(queue);
+   q=prep(s,"UPDATE extension_calls SET status=?,finished=unixepoch() WHERE id=? AND status='running'");
+   if(q){bind(q,1,ok?"reported":"reported_failure");bind(q,2,call);}
+   if(!step(q)||sqlite3_changes(s->db)!=1)return fail("invocation_finalization_failed");
+   if(!ok)return fail("job_cancel_failed");
+   value=json_object_new_boolean(1);
   }else {sqlite3_finalize(q);return fail("native_action_unsupported");}
  }
  J *out=json_object_new_object();json_object_object_add(out,"value",value);return reply(1,NULL,out);

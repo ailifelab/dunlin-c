@@ -1,10 +1,18 @@
 """A model-fixture assertion must fail its controlling test, even in a worker."""
 import unittest
+from unittest.mock import patch
 import threading
 from mock_model import MockServer
 
 
 class FixtureFailures(unittest.TestCase):
+    def test_bind_failure_survives_cleanup(self):
+        denied = PermissionError('fixture bind denied')
+        with patch.object(MockServer, 'server_bind', side_effect=denied):
+            with self.assertRaises(PermissionError) as caught:
+                MockServer()
+        self.assertIs(caught.exception, denied)
+
     def test_delayed_worker_failure_reaches_controller(self):
         server = MockServer.__new__(MockServer)
         server.errors, server.workers = [], []

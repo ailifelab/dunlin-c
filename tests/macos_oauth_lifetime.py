@@ -9,7 +9,11 @@ owner = source[source.index("final class AccountAuthorizationSessions {"):source
 source = (root / "Workspace/WorkspaceStore.swift").read_text()
 start = source.index("  var identityEpoch: Int64 = 0")
 end = source.index("\n  }", source.index("  func authorizationSessions()", start)) + 4
-host = source[start:end]
+# 仅提取身份变更时的账户释放语句，其他界面状态由应用持有。
+reset = source.index("        accountAuthorizationSessions = nil", start, end)
+property_start = source.index("  private var accountAuthorizationSessions:", reset, end)
+host = source[start:source.index("        cancelGoalWake()", start, reset)]
+host += source[reset:source.index("\n",reset)] + "\n      }\n    }\n  }\n" + source[property_start:end]
 output = Path(sys.argv[1])
 swift = output / "lifetime.swift"
 swift.write_text(r"""

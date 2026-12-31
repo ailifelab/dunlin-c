@@ -32,8 +32,8 @@ extension WorkspaceStore {
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
-    panel.prompt = "选择此聊天的工作区"
-    panel.message = "选择仅供此聊天使用的目录。文件修改与命令执行仍需要相应授权。"
+    panel.prompt = appText("chat_workspace.select_chat_workspace_a5139c7e1")
+    panel.message = appText("chat_workspace.select_directory_chat_2f0d7097a")
     if chat.workspaceAvailable == true, !chat.workspace.isEmpty {
       panel.directoryURL = URL(fileURLWithPath: chat.workspace, isDirectory: true)
     }
@@ -94,12 +94,12 @@ extension WorkspaceStore {
   }
   private func workspaceBindingError(_ code: String?) -> String {
     switch code {
-    case "active_checkpoint": return "此聊天仍有未完成的回合，请先处理恢复状态。"
-    case "workspace_review_stale": return "聊天、目录或项目属性已变化，请重新检查后确认。"
-    case "invalid_workspace_path": return "目录不可访问，或与应用私有数据目录重叠，请选择独立的文件夹。"
-    case "project_workspace_required": return "项目聊天需要工作区。"
-    case "invalid_workspace_checkpoint_or_binding": return "聊天工作区或原始记录不可核对，数据保留，请先检查恢复状态。"
-    default: return "未能更改聊天工作区：" + (code ?? "本地存储错误")
+    case "active_checkpoint": return appText("chat_workspace.chat_still_3767528a0")
+    case "workspace_review_stale": return appText("chat_workspace.chats_directories_item_propert_8c6d84d02")
+    case "invalid_workspace_path": return appText("chat_workspace.directory_accessible_3309797fa")
+    case "project_workspace_required": return appText("chat_workspace.project_chats_require_workspac_1089e1444")
+    case "invalid_workspace_checkpoint_or_binding": return appText("chat_workspace.chat_workspaces_original_recor_9ec2e8a81")
+    default: return appText("chat_workspace.couldnt_change_chat_workspace_e24ea7695") + (code ?? appText("chat_workspace.local_storage_error_2fccea00f"))
     }
   }
 }
@@ -108,26 +108,26 @@ struct ChatWorkspaceView: View {
   @EnvironmentObject var store: WorkspaceStore
   let review: ChatWorkspaceReview
   private var operationTitle: String {
-    if review.path.isEmpty { return "清除此聊天的工作区" }
-    return review.currentPath.isEmpty ? "设置此聊天的工作区" : "重新关联此聊天的工作区"
+    if review.path.isEmpty { return appText("chat_workspace.clear_working_area_5087f4c1b") }
+    return review.currentPath.isEmpty ? appText("chat_workspace.set_working_area_5a8f53468") : appText("chat_workspace.reconnect_chat_workspace_6b07ff169")
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 24) {
       Text(operationTitle).font(.title.weight(.semibold))
-      Text(review.path.isEmpty ? "清除后仍可聊天。读取指定的外部文件时可重新申请临时授权。" :
-        "这个目录用于此聊天后续的文件与命令操作。")
+      Text(review.path.isEmpty ? appText("chat_workspace.still_chat_after_bc3aca0b8") :
+        appText("chat_workspace.directory_used_051f9d868"))
         .font(.callout).foregroundStyle(.secondary)
       VStack(alignment: .leading, spacing: 18) {
-        folder("当前聊天工作区", path: review.currentPath)
+        folder(appText("chat_workspace.chat_workspace_9ee0048f1"), path: review.currentPath)
         Divider()
-        folder("新工作区", path: review.path)
+        folder(appText("chat_workspace.new_workspace_321ec9bb6"), path: review.path)
       }.padding(20).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
       VStack(alignment: .leading, spacing: 12) {
-        Label(review.canApply ? "可以确认这次更改" : "请先处理未完成的回合",
+        Label(review.canApply ? appText("chat_workspace.we_confirm_change_5ae75fa9b") : appText("chat_workspace.process_unfinished_rounds_firs_d1db9ad0d"),
               systemImage: review.canApply ? "checkmark.circle" : "exclamationmark.triangle")
           .font(.headline)
-        Text("\(review.messageCount) 条原始记录、已执行操作和当前草稿会保留。")
-        Text("不会复制文件或重跑历史工具。后续修改文件、执行命令仍按操作授权。")
+        Text(appText("chat_workspace.original_records_implemented_o_60e17fd71", "\(review.messageCount)"))
+        Text(appText("chat_workspace.do_copy_files_140f411fc"))
       }.font(.callout).foregroundStyle(review.canApply ? Color.accentColor : .orange)
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
@@ -136,10 +136,10 @@ struct ChatWorkspaceView: View {
           .accessibilityIdentifier("workspace.review.error")
       }
       HStack {
-        Button("重新检查") { store.previewChatWorkspace(chat: review.chat, path: review.path) }
+        Button(appText("model_switch.recheck_c25fb86b1")) { store.previewChatWorkspace(chat: review.chat, path: review.path) }
         Spacer()
-        Button("取消", action: store.cancelChatWorkspaceReview).keyboardShortcut(.cancelAction)
-        Button(store.workspaceSaving ? "正在保存…" : operationTitle) { store.applyChatWorkspace(review) }
+        Button(appText("common.cancel"), action: store.cancelChatWorkspaceReview).keyboardShortcut(.cancelAction)
+        Button(store.workspaceSaving ? appText("remote_hosts_settings.saving_6bdb44350") : operationTitle) { store.applyChatWorkspace(review) }
           .buttonStyle(.borderedProminent).disabled(!review.canApply).keyboardShortcut(.defaultAction)
           .accessibilityIdentifier("workspace.review.apply")
       }.disabled(store.workspaceSaving || store.workspacePlanning)
@@ -149,7 +149,7 @@ struct ChatWorkspaceView: View {
   private func folder(_ title: String, path: String) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(title).font(.caption).foregroundStyle(.secondary)
-      Label(path.isEmpty ? "未设置工作区" : path, systemImage: "folder").font(.callout).textSelection(.enabled)
+      Label(path.isEmpty ? appText("chat_workspace.no_workspace_selected_ed50070ec") : path, systemImage: "folder").font(.callout).textSelection(.enabled)
     }
   }
 }

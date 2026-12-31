@@ -8,6 +8,8 @@
  " LEFT JOIN run_records r ON r.chat=c.id AND r.id=CASE WHEN m.active<>0 THEN CASE WHEN json_valid(c.state) THEN json_extract(c.state,'$._dunlin_run') END END "
 #define DC_CHAT_MODEL_ID \
  "COALESCE(CASE WHEN m.active<>0 THEN CASE WHEN json_valid(r.snapshot) THEN CASE WHEN json_type(r.snapshot,'$._public_settings.desktop_profile_id')='text' THEN NULLIF(json_extract(r.snapshot,'$._public_settings.desktop_profile_id'),'') END END END,NULLIF(m.model,''))"
+/* 原生侧栏与只读分页在相同更新时间下也要保持同序。 */
+#define DC_CHAT_LIST_ORDER " ORDER BY COALESCE(m.pinned,0) DESC,c.updated DESC,c.rowid DESC"
 /* A finished unknown outcome with a pending effect cannot dispatch again.
  * Keep its recovery checkpoint active without locking the model registry. */
 #ifdef __APPLE__

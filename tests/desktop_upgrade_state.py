@@ -23,7 +23,7 @@ try:
   ok('projects.create',id='upgrade-project',name='Owned upgrade project',path=str(work),instructions='Retain exact project instructions 中文',model=model['id'],policy='ask',context=[])
   assert lib.dc_add_chat(h,b'upgrade-chat',b'Owned upgrade history',str(work).encode())
   ok('chats.update',id='upgrade-chat',field='model',value=model['id'])
-  cfg=dict(ok('config.model',id=model['id'],revision=registry['revision']),stream=False,desktop_tools='none')
+  cfg=dict(ok('config.model',id=model['id'],revision=registry['revision']),stream=False,desktop_tools='noTools')
   result=decode(lib.dc_run(h,b'upgrade-chat',json.dumps(cfg).encode(),b'Keep owned history through upgrade.',None));assert result['status']=='completed',result
   server.shutdown();server.server_close()
  def snapshot():return dict(config=ok('config.list'),project=ok('projects.list'),chat=ok('chats.metadata',id='upgrade-chat'),messages=decode(lib.dc_messages(h,b'upgrade-chat')))

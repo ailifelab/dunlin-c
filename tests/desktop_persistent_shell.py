@@ -154,7 +154,16 @@ try:
             assert {RUN,CLOSE,STATUS} <= schemas['initial shell status']
             allow = False
             denied = dict(command='printf denied > denied.txt')
-            assert run('deny launch',RUN,denied)['status']=='denied'
+            if sys.argv[2:] == ['--policy-only']:
+                for i, settings in enumerate([dict(desktop_persistent_shell=False),
+                        dict(desktop_tools='readOnly'),dict(desktop_tools='noTools')]):
+                    forged = run(f'forged {i}',RUN,denied,**settings)
+                    assert forged['status']=='failed' and forged['text'] in ('unknown or disabled tool','tool disabled by project policy'), (i,forged)
+                    assert not approvals and not (work/'denied.txt').exists()
+                print('PASS hidden sessions reject forged calls and writable sessions expose status')
+                sys.exit(0)
+            decision = run('deny launch',RUN,denied)
+            assert decision['status']=='denied',(decision,approvals)
             assert approvals==[(RUN,denied)] and not (work/'denied.txt').exists()
             allow = True
             lease_timeout('new shell expires before dispatch',

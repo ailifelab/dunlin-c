@@ -1,0 +1,9 @@
+{"running":2,"queued":0,"waiting":0,"succeeded":0,"failed":0,"cancelled":0,"interrupted":0,"unknown":0}
+["running","running"]
+["running","succeeded"]
+["failed","succeeded"]
+["unknown","cancelled"]
+["running","queued","waiting","succeeded","failed","cancelled","interrupted","unknown"]
+["PRIVATE"]
+[]
+["running","running","running","running","running","running","running","running","running"]

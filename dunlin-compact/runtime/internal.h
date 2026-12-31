@@ -21,6 +21,7 @@ typedef struct {
     dunlin_profile base, active;
     const char *active_id;
     int show_reasoning;
+    int tool_surface_legacy; /* 1 = 保留 DSH 兼容的旧封装工具在模型清单之外仍可见 */
     ah_limits limits;
     const char *system_prompt, *tool_result_prompt, *tool_result_for; /* borrowed from document */
     char workspace[PATH_MAX], sessions[PATH_MAX];

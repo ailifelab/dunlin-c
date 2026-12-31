@@ -2,7 +2,6 @@
 #define DUNLIN_CONFIG_REGISTRY_H
 #include "internal.h"
 int dc_config_schema(dc_store *);
-int dc_config_provider_valid(struct json_object *);
 /* Stage the picker control on an owned registry model. Returns 1 for a
  * change, 0 for an unchanged model, -1 for an unsupported control, or -2
  * for an allocation failure. On error discard the local snapshot. */

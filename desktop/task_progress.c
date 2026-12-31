@@ -1,26 +1,12 @@
 #include "task_progress.h"
 #include "dunlin/agent_progress.h"
 #include "dunlin/compact/json.h"
-#include <string.h>
+#include "../modules/json_fields.h"
 
 typedef struct json_object J;
 
-static J *get(J *o,const char *key)
+static const char *identity(const char *text)
 {
-    J *value=NULL;
-    if(json_object_is_type(o,json_type_object))json_object_object_get_ex(o,key,&value);
-    return value;
-}
-
-static const char *string(J *value)
-{
-    const char *text=json_object_is_type(value,json_type_string)?json_object_get_string(value):NULL;
-    return text&&strlen(text)==(size_t)json_object_get_string_len(value)?text:NULL;
-}
-
-static const char *identity(J *value)
-{
-    const char *text=string(value);
     return text&&*text&&strlen(text)<=64&&
         strspn(text,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(text)?text:NULL;
 }
@@ -83,7 +69,7 @@ static J *project(sqlite3_stmt *q,int column,int64_t sequence,size_t limit)
 
 static J *chat_progress(dc_store *s,J *request,int history)
 {
-    const char *chat=identity(get(request,"chat"));
+    const char *chat=identity(str(request,"chat"));
     int64_t sequence;
     size_t limit=history?page_limit(request):0;
     if(!chat||!cursor(request,history?"before":"through",history?1:0,&sequence)||(history&&!limit))return NULL;
@@ -102,7 +88,7 @@ static J *chat_progress(dc_store *s,J *request,int history)
  * visible project chat using its latest project job and never merge Todo IDs. */
 static J *project_agents(dc_store *s,J *request)
 {
-    const char *project_id=identity(get(request,"project"));
+    const char *project_id=identity(str(request,"project"));
     int64_t before;
     size_t limit=page_limit(request);
     if(!project_id||!limit||!cursor(request,"before",1,&before))return NULL;
@@ -154,7 +140,7 @@ static J *project_agents(dc_store *s,J *request)
 
 J *dc_task_progress_request(dc_store *s,J *request)
 {
-    const char *op=string(get(request,"op"));
+    const char *op=str(request,"op");
     if(!s||!op)return NULL;
     if(!strcmp(op,"chat.progress"))return response(chat_progress(s,request,0));
     if(!strcmp(op,"chat.progress.history"))return response(chat_progress(s,request,1));

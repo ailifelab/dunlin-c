@@ -1,13 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat_followups.h"
 #include "agents.h"
+#ifdef __APPLE__
+#include "project_files.h"
+#include "workspace_commands.h"
+#include "remote_ssh.h"
+#endif
 #include "chat_workspace.h"
 #include "extensions.h"
 #include "grants.h"
 #include "knowledge.h"
 #include "config_registry.h"
 #include "model_helpers.h"
-#include "dunlin/agent_scheduler.h"
+#include "agent_limits.h"
 #include "dunlin/agent_schema.h"
 #include "dunlin/account_credentials.h"
 #include "dunlin/agent_mailbox.h"
@@ -17,9 +22,36 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../modules/json_fields.h"
 typedef struct json_object J;
-typedef struct {unsigned remaining;uint64_t deadline;const dc_model_vault *vault;const char *ordinary_run;const dc_model_vault *embedding_vault;} delegation_budget;
-typedef struct {dl_agent_mailbox *mail;dl_agent_message *messages;size_t count,claimed;char claim[96],workflow_stage[65];const char *chat,*project,*input;int committed,ordinary,queued_turn;const char *job,*model,*settings,*secret,*original_text,*task,*native_text,*native_id,*knowledge_text;int64_t generation;const dc_hooks *hooks;delegation_budget *budget;J *structured_schema,*structured_value;dc_live_permissions *live_permissions;} delivery;
+typedef struct {
+    unsigned previous_state[8];
+    const dc_hooks *observer;
+    unsigned count;
+    char jobs[8][49];
+    unsigned unknown[8];
+} child_activity;
+typedef struct {
+    child_activity activity;
+    unsigned remaining;
+    uint64_t deadline;
+    const dc_model_vault *vault;
+    const char *ordinary_run;
+    const dc_model_vault *embedding_vault;
+    const char *review_user,*review_model;
+#ifdef __APPLE__
+    unsigned concurrency,seconds;
+    void (*on_claim)(void *);
+    void *claim_context;
+    dc_project_pair *pair;
+    int managed,wait_for_slot;
+#endif
+} delegation_budget;
+typedef struct {dl_agent_mailbox *mail;dl_agent_message *messages;size_t count,claimed;char claim[96],workflow_stage[65];const char *chat,*project,*input;int committed,ordinary,queued_turn;const char *job,*model,*settings,*secret,*original_text,*task,*native_text,*native_id,*knowledge_text;int64_t generation;const dc_hooks *hooks;delegation_budget *budget;J *structured_schema,*structured_value;dc_live_permissions *live_permissions;
+#ifdef __APPLE__
+    dc_store *worker; /* 只在本次执行线程内借用，派发给并行线程的取消信号通过原子标志转发。 */
+#endif
+} delivery;
 typedef struct {
     const char *chat,*project;
     int64_t sequence,generation;
@@ -29,19 +61,91 @@ static const char delegated_prefix[]="child-";
 static uint64_t now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;}
 static char *execute_job(dc_store *,const char *,const char *,const char *,const dc_hooks *,
     delegation_budget *,J *,const manual_launch *);
+/* 只统计这次根调用实际接纳的子任务。嵌套委派共用预算，挂起的父任务不能算作运行中。 */
+static void child_snapshot(delegation_budget *budget,dc_store *store,const char *uncertain){
+#ifdef __APPLE__
+    child_activity *a=&budget->activity;
+    if(!a->count||!a->observer||!a->observer->event)return;
+    const char *states[]={"queued","running","waiting","succeeded","failed","cancelled","interrupted","unknown","cancel_requested"};
+    unsigned counts[8]={0},current[8]={0};
+    /* 一条语句读取同一快照。不允许把父级交出租约前的状态拼到叶子取得租约之后。
+     * 仅查询当前运行已登记的标识，不为进度轮询复制任务正文。 */
+    sqlite3_stmt *query=NULL;
+    const char *sql="WITH requested(n,id) AS (VALUES(0,?1),(1,?2),(2,?3),(3,?4),(4,?5),(5,?6),(6,?7),(7,?8))"
+        " SELECT r.n,CASE WHEN result.status='unknown' OR f.reason='effect_unknown' THEN 'unknown'"
+        " WHEN j.state='succeeded' AND f.reason IS NOT NULL THEN 'failed' ELSE j.state END"
+        " FROM requested r LEFT JOIN agent_jobs j ON j.id=r.id"
+        " LEFT JOIN agent_job_results result ON result.job=r.id"
+        " LEFT JOIN agent_job_failures f ON f.job=r.id WHERE r.id IS NOT NULL";
+    if(sqlite3_prepare_v2(store->db,sql,-1,&query,NULL)!=SQLITE_OK)return;
+    int ok=1;
+    for(unsigned i=0;i<a->count;i++){
+        if(uncertain&&!strcmp(a->jobs[i],uncertain))a->unknown[i]=1;
+        if(sqlite3_bind_text(query,(int)i+1,a->jobs[i],-1,SQLITE_STATIC)!=SQLITE_OK)ok=0;
+    }
+    int rc=SQLITE_ERROR;
+    unsigned rows=0;
+    while(ok&&(rc=sqlite3_step(query))==SQLITE_ROW){
+        unsigned i=(unsigned)sqlite3_column_int(query,0);
+        if(i>=a->count||current[i])break;
+        const char *state=(const char *)sqlite3_column_text(query,1);
+        unsigned k=7;
+        if(!a->unknown[i]&&state&&strlen(state)==(size_t)sqlite3_column_bytes(query,1))
+            for(unsigned n=0;n<sizeof states/sizeof *states;n++)if(!strcmp(state,states[n])){k=n;break;}
+        current[i]=k+1;
+        /* 正在取消仍持有执行槽。汇总保留旧字段，明细显示正在取消。 */
+        counts[k==8?1:k]++;
+        rows++;
+    }
+    sqlite3_finalize(query);
+    if(rc!=SQLITE_DONE||rows!=a->count)return;
+    if(!memcmp(current,a->previous_state,sizeof current))return;
+    J *summary=json_object_new_object();
+    if(!summary)return;
+    for(unsigned i=0;i<8;i++){
+        J *value=json_object_new_int((int)counts[i]);
+        if(!value||json_object_object_add(summary,states[i],value)){
+            json_object_put(value);json_object_put(summary);return;
+        }
+    }
+    /* 仅发送按接纳顺序排列的状态，不对外暴露任务文本或工作区。 */
+    J *details=json_object_new_array();
+    if(!details){json_object_put(summary);return;}
+    for(unsigned i=0;i<a->count;i++){
+        J *state=json_object_new_string(states[current[i]-1]);
+        if(!state||json_object_array_add(details,state)){
+            json_object_put(state);json_object_put(details);json_object_put(summary);return;
+        }
+    }
+    const char *counts_json=json_object_to_json_string_ext(summary,JSON_C_TO_STRING_PLAIN);
+    const char *states_json=json_object_to_json_string_ext(details,JSON_C_TO_STRING_PLAIN);
+    if(!counts_json||!states_json){json_object_put(summary);json_object_put(details);return;}
+    a->observer->event(a->observer->user,"agent.children",counts_json);
+    a->observer->event(a->observer->user,"agent.children.states",states_json);
+    json_object_put(summary);
+    /* 两份进度均发出后才去重，构造失败时允许下次补发。 */
+    memcpy(a->previous_state,current,sizeof current);
+    json_object_put(details);
+#else
+    (void)budget;(void)store;(void)uncertain;
+#endif
+}
 static char *execute(dc_store *s,const char *job,const char *settings,const char *secret,
     const dc_hooks *hooks,delegation_budget *budget,J *schema){
     return execute_job(s,job,settings,secret,hooks,budget,schema,NULL);
 }
 static const char structured_receipt[]="{\"recorded\":true}";
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static int id(const char *s){return s&&*s&&strlen(s)<=64&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(s);}
 static void text(J *o,const char *k,const char *s){json_object_object_add(o,k,json_object_new_string(s?s:""));}
 static J *reply(J *data,const char *error){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(!error));if(error)text(o,"error",error);else json_object_object_add(o,"data",data);return o;}
 static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;return q;}
 static void bind(sqlite3_stmt *q,int i,const char *v){sqlite3_bind_text(q,i,v,-1,SQLITE_TRANSIENT);}
-static dl_agent_scheduler *scheduler(dc_store *s){dl_agent_scheduler *q=dl_agent_scheduler_open(s->db,"local",2);dl_agent_scheduler_external_load(q,dc_helpers_running,s);return q;}
+#ifdef __APPLE__
+#include "agent_limits.inc"
+#include "agent_failure.inc"
+#include "agent_effect.inc"
+#endif
+static dl_agent_scheduler *scheduler(dc_store *s){dl_agent_scheduler *q=dc_desktop_scheduler(s);dl_agent_scheduler_external_load(q,dc_helpers_running,s);return q;}
 static const char desktop_claim_prefix[]="desktop-turn-";
 static dl_agent_mailbox *mailbox(dc_store *s){return dl_agent_mailbox_open(s->db,"local",16384,256);}
 static int flush_reports(dc_store *s,dl_agent_scheduler *queue);
@@ -77,10 +181,18 @@ static int ordinary_job(dc_store *s,const char *job){
     return rc==SQLITE_ROW?1:rc==SQLITE_DONE?0:-1;
 }
 int dc_agents_initialize(dc_store *s){
+#ifdef __APPLE__
+    if(!agent_limits_initialize(s))return 0;
+#endif
     dl_agent_scheduler *q=scheduler(s);dl_agent_mailbox *m=mailbox(s);int ok=q&&m&&dl_agent_scheduler_recover(q)==DL_SCHED_OK&&
         dl_agent_mailbox_recover_claims(m,desktop_claim_prefix)==DL_MAIL_OK;
     if(ok)ok=sqlite3_exec(s->db,
       "CREATE TABLE IF NOT EXISTS agent_job_results(job TEXT PRIMARY KEY,status TEXT NOT NULL,finished INTEGER NOT NULL DEFAULT(unixepoch()));"
+#ifdef __APPLE__
+      "CREATE TABLE IF NOT EXISTS agent_job_failures(job TEXT PRIMARY KEY,reason TEXT NOT NULL);"
+      "CREATE TRIGGER IF NOT EXISTS agent_job_failure_delete AFTER DELETE ON agent_jobs"
+      " BEGIN DELETE FROM agent_job_failures WHERE job=OLD.id;END;"
+#endif
       "CREATE TABLE IF NOT EXISTS agent_ordinary_jobs(job TEXT PRIMARY KEY);"
       "CREATE TRIGGER IF NOT EXISTS agent_ordinary_job_delete AFTER DELETE ON agent_jobs"
       " BEGIN DELETE FROM agent_ordinary_jobs WHERE job=OLD.id;END;"
@@ -118,9 +230,20 @@ int dc_agents_initialize(dc_store *s){
       "CREATE TRIGGER IF NOT EXISTS agent_view_settled AFTER UPDATE OF state ON agent_jobs WHEN NEW.state<>OLD.state BEGIN UPDATE agent_job_views SET finished=CASE WHEN NEW.state IN('succeeded','failed','cancelled','interrupted') THEN unixepoch() ELSE NULL END WHERE job=NEW.id;END;"
       /* Existing jobs have unknown registration time; never invent it. */
       "INSERT OR IGNORE INTO agent_job_views(job,registered) SELECT id,0 FROM agent_jobs;",NULL,NULL,NULL)==SQLITE_OK;
+#ifdef __APPLE__
+    if(ok)ok=agent_descendant_limits_initialize(s);
+#endif
     if(ok)ok=recover_reports(s,q);
     if(ok)ok=workflow_record_notices(s,NULL);
+#ifdef __APPLE__
+    if(ok){
+        int delivered=flush_reports(s,q);
+        s->opening_reports_state=delivered<0?DC_OPENING_REPORTS_FAILED:DC_OPENING_REPORTS_READY;
+        s->opening_reports_delivered=delivered<0?0:delivered;
+    }
+#else
     if(ok)flush_reports(s,q);
+#endif
     dl_agent_scheduler_close(q);dl_agent_mailbox_close(m);return ok;
 }
 static int tree_scope(dc_store *s,const char *project,const char *parent){
@@ -194,6 +317,9 @@ static J *jobs(dc_store *s,J *r){
         json_object_object_add(v,keys[i],i==6||i==9||i==14?json_object_new_int64(sqlite3_column_int64(q,i)):
             i==12||i>=15?json_object_new_boolean(sqlite3_column_int(q,i)):
             json_object_new_string((const char*)sqlite3_column_text(q,i)));
+#ifdef __APPLE__
+    project_agent_failure(s,v);
+#endif
     last=sqlite3_column_int64(q,9);
     json_object_array_add(rows,v);
  }
@@ -259,9 +385,20 @@ static int publish_fork(dc_store *s,void *raw){
     if(fork->origin_run){
         sqlite3_stmt *q=prep(s,
             "INSERT INTO agent_ordinary_delegations(job,run) SELECT ?,?2 WHERE EXISTS("
-            " SELECT 1 FROM chats WHERE id=?3 AND json_extract(state,'$._dunlin_run')=?2"
+            " SELECT 1 FROM chats WHERE id=?3 AND "
+#ifdef __APPLE__
+            " COALESCE(json_extract(state,'$._dunlin_delegate_root'),json_extract(state,'$._dunlin_run'))=?2"
+#else
+            " json_extract(state,'$._dunlin_run')=?2"
+#endif
             " AND json_extract(state,'$.active')=1)"
-            " AND (SELECT count(*) FROM agent_ordinary_delegations WHERE run=?2)<8");
+            " AND (SELECT count(*) FROM agent_ordinary_delegations WHERE run=?2)<"
+#ifdef __APPLE__
+            "(SELECT children FROM desktop_agent_limits WHERE singleton=1)"
+#else
+            "8"
+#endif
+            );
         if(q){bind(q,1,j->id);bind(q,2,fork->origin_run);bind(q,3,fork->source);}
         int ok=q&&sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
         sqlite3_finalize(q);
@@ -297,11 +434,12 @@ static int publish_fork(dc_store *s,void *raw){
     sqlite3_finalize(q);
     return ok;
 }
-static J *create(dc_store *s,J *r,const delivery *active_parent,int live){
+static J *create_with_access(dc_store *s,J *r,const delivery *active_parent,int live,int writing){
     const char *job=str(r,"id"),*project=str(r,"project"),*model=str(r,"model"),*task=str(r,"task"),*parent=str(r,"parent");
     const char *source=active_parent?active_parent->chat:str(r,"forkChat"),*existing=str(r,"chat");
-    const char *origin_run=active_parent&&active_parent->ordinary?active_parent->budget->ordinary_run:NULL;
-    int ordinary=origin_run||(!active_parent&&project&&!*project&&get(r,"forkChat"));
+    const char *origin_run=active_parent&&!active_parent->job&&active_parent->budget?
+        active_parent->budget->ordinary_run:NULL;
+    int ordinary=(origin_run&&active_parent->ordinary)||(!active_parent&&project&&!*project&&get(r,"forkChat"));
     if(live&&!ordinary)return reply(NULL,"agent_fork_scope_invalid");
     if(!id(job)||strlen(job)>48||(!ordinary&&!id(project))||!id(model)||!task||!*task||strlen(task)>16384||(parent&&*parent&&!id(parent)))return reply(NULL,"invalid_agent_task");
     if(ordinary){
@@ -315,10 +453,10 @@ static J *create(dc_store *s,J *r,const delivery *active_parent,int live){
     dl_agent_scheduler *queue=scheduler(s);if(!queue)return reply(NULL,"storage_error");dl_agent_job prior={0};dl_sched_status status=dl_agent_job_get(queue,job,&prior);dl_agent_job_clear(&prior);if(status!=DL_SCHED_EMPTY){dl_agent_scheduler_close(queue);return reply(NULL,status==DL_SCHED_OK?"agent_task_exists":"storage_error");}
     /* A manual ordinary fork is an independent scheduler root. Its internal
      * scope has no project membership and is never exposed as a project. */
-    dl_agent_job j={0};snprintf(j.id,sizeof j.id,"%s",job);if(existing&&*existing)snprintf(j.chat,sizeof j.chat,"%s",existing);else snprintf(j.chat,sizeof j.chat,"agent-%s",job);snprintf(j.project,sizeof j.project,"%s",ordinary?job:project);snprintf(j.model,sizeof j.model,"%s",model);snprintf(j.parent,sizeof j.parent,"%s",parent?parent:"");j.task=(char*)task;j.write_access=!ordinary;
+    dl_agent_job j={0};snprintf(j.id,sizeof j.id,"%s",job);if(existing&&*existing)snprintf(j.chat,sizeof j.chat,"%s",existing);else snprintf(j.chat,sizeof j.chat,"agent-%s",job);snprintf(j.project,sizeof j.project,"%s",ordinary?job:project);snprintf(j.model,sizeof j.model,"%s",model);snprintf(j.parent,sizeof j.parent,"%s",parent?parent:"");j.task=(char*)task;j.write_access=!ordinary&&writing;
     if(source){
         agent_fork fork={queue,&j,source,origin_run,json_object_get_int64(get(r,"revision")),active_parent?active_parent->generation:0,ordinary,live};
-        dc_fork_mode mode=(live||origin_run)?DC_FORK_ACTIVE_ORDINARY:active_parent?DC_FORK_ACTIVE_PREFIX:DC_FORK_CLOSED;
+        dc_fork_mode mode=(live||(ordinary&&origin_run))?DC_FORK_ACTIVE_ORDINARY:active_parent?DC_FORK_ACTIVE_PREFIX:DC_FORK_CLOSED;
         int64_t through=origin_run&&str(r,"context")&&!strcmp(str(r,"context"),"fresh")?-1:-2;
         J *result=dc_chat_fork(s,source,j.chat,NULL,through,mode,publish_fork,&fork);
         dl_agent_scheduler_close(queue);
@@ -338,6 +476,9 @@ static J *create(dc_store *s,J *r,const delivery *active_parent,int live){
     status=valid?dl_agent_enqueue(queue,&j):DL_SCHED_INVALID;dl_agent_scheduler_close(queue);
     if(status!=DL_SCHED_OK){int cleaned=reuse||dc_delete_chat(s,j.chat);return reply(NULL,cleaned?"agent_task_admission_failed":"agent_task_cleanup_required");}
     return jobs(s,r);
+}
+static J *create(dc_store *s,J *r,const delivery *parent,int live){
+    return create_with_access(s,r,parent,live,1);
 }
 J *dc_agents_active_fork(dc_store *s,J *r){return create(s,r,NULL,1);}
 static int message_target(J *r,dl_mail_target *out){
@@ -436,9 +577,24 @@ static J *continue_task(dc_store *s,J *r){
     dl_agent_scheduler_close(queue);
     return ok?jobs(s,r):reply(NULL,error);
 }
+/* 与桌面协作面板的可选收发人一致。核对和写信处在同一个写事务中，
+ * 防止命令绕过显式加入小组，借发信把任意项目聊天登记为收件人。 */
+static int collab_participant(dc_store *s,const char *project,const char *chat){
+    sqlite3_stmt *q=prep(s,"SELECT 1 FROM chat_properties p WHERE p.project=?1 AND p.chat=?2 AND p.archived=0 AND ("
+        "EXISTS(SELECT 1 FROM agent_mailbox_members m WHERE m.project=?1 AND m.agent=?2 AND m.enabled=1) OR "
+        "EXISTS(SELECT 1 FROM agent_jobs j WHERE j.project=?1 AND j.chat=?2 AND NOT EXISTS("
+        "SELECT 1 FROM agent_ordinary_jobs o WHERE o.job=j.id)))");
+    if(!q)return 0;
+    bind(q,1,project);bind(q,2,chat);
+    int ok=sqlite3_step(q)==SQLITE_ROW;
+    sqlite3_finalize(q);return ok;
+}
 static J *send_message(dc_store *s,dl_agent_mailbox *m,J *r){
     const char *p=str(r,"project"),*sender=str(r,"sender"),*receiver=str(r,"receiver"),*message=str(r,"id"),*body=str(r,"text");
     if(!member(s,p,sender)||!member(s,p,receiver)||!id(message)||!body||!*body||strlen(body)>16384)return reply(NULL,"agent_message_scope_invalid");
+    if(eq(str(r,"op"),"agents.sendParticipant")&&
+       (eq(sender,receiver)||!collab_participant(s,p,sender)||!collab_participant(s,p,receiver)))
+        return reply(NULL,"agent_message_scope_invalid");
     dl_mail_target target;
     if(!message_target(r,&target))return reply(NULL,"invalid_agent_message_target");
     int64_t seq=0;
@@ -466,14 +622,6 @@ static int original_lineage(dc_store *s,const char *chat,const char *project,cha
     sqlite3_finalize(q);
     return ok&&id(origin)&&(!*parent||id(parent));
 }
-static int live_sender(dc_store *s,const delivery *sender){
-    sqlite3_stmt *q=prep(s,"SELECT 1 FROM agent_jobs a WHERE a.id=? AND a.generation=? AND a.state='running'"
-        " AND NOT EXISTS(SELECT 1 FROM agent_interrupts i WHERE i.job=a.id AND i.generation=a.generation)");
-    if(q){bind(q,1,sender->job);sqlite3_bind_int64(q,2,sender->generation);}
-    int ok=q&&sqlite3_step(q)==SQLITE_ROW;
-    sqlite3_finalize(q);
-    return ok;
-}
 /* A later activation can have a different scheduler parent and job ID.
  * Only the original direct parent conversation can steer the stable child. */
 static dl_sched_status interrupt_stable_child(dc_store *s,dl_agent_scheduler *queue,
@@ -482,7 +630,7 @@ static dl_sched_status interrupt_stable_child(dc_store *s,dl_agent_scheduler *qu
     dl_agent_job child={0},parent={0};
     char origin[65]="",link[65]="";
     dl_sched_status status=DL_SCHED_CONFLICT;
-    if(live_sender(s,caller)&&dl_agent_job_get(queue,target,&child)==DL_SCHED_OK
+    if(dl_agent_job_live(s->db,caller->job,caller->generation,0)&&dl_agent_job_get(queue,target,&child)==DL_SCHED_OK
        &&strcmp(caller->chat,child.chat)
        &&original_lineage(s,child.chat,caller->project,origin,link)&&!strcmp(origin,target)&&*link
        &&dl_agent_job_get(queue,link,&parent)==DL_SCHED_OK
@@ -552,7 +700,7 @@ static J *send_family_mail(dc_store *s,const delivery *sender,J *args,int to_par
     int began=sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK;
     dl_agent_job target={0},parent={0};
     char origin[65]="",link[65]="";
-    int ok=began&&live_sender(s,sender);
+    int ok=began&&dl_agent_job_live(s->db,sender->job,sender->generation,0);
     if(ok&&to_parent){
         ok=original_lineage(s,sender->chat,sender->project,origin,link)
             &&dl_agent_job_get(queue,link,&target)==DL_SCHED_OK;
@@ -739,7 +887,7 @@ static J *interrupt_run(dc_store *s,J *r){
 J *dc_agents_mail_controls(dc_store *s,J *r){
     const char *op=str(r,"op");
     if(op&&!strcmp(op,"agents.interruptRun"))return interrupt_run(s,r);
-    int action=mail_action(op);
+    int action=eq(op,"agents.sendParticipant")?1:mail_action(op);
     if(!action)return reply(NULL,"unsupported_operation");
     if(!sqlite3_get_autocommit(s->db)||
        sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)!=SQLITE_OK)
@@ -756,8 +904,104 @@ J *dc_agents_mail_controls(dc_store *s,J *r){
     sqlite3_exec(s->db,"ROLLBACK",NULL,NULL,NULL);
     return out;
 }
+
+/* 本机收件箱是独立的信任边界。只能操作当前收件人、消息或执行代次，
+ * 禁止用本地协议代发任意工作区操作、附带权限或选择数据目录。 */
+static int collab_number(J *value,int minimum){
+    return json_object_is_type(value,json_type_int)&&json_object_get_int64(value)>=minimum&&
+        json_object_get_uint64(value)<=INT64_MAX;
+}
+static int collab_body(J *r,const char *key){
+    const char *body=json_text(get(r,key),16384);
+    return body&&*body&&ah_utf8_text(body,strlen(body));
+}
+static const char *collab_operation(J *r){
+    const char *op=str(r,"op"),*project=str(r,"project"),*job=str(r,"id");
+    if(!op)return NULL;
+    int count=json_object_object_length(r);
+    if(eq(op,"collab.fork")){
+        if(count!=6||!id(job)||strlen(job)>48||!strncmp(job,delegated_prefix,sizeof delegated_prefix-1)||
+           !strncmp(job,"workflow-",9)||!strncmp(job,"mail-wake-",10)||
+           !id(str(r,"forkChat"))||!id(str(r,"model"))||!collab_number(get(r,"revision"),0)||
+           !collab_body(r,"task")||!put(r,"project",json_object_new_string("")))return NULL;
+        return "agents.forkActive";
+    }
+    if(eq(op,"collab.interrupt"))
+        return count==4&&project&&(!*project||id(project))&&id(job)&&collab_number(get(r,"generation"),1)
+            ?"agents.interruptRun":NULL;
+    const char *sender=str(r,"sender"),*receiver=str(r,"receiver");
+    if(!id(project)||!id(sender)||!id(receiver)||eq(sender,receiver))return NULL;
+    if(eq(op,"collab.send")){
+        dl_mail_target target;
+        return count==7&&id(job)&&str(r,"target")&&message_target(r,&target)&&collab_body(r,"text")
+            ?"agents.sendParticipant":NULL;
+    }
+    const char *hash=str(r,"payloadSha256");
+    if(!hash||strlen(hash)!=64||strspn(hash,"0123456789abcdef")!=64||!collab_number(get(r,"id"),1))return NULL;
+    if(eq(op,"collab.edit")&&count==7&&collab_body(r,"text"))return "agents.editMessage";
+    if(eq(op,"collab.withdraw")&&count==6)return "agents.cancelMessage";
+    return NULL;
+}
+char *dc_agents_command_inbox(dc_store *owner,const char *raw){
+    if(!owner||!raw||strlen(raw)>131072)return NULL;
+    J *r=dunlin_json_parse(raw,strlen(raw));
+    const char *operation=collab_operation(r);
+    J *result=NULL,*receipt=NULL,*out=NULL;
+    char *answer=NULL;
+    if(!operation||!put(r,"op",json_object_new_string(operation)))goto done;
+    const char *wire=json_object_to_json_string_ext(r,JSON_C_TO_STRING_PLAIN);
+    char *response=wire?dc_agent_mail_request(owner,wire):NULL;
+    result=response?dunlin_json_parse(response,strlen(response)):NULL;
+    dc_free(response);
+    if(!json_object_get_boolean(get(result,"ok")))goto done;
+    receipt=json_object_new_object();
+    J *data=get(result,"data");
+    if(!receipt)goto done;
+    if(eq(operation,"agents.forkActive")){
+        /* GUI 的分支答复含整个任务页，不能把其他聊天的正文或目录传给 IPC。 */
+        if(!json_object_is_type(data,json_type_array))goto done;
+        J *job=NULL;
+        for(size_t i=0;i<json_object_array_length(data);i++){
+            J *item=json_object_array_get_idx(data,i);
+            if(eq(str(item,"id"),str(r,"id"))){job=item;break;}
+        }
+        if(!eq(str(job,"forkSource"),str(r,"forkChat"))||!eq(str(job,"model"),str(r,"model"))||
+           !json_object_get_boolean(get(job,"ordinary"))||!eq(str(job,"state"),"queued")||
+           !id(str(job,"chat"))||!collab_number(get(job,"sequence"),1)||
+           !put(receipt,"id",json_object_get(get(job,"id")))||
+           !put(receipt,"chat",json_object_get(get(job,"chat")))||
+           !put(receipt,"sequence",json_object_get(get(job,"sequence"))))goto done;
+    }else if(eq(operation,"agents.interruptRun")){
+        if(!eq(str(data,"id"),str(r,"id"))||!json_object_equal(get(data,"generation"),get(r,"generation"))||
+           !json_object_get_boolean(get(data,"accepted"))||
+           !put(receipt,"id",json_object_get(get(r,"id")))||
+           !put(receipt,"generation",json_object_get(get(r,"generation")))||
+           !put(receipt,"accepted",json_object_new_boolean(1)))goto done;
+    }else{
+        int send=eq(operation,"agents.sendParticipant");
+        const char *state=eq(operation,"agents.cancelMessage")?"discarded":"pending";
+        if(!eq(str(data,"state"),state)||!collab_number(get(data,"sequence"),1)||
+           (!send&&!json_object_equal(get(data,"sequence"),get(r,"id")))||
+           (send&&(!eq(str(data,"target"),str(r,"target"))||!put(receipt,"target",json_object_get(get(r,"target")))))||
+           !put(receipt,"state",json_object_new_string(state))||
+           !put(receipt,"sequence",json_object_get(get(data,"sequence"))))goto done;
+    }
+    out=json_object_new_object();
+    if(put(out,"ok",json_object_new_boolean(1))&&put(out,"data",json_object_get(receipt))){
+        const char *encoded=json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN);
+        if(encoded)answer=strdup(encoded);
+    }
+done:
+    json_object_put(out);json_object_put(receipt);json_object_put(result);json_object_put(r);
+    return answer?answer:strdup("{\"ok\":false,\"error\":\"collaboration_unconfirmed\"}");
+}
+
 J *dc_agents_request(dc_store *s,J *r){
     const char *op=str(r,"op");if(!op)return reply(NULL,"invalid_request");
+#ifdef __APPLE__
+    if(!strcmp(op,"agents.limits"))return agent_limits_request(s,r,0);
+    if(!strcmp(op,"agents.setLimits"))return agent_limits_request(s,r,1);
+#endif
     if(!strcmp(op,"agents.join")){
         const char *project=str(r,"project"),*chat=str(r,"chat");if(!member(s,project,chat))return reply(NULL,"agent_message_scope_invalid");
         dl_agent_mailbox *m=mailbox(s);int ok=m&&dl_agent_mailbox_member(m,project,chat,1)==DL_MAIL_OK;dl_agent_mailbox_close(m);return reply(ok?json_object_new_object():NULL,ok?NULL:"storage_error");
@@ -775,8 +1019,23 @@ J *dc_agents_request(dc_store *s,J *r){
         return jobs(s,r);
     }
     if(!strcmp(op,"agents.flushReports")){
+#ifdef __APPLE__
+        /* 只有 team-flush 合并同一连接的恢复批次。未恢复和恢复失败都不能报成零。 */
+        J *include=get(r,"includeOpening");
+        int claim=json_object_is_type(include,json_type_boolean)&&json_object_get_boolean(include);
+        if(claim&&s->opening_reports_state!=DC_OPENING_REPORTS_READY&&
+           s->opening_reports_state!=DC_OPENING_REPORTS_CLAIMED)
+            return reply(NULL,"agent_report_storage_error");
+#endif
         int count=flush_reports(s,NULL);
         if(count<0)return reply(NULL,"agent_report_storage_error");
+#ifdef __APPLE__
+        /* 手工批次提交失败时保留先前的回执，重试只处理仍未送达的报告。 */
+        if(claim&&s->opening_reports_state==DC_OPENING_REPORTS_READY){
+            count+=s->opening_reports_delivered;
+            s->opening_reports_state=DC_OPENING_REPORTS_CLAIMED;
+        }
+#endif
         J *out=json_object_new_object();
         json_object_object_add(out,"delivered",json_object_new_int(count));
         return reply(out,NULL);
@@ -794,6 +1053,16 @@ J *dc_agents_request(dc_store *s,J *r){
     return reply(NULL,"unsupported_operation");
 }
 const char *dc_agents_original_input(dc_store *s){delivery *d=s?s->agent_delivery:NULL;return d?d->native_text:NULL;}
+#ifdef __APPLE__
+const char *dc_agents_review_user(const dc_store *s){
+    const delivery *d=s?s->agent_delivery:NULL;
+    /* 模型的委派文字、插件注入及消息唤醒都不能成为授权依据。
+     * 只借用本轮明确的原始目标，不把它随另选模型或队列任务发送。 */
+    if(!d||!d->budget||!d->job||!d->model||!d->budget->review_model||
+       strcmp(d->model,d->budget->review_model))return NULL;
+    return d->budget->review_user;
+}
+#endif
 int dc_agents_job_input(const dc_store *s){const delivery *d=s?s->agent_delivery:NULL;return d&&d->job;}
 dc_live_permissions *dc_agents_live_permissions(const dc_store *s,const char *chat){
     if(s->chat_followup&&!strcmp(s->goal_chat,chat))return s->live_permissions;
@@ -1102,16 +1371,10 @@ static int cancelled(void *raw){
   * Poll on the worker thread only, with a bounded frequency. A failed state read
   * is not permission to keep executing effects. */
  if(!o->checked||now-o->checked>=100){
-  o->checked=now;sqlite3_stmt *q=prep(o->store,"SELECT state,generation,EXISTS("
-    "SELECT 1 FROM agent_interrupts i WHERE i.job=j.id AND i.generation=j.generation)"
-    " FROM agent_jobs j WHERE j.id=?");
-  if(q)bind(q,1,o->delivery->job);
-  int rc=q?sqlite3_step(q):SQLITE_ERROR;
-  const char *state=rc==SQLITE_ROW?(const char*)sqlite3_column_text(q,0):NULL;
+  o->checked=now;
   o->stopped=!dc_extensions_agent_ready(o->store,o->delivery->job)||
       (o->delivery->ordinary&&!ordinary_chat(o->store,o->delivery->chat))||
-      rc!=SQLITE_ROW||sqlite3_column_int(q,2)||sqlite3_column_int64(q,1)!=o->delivery->generation||(!state||(strcmp(state,"running")&&strcmp(state,"waiting")));
-  sqlite3_finalize(q);
+      !dl_agent_job_live(o->store->db,o->delivery->job,o->delivery->generation,1);
  }
  return o->stopped;
 }
@@ -1132,6 +1395,9 @@ char *dc_agent_execute_with_vault(dc_store *s,const char *job,const char *settin
 char *dc_agent_execute_with_knowledge(dc_store *s,const char *job,const char *settings,const char *secret,
     const dc_hooks *hooks,const dc_model_vault *vault,const dc_model_vault *embedding_vault){
     delegation_budget budget={.remaining=8,.deadline=now_ms()+300000,.vault=vault,.embedding_vault=embedding_vault};
+#ifdef __APPLE__
+    if(!s||!read_agent_limits(s,&budget))return NULL;
+#endif
     return execute(s,job,settings,secret,hooks,&budget,NULL);
 }
 #ifdef __APPLE__
@@ -1143,7 +1409,7 @@ char *dc_agent_execute_manual_with_live_permissions(dc_store *s,const char *job,
        !dc_live_permissions_arm(control))return NULL;
     manual_launch launch={chat,project,sequence,generation,control};
     delegation_budget budget={.remaining=8,.deadline=now_ms()+300000,.vault=vault,.embedding_vault=embedding_vault};
-    char *out=execute_job(s,job,settings,secret,hooks,&budget,NULL,&launch);
+    char *out=read_agent_limits(s,&budget)?execute_job(s,job,settings,secret,hooks,&budget,NULL,&launch):NULL;
     dc_live_permissions_retire(control);
     return out;
 }
@@ -1190,13 +1456,31 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
         (json_object_get_boolean(get(workflow,"dispatchable"))&&dc_extensions_workflow_generation(s)>0))&&
         ordinary>=0&&dc_extensions_agent_ready(s,job)&&status==DL_SCHED_OK&&
         !strcmp(j.state,"queued")&&profile&&!strcmp(profile,j.model)&&
-        (ordinary?(ordinary_chat(s,j.chat)&&ordinary_launch_owned(s,job,budget->ordinary_run)):member(s,j.project,j.chat));
+        (ordinary?ordinary_chat(s,j.chat):member(s,j.project,j.chat))&&
+        ordinary_launch_owned(s,job,budget->ordinary_run);
     valid=valid&&(!manual||(!ordinary&&matches_manual(manual,&j)));
     J *workspace=valid?dc_chat_workspace_view(s,j.chat):NULL;
     char resource[129]="";
     valid=valid&&chat_resource(resource,j.chat,workspace,ordinary>0)&&!strcmp(resource,j.resource);
     json_object_put(workspace);
-    if(valid&&ordinary){
+    /* 调度器读租约也用于消息接收，只有自动派发的只读子任务使用纯文本策略。 */
+    int text_only=ordinary||(!j.write_access&&!strncmp(job,delegated_prefix,sizeof delegated_prefix-1));
+#ifdef __APPLE__
+    if(budget->pair&&!ordinary)text_only=0;
+    if(valid&&budget->ordinary_run){
+        /* 前台已经接收的附件、消息插入与续跑游标均绑定到父聊天，不转交子任务。 */
+        json_object_object_del(cfg,"desktop_attachment_queue");
+        json_object_object_del(cfg,"desktop_followup_basis");
+        json_object_object_del(cfg,"desktop_turn_input");
+        json_object_object_del(cfg,"desktop_delivery");
+        json_object_object_del(cfg,"desktop_command_input");
+        json_object_object_del(cfg,"desktop_native_round_budget");
+        json_object_object_del(cfg,"desktop_topic_title");
+        json_object_object_del(cfg,"desktop_knowledge");
+        json_object_object_del(cfg,"desktop_project_context");
+    }
+#endif
+    if(valid&&text_only){
         J *policy=json_object_new_string("noTools");
         valid=policy&&json_object_object_add(cfg,"desktop_tools",policy)==0;
         if(!valid)json_object_put(policy);
@@ -1231,7 +1515,7 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
             }
         }
         sqlite3_finalize(q);
-        if(valid&&(ordinary||rc==SQLITE_ROW)){
+        if(valid&&(text_only||budget->ordinary_run||rc==SQLITE_ROW)){
             settings=json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN);
             valid=settings!=NULL;
         }
@@ -1240,7 +1524,29 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
     dl_agent_job_clear(&j);
     status=manual?dl_agent_claim_offer(queue,job,manual->chat,manual->project,
         manual->sequence,manual->generation,&j):dl_agent_claim_id(queue,job,&j);
+#ifdef __APPLE__
+    /* 同一身份的其他批次可能先取得空槽。只有当前调用已接纳的子任务可以等待，
+     * 不能重试人工触发的旧提议，也不能在等待中重新入队已取消的任务。 */
+    int wait_for_slot=budget->wait_for_slot;
+    for(unsigned i=0;!wait_for_slot&&i<budget->activity.count;i++)
+        if(!strcmp(budget->activity.jobs[i],job))wait_for_slot=1;
+    while(status==DL_SCHED_EMPTY&&wait_for_slot&&!manual){
+        dl_agent_job waiting={0};
+        int queued=dl_agent_job_get(queue,job,&waiting)==DL_SCHED_OK&&!strcmp(waiting.state,"queued");
+        dl_agent_job_clear(&waiting);
+        if(!queued||now_ms()>=budget->deadline||(hooks&&hooks->cancelled&&hooks->cancelled(hooks->user))){
+            json_object_put(workflow);json_object_put(cfg);dl_agent_scheduler_close(queue);
+            return strdup("{\"status\":\"cancelled\",\"text\":\"等待执行槽时已取消或超时，没有发送模型请求。\"}");
+        }
+        nanosleep(&(struct timespec){.tv_nsec=10000000},NULL);
+        status=dl_agent_claim_id(queue,job,&j);
+    }
+#endif
     if(status!=DL_SCHED_OK){json_object_put(workflow);json_object_put(cfg);dl_agent_scheduler_close(queue);return strdup("{\"status\":\"busy\",\"text\":\"任务尚未取得执行资格。\"}");}
+#ifdef __APPLE__
+    if(budget->on_claim)budget->on_claim(budget->claim_context);
+#endif
+    child_snapshot(budget,s,NULL);
     int64_t wake=0;
     int wake_ready=ordinary||mail_wake(s,job,&wake);
     char *native_input=NULL,*native_id=NULL;
@@ -1248,6 +1554,9 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
     delivery d={.task=j.task,.chat=j.chat,.project=ordinary?NULL:j.project,.job=j.id,.model=j.model,
         .generation=j.generation,.settings=settings,.secret=secret,.hooks=hooks,.budget=budget,
         .native_text=native_id?j.task:NULL,.native_id=native_id,.ordinary=ordinary,.structured_schema=schema};
+#ifdef __APPLE__
+    d.worker=s;
+#endif
     if(!ordinary)d.mail=mailbox(s);
     int ready=continuation_ready&&!project_basis_changed&&wake_ready&&native_ready&&d.mail&&
         dl_agent_mailbox_member(d.mail,j.project,j.chat,1)==DL_MAIL_OK;
@@ -1257,6 +1566,12 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
     if(manual&&!wake&&!workflow&&!native_id&&
        strncmp(j.id,delegated_prefix,sizeof delegated_prefix-1))
         d.live_permissions=manual->control;
+#ifdef __APPLE__
+    if(d.live_permissions&&!*j.parent){
+        budget->review_user=j.task;
+        budget->review_model=j.model;
+    }
+#endif
     if(ordinary)d.input=input;
     char *result=NULL;
     if(!continuation_ready)
@@ -1321,6 +1636,9 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
     int began=sqlite3_exec(s->db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK;
     status=began?dl_agent_finish_in_transaction(queue,job,j.generation,
         outcome&&!strcmp(outcome,"completed")?"succeeded":"failed"):DL_SCHED_STORAGE;
+#ifdef __APPLE__
+    if(status==DL_SCHED_STALE)status=finish_parked_job(s,job,j.generation,outcome);
+#endif
     if(status==DL_SCHED_OK&&outcome&&strcmp(outcome,"cancelled")&&strcmp(outcome,"unknown")){
         dl_agent_job settled={0};
         status=dl_agent_job_get(queue,job,&settled);
@@ -1331,10 +1649,28 @@ static char *execute_job(dc_store *s,const char *job,const char *settings,const 
         dl_agent_job_clear(&settled);
     }
     if(!outcome)outcome="failed";
+#ifdef __APPLE__
+    /* 回合成功和动作是否落盘分别结算。根任务也要上报未完成的子动作，
+     * 排除纯文本叶子、空收件箱唤醒和没有对话回合的 Workflow 调度作业。 */
+    const char *effect=NULL;
+    if(status==DL_SCHED_OK&&input&&*input&&!text_only&&!workflow&&!strcmp(outcome,"completed")){
+        effect=child_effect_failure(s,j.chat,schema!=NULL);
+        if(effect){
+            int added=put(out,"effectFailure",json_object_new_string(effect));
+            const char *serialized=added?json_object_to_json_string_ext(out,JSON_C_TO_STRING_PLAIN):NULL;
+            char *revised=serialized?strdup(serialized):NULL;
+            if(revised){free(result);result=revised;}
+            else status=DL_SCHED_STORAGE;
+        }
+    }
+#endif
     sqlite3_stmt *q=status==DL_SCHED_OK?prep(s,"INSERT OR REPLACE INTO agent_job_results(job,status) VALUES(?,?)"):NULL;
     if(q){bind(q,1,job);bind(q,2,outcome);}
     int recorded=q&&sqlite3_step(q)==SQLITE_DONE;
     sqlite3_finalize(q);
+#ifdef __APPLE__
+    if(recorded)recorded=record_agent_failure(s,job,outcome,str(out,"text"),effect);
+#endif
     if(recorded&&*d.workflow_stage)recorded=workflow_discard_unpublished(s,d.job);
     if(recorded&&workflow)recorded=workflow_job_finish(s,job,result);
     if(recorded&&wake&&d.committed)recorded=record_settlement_report(s,&j,wake,outcome,str(out,"text"));
@@ -1364,17 +1700,25 @@ static J *workflow_schema(void);
 static ah_status workflow_check(agent_tools *,J *,int *,int *,char *,size_t);
 static ah_status workflow_call(agent_tools *,J *,const ah_hooks *,size_t,unsigned,char **);
 static ah_status workflow_background_submit(agent_tools *,J *,size_t,char **);
-static J *agent_schema(void *raw){
-    agent_tools *t=raw;J *a=t->base->schema(t->base->ctx);
-    J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"delegate_agent\",\"description\":\"Delegate one bounded subtask in this project and wait for its result. Defaults to the parent model. To select another model, use both profile and revision from list_agent_models. Choose fresh context (default) or fork to inherit completed parent turns. Requires explicit approval. Child effects require separate approval. At most eight delegations per root task, five minute shared deadline.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"maxLength\":16384},\"context\":{\"type\":\"string\",\"enum\":[\"fresh\",\"fork\"]},\"profile\":{\"type\":\"string\",\"maxLength\":64},\"revision\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"task\"],\"additionalProperties\":false}}}");
-    if(t->parent->budget->ordinary_run&&entry)
-        text(get(entry,"function"),"description","Request explicit approval to delegate one text-only task and wait for the result. The child has no tools. Choose fresh context (default) or fork to inherit completed turns. Use both profile and revision from list_agent_models to select another model.");
-    json_object_array_add(a,entry);
-    json_object_array_add(a,json_tokener_parse(
-        "{\"type\":\"function\",\"function\":{\"name\":\"list_agent_models\","
-        "\"description\":\"Read configured model profiles and the configuration revision for delegate_agent. Use next_offset for another page.\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4096}},\"additionalProperties\":false}}}"));
-    if(t->parent->budget->ordinary_run)return a;
+#ifdef __APPLE__
+int dc_agents_project_pair(const dc_store *store){
+    delivery *d=store->agent_delivery;
+    return d&&d->budget&&d->budget->pair;
+}
+dc_project_pair *dc_agents_managed_pair(const dc_store *store){
+    const delivery *d=store?store->agent_delivery:NULL;
+    return d&&d->budget&&d->budget->managed?d->budget->pair:NULL;
+}
+static int pair_local_shell(const delegation_budget *budget,const char *name){
+    return budget->managed&&name&&!strcmp(name,"shell")&&dc_workspace_local_command_available();
+}
+static int pair_file_tool(const char *name){
+    const char *names[]={"read_file","read","list_files","glob","grep","write_file","patch_file","write","edit"};
+    for(size_t i=0;name&&i<sizeof names/sizeof names[0];i++)if(!strcmp(name,names[i]))return 1;
+    return 0;
+}
+#endif
+static void append_structured_output(agent_tools *t,J *a){
     if(t->parent->structured_schema){
         J *tool=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"structured_output\","
             "\"description\":\"Submit the final answer matching the supplied schema and finish this child turn.\"}}");
@@ -1383,6 +1727,68 @@ static J *agent_schema(void *raw){
             json_object_array_add(a,tool);
         }
     }
+}
+static J *agent_schema(void *raw){
+    agent_tools *t=raw;J *a=t->base->schema(t->base->ctx);
+#ifdef __APPLE__
+    if(t->parent->budget->pair){
+        if(!a)return NULL;
+        for(size_t i=json_object_array_length(a);i;i--){
+            J *fn=get(json_object_array_get_idx(a,i-1),"function");
+            const char *name=str(fn,"name");
+            if(!pair_file_tool(name)&&!pair_local_shell(t->parent->budget,name))json_object_array_del_idx(a,i-1,1);
+        }
+        if(t->parent->budget->managed&&t->parent->budget->remaining){
+            J *leaf=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"delegate_agent\","
+                "\"description\":\"Request separate approval for one fresh, text-only subtask on the same model. Shares the root quota and deadline. No further delegation.\","
+                "\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":16384}},"
+                "\"required\":[\"task\"],\"additionalProperties\":false}}}");
+            if(leaf)json_object_array_add(a,leaf);
+        }
+        append_structured_output(t,a);
+        return a;
+    }
+#endif
+    J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"delegate_agent\",\"description\":\"Delegate one bounded subtask in this project and wait for its result. Defaults to the parent model. To select another model, use both profile and revision from list_agent_models. Choose fresh context (default) or fork to inherit completed parent turns. Requires explicit approval. Child effects require separate approval.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"maxLength\":16384},\"context\":{\"type\":\"string\",\"enum\":[\"fresh\",\"fork\"]},\"profile\":{\"type\":\"string\",\"maxLength\":64},\"revision\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"task\"],\"additionalProperties\":false}}}");
+    if(t->parent->budget->ordinary_run&&entry)
+        text(get(entry,"function"),"description","Request explicit approval to delegate one text-only task and wait for the result. The child has no tools. Choose fresh context (default) or fork to inherit completed turns. Use both profile and revision from list_agent_models to select another model.");
+#ifdef __APPLE__
+    if(entry){
+        J *function=get(entry,"function");
+        const char *description=str(function,"description");
+        char guidance[1536];
+        snprintf(guidance,sizeof guidance,"%s Remaining shared quota: %u children. Root time budget: %u seconds. "
+            "When the user asks to use multiple agents (多 Agent 协作、启用子代理、分工处理), "
+            "use delegate_parallel for independent tasks when available. For dependent tasks call delegate_agent sequentially. "
+            "Synthesize actual results. Respect refusals. Never infer approval from a request.",
+            description?description:"",
+            t->parent->budget->remaining,t->parent->budget->seconds);
+        text(function,"description",guidance);
+    }
+#endif
+    json_object_array_add(a,entry);
+#ifdef __APPLE__
+    J *pair=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"delegate_parallel\",\"description\":\"Run independent text-only tasks concurrently with the parent model. Give each self-contained instructions. Each requires approval. No tools or nested delegation. Return results in input order.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"minItems\":2,\"maxItems\":2,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":16384}}},\"required\":[\"tasks\"],\"additionalProperties\":false}}}");
+    unsigned capacity=t->parent->budget->concurrency;
+    if(capacity<2){json_object_put(pair);pair=NULL;}
+    if(pair){
+        J *tasks=get(get(get(get(pair,"function"),"parameters"),"properties"),"tasks");
+        json_object_object_add(tasks,"maxItems",json_object_new_int((int)capacity));
+    }
+    if(pair&&!t->parent->ordinary){
+        J *fn=get(pair,"function");
+        text(fn,"description","Run independent tasks concurrently. Use project for file reads, searches and approved writes. Give each agent its own files. Read first, preserve version hashes, reconcile conflicts. Use managed only if also needed for sandboxed local shell, registered plugin tools or one text-only subtask per child, subject to permissions and shared limits. Unknown file scopes serialize. Omit tools for text only. Each task requires approval. Results in input order.");
+        json_object_object_add(get(get(fn,"parameters"),"properties"),"tools",
+            json_tokener_parse("{\"type\":\"string\",\"enum\":[\"project\",\"managed\"]}"));
+    }
+    if(pair)json_object_array_add(a,pair);
+#endif
+    json_object_array_add(a,json_tokener_parse(
+        "{\"type\":\"function\",\"function\":{\"name\":\"list_agent_models\","
+        "\"description\":\"Read configured model profiles and the configuration revision for delegate_agent. Use next_offset for another page.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4096}},\"additionalProperties\":false}}}"));
+    if(t->parent->budget->ordinary_run)return a;
+    append_structured_output(t,a);
     if(t->workflow_generation>0&&dc_extensions_workflow_generation(t->store)==t->workflow_generation)
         json_object_array_add(a,workflow_schema());
     json_object_array_add(a,json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"send_child_message\",\"description\":\"Send approved mail to a direct child by its original job ID. A working child can receive it at the next step; the desktop dispatches a queued continuation for an idle child. Returns the delivery receipt without waiting for a reply. Reuse id for an exact retry.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"agent_id\":{\"type\":\"string\",\"maxLength\":64},\"id\":{\"type\":\"string\",\"maxLength\":64},\"message\":{\"type\":\"string\",\"maxLength\":16384}},\"required\":[\"agent_id\",\"id\",\"message\"],\"additionalProperties\":false}}}"));
@@ -1393,6 +1799,51 @@ static J *agent_schema(void *raw){
 }
 static ah_status agent_check(void *raw,const char *name,J *args,int *approval,int *effect,char *error,size_t cap){
     agent_tools *t=raw;
+#ifdef __APPLE__
+    if(t->parent->budget->pair&&!(t->parent->structured_schema&&!strcmp(name,"structured_output"))){
+        delegation_budget *budget=t->parent->budget;
+        if(budget->managed&&!strcmp(name,"delegate_agent")){
+            const char *task=str(args,"task");
+            if(!task||!*task||strlen(task)>16384||strlen(task)!=(size_t)json_object_get_string_len(get(args,"task"))||
+               json_object_object_length(args)!=1||!ah_utf8_text(task,strlen(task))){
+                snprintf(error,cap,"expected one text-only task");return AH_INVALID_ARGUMENTS;
+            }
+            if(!budget->remaining||now_ms()>=budget->deadline){
+                snprintf(error,cap,"shared delegation budget exhausted");return AH_BUDGET;
+            }
+            *approval=*effect=1;
+            return AH_DONE;
+        }
+        if(!pair_file_tool(name)&&!(pair_local_shell(budget,name)&&!dc_remote_ssh_request(name,args))){
+            snprintf(error,cap,"tool outside the approved parallel scope");return AH_DENIED;
+        }
+        return t->base->check(t->base->ctx,name,args,approval,effect,error,cap);
+    }
+    if(!strcmp(name,"delegate_parallel")){
+        J *tasks=get(args,"tasks");
+        int project=json_object_object_get_ex(args,"tools",NULL);
+        const char *mode=str(args,"tools");
+        if(project&&(t->parent->ordinary||!mode||(strcmp(mode,"project")&&strcmp(mode,"managed"))||
+           strlen(mode)!=(size_t)json_object_get_string_len(get(args,"tools"))))goto invalid_pair;
+        if(!json_object_is_type(tasks,json_type_array)||json_object_object_length(args)!=1+project)
+            goto invalid_pair;
+        size_t count=json_object_array_length(tasks);
+        if(count<2||count>t->parent->budget->concurrency||count>DC_AGENT_MAX_CHILDREN)goto invalid_pair;
+        for(size_t i=0;i<count;i++){
+            J *item=json_object_array_get_idx(tasks,i);
+            if(!json_object_is_type(item,json_type_string))goto invalid_pair;
+            const char *value=json_object_get_string(item);
+            if(!value||!*value||strlen(value)>16384||strlen(value)!=(size_t)json_object_get_string_len(item)||
+               !ah_utf8_text(value,strlen(value)))goto invalid_pair;
+        }
+        if(t->parent->budget->remaining<count||now_ms()>=t->parent->budget->deadline){
+            snprintf(error,cap,"shared delegation budget exhausted");return AH_BUDGET;
+        }
+        *approval=*effect=1;return AH_DONE;
+invalid_pair:
+        snprintf(error,cap,"expected independent tasks within the configured concurrency limit");return AH_INVALID_ARGUMENTS;
+    }
+#endif
     if(t->parent->budget->ordinary_run&&strcmp(name,"delegate_agent")&&strcmp(name,"list_agent_models"))
         return t->base->check(t->base->ctx,name,args,approval,effect,error,cap);
     if(t->parent->structured_schema&&!strcmp(name,"structured_output")){
@@ -1464,7 +1915,15 @@ static void child_event(void *raw,const char *name,const char *data){
     if(d->hooks&&d->hooks->event)d->hooks->event(d->hooks->user,"agent.child.progress","{}");
 }
 static int child_approve(void *raw,const char *name,const char *args){delivery *d=raw;return d->hooks&&d->hooks->approve&&d->hooks->approve(d->hooks->user,name,args);}
-static int child_cancelled(void *raw){delivery *d=raw;return now_ms()>=d->budget->deadline||(d->hooks&&d->hooks->cancelled&&d->hooks->cancelled(d->hooks->user));}
+static int child_cancelled(void *raw){
+    delivery *d=raw;
+    if(now_ms()>=d->budget->deadline||(d->hooks&&d->hooks->cancelled&&d->hooks->cancelled(d->hooks->user)))return 1;
+#ifdef __APPLE__
+    /* 父任务交出槽位后仍可被另一条控制连接按代次中断，宿主取消钩子未必知情。 */
+    if(d->job&&(!d->worker||!dl_agent_job_live(d->worker->db,d->job,d->generation,1)))return 1;
+#endif
+    return 0;
+}
 static J *agent_registry(dc_store *s){
     J *query=json_object_new_object();text(query,"op","config.list");
     J *registry=dc_config_request(s,query);json_object_put(query);
@@ -1476,16 +1935,29 @@ static void free_child_secret(char *secret){
     for(size_t length=strlen(secret);length;length--)*wipe++=0;
     free(secret);
 }
-static int admit_child(dc_store *s,delivery *d,const char *task,int fork,const char *model,J *revision,char job[49]){
+static int admit_with_access(dc_store *s,delivery *d,const char *task,int fork,const char *model,J *revision,char job[49],int writing){
     J *registry=revision?NULL:agent_registry(s);
     if(!revision)revision=get(get(registry,"data"),"revision");
     unsigned char random[16];sqlite3_randomness(sizeof random,random);char digest[65];dc_sha256(random,sizeof random,digest);snprintf(job,49,"%s%.32s",delegated_prefix,digest);
     J *query=json_object_new_object();text(query,"op","agents.create");text(query,"id",job);text(query,"project",d->project);text(query,"model",model);text(query,"parent",d->job);text(query,"task",task);json_object_object_add(query,"revision",json_object_get(revision));
-    if(d->ordinary)text(query,"context",fork?"fork":"fresh");
-    J *created=create(s,query,(fork||d->ordinary)?d:NULL,0);
+    if(!d->job)text(query,"context",fork?"fork":"fresh");
+    J *created=create_with_access(s,query,(fork||!d->job)?d:NULL,0,writing);
     json_object_put(query);json_object_put(registry);int admitted=json_object_get_boolean(get(created,"ok"));json_object_put(created);
+#ifdef __APPLE__
+    child_activity *a=&d->budget->activity;
+    if(admitted&&a->count<8){
+        if(!a->count)a->observer=d->hooks;
+        snprintf(a->jobs[a->count++],49,"%s",job);
+    }
+#endif
     return admitted;
 }
+static int admit_child(dc_store *s,delivery *d,const char *task,int fork,const char *model,J *revision,char job[49]){
+    return admit_with_access(s,d,task,fork,model,revision,job,d->job!=NULL);
+}
+#ifdef __APPLE__
+#include "agent_parallel.inc"
+#endif
 #include "agent_workflow.inc"
 #include "agent_workflow_jobs.inc"
 static ah_status list_agent_models(dc_store *s,J *args,size_t cap,char **out){
@@ -1535,6 +2007,27 @@ static J *delegate_settings(dc_store *s,delivery *d,const char *profile,J *revis
 }
 static ah_status agent_call(void *raw,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out){
     agent_tools *t=raw;
+#ifdef __APPLE__
+    if(t->parent->budget->pair&&!(t->parent->structured_schema&&!strcmp(name,"structured_output"))){
+        if(t->parent->budget->managed&&!strcmp(name,"delegate_agent")){
+            char error[256];int approval=0,effect=0;
+            ah_status status=agent_check(raw,name,args,&approval,&effect,error,sizeof error);
+            if(status!=AH_DONE){*out=strdup(error);return status;}
+            return parallel_nested(t,str(args,"task"),hooks,cap,out);
+        }
+        if(pair_local_shell(t->parent->budget,name)&&!dc_remote_ssh_request(name,args))
+            return dc_project_pair_shell(t->parent->budget->pair,t->base,args,hooks,cap,timeout,out);
+        if(!pair_file_tool(name)){*out=NULL;return AH_DENIED;}
+        return dc_project_pair_call(t->parent->budget->pair,t->base,name,args,hooks,cap,timeout,out);
+    }
+    if(!strcmp(name,"delegate_parallel")){
+        int approval=0,effect=0;char error[128];
+        ah_status status=agent_check(raw,name,args,&approval,&effect,error,sizeof error);
+        if(status!=AH_DONE){*out=strdup(error);return status;}
+        const char *mode=str(args,"tools");
+        return parallel_pair(t,get(args,"tasks"),!mode?0:!strcmp(mode,"managed")?2:1,cap,out);
+    }
+#endif
     if(t->parent->budget->ordinary_run&&strcmp(name,"delegate_agent")&&strcmp(name,"list_agent_models"))
         return t->base->call(t->base->ctx,name,args,hooks,cap,timeout,out);
     if(t->parent->structured_schema&&!strcmp(name,"structured_output")){
@@ -1604,15 +2097,19 @@ static ah_status agent_call(void *raw,const char *name,J *args,const ah_hooks *h
             secret=d->budget->vault&&d->budget->vault->save
                 ?dc_account_model_credential(s->directory,auth,reference?reference:profile,d->budget->vault,NULL)
                 :dc_account_model_credential_current(s->directory,auth,reference?reference:profile,d->budget->vault,NULL);
-            if(!secret||(!*secret&&!strcmp(auth,"bearer")))failure="Selected child model credentials unavailable.";
+            /* 与前台和收件箱一致，已绑定版本的自动认证不能因条目缺失降为匿名请求。 */
+            int saved_auto=!strcmp(auth,"auto")&&json_object_get_int64(get(cfg,"desktop_credential_revision"))>0;
+            if(!secret||(!*secret&&(!strcmp(auth,"bearer")||saved_auto)))failure="Selected child model credentials unavailable.";
             else settings=json_object_to_json_string_ext(cfg,JSON_C_TO_STRING_PLAIN);
         }
     }
     if(!failure&&(!settings||child_cancelled(d)||
        !admit_child(s,d,str(args,"task"),context&&!strcmp(context,"fork"),profile?profile:d->model,revision,job)))
         failure="Child task admission failed; no child model request sent.";
-    if(!failure&&!d->ordinary&&dl_agent_park(q,d->job,d->generation)!=DL_SCHED_OK){
+    if(!failure)child_snapshot(d->budget,s,NULL);
+    if(!failure&&d->job&&dl_agent_park(q,d->job,d->generation)!=DL_SCHED_OK){
         dl_agent_cancel(q,job);
+        child_snapshot(d->budget,s,NULL);
         failure="Parent lease could not be parked; child cancelled before execution.";
     }
     if(failure){
@@ -1624,29 +2121,63 @@ static ah_status agent_call(void *raw,const char *name,J *args,const ah_hooks *h
     dc_hooks child={d,child_event,child_approve,child_cancelled};
     void *previous=s->agent_delivery;
     s->agent_delivery=NULL;
-    char *answer=d->ordinary&&child_cancelled(d)?
+    char *answer=!d->job&&child_cancelled(d)?
         strdup("{\"status\":\"cancelled\",\"text\":\"Cancelled before sending a child request.\"}"):
         execute(s,job,settings,profile?secret:d->secret,&child,d->budget,NULL);
     s->agent_delivery=previous;
     free_child_secret(secret);json_object_put(cfg);
     dl_sched_status resumed=DL_SCHED_OK;
-    if(d->ordinary){
+#ifdef __APPLE__
+    /* 等槽超时和按代次中断都可能发生在子任务正式领取前，不能留下可再次派发的队列项。 */
+    dl_sched_status dropped=dl_agent_cancel_queued(q,job);
+    int unsettled=dropped!=DL_SCHED_OK&&dropped!=DL_SCHED_STALE;
+    if(d->job){
+        child_snapshot(d->budget,s,NULL);
+        resumed=parallel_resume(q,d);
+    }
+#else
+    if(!d->job){
         /* An interactive root already runs outside the scheduler's worker
          * capacity. A child that could not claim must never run later. */
         dl_sched_status cancelled=dl_agent_cancel_queued(q,job);
         if(cancelled!=DL_SCHED_OK&&cancelled!=DL_SCHED_STALE)resumed=cancelled;
-    }else resumed=dl_agent_wake(q,d->job,d->generation);
+    }else{
+        resumed=dl_agent_wake(q,d->job,d->generation);
+    }
+#endif
+    J *result=answer?dunlin_json_parse(answer,strlen(answer)):NULL;free(answer);
+    const char *outcome=str(result,"status");
+#ifdef __APPLE__
+    const char *child_effect=str(result,"effectFailure");
+    if(unsettled||!outcome||eq(outcome,"unknown")||eq(child_effect,"effect_unknown")){
+        child_snapshot(d->budget,s,job);
+        dl_agent_scheduler_close(q);
+        d->budget->deadline=0;
+        json_object_put(result);
+        *out=strdup("Child outcome unknown. Inspect the child source. Do not repeat.");
+        return AH_UNKNOWN;
+    }
+    /* 父任务等槽时可能被取消，已核实的子任务结算仍然有效。 */
+    child_snapshot(d->budget,s,NULL);
+#else
+    child_snapshot(d->budget,s,!outcome||!strcmp(outcome,"unknown")||resumed!=DL_SCHED_OK?job:NULL);
+#endif
     dl_agent_scheduler_close(q);
     if(resumed!=DL_SCHED_OK){
         d->budget->deadline=0;
-        free(answer);
-        *out=strdup(d->ordinary?
+        json_object_put(result);
+        *out=strdup(!d->job?
             "Child settlement could not be verified; inspect the child source before taking further action.":
             "Parent lease could not be reacquired; stop and inspect child source. Do not replay.");
         return AH_UNKNOWN;
     }
-    J *result=answer?dunlin_json_parse(answer,strlen(answer)):NULL;free(answer);
     J *response=json_object_new_object();text(response,"child",job);text(response,"status",str(result,"status"));const char *body=str(result,"text");
+#ifdef __APPLE__
+    if(child_effect&&!put(response,"effectFailure",json_object_new_string(child_effect))){
+        json_object_put(result);json_object_put(response);d->budget->deadline=0;
+        return AH_UNKNOWN;
+    }
+#endif
     text(response,"text",body?body:"");json_object_put(result);const char *encoded=json_object_to_json_string_ext(response,JSON_C_TO_STRING_PLAIN);
     if(strlen(encoded)>cap){json_object_object_del(response,"text");text(response,"note","Result exceeds tool budget; read the child source chat. Child execution must not be repeated.");encoded=json_object_to_json_string_ext(response,JSON_C_TO_STRING_PLAIN);}
     *out=strlen(encoded)<=cap?strdup(encoded):NULL;json_object_put(response);return *out?AH_DONE:AH_BUDGET;
@@ -1659,17 +2190,27 @@ int dc_agents_tools(dc_store *s,const ah_tool_service *base,ah_tool_service *out
     *out=(ah_tool_service){t,agent_schema,agent_check,agent_call};return 1;
 }
 void dc_agents_tools_close(ah_tool_service *tools){free(tools->ctx);*tools=(ah_tool_service){0};}
-int dc_agents_ordinary_tools(dc_store *s,const ah_tool_service *base,ah_tool_service *out,const char *chat,
-    const char *run,const char *model,const char *settings,const char *secret,const dc_hooks *hooks){
-    if(!id(model)||s->agent_delivery||!ordinary_chat(s,chat))return 1;
+#ifdef __APPLE__
+int dc_agents_bind_scope(ah_tool_service *tools,dc_delegation_scope *scope){
+    agent_tools *t=tools?tools->ctx:NULL;
+    if(!scope||!t||t->parent!=&t->ordinary_parent)return 0;
+    return bind_foreground_limits(t->store,t->parent->chat,&t->ordinary_budget,t->parent->hooks,scope);
+}
+#endif
+int dc_agents_ordinary_tools(dc_store *s,const ah_tool_service *base,ah_tool_service *out,const char *project,const char *chat,
+    const char *run,const char *model,const char *settings,const char *secret,const dc_hooks *hooks,const char *review_user){
+    if(!id(model)||s->agent_delivery||!(project?member(s,project,chat):ordinary_chat(s,chat)))return 1;
     agent_tools *t=calloc(1,sizeof *t);
     if(!t)return 0;
     t->store=s;
     t->base=base;
     t->ordinary_budget=(delegation_budget){.remaining=8,.deadline=now_ms()+300000,
-        .vault=s->ordinary_vault,.ordinary_run=run};
-    t->ordinary_parent=(delivery){.chat=chat,.model=model,.settings=settings,.secret=secret,
-        .ordinary=1,.hooks=hooks,.budget=&t->ordinary_budget};
+        .vault=s->ordinary_vault,.ordinary_run=run,.review_user=review_user,.review_model=model};
+#ifdef __APPLE__
+    if(!read_agent_limits(s,&t->ordinary_budget)){free(t);return 0;}
+#endif
+    t->ordinary_parent=(delivery){.chat=chat,.project=project,.model=model,.settings=settings,.secret=secret,
+        .ordinary=!project,.hooks=hooks,.budget=&t->ordinary_budget};
     t->parent=&t->ordinary_parent;
     *out=(ah_tool_service){t,agent_schema,agent_check,agent_call};
     return 1;

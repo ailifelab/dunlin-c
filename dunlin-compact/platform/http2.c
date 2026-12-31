@@ -1,9 +1,13 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* strcasestr */
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "dunlin/compact/http2.h"
 #include "dunlin/compact/json.h"
 #include "http_perform.h"
 #include <curl/curl.h>
 #include <json-c/json.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,22 +18,32 @@
 #include <strings.h>
 #endif
 
+#if defined(__linux__) && LIBCURL_VERSION_NUM < 0x075300
+#define DL_CAPTURE_RETRY_AFTER
+#endif
+
 typedef struct {
     CURL *easy;
     const dunlin_http_request *request;
     char bad_request[4096];
     size_t bad_request_size;
+#ifdef DL_CAPTURE_RETRY_AFTER
+    uint64_t retry_after_ms;
+    int fields_open, retry_seen;
+#endif
 } http2_transfer;
 static size_t receive(char *data,size_t size,size_t count,void *ptr) {
     http2_transfer *t=ptr; long code=0;
     if(size && count>SIZE_MAX/size) return 0;
     if(curl_easy_getinfo(t->easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK) return 0;
     size_t n=size*count;
-#ifdef __APPLE__
-    if(code==429 || code==400) {
+#if defined(__APPLE__) || defined(__linux__)
+    if(code==429 || code==400 || code==403 || code==413) {
 #else
-    if(code==400) {
+    if(code==400 || code==403 || code==413) {
 #endif
+        /* 400/403/413/429 只在本地上限内吸收错误正文用于结构化超限分类；
+         * 不把供应商正文交给流解析、轨迹或界面。 */
         if(n>sizeof t->bad_request-t->bad_request_size) return 0;
         memcpy(t->bad_request+t->bad_request_size,data,n);
         t->bad_request_size+=n;
@@ -38,18 +52,121 @@ static size_t receive(char *data,size_t size,size_t count,void *ptr) {
     if(code<200 || code>=300) return 0;
     return t->request->body(t->request->user,data,n)?n:0;
 }
+static int ascii_ci_contains(const char *text,const char *needle) {
+    size_t length=strlen(needle);
+    if(!length)return 1;
+    for(const char *p=text;*p;p++){
+        size_t i=0;
+        while(i<length&&p[i]&&tolower((unsigned char)p[i])==tolower((unsigned char)needle[i]))i++;
+        if(i==length)return 1;
+    }
+    return 0;
+}
+static int image_offload_required(const http2_transfer *t) {
+    if(!t->bad_request_size)return 0;
+    struct json_object *root=dunlin_json_parse(t->bad_request,t->bad_request_size),*error=NULL;
+    if(!json_object_is_type(root,json_type_object)){json_object_put(root);return 0;}
+    if(!json_object_object_get_ex(root,"error",&error))error=root;
+    int found=0;
+    if(json_object_is_type(error,json_type_object)){
+        struct json_object *value=NULL;
+        if((json_object_object_get_ex(error,"code",&value)||json_object_object_get_ex(error,"type",&value))&&
+           json_object_is_type(value,json_type_string)&&
+           !strcmp(json_object_get_string(value),"IMAGE_OFFLOAD_REQUIRED"))found=1;
+        struct json_object *message=NULL;
+        if(!found&&json_object_object_get_ex(error,"message",&message)&&json_object_is_type(message,json_type_string)){
+            const char *text=json_object_get_string(message);size_t length=(size_t)json_object_get_string_len(message);
+            if(length<=2048&&strlen(text)==length&&strstr(text,"IMAGE_OFFLOAD_REQUIRED"))found=1;
+        }
+    }
+    json_object_put(root);return found;
+}
 static int context_limit(const http2_transfer *t) {
-    if(!t->bad_request_size) return 0;
-    struct json_object *root=dunlin_json_parse(t->bad_request,t->bad_request_size);
-    struct json_object *error=NULL,*code=NULL;
-    int matches=json_object_is_type(root,json_type_object) &&
-        json_object_object_get_ex(root,"error",&error) && json_object_is_type(error,json_type_object) &&
-        json_object_object_get_ex(error,"code",&code) && json_object_is_type(code,json_type_string) &&
-        !strcmp(json_object_get_string(code),"context_length_exceeded");
+    if(!t->bad_request_size)return 0;
+    struct json_object *root=dunlin_json_parse(t->bad_request,t->bad_request_size),*error=NULL;
+    if(!json_object_is_type(root,json_type_object)){json_object_put(root);return 0;}
+    if(!json_object_object_get_ex(root,"error",&error))error=root;
+    if(!json_object_is_type(error,json_type_object)){
+        /* 有些网关把 error 序列化为字符串；仅按其文本做同一组超限短语匹配。 */
+        if(json_object_is_type(error,json_type_string)){
+            const char *text=json_object_get_string(error);
+            size_t length=(size_t)json_object_get_string_len(error);
+            static const char *const wire_phrases[]={
+                "maximum context length","maximum context window","max context length","max context window",
+                "context length exceeded","context length is exceeded","context length overflow",
+                "context window exceeded","context window is exceeded","context window overflow",
+                "context-window-overflowed","context-window-exceeded","context-length-exceeded",
+                "context limit exceeded","context limit reached","exceeds the context window",
+                "exceeds the context length","exceeds the maximum context","prompt is too long",
+                "input is too long","too long for this model","too long for the model",
+                "too large for context","too large for the context","too large for model context",
+                "too many tokens","token limit exceeded","exceeded model token limit",
+                "exceeds the maximum number of tokens","maximum number of tokens allowed",
+                "reduce the length of the messages","上下文长度超出","上下文长度超过","超出上下文窗口",
+                "超过上下文窗口","上下文超限","请求过长","输入过长","超过模型最大上下文"};
+            int found=0;
+            if(length<=2048&&strlen(text)==length)
+                for(size_t i=0;i<sizeof wire_phrases/sizeof *wire_phrases&&!found;i++)
+                    if(ascii_ci_contains(text,wire_phrases[i]))found=1;
+            json_object_put(root);return found;
+        }
+        json_object_put(root);return 0;
+    }
+    /* 只认供应商结构化错误字段和固定短语；不向调用方暴露或回显正文。
+     * 未知错误码即使正文夹带超限词也保持通用错误，避免把权限/计费错误误判。 */
+    static const char *const codes[]={"context_length_exceeded","context_window_exceeded",
+        "model_context_window_exceeded","max_tokens_exceeded","prompt_too_long","token_limit_exceeded"};
+    static const char *const fields[]={"code","type"};
+    int matches=0;
+    for(size_t i=0;i<sizeof fields/sizeof *fields&&!matches;i++){
+        struct json_object *value=NULL;
+        if(!json_object_object_get_ex(error,fields[i],&value)||
+           !json_object_is_type(value,json_type_string))continue;
+        const char *text=json_object_get_string(value);
+        if(strlen(text)!=(size_t)json_object_get_string_len(value))continue;
+        for(size_t j=0;j<sizeof codes/sizeof *codes;j++)
+            if(!strcasecmp(text,codes[j])){matches=1;break;}
+    }
+    struct json_object *message=NULL;
+    const char *message_text=NULL;
+    size_t message_length=0;
+    if(json_object_object_get_ex(error,"message",&message)&&
+       json_object_is_type(message,json_type_string)){
+        message_text=json_object_get_string(message);
+        message_length=(size_t)json_object_get_string_len(message);
+    }else if(json_object_object_get_ex(error,"detail",&message)&&
+             json_object_is_type(message,json_type_string)){
+        message_text=json_object_get_string(message);
+        message_length=(size_t)json_object_get_string_len(message);
+    }
+    if(!matches&&message_text&&message_length<=2048&&strlen(message_text)==message_length){
+        static const char *const phrases[]={
+            "exceeded model token limit","maximum context length","maximum context window",
+            "max context length","max context window","maximum allowed context","maximum supported context",
+            "context length exceeded","context length is exceeded","context length overflow",
+            "context length limit","context window exceeded","context window is exceeded",
+            "context window overflow","context window limit","context-window-overflowed",
+            "context-window-exceeded","context-length-exceeded","context limit exceeded",
+            "context limit reached","context limit is exceeded","exceeds the context window",
+            "exceeds the context length","exceeds the maximum context","exceeds maximum context",
+            "exceeds the model context","exceeds the model's context","exceed the context",
+            "exceeded the context","exceeds context","too many tokens","token limit exceeded",
+            "prompt is too long","input is too long","request is too long","messages are too long",
+            "too long for this model","too long for the model","too long for this context",
+            "too large for this model","too large for the model","too large for context",
+            "too large for the context","too large for model context","too large for the model context",
+            "exceeds the maximum number of tokens","exceeds maximum number of tokens",
+            "maximum number of tokens allowed","input token count","prompt token count",
+            "reduce the length of the messages",
+            "上下文长度超出","上下文长度超过","超出上下文窗口","超过上下文窗口","上下文超限",
+            "上下文过长","请求过长","输入过长","内容过长","超过模型最大上下文","超过最大上下文","输入长度超过"};
+        for(size_t i=0;i<sizeof phrases/sizeof *phrases&&!matches;i++)
+            if(ascii_ci_contains(message_text,phrases[i]))matches=1;
+    }
     json_object_put(root);
     return matches;
 }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 /* Only classify bounded error data. Never forward provider error text to
  * the model stream, trace or UI. */
 static int permanent_quota(const http2_transfer *t,dunlin_http_observation_v2 *facts) {
@@ -118,8 +235,8 @@ static dunlin_http_failure_kind failure_kind(CURLcode code,long status) {
     if(status==429)return DUNLIN_HTTP_FAILURE_RATE_LIMIT;
     if(status>=500&&status<=599)return DUNLIN_HTTP_FAILURE_SERVER;
     if(status>=300)return DUNLIN_HTTP_FAILURE_PERMANENT;
+    if(dl_curl_peer_failed(code))return DUNLIN_HTTP_FAILURE_CERTIFICATE;
     switch(code) {
-    case CURLE_PEER_FAILED_VERIFICATION:
     case CURLE_SSL_CERTPROBLEM:
     case CURLE_SSL_CACERT_BADFILE:
     case CURLE_SSL_ISSUER_ERROR:
@@ -143,7 +260,7 @@ const char *dunlin_http_failure_name(dunlin_http_failure_kind kind) {
         "server","timeout","transport","cancelled"};
     return (unsigned)kind<sizeof names/sizeof *names?names[kind]:"permanent";
 }
-#if LIBCURL_VERSION_NUM >= 0x075300
+#if LIBCURL_VERSION_NUM >= 0x075300 || defined(DL_CAPTURE_RETRY_AFTER)
 /* Preserve decimal delays and saturate before converting to milliseconds. */
 static uint64_t numeric_retry_after(const char *value) {
     const char *point=value+strspn(value,"0123456789");
@@ -172,13 +289,9 @@ static uint64_t numeric_retry_after(const char *value) {
         UINT64_MAX:seconds*1000+milliseconds;
 }
 
-static uint64_t final_retry_after(CURL *easy) {
-    struct curl_header *header=NULL;
-    if(curl_easy_header(easy,"Retry-After",0,CURLH_HEADER,-1,&header)!=CURLHE_OK||
-       !header||header->amount!=1||!header->value)return 0;
+static uint64_t retry_after_value(const char *value) {
     /* All HTTP-date formats begin with the weekday. Do not pass malformed
      * numeric fields to the date parser. */
-    const char *value=header->value;
     if(!((*value>='A'&&*value<='Z')||(*value>='a'&&*value<='z')))
         return numeric_retry_after(value);
     time_t date=curl_getdate(value,NULL),now=time(NULL);
@@ -186,23 +299,66 @@ static uint64_t final_retry_after(CURL *easy) {
     double delay=difftime(date,now);
     return delay>=(double)(UINT64_MAX/1000)?UINT64_MAX:(uint64_t)delay*1000;
 }
+
+#ifdef DL_CAPTURE_RETRY_AFTER
+/* Older curl lacks curl_easy_header. Accept only a single complete field
+ * from the final header block. Do not retain header strings or trailers. */
+static size_t retry_header(char *data,size_t size,size_t count,void *ptr) {
+    http2_transfer *t=ptr;
+    if(size && count>SIZE_MAX/size)return 0;
+    size_t bytes=size*count,n=bytes;
+    while(n && (data[n-1]=='\r'||data[n-1]=='\n'))--n;
+    if(n>=5 && !memcmp(data,"HTTP/",5)) {
+        t->fields_open=1;
+        t->retry_seen=0;
+        t->retry_after_ms=0;
+    } else if(!n) {
+        t->fields_open=0;
+    } else if(t->fields_open) {
+        static const char name[]="Retry-After:";
+        size_t start=sizeof name-1;
+        if(data[0]==' '||data[0]=='\t') {
+            t->retry_after_ms=0;
+        } else if(n>=start && !strncasecmp(data,name,start)) {
+            while(start<n && (data[start]==' '||data[start]=='\t'))++start;
+            while(n>start && (data[n-1]==' '||data[n-1]=='\t'))--n;
+            t->retry_after_ms=0;
+            if(!t->retry_seen && n>start && n-start<=CURL_MAX_HTTP_HEADER && !memchr(data+start,0,n-start)) {
+                char *value=strndup(data+start,n-start);
+                if(!value)return 0;
+                t->retry_after_ms=retry_after_value(value);
+                free(value);
+            }
+            t->retry_seen=1;
+        }
+    }
+    return bytes;
+}
+#else
+static uint64_t final_retry_after(CURL *easy) {
+    struct curl_header *header=NULL;
+    if(curl_easy_header(easy,"Retry-After",0,CURLH_HEADER,-1,&header)!=CURLHE_OK||
+       !header||header->amount!=1||!header->value)return 0;
+    return retry_after_value(header->value);
+}
 #endif
-static void response_facts(CURL *easy,CURLcode code,long status,dunlin_http_observation_v2 *facts) {
+#endif
+static void response_facts(http2_transfer *t,CURLcode code,long status,dunlin_http_observation_v2 *facts) {
     if(!facts)return;
     facts->failure=failure_kind(code,status);
-#if LIBCURL_VERSION_NUM >= 0x074200
     if(facts->failure==DUNLIN_HTTP_FAILURE_RATE_LIMIT||facts->failure==DUNLIN_HTTP_FAILURE_SERVER) {
 #if LIBCURL_VERSION_NUM >= 0x075300
-        facts->retry_after_ms=final_retry_after(easy);
-#else
+        facts->retry_after_ms=final_retry_after(t->easy);
+#elif defined(DL_CAPTURE_RETRY_AFTER)
+        facts->retry_after_ms=t->retry_after_ms;
+#elif LIBCURL_VERSION_NUM >= 0x074200
         curl_off_t seconds=0;
-        if(curl_easy_getinfo(easy,CURLINFO_RETRY_AFTER,&seconds)==CURLE_OK&&seconds>0)
+        if(curl_easy_getinfo(t->easy,CURLINFO_RETRY_AFTER,&seconds)==CURLE_OK&&seconds>0)
             facts->retry_after_ms=(uint64_t)seconds>UINT64_MAX/1000?UINT64_MAX:(uint64_t)seconds*1000;
+#else
+        (void)t;
 #endif
     }
-#else
-    (void)easy;
-#endif
 }
 static int loopback_request_url(const char *url) {
     static const char *const hosts[]={"http://127.0.0.1:","http://[::1]:"};
@@ -253,23 +409,21 @@ static dunlin_http_result post_observed(const dunlin_http_request_v2 *request,lo
 #define SET(o,v) do {if(curl_easy_setopt(t.easy,o,v)!=CURLE_OK) goto done;}while(0)
     SET(CURLOPT_URL,r->url);
     if(loopback_only)SET(CURLOPT_PROXY,"");
-#if LIBCURL_VERSION_NUM >= 0x075500
-    SET(CURLOPT_PROTOCOLS_STR,"http,https");
-#else
-    SET(CURLOPT_PROTOCOLS,(long)(CURLPROTO_HTTP|CURLPROTO_HTTPS));
-#endif
-    SET(CURLOPT_FOLLOWLOCATION,0L);SET(CURLOPT_SSL_VERIFYPEER,1L);SET(CURLOPT_SSL_VERIFYHOST,2L);
-    SET(CURLOPT_NOSIGNAL,1L);SET(CURLOPT_TIMEOUT_MS,r->timeout_ms);
+    if (!dl_curl_post_options(t.easy)) goto done;
+    SET(CURLOPT_TIMEOUT_MS,r->timeout_ms);
 #ifdef __APPLE__
     SET(CURLOPT_CONNECTTIMEOUT_MS,(long)DL_HTTP_CONNECT_TIMEOUT_MS);
 #endif
     SET(CURLOPT_HTTPHEADER,headers);SET(CURLOPT_POSTFIELDS,r->json);
     SET(CURLOPT_WRITEFUNCTION,receive);SET(CURLOPT_WRITEDATA,&t);
+#ifdef DL_CAPTURE_RETRY_AFTER
+    if(facts){SET(CURLOPT_HEADERFUNCTION,retry_header);SET(CURLOPT_HEADERDATA,&t);}
+#endif
     SET(CURLOPT_XFERINFOFUNCTION,progress);SET(CURLOPT_XFERINFODATA,(void *)r);SET(CURLOPT_NOPROGRESS,0L);
 #undef SET
     dunlin_http_result deadline=DUNLIN_HTTP_OK;
     CURLcode rc=dl_http_perform_deadlines(t.easy,r,status,observation,&deadline);
-    response_facts(t.easy,rc,*status,facts);
+    response_facts(&t,rc,*status,facts);
 #if defined(__APPLE__) && LIBCURL_VERSION_NUM >= 0x075300
     if((*status>=200 && *status<300) || *status==429){
         for(size_t i=0;i<count;i++){
@@ -283,15 +437,20 @@ static dunlin_http_result post_observed(const dunlin_http_request_v2 *request,lo
         }
     }
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     if(*status==429&&rc==CURLE_OK&&permanent_quota(&t,facts)){
         if(facts)facts->failure=DUNLIN_HTTP_FAILURE_PERMANENT;
         result=DUNLIN_HTTP_QUOTA_EXHAUSTED;
         goto done;
     }
 #endif
-    if(rc==CURLE_OK && *status==400 && t.bad_request_size)
-        result=context_limit(&t)?DUNLIN_HTTP_CONTEXT_LIMIT:DUNLIN_HTTP_FAILED;
+    if(rc==CURLE_OK && (*status==400 || *status==403 || *status==413) &&
+       t.bad_request_size && image_offload_required(&t))
+        result=DUNLIN_HTTP_IMAGE_OFFLOAD;
+    else if(rc==CURLE_OK && (*status==400 || *status==403 || *status==413) &&
+       t.bad_request_size && context_limit(&t))
+        result=DUNLIN_HTTP_CONTEXT_LIMIT;
+    else if(rc==CURLE_OK && *status==400 && t.bad_request_size) result=DUNLIN_HTTP_FAILED;
     else if(rc==CURLE_OK) result=DUNLIN_HTTP_OK;
     else if(deadline!=DUNLIN_HTTP_OK) result=deadline;
     else if(rc==CURLE_OPERATION_TIMEDOUT) result=DUNLIN_HTTP_EXPIRED;

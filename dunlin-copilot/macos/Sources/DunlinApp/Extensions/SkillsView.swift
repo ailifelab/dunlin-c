@@ -128,7 +128,7 @@ extension WorkspaceStore {
       let worker = NativeStoreReference(raw: raw)
       DispatchQueue.global(qos: .userInitiated).async {
         guard !cancellation.isCancelled(),
-              case .success(let secret) = modelCredential(profile, directory: credentialDirectory, allowInteraction: true) else {
+              case .success(let secret) = modelCredential(profile, directory: credentialDirectory, allowInteraction: false) else {
           finish(WorkspaceReply(ok: false, error: "skill_draft_model_credential_unavailable", data: nil))
           return
         }
@@ -146,24 +146,24 @@ extension WorkspaceStore {
 
   func skillDraftError(_ code: String?) -> String {
     switch code {
-    case "skill_draft_source_unavailable": return "请选择来源仍可读取的已完成回合的最终回复。"
-    case "skill_draft_uninstalled": return "此技能已卸载，原审核记录仍可查看。"
-    case "skill_draft_changed": return "草稿已更新，请从原回复重新打开。"
-    case "skill_draft_not_found": return "草稿已丢弃或不可用，请刷新列表。"
-    case "skill_draft_list_unavailable": return "暂时无法读取私有草稿。"
-    case "skill_draft_review_incomplete": return "请填写名称、适用条件、执行步骤和验证方式。"
-    case "invalid_skill_draft_content": return "草稿格式无效或内容超过大小限制。"
-    case "skill_draft_model_changed": return "模型配置已变化，请重新选择。"
-    case "skill_draft_model_credential_unavailable": return "当前模型的凭据不可用。"
+    case "skill_draft_source_unavailable": return appText("skills.select_final_answer_cb4573d45")
+    case "skill_draft_uninstalled": return appText("skills.skill_unloaded_6368944ef")
+    case "skill_draft_changed": return appText("skills.draft_updated_17a61b785")
+    case "skill_draft_not_found": return appText("skills.draft_discarded_unavailable_refresh_lis_7421264ba")
+    case "skill_draft_list_unavailable": return appText("skills.time_being_e768669cf")
+    case "skill_draft_review_incomplete": return appText("skills.complete_name_conditions_3beaef688")
+    case "invalid_skill_draft_content": return appText("skills.draft_format_invalid_31f84e069")
+    case "skill_draft_model_changed": return appText("skills.model_configuration_changed_4051e6ae6")
+    case "skill_draft_model_credential_unavailable": return appText("skills.evidence_1de3785e4")
     case "skill_draft_proposal_text_unavailable", "skill_draft_proposal_budget_exceeded":
-      return "所选回合的纯文本不可用或超出模型预算。"
-    case "skill_draft_proposal_cancelled": return "已取消拟稿。"
-    case "skill_draft_proposal_timeout": return "模型拟稿超时。"
-    case "invalid_skill_draft_proposal_reply": return "模型返回的草稿格式无效。"
-    case "skill_draft_proposal_private_value": return "模型草稿包含原对话中的私人值，原草稿仍可手动编辑。"
-    case "skill_draft_proposal_source_evidence": return "模型草稿没有准确保留原对话中的验证条件，原草稿仍可手动编辑。"
-    case "skill_draft_proposal_provider_failed": return "模型未返回草稿。"
-    default: return "Skill 草稿操作失败。"
+      return appText("skills.pure_text_3ffcfa8b5")
+    case "skill_draft_proposal_cancelled": return appText("skills.draft_cancelled_7e606f844")
+    case "skill_draft_proposal_timeout": return appText("skills.model_preparation_timed_out_905351b41")
+    case "invalid_skill_draft_proposal_reply": return appText("skills.model_returned_invalid_draft_format_a02c389e5")
+    case "skill_draft_proposal_private_value": return appText("skills.draft_model_contains_private_fbbe7651c")
+    case "skill_draft_proposal_source_evidence": return appText("skills.draft_model_did_130fea1bb")
+    case "skill_draft_proposal_provider_failed": return appText("skills.model_does_return_31d6f7e73")
+    default: return appText("skills.skill_operation_failed_dc1fb3560")
     }
   }
 }
@@ -198,65 +198,65 @@ struct SkillDraftEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text("Skill 草稿").font(.title2.weight(.semibold))
+      Text(appText("skills.skill_draft_6f38c3818")).font(.title2.weight(.semibold))
       HStack {
-        Text("来源消息：\(draft.source.start)–\(draft.source.end)").foregroundStyle(.secondary)
-        Button("查看来源") {
+        Text(appText("skills.source_f2de20dbc", "\(draft.source.start)", "\(draft.source.end)")).foregroundStyle(.secondary)
+        Button(appText("skills.view_source_209d14597")) {
           if store.openChat(draft.source.chat, sequence: draft.source.end) { dismiss() }
-          else { status = "来源聊天已不可用。" }
+          else { status = appText("skills.source_chat_longer_233635bd1") }
         }.disabled(saving)
       }
       if savedVersion == nil {
         HStack {
-          Picker("拟稿模型", selection: $proposalModel) {
-            Text("选择模型").tag("")
+          Picker(appText("skills.draft_model_c0c2733ff"), selection: $proposalModel) {
+            Text(appText("common.select_model")).tag("")
             ForEach(store.profiles) { Text($0.name).tag($0.id) }
           }
-          Button("生成拟稿…") {
+          Button(appText("skills.generate_drafts_1bb67cc8b")) {
             proposalReview = store.profiles.first { $0.id == proposalModel }
             proposalRevision = store.configRevision
           }.disabled(proposalModel.isEmpty)
         }.disabled(saving || proposalCancellation != nil)
       }
       Form {
-        TextField("名称", text: $title)
-        TextField("适用条件", text: $applicability, axis: .vertical)
-        multiline("执行步骤（每行一项）", text: $steps)
-        multiline("验证方式（每行一项）", text: $checks)
-        multiline("私有脱敏备注（每行一项）", text: $redactions)
+        TextField(appText("chat_schedule.name_d44e9b3d3"), text: $title)
+        TextField(appText("skills.conditions_application_dc5659054"), text: $applicability, axis: .vertical)
+        multiline(appText("skills.implementation_steps_one_per_l_750aa1be2"), text: $steps)
+        multiline(appText("skills.validation_method_one_item_per_e80fd473f"), text: $checks)
+        multiline(appText("skills.private_desensitization_notes__437a63b21"), text: $redactions)
       }.disabled(saving || savedVersion != nil || proposalCancellation != nil)
       if let savedVersion {
         if draft.installed == false {
-          Text("版本 \(savedVersion) 已卸载。此处保留审核记录。")
+          Text(appText("skills.version_unmounted_audit_34089c7f4", "\(savedVersion)"))
         } else {
-          Text("已保存版本 \(savedVersion)。可在 Skills 中选择启用范围。")
+          Text(appText("skills.version_saved_enabled_skills_445fea0ce", "\(savedVersion)"))
         }
       } else if !status.isEmpty {
         Text(status).foregroundStyle(.secondary)
       }
       HStack {
-        SheetDismissButton("关闭", dismiss: dismiss).disabled(saving)
+        SheetDismissButton(appText("common.close"), dismiss: dismiss).disabled(saving)
         Spacer()
         if let proposalCancellation {
           ProgressView().controlSize(.small)
-          Button("取消拟稿") { proposalCancellation.cancel() }
+          Button(appText("skills.cancel_draft_7185c0c6d")) { proposalCancellation.cancel() }
         } else if savedVersion == nil {
-          Button("保存草稿") { save(install: false) }
-          Button("审核并保存为 Skill") { save(install: true) }.buttonStyle(.borderedProminent)
+          Button(appText("permission_mode_picker.save_draft_5329e3f0e")) { save(install: false) }
+          Button(appText("skills.verify_save_skill_cdc8727a2")) { save(install: true) }.buttonStyle(.borderedProminent)
         } else {
-          Button("分享副本…") { sharing = true }.accessibilityIdentifier("skills.share")
+          Button(appText("skills.share_copy_8b36eca5c")) { sharing = true }.accessibilityIdentifier("skills.share")
         }
       }.disabled(saving)
     }.padding(24).frame(width: 600)
       .onDisappear { proposalCancellation?.cancel() }
       .onChange(of: store.identityEpoch) { _, _ in proposalCancellation?.cancel(); dismiss() }
       .sheet(isPresented: $sharing) { SkillShareEditor(draft: draft) }
-      .alert("发送所选回合的文字？", isPresented: Binding(get: { proposalReview != nil },
+      .alert(appText("skills.send_text_selected_ff424a728"), isPresented: Binding(get: { proposalReview != nil },
         set: { if !$0 { proposalReview = nil } }), presenting: proposalReview) { model in
-        Button("发送并拟稿") { generate(model) }
-        Button("取消", role: .cancel) { proposalReview = nil }
+        Button(appText("skills.send_draft_85b214557")) { generate(model) }
+        Button(appText("common.cancel"), role: .cancel) { proposalReview = nil }
       } message: { model in
-        Text("将原提问和最终回复发送给 \(model.name)（\(model.endpoint)）。拟稿会替换编辑器内的文字，保存前可以修改。")
+        Text(appText("skills.sends_original_question_d046203fb", "\(model.name)", "\(model.endpoint)"))
       }
   }
 
@@ -276,7 +276,7 @@ struct SkillDraftEditor: View {
       steps = fields.steps.joined(separator: "\n")
       checks = fields.checks.joined(separator: "\n")
       redactions = fields.redactions.joined(separator: "\n")
-      status = "拟稿已填入。请检查内容后保存。"
+      status = appText("skills.draft_filled_0c60a5c8d")
     }
   }
 
@@ -303,7 +303,7 @@ struct SkillDraftEditor: View {
         return
       }
       draft = current
-      guard install else { saving = false; status = "草稿已保存。"; return }
+      guard install else { saving = false; status = appText("skills.draft_saved_aabde8571"); return }
       store.approveSkillDraft(current) { result in
         saving = false
         if result.ok, let installation = result.data { savedVersion = installation.version }
@@ -325,48 +325,48 @@ private struct SkillDraftBrowser: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("私有 Skill 草稿").font(.title2)
+      Text(appText("skills.private_skill_draft_45b367118")).font(.title2)
       if items.isEmpty && !busy && status.isEmpty {
-        ContentUnavailableView("暂无私有草稿", systemImage: "doc.text")
+        ContentUnavailableView(appText("skills.private_drafts_available_e54ca24ee"), systemImage: "doc.text")
       }
       ScrollView {
         VStack(alignment: .leading, spacing: 10) {
           ForEach(items) { item in
             HStack(alignment: .top) {
               VStack(alignment: .leading, spacing: 4) {
-                Text(item.title.isEmpty ? "未命名草稿" : item.title).font(.headline)
-                let name = store.chats.first { $0.id == item.source.chat }?.title ?? "来源聊天"
-                Text("\(name) · 消息 \(item.source.start)–\(item.source.end)")
+                Text(item.title.isEmpty ? appText("skills.unnamed_draft_865f0a03a") : item.title).font(.headline)
+                let name = store.chats.first { $0.id == item.source.chat }?.title ?? appText("agent_collaboration.source_chat_f03c42e84")
+                Text(appText("skills.message_11927959c", "\(name)", "\(item.source.start)", "\(item.source.end)"))
                   .font(.caption).foregroundStyle(.secondary)
-                Text(item.approved ? "已保存为 Skill" : item.chatAvailable ? "未审核" : "来源聊天不可用")
+                Text(item.approved ? appText("skills.saved_skill_4e22d2592") : item.chatAvailable ? appText("skills.reviewed_82a8fe462") : appText("skills.source_chat_available_da78e7e25"))
                   .font(.caption).foregroundStyle(.secondary)
               }
               Spacer()
-              Button(item.approved ? "查看" : "打开") { open(item) }.disabled(busy)
+              Button(item.approved ? appText("agent_collaboration.view_db8db0530") : appText("skills.open_c771248e5")) { open(item) }.disabled(busy)
               if !item.approved {
-                Button("丢弃…") { selectedDiscard = item }.disabled(busy)
+                Button(appText("skills.discard_a2de9a653")) { selectedDiscard = item }.disabled(busy)
               }
             }
             Divider()
           }
           if let cursor {
-            Button("加载更多") { load(before: cursor) }.disabled(busy)
+            Button(appText("agent_task_progress.load_more_af90a08fe")) { load(before: cursor) }.disabled(busy)
           }
         }
       }
       if busy { ProgressView() }
       if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
-      HStack { Spacer(); SheetDismissButton("完成", dismiss: dismiss).disabled(busy) }
+      HStack { Spacer(); SheetDismissButton(appText("common.done"), dismiss: dismiss).disabled(busy) }
     }.padding(24).frame(width: 620, height: 460)
       .onAppear { load() }
       .onChange(of: store.identityEpoch) { _, _ in dismiss() }
       .sheet(item: $editor, onDismiss: { load() }) { SkillDraftEditor(draft: $0) }
-      .alert("丢弃草稿？", isPresented: Binding(get: { selectedDiscard != nil },
+      .alert(appText("skills.discarding_drafts_753a7a792"), isPresented: Binding(get: { selectedDiscard != nil },
         set: { if !$0 { selectedDiscard = nil } }), presenting: selectedDiscard) { item in
-        Button("丢弃", role: .destructive) { discard(item) }
-        Button("取消", role: .cancel) { selectedDiscard = nil }
+        Button(appText("skills.discard_b16f71b55"), role: .destructive) { discard(item) }
+        Button(appText("common.cancel"), role: .cancel) { selectedDiscard = nil }
       } message: { item in
-        Text(item.title.isEmpty ? "未命名草稿" : item.title)
+        Text(item.title.isEmpty ? appText("skills.unnamed_draft_865f0a03a") : item.title)
       }
   }
   private func load(before: Int64? = nil) {
@@ -436,35 +436,35 @@ struct SkillsView: View {
   private var configured: [SkillRow] {
     scope == "global" ? rows : rows.filter { $0.origin != "none" || $0.scopeMode != "inherit" }
   }
-  var scopeLabel: String { scope == "global" ? "全局" : scope == "project" ? "本项目":"本对话" }
+  var scopeLabel: String { scope == "global" ? appText("skills.global_63d6b4711") : scope == "project" ? appText("skills.item_0ffc08b4b"):appText("skills.dialogue_b183d3269") }
   private var scopeName: String {
     switch scope {
-    case "global": return (store.currentIdentity?.name ?? "当前身份") + " · 全局"
+    case "global": return (store.currentIdentity?.interfaceName ?? appText("skills.identity_febfae60a")) + appText("skills.global_ae18f6573")
     case "project": return store.projects.first(where: { $0.id == scopeID })?.name ?? scopeLabel
     default: return store.chats.first(where: { $0.id == scopeID })?.title ?? scopeLabel
     }
   }
   var body: some View {
     VStack(alignment:.leading,spacing:20) {
-      HStack {
-        VStack(alignment:.leading,spacing:7) {
-          Text(scope == "global" ? "已下载  \(configured.count)" : scope == "project" ? "在这个项目中使用" : "这段聊天的 Skills").font(.headline)
-          Text(scope == "global" ? "当前身份已下载的本地 Skills，下载后需单独启用。":"继承上层配置，可为\(scopeLabel)单独关闭、启用或锁定版本。")
-            .font(.callout).foregroundStyle(.secondary)
-        }
-        Spacer()
+      VStack(alignment:.leading,spacing:7) {
+        Text(scope == "global" ? appText("skills.downloaded_c4bc76175", "\(configured.count)") : scope == "project" ? appText("skills.use_project_359ffa76c") : appText("skills.chat_skills_6063a3298")).font(.headline)
+        Text(scope == "global" ? appText("skills.local_skills_which_currently_06ed3b6da"):appText("skills.inherites_top_level_configurat_1c62e26f6", "\(scopeLabel)"))
+          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+      // 操作与说明分行。按按钮的实际宽度换行，避免把“本地导入”和“导入共享副本”截成相同前缀。
+      ComposerControlsLayout(columnSpacing: 8) {
         if scope == "global" {
-          Button("私有草稿…") { draftBrowser = true }.accessibilityIdentifier("skills.privateDrafts")
-          Button("导入本地 Skills…",action:importLocal).accessibilityIdentifier("skills.import")
-          Button("导入分享副本…", action: reviewShared).disabled(importingShared)
+          Button(appText("skills.private_draft_dcf5900d5")) { draftBrowser = true }.accessibilityIdentifier("skills.privateDrafts")
+          Button(appText("skills.import_local_skills_2c2257947"),action:importLocal).accessibilityIdentifier("skills.import")
+          Button(appText("skills.import_shared_copy_c8c287d93"), action: reviewShared).disabled(importingShared)
             .accessibilityIdentifier("skills.importShared")
         } else {
-          Button("从本地仓库选择") { librarySelection=[];libraryQuery="";library=true }.accessibilityIdentifier("skills.library")
+          Button(appText("skills.select_local_repository_24ee583a7")) { librarySelection=[];libraryQuery="";library=true }.accessibilityIdentifier("skills.library")
         }
-        Button("浏览商店") { shop=true }.disabled(store.busy).accessibilityIdentifier("skills.shop")
+        Button(appText("skills.browse_store_5445f86e9")) { shop=true }.disabled(store.busy).accessibilityIdentifier("skills.shop")
       }
       if configured.isEmpty {
-        ContentUnavailableView(scope == "global" ? "本地库还没有 Skills" : "尚未配置 Skills",systemImage:"square.stack.3d.up",description:Text(scope == "global" ? "导入本地目录或浏览商店，下载后可在右侧单独启用。" : "从本地仓库选择已下载的 Skills，或浏览商店。全局项会在这里继承。"))
+        ContentUnavailableView(scope == "global" ? appText("skills.there_local_library_yet_31faee649") : appText("skills.configured_skills_034845c78"),systemImage:"square.stack.3d.up",description:Text(scope == "global" ? appText("skills.imports_local_directory_browsi_819249d38") : appText("skills.select_downloaded_skills_84e0ccbc4")))
       }
       ForEach(configured) { skill in
         GroupBox {
@@ -476,41 +476,41 @@ struct SkillsView: View {
                 Text(skill.selected?.description ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(2)
               }
               Spacer()
-              Toggle("启用",isOn:Binding(get:{skill.requestedHere},set:{bind(skill,mode:$0 ? "enable":"disable",version:skill.version)}))
+              Toggle(appText("extensions.enable_f4f0ead11"),isOn:Binding(get:{skill.requestedHere},set:{bind(skill,mode:$0 ? "enable":"disable",version:skill.version)}))
                 .labelsHidden().toggleStyle(.switch).disabled(skill.blocked).accessibilityIdentifier("skill.toggle.\(skill.package)")
             }
             HStack {
               if scope != "global" {
-                Text(skill.scopeMode == "inherit" ? "继承\(origin(skill.origin))" : (skill.requestedHere ? "\(scopeLabel)专用" : "\(scopeLabel)关闭"))
+                Text(skill.scopeMode == "inherit" ? appText("skills.succession_bc4b3c082", "\(origin(skill.origin))") : (skill.requestedHere ? appText("skills.specialized_5a73d6617", "\(scopeLabel)") : appText("skills.closed_b8502ee0a", "\(scopeLabel)")))
                   .foregroundStyle(.secondary)
-                Button("恢复继承") { bind(skill,mode:"inherit",version:skill.version) }
+                Button(appText("skills.restoration_succession_5bd845d9a")) { bind(skill,mode:"inherit",version:skill.version) }
                   .disabled(skill.scopeMode == "inherit").accessibilityIdentifier("skill.inherit.\(skill.package)")
               }
-              Button("版本 · " + skill.version) { versionList = skill }
+              Button(appText("extensions.version_d7fd00eb7") + skill.version) { versionList = skill }
                 .accessibilityIdentifier("skill.version.\(skill.package)")
               Spacer()
-              Button("更新") { update(skill) }.disabled(store.busy).accessibilityIdentifier("skill.update.\(skill.package)")
-              Button("详情") { detail=skill.selected }
+              Button(appText("skills.update_3055a035f")) { update(skill) }.disabled(store.busy).accessibilityIdentifier("skill.update.\(skill.package)")
+              Button(appText("tool_records.details_979a33295")) { detail=skill.selected }
               if scope == "global", skill.source.hasPrefix("learned:"), skill.selected != nil {
-                Button("卸载…") { uninstallReview = UninstallReview(skill: skill, epoch: store.identityEpoch) }
+                Button(appText("extensions.unmount_c8ccd78b5")) { uninstallReview = UninstallReview(skill: skill, epoch: store.identityEpoch) }
                   .accessibilityIdentifier("skill.uninstall.\(skill.package)")
               }
             }.font(.caption)
             HStack {
               if let dependency = skill.dependencyIssue {
-                Text("未满足依赖 \(dependency.package) \(dependency.version)").foregroundStyle(.orange)
+                Text(appText("skills.unsatisfactory_dependency_415cd6cea", "\(dependency.package)", "\(dependency.version)")).foregroundStyle(.orange)
               } else {
-                Text(skill.blocked ? "此版本已隔离，不能启用":"生效来源：\(origin(skill.origin))")
+                Text(skill.blocked ? appText("skills.version_isolated_974cb1a36"):appText("skills.entry_into_force_46d0d737c", "\(origin(skill.origin))"))
                   .foregroundStyle(skill.blocked ? Color.orange:.secondary)
               }
               Spacer()
-              Text(skill.source.hasPrefix("catalog:") ? "商店下载" : "本地导入").foregroundStyle(.secondary)
+              Text(skill.source.hasPrefix("catalog:") ? appText("skills.shop_downloads_b1854e851") : appText("skills.local_import_a74010990")).foregroundStyle(.secondary)
             }.font(.caption)
           }.padding(12)
         }
       }
       if !error.isEmpty {Text(error).foregroundStyle(.red).textSelection(.enabled)}
-      Text("Skills 提供操作说明，不增加文件、命令或网络权限。运行中的回合使用启动时冻结的版本。").font(.caption).foregroundStyle(.secondary)
+      Text(appText("skills.skills_provides_operational_de_db2dc2e32")).font(.caption).foregroundStyle(.secondary)
     }.disabled(scopeLocked || uninstallingLearned).onAppear(perform:reload).onChange(of:store.identityEpoch) {_,_ in
       uninstallReview = nil
       uninstallingLearned = false
@@ -518,19 +518,19 @@ struct SkillsView: View {
     }
       .sheet(item: $versionList) { skill in
         VStack(alignment: .leading, spacing: 18) {
-          Text((skill.selected?.name ?? skill.package) + " · 版本").font(.title2.weight(.semibold))
-          Text("当前范围：" + scopeName).foregroundStyle(.secondary)
+          Text((skill.selected?.name ?? skill.package) + appText("extensions.version_33ba2aacc")).font(.title2.weight(.semibold))
+          Text(appText("extensions.scope_66c6d5aa0") + scopeName).foregroundStyle(.secondary)
           ScrollView {
             ForEach(skill.versions, id: \.version) { candidate in
               HStack {
                 VStack(alignment: .leading, spacing: 4) {
                   Text(candidate.version).font(.headline)
-                  Text(candidate.quarantined ? "已隔离" : "已下载").foregroundStyle(.secondary)
+                  Text(candidate.quarantined ? appText("plugin_fault_log.isolated_0603e9908") : appText("extensions.downloaded_e2f12da7f")).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if candidate.version == skill.version { Text("当前版本").foregroundStyle(.secondary) }
+                if candidate.version == skill.version { Text(appText("extensions.version_837bc9576")).foregroundStyle(.secondary) }
                 else {
-                  Button("使用此版本") {
+                  Button(appText("extensions.use_version_df507c1dd")) {
                     versionList = nil
                     confirmVersion(skill, version: candidate.version)
                   }.disabled(candidate.quarantined).accessibilityIdentifier("skill.use." + candidate.version)
@@ -539,24 +539,24 @@ struct SkillsView: View {
               Divider()
             }
           }
-          Text(scope == "global" ? "全局更新在下一回合生效。已锁定版本的项目和聊天继续使用各自的版本。" : "版本覆盖只对" + scopeLabel + "生效，下回合开始使用。")
+          Text(scope == "global" ? appText("skills.global_update_takes_effect_d21de3560") : appText("plugin.next_turn", scopeLabel))
             .font(.callout).foregroundStyle(.secondary)
           HStack {
-            Button("检查更新") { versionList = nil; update(skill) }
+            Button(appText("skills.check_updates_7f68ebad1")) { versionList = nil; update(skill) }
             Spacer()
-            Button("完成") { versionList = nil }
+            Button(appText("common.done")) { versionList = nil }
           }
         }.padding(28).frame(width:620,height:420)
       }
-      .alert("卸载此 Skill？", isPresented: Binding(get: { uninstallReview != nil },
+      .alert(appText("skills.skill_b99ea655c"), isPresented: Binding(get: { uninstallReview != nil },
         set: { if !$0 { uninstallReview = nil } }), presenting: uninstallReview) { review in
-        Button("卸载", role: .destructive) { uninstall(review) }
-        Button("取消", role: .cancel) { uninstallReview = nil }
+        Button(appText("extensions.unmount_06bc14b60"), role: .destructive) { uninstall(review) }
+        Button(appText("common.cancel"), role: .cancel) { uninstallReview = nil }
       } message: { review in
-        Text("将从当前身份移除「\(review.skill.package)」版本 \(review.skill.version) 及全局、项目和聊天绑定。审核记录仍可查看。")
+        Text(appText("skills.version_removed_d1a221c04", "\(review.skill.package)", "\(review.skill.version)"))
       }
-      .alert("切换 Skills 版本？",isPresented:Binding(get:{versionReview != nil},set:{if !$0 {versionReview=nil}}),presenting:versionReview) { review in
-        Button("应用版本") {
+      .alert(appText("skills.switch_skills_version_875ce8559"),isPresented:Binding(get:{versionReview != nil},set:{if !$0 {versionReview=nil}}),presenting:versionReview) { review in
+        Button(appText("skills.apply_version_17defbc16")) {
           guard review.epoch == store.identityEpoch else { return }
           // Admission can temporarily hide a requested Skill while its dependencies are disabled.
           let keepEnabled = review.skill.enabled || review.skill.dependencyIssue != nil ||
@@ -564,43 +564,43 @@ struct SkillsView: View {
           bind(review.skill,mode:keepEnabled ? "enable":"disable",version:review.version)
           versionReview=nil
         }
-        Button("取消",role:.cancel) { versionReview=nil }
+        Button(appText("common.cancel"),role:.cancel) { versionReview=nil }
       } message: { review in
-        Text("将 \(review.skill.package) 切换到 \(review.version)。" + (scope == "global" ? "仍继承此全局配置的项目和聊天将在下回合使用；显式锁定的范围保留原版本。" : "只更改\(scopeLabel)的绑定，下回合生效，其他范围保留原版本。"))
+        Text(appText("skills.switch_09979a9fe", "\(review.skill.package)", "\(review.version)") + (scope == "global" ? appText("skills.still_inherits_global_configur_b73194bd6") : appText("skills.change_only_binding_5f3667bd2", "\(scopeLabel)")))
       }
       .sheet(isPresented:Binding(get:{detail != nil},set:{if !$0 {detail=nil}})) {
         if let detail {
           VStack(alignment:.leading,spacing:18) {
-            HStack {Text(detail.name + " · " + detail.version).font(.headline);Spacer();Button("完成"){self.detail=nil}}
+            HStack {Text(detail.name + " · " + detail.version).font(.headline);Spacer();Button(appText("common.done")){self.detail=nil}}
             ScrollView {Text(detail.body).font(.system(.body, design: .monospaced)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)}
-            Text("内容摘要 · \(detail.digest)").font(.caption2.monospaced()).textSelection(.enabled)
+            Text(appText("skill_sharing.executive_summary_03d1af703", "\(detail.digest)")).font(.caption2.monospaced()).textSelection(.enabled)
           }.padding(24).frame(width:780,height:600)
         }
       }
       .sheet(isPresented:$draftBrowser,onDismiss:reload){ SkillDraftBrowser().settingsSheetSurface(store) }
       .sheet(item: $sharedPackage) { package in
         VStack(alignment: .leading, spacing: 14) {
-          Text("审核分享的 Skill").font(.title2)
-          Text("请确认文件内容和来源。导入后默认关闭。").foregroundStyle(.secondary)
+          Text(appText("skills.audit_shared_skill_b68751461")).font(.title2)
+          Text(appText("skills.confirm_file_content_e0bf8aef4")).foregroundStyle(.secondary)
           SharedSkillPreview(package: package)
           if !error.isEmpty { Text(error).foregroundStyle(.red) }
           HStack {
-            Button("取消") { sharedPackage = nil }
+            Button(appText("common.cancel")) { sharedPackage = nil }
             Spacer()
-            Button("确认导入") { importShared(package) }.buttonStyle(.borderedProminent)
+            Button(appText("skills.confirm_import_4a8d6841b")) { importShared(package) }.buttonStyle(.borderedProminent)
           }.disabled(importingShared)
         }.padding(24).frame(width: 600, height: 440)
       }
       .sheet(isPresented:$shop,onDismiss:reload){
-        VStack {HStack{Text("商店与来源").font(.title2.weight(.semibold));Spacer();Button("完成"){shop=false}};ScrollView{CatalogView(scope:scope,scopeID:scopeID,closeMarketplace:{shop=false})}}.padding(26).frame(width:950,height:680)
+        VStack {HStack{Text(appText("settings.marketplace")).font(.title2.weight(.semibold));Spacer();Button(appText("common.done")){shop=false}};ScrollView{CatalogView(scope:scope,scopeID:scopeID,closeMarketplace:{shop=false})}}.padding(26).frame(width:950,height:680)
       }
       .sheet(isPresented:$library,onDismiss:reload) {
         VStack(alignment:.leading,spacing:20) {
-          Text("从本地仓库添加").font(.title2.weight(.semibold))
-          Text("添加到「" + scopeName + "」，其他范围保留原有配置。").foregroundStyle(.secondary)
+          Text(appText("skills.add_local_repository_59a09797b")).font(.title2.weight(.semibold))
+          Text(appText("plugin.add_scope", scopeName)).foregroundStyle(.secondary)
           HStack {
-            TextField("搜索名称、描述或来源",text:$libraryQuery).textFieldStyle(.roundedBorder)
-            Button("导入本地目录…",action:importLocal)
+            TextField(appText("skills.search_name_description_839323ede"),text:$libraryQuery).textFieldStyle(.roundedBorder)
+            Button(appText("skills.import_local_directory_84ab51a45"),action:importLocal)
           }
           ScrollView {
             LazyVStack(alignment:.leading,spacing:14) {
@@ -611,7 +611,7 @@ struct SkillsView: View {
                   VStack(alignment:.leading,spacing:6) {
                     Text(skill.selected?.name ?? skill.package).font(.headline)
                     Text(skill.selected?.description ?? "").font(.caption).foregroundStyle(.secondary)
-                    Text(skill.version + " · " + (skill.blocked ? "已隔离" : skill.enabled ? "已启用 · " + origin(skill.origin) : "已下载"))
+                    Text(skill.version + " · " + (skill.blocked ? appText("plugin_fault_log.isolated_0603e9908") : skill.enabled ? appText("skills.enabled_b51ef770a") + origin(skill.origin) : appText("extensions.downloaded_e2f12da7f")))
                       .font(.caption).foregroundStyle(.secondary)
                   }.frame(maxWidth:.infinity,alignment:.leading)
                 }.toggleStyle(.checkbox).disabled(skill.blocked || applyingSelection)
@@ -619,15 +619,15 @@ struct SkillsView: View {
                   .padding(12).background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
               }
               if filteredLibrary.isEmpty {
-                ContentUnavailableView(rows.isEmpty ? "本地库还没有 Skills":"没有匹配的 Skills",systemImage:"square.stack.3d.up")
+                ContentUnavailableView(rows.isEmpty ? appText("skills.there_local_library_yet_31faee649"):appText("skills.match_skills_fb9ecdfb2"),systemImage:"square.stack.3d.up")
               }
             }
           }
           HStack {
-            Text("已选 \(librarySelection.count) 项").foregroundStyle(.secondary)
+            Text(appText("skills.items_selected_95d30bca3", "\(librarySelection.count)")).foregroundStyle(.secondary)
             Spacer()
-            Button("取消"){library=false}.keyboardShortcut(.cancelAction)
-            Button(scope == "project" ? "添加到项目":"添加到聊天", action:applySelection)
+            Button(appText("common.cancel")){library=false}.keyboardShortcut(.cancelAction)
+            Button(scope == "project" ? appText("skills.add_item_a4e92fcf5"):appText("skills.add_chat_9b8096660"), action:applySelection)
               .buttonStyle(.borderedProminent).disabled(librarySelection.isEmpty || applyingSelection)
               .accessibilityIdentifier("skills.library.apply")
           }
@@ -639,7 +639,7 @@ struct SkillsView: View {
     let query=libraryQuery.trimmingCharacters(in:.whitespacesAndNewlines)
     return rows.filter { row in
       query.isEmpty || [row.package,row.selected?.name ?? "",row.selected?.description ?? "",row.source,
-        row.source.hasPrefix("catalog:") ? "商店下载":"本地导入"].contains { $0.localizedCaseInsensitiveContains(query) }
+        row.source.hasPrefix("catalog:") ? appText("skills.shop_downloads_b1854e851"):appText("skills.local_import_a74010990")].contains { $0.localizedCaseInsensitiveContains(query) }
     }
   }
   private func applySelection(){
@@ -652,7 +652,7 @@ struct SkillsView: View {
     }
   }
   private func origin(_ source:String)->String {
-    switch source {case "global":return "全局";case "project":return "项目";case "chat":return "对话";default:return "未启用"}
+    switch source {case "global":return appText("skills.global_63d6b4711");case "project":return appText("common.project");case "chat":return appText("skills.dialogue_6bf6d3f3d");default:return appText("extensions.enabled_f95ea7f4c")}
   }
   private func reload() {
     store.workspaceRequest(["op":"skills.list","scope":scope,"scopeID":scopeID],as:[SkillRow].self) { result in
@@ -661,17 +661,17 @@ struct SkillsView: View {
   }
   private func message(_ code:String?)->String {
     switch code {
-    case "immutable_version_conflict": return "来源的相同版本内容已改变。请在 SKILL.md 中升级版本号，再重新导入；已有版本保留。"
-    case "unsafe_or_oversized_skill_snapshot":return "无法导入：请检查 SKILL.md、链接、资源文件大小或目录层级。单文件最多 1 MiB，总量最多 8 MiB。"
-    case "skill_uninstall_changed": return "该 Skill 版本已变化或已卸载，请重新打开 Skills。"
-    case "invalid_skill_uninstall": return "当前版本不能从此入口卸载。"
-    case "version_missing_or_quarantined":return "目标版本不存在或已隔离，原配置保留。"
-    case "source_unavailable":return "原始本地目录不可用，已安装版本仍可使用。"
-    default:return code ?? "Skills 操作失败"
+    case "immutable_version_conflict": return appText("skills.same_version_8d1472547")
+    case "unsafe_or_oversized_skill_snapshot":return appText("skills.import_check_skill_md_bf0a5d06b")
+    case "skill_uninstall_changed": return appText("skills.skill_version_c5f2165f0")
+    case "invalid_skill_uninstall": return appText("skills.version_303b78e62")
+    case "version_missing_or_quarantined":return appText("skills.target_version_does_exist_8243ac88b")
+    case "source_unavailable":return appText("skills.original_local_directory_6e17b1616")
+    default:return code ?? appText("skills.skills_operation_failed_8ffec2782")
     }
   }
   private func importLocal() {
-    let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=false;panel.prompt="导入 Skills"
+    let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=false;panel.prompt=appText("skills.import_skills_266630d68")
     guard panel.runModal() == .OK, let url=panel.url else{return}
     let path=url.hasDirectoryPath ? url.path:url.deletingLastPathComponent().path
     store.workspaceRequest(["op":"skills.import","path":path],as:SkillInstall.self) { result in
@@ -697,11 +697,11 @@ struct SkillsView: View {
       store.workspaceRequest(["op": "skills.shared.preview", "package": package], as: SharedSkillPackage.self) { result in
         importingShared = false
         sharedPackage = result.data
-        error = result.ok ? "" : "分享文件格式无效或内容摘要不匹配。"
+        error = result.ok ? "" : appText("skills.share_file_format_90599eef8")
       }
     } catch {
       importingShared = false
-      self.error = "无法读取分享文件。请选择不超过 64 KiB 的 JSON 文件。"
+      self.error = appText("skills.couldnt_read_shared_file_choose_65c9230f0")
     }
   }
   private func importShared(_ package: SharedSkillPackage) {
@@ -710,7 +710,7 @@ struct SkillsView: View {
                             "reviewDigest": package.digest], as: SkillInstall.self) { result in
       importingShared = false
       if result.ok { sharedPackage = nil; reload() }
-      else { error = "导入失败，请检查分享文件或已安装版本。" }
+      else { error = appText("skills.import_failed_check_shared_file_a98356683") }
     }
   }
   private func uninstall(_ review: UninstallReview) {
@@ -751,7 +751,7 @@ struct SkillsSheet: View {
   let target: SkillScope
   var body: some View {
     VStack {
-      HStack {Spacer();SheetDismissButton("完成", dismiss: dismiss)}
+      HStack {Spacer();SheetDismissButton(appText("common.done"), dismiss: dismiss)}
       ScrollView {SkillsView(scope:target.scope,scopeID:target.scopeID)}
     }.padding(24).frame(width:850,height:620)
   }

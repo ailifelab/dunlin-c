@@ -26,8 +26,9 @@ int main(int argc,char **argv){
  sqlite3_busy_timeout(db,3000);if(sqlite3_exec(db,"PRAGMA synchronous=FULL",NULL,NULL,NULL)!=SQLITE_OK){sqlite3_close(db);return 126;}
  const char *failure="SSH broker admission or target unavailable; no remote command executed";J *target=NULL,*input=NULL;sqlite3_stmt *q=NULL;int spawned=0,code=-1;const char *state="not_dispatched";stream output={calloc(DL_JOB_SPOOL_LIMIT_BYTES+1,1),0};
  if(!output.bytes)goto finish;
- if(sqlite3_prepare_v2(db,"SELECT target,target_revision,command_sha256 FROM ssh_broker_audit WHERE id=? AND state='admitted'",-1,&q,NULL)!=SQLITE_OK)goto finish;
+ if(sqlite3_prepare_v2(db,"SELECT target,target_revision,command_sha256,instr(command_summary,' upload ') FROM ssh_broker_audit WHERE id=? AND state='admitted'",-1,&q,NULL)!=SQLITE_OK)goto finish;
  sqlite3_bind_text(q,1,argv[2],-1,SQLITE_TRANSIENT);if(sqlite3_step(q)!=SQLITE_ROW)goto finish;
+ int upload=sqlite3_column_int(q,3)>0;
  target=dc_remote_host_load(db,(const char *)sqlite3_column_text(q,0));sqlite3_int64 revision=sqlite3_column_int64(q,1);char expected[65];snprintf(expected,sizeof expected,"%s",sqlite3_column_text(q,2));sqlite3_finalize(q);q=NULL;
  /* A durable one-shot claim prevents a duplicate helper invocation from
   * replaying an admitted command. A losing contender never settles its owner. */
@@ -35,7 +36,30 @@ int main(int argc,char **argv){
  sqlite3_bind_text(q,1,argv[2],-1,SQLITE_TRANSIENT);int claimed=sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(db)==1;sqlite3_finalize(q);q=NULL;
  if(!claimed){json_object_put(target);free(output.bytes);sqlite3_close(db);return 126;}
  if(!target||json_object_get_int64(get(target,"revision"))!=revision||!dc_remote_ssh_target_valid(target)){failure="SSH target changed since approval; register/review the target and submit a new request";goto finish;}
- char bytes[32769];size_t used=0;for(;;){ssize_t n=read(0,bytes+used,sizeof bytes-1-used);if(n<0&&errno==EINTR)continue;if(n<0)goto finish;if(!n)break;used+=(size_t)n;if(used==sizeof bytes-1){failure="SSH command request exceeds internal bound";goto finish;}}bytes[used]=0;
+ /* 普通请求以 EOF 结束。整包请求使用零字节分隔签名代理的控制头和二进制输入。 */
+ char bytes[32769];
+ size_t used=0;
+ int input_fd=-1;
+ for(;;){
+  ssize_t n=read(STDIN_FILENO,bytes+used,sizeof bytes-1-used);
+  if(n<0&&errno==EINTR)continue;
+  if(n<0)goto finish;
+  if(!n)break;
+  char *end=memchr(bytes+used,0,(size_t)n);
+  if(end){
+   used=(size_t)(end-bytes);
+   off_t start=(off_t)used+1;
+   struct stat source;
+   if(fstat(STDIN_FILENO,&source)||!S_ISREG(source.st_mode)||source.st_size<start||
+      source.st_size-start>64*1024*1024||lseek(STDIN_FILENO,start,SEEK_SET)!=start)goto finish;
+   input_fd=STDIN_FILENO;
+   break;
+  }
+  used+=(size_t)n;
+  if(used==sizeof bytes-1){failure="SSH command request exceeds internal bound";goto finish;}
+ }
+ if(upload!=(input_fd>=0))goto finish;
+ bytes[used]=0;
  input=dunlin_json_parse(bytes,used);const char *command=str(input,"command");J *timeout=get(input,"timeout_ms");
  if(!command||!*command||strlen(command)>16384||!ah_utf8_text(command,strlen(command))||!json_object_is_type(timeout,json_type_int)||json_object_get_int64(timeout)<1||json_object_get_int64(timeout)>86400000)goto finish;
  char hash[65];dc_sha256(command,strlen(command),hash);if(strcmp(hash,expected))goto finish;
@@ -46,7 +70,7 @@ int main(int argc,char **argv){
  const char *ssh[]={"/usr/bin/ssh","-i",identity,"-o",known_option,"-p",port,destination,"--",command,NULL};
  int root=open(argv[3],O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(root<0)goto finish;
  ah_hooks hooks={0};char *receipt=NULL;
- ah_status result=dc_remote_ssh_execute_observed(NULL,root,argv[2],ssh,1,&hooks,DL_JOB_SPOOL_LIMIT_BYTES,(unsigned)json_object_get_int64(timeout),&receipt,&spawned,emit,&output);close(root);
+ ah_status result=dc_remote_ssh_execute_input(input_fd,root,argv[2],ssh,1,&hooks,DL_JOB_SPOOL_LIMIT_BYTES,(unsigned)json_object_get_int64(timeout),&receipt,&spawned,emit,&output);close(root);
  J *settlement=receipt?dunlin_json_parse(receipt,strlen(receipt)):NULL;
  J *exit=get(settlement,"exit_code");if(json_object_is_type(exit,json_type_int))code=json_object_get_int(exit);
  if(spawned&&(result==AH_DONE||result==AH_EXEC_FAILED)&&code>=0&&code<255){state="returned";failure=NULL;}

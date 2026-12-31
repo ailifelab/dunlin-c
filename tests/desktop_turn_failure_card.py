@@ -301,11 +301,11 @@ def main():
     unavailable = dict(error="executor_unavailable", effectApplied=False, message=enable,
                        hostObservations=[dict(status="found", exit_code=0)], unexecutedSegment=1)
     projection = card(unavailable, amend=command_receipt)
-    assert enable in projection["text"] and "启用操作不会自动重跑命令" in projection["text"], projection
+    assert enable in projection["text"] and "重新打开应用并保留已有结果" in projection["text"], projection
     assert "探测未完成" in projection["text"] and "本次探测未执行" not in projection["text"], projection
     assert "executor_unavailable" not in projection["text"], projection
     fallback = card(dict(error="executor_unavailable", effectApplied=False), amend=command_receipt)
-    assert "探测未完成" in fallback["text"] and "探测未执行" not in fallback["text"] and "设置 → 命令执行环境" in fallback["text"], fallback
+    assert "探测未完成" in fallback["text"] and "探测未执行" not in fallback["text"] and "检查本机命令组件" in fallback["text"], fallback
     for applied in (True, 0, "false", None, [], {}):
         untrusted = card(dict(error="executor_unavailable", effectApplied=applied, message=enable,
                              fix="探测未执行"), amend=command_receipt)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Immutable Skills/resources, real C scope resolution and actual model request view."""
+from desktop_manifest_digest import file_manifest
 import ctypes as C,json,pathlib,tempfile,sys,sqlite3,threading,http.server
 from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 lib=C.CDLL(sys.argv[1]);P=C.c_void_p;S=C.c_char_p
@@ -31,6 +32,8 @@ with tempfile.TemporaryDirectory(prefix='dunlin-skills-') as td:
  def bad(op,**kw):assert not req(op,**kw)['ok']
  def rows(scope='global',id=''):return ok('skills.list',scope=scope,scopeID=id)
  installed=ok('skills.import',path=str(skill));assert installed['version']=='1.0.0';first=rows()[0];assert not first['enabled'];assert len(first['versions'])==1;assert len(first['selected']['resources'])==2
+ expected,digest=file_manifest(skill)
+ assert first['selected']['resources']==expected and installed['digest']==digest
  assert ok('skills.import',path=str(skill))==installed
  source=installed['source'];package=installed['package']
  project=ok('projects.create',id='project',name='C Project',path=str(work),instructions='',model='',policy='ask',context=[])
@@ -81,6 +84,13 @@ with tempfile.TemporaryDirectory(prefix='dunlin-skills-') as td:
  jsonc=lib;jsonc.json_tokener_parse.argtypes=[S];jsonc.json_tokener_parse.restype=P;jsonc.json_object_put.argtypes=[P]
  snapshot=lib.dc_skills_resolve(db,b'project',b'chat');args=jsonc.json_tokener_parse(json.dumps(dict(source=source,package=package,path='refs/checks.md')).encode())
  result=lib.dc_skill_resource(str(state).encode(),snapshot,args,65536);assert result and C.string_at(result)==b'original resource\n';lib.dc_free(result)
+ # Even a stale or contradictory enabled flag cannot make a blocked resource readable.
+ blocked=rows('chat','chat')[0]
+ assert blocked['enabled'] and blocked['selected']['resources']
+ blocked['blocked']=True
+ invalid=jsonc.json_tokener_parse(json.dumps([blocked]).encode())
+ assert not lib.dc_skill_resource(str(state).encode(),invalid,args,65536)
+ jsonc.json_object_put(invalid)
  # A changed blob fails digest verification rather than silently becoming latest.
  first=next(v for v in rows('chat','chat')[0]['versions'] if v['version']=='1.0.0');digest=next(x for x in first['resources'] if x['path']=='refs/checks.md')['digest'];(state/'skill-blobs'/digest).write_bytes(b'corrupt');assert not lib.dc_skill_resource(str(state).encode(),snapshot,args,65536)
  jsonc.json_object_put(args);jsonc.json_object_put(snapshot)

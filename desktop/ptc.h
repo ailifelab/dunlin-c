@@ -3,6 +3,9 @@
 #include "file_history.h"
 #include "mcp_tools.h"
 #include "dunlin/desktop_ptc.h"
+#if defined(__APPLE__) || defined(__linux__)
+#include "dunlin/compact/runtime.h"
+#endif
 
 /* One serial child stages verified bytes in the Desktop host. Commit borrows
  * the batch inside the transaction which settles that exact child receipt. */
@@ -25,10 +28,12 @@ typedef struct {
     dc_ptc_attachment_batch *attachments;
     int64_t generation;
     int only;
-#ifdef __APPLE__
-    /* Borrowed for serial nested calls. Sample the live mode per effect. */
+#if defined(__APPLE__) || defined(__linux__)
+    /* 仅在串行子调用期间借用。每项效果独立取当前模式，强制复审时返回请求批准。 */
     void *approval_context;
-    int (*assisted)(void *);
+    dunlin_permission_mode (*assisted)(void *);
+#endif
+#ifdef __APPLE__
     dc_mcp_session *mcp;
 #endif
 } dc_ptc_run;

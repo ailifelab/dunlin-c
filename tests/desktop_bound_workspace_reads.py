@@ -88,15 +88,18 @@ def test(root, peer):
     def request(op, **fields):
         return decode(sdk.dc_workspace_request(db, wire(dict(op=op, **fields))))
 
-    config = wire(dict(base_url="http://127.0.0.1:{}/v1".format(peer.server_port), protocol="chat",
+    base_config = dict(base_url="http://127.0.0.1:{}/v1".format(peer.server_port), protocol="chat",
                        model="fixture", stream=False, desktop_tools="ask", desktop_auth="none",
-                       max_output_bytes=16 * 1024))
+                       max_output_bytes=16 * 1024)
+    config = wire(base_config)
+    legacy_config = wire(dict(base_config, desktop_file_profile="dsh-rc3"))
 
-    def turn(chat, tool=None, *, follow_directory_page=False, **args):
+    def turn(chat, tool=None, *, follow_directory_page=False, settings=None, **args):
         start = len(peer.requests)
         peer.operation = (tool, args) if tool else None
         peer.follow_directory_page = follow_directory_page
-        result = decode(sdk.dc_run_with_secret(db, chat.encode(), config, b"Inspect the chosen folder", None, b""))
+        result = decode(sdk.dc_run_with_secret(db, chat.encode(), settings or config,
+                                               b"Inspect the chosen folder", None, b""))
         exchanges = peer.requests[start:]
         assert exchanges, result
         context = "\n".join(m["content"] for m in exchanges[0]["messages"] if m["role"] == "system")
@@ -106,6 +109,15 @@ def test(root, peer):
 
     try:
         assert sdk.dc_add_chat(db, b"ordinary", b"Ordinary", os.fsencode(folder))
+        # 默认收敛面：模型只看到 shell；旧封装文件工具在其路径上拒绝且无效果。
+        context, response, tools = turn("ordinary", "list_files", path=str(folder))
+        names = {item["function"]["name"] for item in tools}
+        assert "shell" in names and "list_files" not in names and "write_file" not in names, names
+        assert "该工具已收敛到 shell" in response, response
+        assert str(folder) in context and "ordinary chat" in context, context
+
+        # DSH legacy profile 保留旧会话兼容工具；分页与范围断言继续逐项核对。
+        assert sdk.dc_add_chat(db, b"legacy-ordinary", b"Ordinary", os.fsencode(folder))
         observed = []
         for tool, arguments, expected in (
             ("list_files", dict(path=str(folder)), "entry.txt"),
@@ -115,12 +127,13 @@ def test(root, peer):
             ("grep", dict(pattern="OWNED_BOUND_CONTENT", path=str(folder)), "OWNED_BOUND_CONTENT"),
             ("read_file", dict(path="entry.txt"), "OWNED_BOUND_CONTENT"),
         ):
-            context, response, _ = turn("ordinary", tool, **arguments)
+            context, response, legacy_tools = turn("legacy-ordinary", tool, settings=legacy_config, **arguments)
             print(tool, arguments, response, flush=True)
             observed.append(expected in response)
             if tool == "list_files":
                 entries, _ = json.JSONDecoder().raw_decode(response)
                 assert isinstance(entries, list)
+                assert "list_files" in {item["function"]["name"] for item in legacy_tools}
         assert all(observed), observed
         assert str(folder) in context and "ordinary chat" in context, context
 
@@ -132,10 +145,10 @@ def test(root, peer):
         (large / ".dunlin-hidden-marker").touch()
         (large / "escape").symlink_to(sibling, target_is_directory=True)
 
-        def list_turn(chat_id, tool="list_files", **arguments):
+        def list_turn(chat_id, tool="list_files", settings=None, **arguments):
             # Keep page tests independent of how much history the provider accepts.
             assert sdk.dc_add_chat(db, chat_id.encode(), b"Directory page", os.fsencode(folder))
-            _, response, _ = turn(chat_id, tool, **arguments)
+            _, response, _ = turn(chat_id, tool, settings=settings or legacy_config, **arguments)
             return response
 
         previous, received = None, []
@@ -160,14 +173,20 @@ def test(root, peer):
             previous = page["nextAfter"]
         assert received == names, (len(received), len(names))
 
-        response = list_turn("directory-shell", "shell", command="ls -la large")
+        response = list_turn("directory-shell", "shell", settings=config, command="ls -la large")
         shell_page, _ = json.JSONDecoder().raw_decode(response)
-        assert shell_page["truncated"] and shell_page["entries"][0]["name"] == names[0]
+        if sys.platform == "darwin":
+            assert shell_page["execution"] == "bounded_read_observation"
+            assert shell_page["effectApplied"] is False and shell_page["exit_code"] == 0
+            assert shell_page["outputLimitReached"] and names[0] in shell_page["output"]
+            assert "EXTERNAL_SHOULD_NEVER_LEAK" not in shell_page["output"]
+        else:
+            assert shell_page["truncated"] and shell_page["entries"][0]["name"] == names[0]
         assert sdk.dc_add_chat(db, b"directory-one-entry", b"Directory page", os.fsencode(folder))
         _, response, tools = turn("directory-one-entry", "list_files", follow_directory_page=True,
-                                  path="large", limit=1)
-        schema = next(item["function"]["parameters"] for item in tools if item["function"]["name"] == "list_files")
-        assert schema["required"] == ["path"] and set(schema["properties"]) == {"path", "after", "limit"}
+                                  settings=legacy_config, path="large", limit=1)
+        # DSH legacy 显式保留 list_files 分页；默认收敛面的模型清单断言在 ordinary 中核对。
+        assert "list_files" in {item["function"]["name"] for item in tools}
         first_page, first_end = json.JSONDecoder().raw_decode(response)
         assert [row["name"] for row in first_page["entries"]] == names[:1]
         assert first_page["truncated"] and first_page["nextAfter"] == names[0]
@@ -188,12 +207,16 @@ def test(root, peer):
 
         for path in (sibling / "secret.txt", folder / ".." / sibling.name / "secret.txt",
                      folder / "escape" / "secret.txt"):
-            _, response, _ = turn("ordinary", "read_file", path=str(path))
+            _, response, _ = turn("legacy-ordinary", "read_file", settings=legacy_config, path=str(path))
             assert "EXTERNAL_SHOULD_NEVER_LEAK" not in response, response
             assert "Invalid arguments" in response or "inaccessible" in response, response
-        _, response, _ = turn("ordinary", "write_file", path=str(folder / "unexpected"),
-                               text="secret effect", expected_sha256="new")
-        assert "Invalid arguments" in response and not (folder / "unexpected").exists(), response
+        _, response, _ = turn("legacy-ordinary", "write_file", settings=legacy_config,
+                               path=str(folder / "unexpected"), text="secret effect", expected_sha256="new")
+        if sys.platform == "darwin":
+            assert json.loads(response)["status"] == "denied", response
+        else:
+            assert "Invalid arguments" in response, response
+        assert not (folder / "unexpected").exists()
 
         project = request("projects.create", id="p", name="Project", path=str(sibling),
                           instructions="", model="", policy="readOnly", context=[])

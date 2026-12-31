@@ -269,7 +269,7 @@ def validate(root, config):
         assert observation["tool_call_id"] == "owned-0", observation
         assert observation.get("_dunlin_observation") == "not_executed", observation
         assert observation["content"].startswith("Tool not executed. Command executor unavailable. "), observation
-        assert "启用本机执行器" in observation["content"], observation
+        assert "重新打开应用" in observation["content"], observation
         assert review.empty() and grant_rows(db, f"shell-{mode}") == []
         assert not list(work.iterdir())
     print("PASS both unavailable-executor modes: paired not_executed receipt, zero review/grants/effects")

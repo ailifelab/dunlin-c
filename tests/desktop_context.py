@@ -231,14 +231,15 @@ with tempfile.TemporaryDirectory(prefix='dunlin-context-') as td:
     'enable_thinking':thinking,'omlx_chat_template':'owned-context-template'}).encode()
   return val(lib.dc_run(db,chat.encode(),cfg,text.encode(),None))
  assert lib.dc_add_chat(db,b'clip',b'clip',str(work).encode())
- content='head '+('字'*2200)+' end';(work/'clip.txt').write_text(content)
+ content='head '+('字'*8200)+' end';(work/'clip.txt').write_text(content)
  clip_policy=dict(policy,modelLimit=65536,selectedLimit=65536,shortenToolOutput=True)
  clip_cfg=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='clip',protocol='chat',stream=False,max_tokens=128,desktop_context=clip_policy)
  def clip(prompt):
   out=val(lib.dc_run(db,b'clip',json.dumps(clip_cfg).encode(),prompt.encode(),None));assert out['status']=='completed',out
   return next(m['content'] for m in requests[-1]['messages'] if m['role']=='tool')
  assert content in clip('read fixture')
- clipped=clip('inspect past result');assert content not in clipped and 'Tool output shortened' in clipped and 'head ' in clipped and ' end' in clipped
+ clipped=clip('inspect past result');assert content not in clipped and '[... tool result middle pruned ...]' in clipped and 'head ' in clipped and ' end' in clipped and len(clipped) < len(content)
+ canonical=val(lib.dc_messages(db,b'clip'));assert any(m.get('role')=='tool' and m.get('content')==content for m in canonical),'request-copy pruning mutated canonical tool result'
  clip_policy['shortenToolOutput']=False
  assert content in clip('restore full result')
  print('PASS completed tool output shortened only in request, UTF-8 ends intact, current tool chain exact and original restored')

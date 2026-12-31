@@ -48,18 +48,35 @@ with tempfile.TemporaryDirectory(prefix='dunlin-trajectory-') as td:
  def req(op,**kw):return val(lib.dc_workspace_request(db,json.dumps(dict(op=op,**kw)).encode()))
  def read(op,**kw):return val(lib.dc_read_trajectory(str(state).encode(),json.dumps(dict(op=op,**kw)).encode()))
  def run(text,stream=False):
-  cfg=json.dumps({'base_url':f'http://127.0.0.1:{server.server_port}/v1','model':'trace-fixture','protocol':'chat','stream':stream,'desktop_tools':'ask','show_reasoning':True}).encode()
+  cfg=json.dumps({'base_url':f'http://127.0.0.1:{server.server_port}/v1','model':'trace-fixture','protocol':'chat','stream':stream,'desktop_tools':'ask','desktop_file_profile':'dsh-rc3','show_reasoning':True}).encode()
   return val(lib.dc_run_with_secret(db,b'chat',cfg,text.encode(),C.byref(hooks),secret.encode()))
  assert read('trace.segments',chat='chat')['data']['items']==[]
  assert run('write fixture')['status']=='completed';assert (work/'trace.txt').read_text()=='trajectory effect' and len(approvals)==1
  segment=read('trace.segments',chat='chat')['data']['items'][0];assert segment['status']=='completed' and segment['sourceStart']==0 and segment['sourceEnd']==4 and segment['duration']>=15,segment
  page=read('trace.events',chat='chat',segment=segment['id'])['data'];events=sorted(page['items'],key=lambda e:e['id']);kinds=[e['kind'] for e in events]
+ forward=read('trace.events',chat='chat',segment=segment['id'],after=0)['data']
+ assert [e['id'] for e in forward['items']]==[e['id'] for e in events]
+ assert all('body' not in e for e in forward['items'])
+ assert [e['kind'] for e in forward['items']].count('approval.decision')==1
+ boundaries={'tool.start','tool.post_execute','tool.finalized','tool.result','turn.end'}
+ assert [e['kind'] for e in forward['items'] if e['kind'] in boundaries]==[k for k in kinds if k in boundaries]
+ assert read('trace.events',chat='chat',segment=segment['id'],after=forward['nextCursor'])['data']['items']==[]
  assert kinds.count('model.request')==2 and kinds.count('model.response')==2 and kinds.count('model.request.end')==2,kinds
  assert kinds.index('approval.request')<kinds.index('approval.decision')<kinds.index('tool.start')<kinds.index('tool.post_execute')<kinds.index('tool.finalized')<kinds.index('turn.end'),kinds
  decision=next(e['body'] for e in events if e['kind']=='approval.decision');assert decision['allowed'] and decision['committed'] and decision['wait_ms']>=10
  assert all(e['body']['usage_present']==7 and e['body']['total_tokens']==27 for e in events if e['kind']=='model.metrics')
  exported=read('trace.export',chat='chat',segment=segment['id'])['data'];raw=json.dumps(exported);assert secret not in raw and 'PRIVATE_REASONING_NEVER_RETAIN' not in raw and '[REDACTED]' in raw
- assert len(read('trace.events',chat='chat',segment=segment['id'],kind='approval.')['data']['items'])==2
+ approval_events=read('trace.events',chat='chat',segment=segment['id'],kind='approval.')['data']['items']
+ # The macOS v2 audit envelope is mandatory, separate from request and decision.
+ if sys.platform=='darwin':
+  assert [e['kind'] for e in approval_events]==['approval.decision','approval.envelope','approval.request']
+  envelope=approval_events[1]['body']
+  assert envelope['grant']==decision['grant'] and envelope['recovered'] is False
+  assert envelope['mode'] and envelope['effectiveMode'] and envelope['reviewReason']
+  assert len([e for e in approval_events if e['kind']!='approval.envelope'])==2
+ else:
+  assert len(approval_events)==2
+  assert [e['kind'] for e in approval_events]==['approval.decision','approval.request']
  assert read('trace.events',chat='chat',segment=segment['id'],query='trajectory effect')['data']['items']
  assert lib.dc_add_chat(db,b'other',b'Other',str(work).encode());assert not read('trace.events',chat='other',segment=segment['id'])['ok']
  print('PASS actual approved fixture write; model/approval/tool/commit boundaries, real usage, source ranges, local export redaction and chat isolation')

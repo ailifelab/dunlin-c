@@ -16,18 +16,18 @@ struct PublicReasoningView: View {
       if expanded { expandedBody }
     } label: {
       HStack {
-        Text(kind == "summary" ? "公开推理摘要" : "公开推理")
+        Text(kind == "summary" ? appText("chat_content.summary_public_reasoning_31f3ccd73") : appText("chat_content.open_reasoning_dc336ab19"))
           .font(.body).foregroundStyle(.secondary)
         if expanded, !unavailable, sourceChat != nil, sequence != nil, reasoningClient != nil {
           Spacer()
           Menu {
-            Button(original ? "返回扩展视图" : "直接查看原文") { original.toggle() }
+            Button(original ? appText("chat_content.return_extension_view_68376537e") : appText("chat_content.view_original_0e0d94a0e")) { original.toggle() }
               .accessibilityIdentifier("reasoning.original")
           } label: {
             Image(systemName: "ellipsis.circle")
           }
           .fixedSize().menuStyle(.borderlessButton).menuIndicator(.hidden)
-          .accessibilityLabel("推理显示选项")
+          .accessibilityLabel(appText("chat_content.arguments_show_options_123fbac63"))
         }
       }
     }
@@ -41,7 +41,7 @@ struct PublicReasoningView: View {
 
   @ViewBuilder private var expandedBody: some View {
     if unavailable {
-      Text("公开推理暂不可显示，原始记录已保留。").font(.callout).foregroundStyle(.secondary)
+      Text(appText("chat_content.public_reasoning_edb81588c")).font(.callout).foregroundStyle(.secondary)
     } else if !original, let chat = sourceChat, let sequence,
       let client = reasoningClient {
       PluginReasoningBody(client: client, chat: chat, sequence: sequence, text: text)
@@ -72,17 +72,17 @@ struct PluginReasoningBody: View {
         guard store.selected == chat, store.showReasoning,
               store.messages.contains(where: { $0.sequence == sequence && $0.reasoning == text }),
               store.pluginClients.contains(where: { $0.ownerID == client.ownerID }) else {
-          reply(nil,"当前会话或插件已变化"); return
+          reply(nil,appText("chat_content.chat_plugin_changed_262d17b48")); return
         }
         if command == "reasoning.service" {
           guard let method = args["method"] as? String, ["limits","translate"].contains(method) else {
-            reply(nil,"未知翻译服务方法"); return
+            reply(nil,appText("chat_content.unknown_translation_service_me_5d8ae137f")); return
           }
           var parameters: [[String:Any]] = []
           if method == "translate" {
             guard let request = args["request"] as? [String:Any], let source = request["text"] as? String,
               !source.isEmpty, text.contains(source), request["sessionId"] as? String == chat else {
-              reply(nil,"翻译来源已变化"); return
+              reply(nil,appText("chat_content.translation_source_changed_204aed813")); return
             }
             parameters = [request]
           }
@@ -91,7 +91,7 @@ struct PluginReasoningBody: View {
         } else if ["storage.read","storage.write","theme.presentation","config.set"].contains(command) {
           store.pluginClientRequest(client, chat: chat, command: command, args: args, reply: reply)
         } else {
-          reply(nil,"公开推理扩展未声明此服务")
+          reply(nil,appText("chat_content.open_reasoning_extension_does_3c8b17158"))
         }
       })
       .frame(height: height)
@@ -131,10 +131,10 @@ struct ChatCopyButton: View {
       board.clearContents()
       copied = board.setString(text, forType: .string)
     } label: {
-      Label(copied ? "已复制" : label, systemImage: copied ? "checkmark" : "doc.on.doc")
+      Label(copied ? appText("chat_content.copyed_8f6f8d979") : label, systemImage: copied ? "checkmark" : "doc.on.doc")
     }
     .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
-    .disabled(text.isEmpty).help(label).accessibilityLabel(copied ? "已复制" : label)
+    .disabled(text.isEmpty).help(label).accessibilityLabel(copied ? appText("chat_content.copyed_8f6f8d979") : label)
     .task(id: copied) {
       guard copied else { return }
       try? await Task.sleep(for: .seconds(1.6))
@@ -157,9 +157,9 @@ struct ChatLongSource: View {
       Text(String(source.unicodeScalars.prefix(1200)))
         .font(.system(size: bodySize)).lineLimit(12).textSelection(.enabled)
       HStack {
-        Button("查看完整消息") { reading = true }
+        Button(appText("chat_content.view_full_message_6264d9e84")) { reading = true }
           .accessibilityIdentifier("chat.long-source.open")
-        ChatCopyButton(text: source, label: "复制原文")
+        ChatCopyButton(text: source, label: appText("chat_content.copy_original_2e8a27d3a"))
       }
     }
     .sheet(isPresented: $reading) {
@@ -180,24 +180,24 @@ private struct ChatLongSourceReader: View {
     let last = (scalars.count - 1) / pageSize
     let text = String(scalars.dropFirst(page * pageSize).prefix(pageSize))
     VStack(alignment: .leading, spacing: 14) {
-      Text("消息原文").font(.headline)
+      Text(appText("chat_content.open_message_1c5523a6d")).font(.headline)
       ScrollView {
         Text(text).font(.system(size: bodySize)).textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityIdentifier("chat.long-source.text")
       }.id(page)
       HStack {
-        Button("上一页") { page -= 1 }.disabled(page == 0)
+        Button(appText("common.previous")) { page -= 1 }.disabled(page == 0)
           .accessibilityIdentifier("chat.long-source.previous")
         Text("\(page + 1) / \(last + 1)").monospacedDigit()
           .accessibilityIdentifier("chat.long-source.position")
-        Button("下一页") { page += 1 }.disabled(page == last)
+        Button(appText("common.next")) { page += 1 }.disabled(page == last)
           .accessibilityIdentifier("chat.long-source.next")
-        Button("末页") { page = last }.disabled(page == last)
+        Button(appText("chat_content.end_page_4aa79629b")) { page = last }.disabled(page == last)
           .accessibilityIdentifier("chat.long-source.last")
         Spacer()
-        ChatCopyButton(text: source, label: "复制原文")
-        SheetDismissButton("完成", dismiss: dismiss).keyboardShortcut(.cancelAction)
+        ChatCopyButton(text: source, label: appText("chat_content.copy_original_2e8a27d3a"))
+        SheetDismissButton(appText("common.done"), dismiss: dismiss).keyboardShortcut(.cancelAction)
           .accessibilityIdentifier("chat.long-source.close")
       }
     }.padding(20).frame(width: 650, height: 450)

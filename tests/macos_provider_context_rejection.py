@@ -15,6 +15,7 @@ PRIVATE = "REMOTE_BODY_UNSAFE_MARKER_DO_NOT_DISCLOSE"
 CONTEXT_CODE = "context_length_exceeded"
 FIXED_TEXT = "model context window exceeded"
 GENERIC_TEXT = "model HTTP 400 (check endpoint, credentials and tool support)"
+GENERIC_403 = "model HTTP 403 (check endpoint, credentials and tool support)"
 CALL_ID = "only-workspace-read"
 
 
@@ -55,8 +56,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         receipt = json.loads(last["content"])
         assert receipt["text"] == READ and receipt["path"] == "note.txt"
         assert receipt["sha256"] == hashlib.sha256(READ.encode()).hexdigest()
-        body, complete = self.server.errors[label]
-        self.respond(400, "application/json", body, len(body) + (0 if complete else 18))
+        http_status, body, complete = self.server.errors[label]
+        self.respond(http_status, "application/json", body, len(body) + (0 if complete else 18))
 
     def respond(self, status, content_type, body, declared_size):
         self.send_response(status)
@@ -142,7 +143,11 @@ def check_case(library, root, peer, label, expected_status, expected_text):
         committed = C.c_int()
         result = decode(library, library.dc_run_message_with_knowledge(
             database, chat, config, chat, C.byref(hooks), b"", None, C.byref(committed), None, None))
-        assert committed.value and not result.get("retryRun") and not effects, result
+        assert committed.value and not effects, result
+        if expected_status == "failed":
+            assert result.get("retryRun") and result.get("followupTerminal") == "settled", result
+        else:
+            assert not result.get("retryRun"), result
         messages = decode(library, library.dc_messages(database, chat))
         assert messages[-1]["role"] == "tool"
     finally:
@@ -197,23 +202,34 @@ def main():
     assert args.stage.is_dir() and not list(args.stage.iterdir())
     library = open_library(args.library.resolve(strict=True))
     typed = provider_error(CONTEXT_CODE)
+    message_only = wire({"error": {"type": "invalid_request_error",
+                                   "message": "Your request exceeded model token limit: 262144 (requested: 266225)"}})
+    exceeds_only = wire({"error": {"type": "invalid_request_error",
+                                   "message": "Input length exceeds the context length"}})
+    string_error = wire({"error": "context-window-overflowed"})
     cases = [
-        ("typed-context", typed, True, "budget", FIXED_TEXT),
-        ("unknown-code", provider_error("invalid_model", f"{PRIVATE} {CONTEXT_CODE}"), True, "failed", GENERIC_TEXT),
-        ("malformed-json", typed[:-3], True, "failed", GENERIC_TEXT),
-        ("oversized-json", provider_error(CONTEXT_CODE, PRIVATE * 8192), True, "failed", GENERIC_TEXT),
-        ("partial-transfer", typed, False, "failed", GENERIC_TEXT),
+        ("typed-context", 400, typed, True, "budget", FIXED_TEXT),
+        ("typed-context-403", 403, typed, True, "budget", FIXED_TEXT),
+        ("message-context-403", 403, message_only, True, "budget", FIXED_TEXT),
+        ("exceeds-context-413", 413, exceeds_only, True, "budget", FIXED_TEXT),
+        ("string-context-403", 403, string_error, True, "budget", FIXED_TEXT),
+        ("unknown-code", 400, provider_error("invalid_model", f"{PRIVATE} {CONTEXT_CODE}"), True, "failed", GENERIC_TEXT),
+        ("unknown-403", 403, provider_error("invalid_model", f"{PRIVATE} {CONTEXT_CODE}"), True, "failed", GENERIC_403),
+        ("malformed-json", 400, typed[:-3], True, "failed", GENERIC_TEXT),
+        ("oversized-json", 400, provider_error(CONTEXT_CODE, PRIVATE * 8192), True, "failed", GENERIC_TEXT),
+        ("partial-transfer", 400, typed, False, "failed", GENERIC_TEXT),
+        ("partial-transfer-403", 403, typed, False, "failed", "model connection or TLS transfer failed"),
     ]
     if args.retry_always:
-        cases.append(("typed-context-retry-always", typed, True, "budget", FIXED_TEXT))
+        cases.append(("typed-context-retry-always", 400, typed, True, "budget", FIXED_TEXT))
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as peer:
         peer.posts = []
-        peer.errors = {name: (body, complete) for name, body, complete, _, _ in cases}
+        peer.errors = {name: (http_status, body, complete) for name, http_status, body, complete, _, _ in cases}
         worker = threading.Thread(target=peer.serve_forever)
         worker.start()
         try:
             results = [check_case(library, args.stage, peer, name, status, text)
-                       for name, _, _, status, text in cases]
+                       for name, _, _, _, status, text in cases]
             print(f"{sum(results)}/{len(cases)} classifications matched, {len(peer.posts)} total loopback POSTs")
             return 0 if all(results) else 1
         finally:

@@ -545,6 +545,50 @@ static void recoverable_observations(void) {
         state=checkpoint(&f,"keys");CHECK(!field(state,"pending"));json_object_put(state);end_fixture(&f);
     }
 
+    const step mixed[]={
+        {.user="recover",.users=1,.response="{\"role\":\"assistant\",\"tool_calls\":["
+            "{\"id\":\"bad-one\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{}\"}},"
+            "{\"id\":\"bad-two\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{}\"}},"
+            "{\"id\":\"valid\",\"type\":\"function\",\"function\":{\"name\":\"put\",\"arguments\":\"{\\\"value\\\":7}\"}}]}"},
+        {.user="recover",.users=1,.pair="valid",.result="7",.response="{\"role\":\"assistant\",\"content\":\"recovered\"}"}
+    };
+    for(int allow=0;allow<=1;allow++) {
+        begin_fixture(&f,allow?"mixed validation retains one approved effect":"mixed validation cannot bypass denial");
+        f.tools.check=recovery_check;f.allow=allow;
+        script(&f,mixed,2);
+        turn(&f,"mixed","recover",allow?AH_DONE:AH_DENIED,allow?"recovered":"permission denied");
+        CHECK(f.approvals==1&&f.calls==(unsigned)allow&&f.writes==(unsigned)allow);
+        state=checkpoint(&f,"mixed");
+        J *rows=field(state,"messages");
+        for(size_t i=0;i<2;i++) {
+            J *row=json_object_array_get_idx(rows,i+2);
+            CHECK(equal(string(row,"tool_call_id"),i?"bad-two":"bad-one"));
+            const char *feedback=string(row,"content");
+            CHECK(feedback&&!strncmp(feedback,"Invalid arguments.",18));
+        }
+        CHECK(equal(string(json_object_array_get_idx(rows,4),"tool_call_id"),"valid"));
+        CHECK(!field(state,"pending"));
+        json_object_put(state);end_fixture(&f);
+    }
+
+    for(int committed=0;committed<=1;committed++) {
+        begin_fixture(&f,committed?"lost validation save acknowledgement resumes siblings once":
+                                   "failed validation save blocks dispatch until recovery");
+        f.tools.check=recovery_check;f.fail_phase="result";f.fail_call_id="bad-one";
+        f.commit_before_failure=committed;
+        script(&f,mixed,2);
+        turn(&f,"mixed","recover",AH_FAILED,"cannot checkpoint validation feedback");
+        CHECK(f.fault_used&&!f.calls&&!f.approvals&&f.requests==1);
+        state=checkpoint(&f,"mixed");
+        CHECK(json_object_array_length(field(state,"messages"))==2u+(unsigned)committed);
+        json_object_put(state);
+        restart_app(&f);f.tools.check=recovery_check;
+        turn(&f,"mixed",NULL,AH_DONE,"recovered");
+        CHECK(f.approvals==1&&f.calls==1&&f.writes==1&&f.requests==2);
+        CHECK(occurrences(&f,"tool.invalid_arguments")==2u-(unsigned)committed);
+        end_fixture(&f);
+    }
+
     begin_fixture(&f,"skipped same-key sibling is not a failure or another effect");
     f.tools.check=recovery_check;f.tools.call=recovery_call;f.recoverable_failures=3;f.recoverable_status=AH_EXEC_FAILED;
     step siblings[3]={steps[0],steps[1],steps[2]};

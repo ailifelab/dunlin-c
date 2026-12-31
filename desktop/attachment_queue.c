@@ -28,6 +28,43 @@ static J *items(dc_store *s,const char *chat,int internal){
  while(q&&(rc=sqlite3_step(q))==SQLITE_ROW){if(json_object_array_length(rows)>=(strncmp(chat,"followup:",9)==0?65:64)){rc=SQLITE_ERROR;break;}const char *owner=(const char*)sqlite3_column_text(q,0),*id=(const char*)sqlite3_column_text(q,1);dl_attachment_draft a;if(!owner||!id||dl_attachments_draft(s->attachments,DL_ATTACHMENT_CHAT,owner,&a)!=DL_ATTACHMENT_OK||!eq(id,a.id)){rc=SQLITE_ERROR;break;}J *row=dc_attachment_view(&a);if(internal)field(row,"_owner",owner);json_object_array_add(rows,row);}
  sqlite3_finalize(q);if(rc!=SQLITE_DONE){json_object_put(rows);return NULL;}return rows;
 }
+/* 只允许从当前队首派生冻结键，不能由客户端传入其他聊天的内部作用域。 */
+J *dc_attachment_frozen_preview(dc_store *s,J *request,char scope[112]){
+ const char *chat=str(request,"chat");
+ if(!s||!chat||!scope)return NULL;
+ sqlite3_stmt *q=prep(s,"SELECT id,CAST(seq AS TEXT),digest,attachment_revision,body FROM chat_followups "
+     "WHERE chat=? AND canonical_seq IS NULL AND body IS NOT NULL ORDER BY seq LIMIT 1");
+ int ok=q&&sqlite3_bind_text(q,1,chat,-1,SQLITE_STATIC)==SQLITE_OK&&sqlite3_step(q)==SQLITE_ROW;
+ const char *keys[]={"id","receipt","version"};
+ for(int i=0;ok&&i<3;i++)ok=eq(str(request,keys[i]),(const char *)sqlite3_column_text(q,i));
+ J *rows=NULL,*caption=NULL,*result=NULL;
+ if(ok){
+  const char *revision=(const char *)sqlite3_column_text(q,3);
+  const char *body=(const char *)sqlite3_column_text(q,4);
+  char digest[65];
+  int n=snprintf(scope,112,"followup:%s:%s",chat,str(request,"id"));
+  ok=n>0&&n<112&&revision&&body&&strlen(body)==(size_t)sqlite3_column_bytes(q,4);
+  if(ok){
+   dc_sha256(body,strlen(body),digest);
+   ok=eq(str(request,"version"),digest);
+  }
+  if(ok){
+   rows=items(s,scope,0);
+   const char *raw=rows?json_object_to_json_string_ext(rows,JSON_C_TO_STRING_PLAIN):NULL;
+   if(raw){
+    dc_sha256(raw,strlen(raw),digest);
+    if(eq(revision,digest))caption=json_object_new_string(body);
+   }
+  }
+ }
+ sqlite3_finalize(q);
+ if(caption&&(result=json_object_new_object())&&!json_object_object_add(result,"body",caption)){
+  caption=NULL;
+  if(!json_object_object_add(result,"items",rows))return result;
+ }
+ json_object_put(rows);json_object_put(caption);json_object_put(result);
+ return NULL;
+}
 static J *pending(dc_store *s,const char *chat,int *has_single){
  if(has_single)*has_single=0;
  J *rows=json_object_new_array();

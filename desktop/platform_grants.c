@@ -16,8 +16,7 @@
 #include <fcntl.h>
 #endif
 typedef struct json_object J;
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *s=json_object_get_string(v);return strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
+#include "../modules/json_fields.h"
 static J *reply(const char *error,J *data){J *r=json_object_new_object();json_object_object_add(r,"ok",json_object_new_boolean(!error));if(error)json_object_object_add(r,"error",json_object_new_string(error));if(data)json_object_object_add(r,"data",data);return r;}
 static char *owner(dc_store *s){sqlite3_stmt *q=NULL;sqlite3_prepare_v2(s->db,"SELECT value FROM knowledge_meta WHERE key='owner'",-1,&q,NULL);char *p=q&&sqlite3_step(q)==SQLITE_ROW?strdup((const char*)sqlite3_column_text(q,0)):NULL;sqlite3_finalize(q);return p;}
 int dc_platform_grants_schema(dc_store *s){dl_grant_broker *b=dl_grant_open(s->db,"local",0);if(!b)return 0;dl_grant_close(b);return sqlite3_exec(s->db,"CREATE TABLE IF NOT EXISTS remote_grant_endpoints(id TEXT PRIMARY KEY,endpoint TEXT NOT NULL);UPDATE capability_leases SET state=CASE WHEN state='revoking' THEN 'unknown' ELSE 'expired' END WHERE state IN('revoking','active')",NULL,NULL,NULL)==SQLITE_OK;}
@@ -103,6 +102,11 @@ char *dc_remote_account_revoke(dc_store *s,const char *id,const char *endpoint,c
 char *dc_remote_account_revoke_generation(dc_store *s,const char *id,const char *endpoint,const char *token,int64_t expected_generation){
  if(expected_generation<0||!valid_endpoint(endpoint))return NULL;
  return remote_account_revoke(s,id,endpoint,token,1,expected_generation);
+}
+char *dc_remote_account_stop_local_generation(dc_store *s,const char *id,int64_t expected_generation){
+ if(expected_generation<0)return NULL;
+ /* No endpoint or token can reach the adapter on the missing-vault path. */
+ return remote_account_revoke(s,id,NULL,NULL,1,expected_generation);
 }
 J *dc_platform_grants_request(dc_store *s,J *r){
  const char *op=str(r,"op");

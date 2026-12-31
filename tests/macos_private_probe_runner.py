@@ -32,7 +32,13 @@ executable = macos / "Probe"
 (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier="org.dunlin.desktop.acceptance", CFBundleExecutable="Probe",
     CFBundleName="Independent Probe", CFBundlePackageType="APPL", LSBackgroundOnly=True)))
-normal = Path("/Users/sherard/Library/Developer/Xcode/DerivedData/DunlinCopilot-gavzkqymwvtxlgekbndwqoaqdeya/Build/Products/Debug/Dunlin Copilot.app")
+from os import getuid
+from pwd import getpwuid
+normal = (Path(getpwuid(getuid()).pw_dir) / "Library/Developer/Xcode/DerivedData/DunlinCopilot-gavzkqymwvtxlgekbndwqoaqdeya/Build/Products/Debug/Dunlin Copilot.app")
+if os.environ.get("DUNLIN_TEST_XCODE_APP"):
+    normal = Path(os.environ["DUNLIN_TEST_XCODE_APP"]).resolve(strict=True)
+    assert normal.name == "Dunlin Copilot.app" and normal.parent.name == "Debug"
+    subprocess.run(["codesign", "--verify", "--strict", "--deep", str(normal)], check=True)
 helper = normal / "Contents/Helpers/Dunlin Project Command.app"
 shutil.copytree(helper, app / "Contents/Helpers/Dunlin Project Command.app")
 sdk = root / "build/desktop/xcode-Debug"
@@ -42,10 +48,11 @@ libraries = [deps / "macos26/lib/libjson-c.a", deps / "media-current/lib/libcurl
              deps / "macos26/lib/libssl.a", deps / "macos26/lib/libcrypto.a",
              next(deps.glob("pcre2-*/lib/libpcre2-8.a"))]
 sources = [root / "tests/macos_private_probe.c", Path(__file__),
-           root / "dunlin-compact/platform/macos/workspace_guest_host_execute.c",
-           root / "dunlin-compact/platform/macos/workspace_guest_host_execute.h",
+           root / "dunlin-compact/platform/macos/workspace_local_execute.c",
+           root / "dunlin-compact/platform/macos/workspace_local_execute.h",
            root / "dunlin-compact/platform/macos/workspace_local_command.c",
-           root / "dunlin-compact/platform/macos/workspace_local_bundle.c"]
+           root / "dunlin-compact/platform/macos/workspace_local_bundle.c",
+           root / "dunlin-compact/platform/macos/workspace_runner_bundle.c"]
 files = [*sources, *archives, *libraries, *[f for f in helper.rglob("*") if f.is_file()]]
 digest = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
 inputs = {str(f): digest(f) for f in files}

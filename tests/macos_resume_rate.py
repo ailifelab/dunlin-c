@@ -17,7 +17,8 @@ class Peer(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def do_POST(self):
-        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = request["messages"]
         peer_calls.append(messages)
         n = len(peer_calls)
         code, delay, call = 200, None, None
@@ -29,9 +30,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
                                           expected_sha256=hashlib.sha256(b"before").hexdigest())
         elif case == "batch" and n <= 20:
             call = write(f"d{n%2}/{n}.txt")
-        elif case in ("read","empty","exact","partial","negative","missing") and n == 1:
+        elif case in ("read","empty","exact","partial","negative","missing","past","past-empty") and n == 1:
             call = "read", dict(file_path="missing.txt" if case=="missing" else "public/index.html",
-                                offset={"exact":2,"partial":1,"negative":-1}.get(case,500),limit=1)
+                                offset={"exact":2,"partial":1,"negative":-1,"past":500,"past-empty":500}.get(case,1),limit=1)
         elif case in ("pause-tools","missing-receipt") and n==1: call=write("once.txt")
         elif (case in ("pause-tools","missing-receipt") and n==2) or (case=="pause" and n==1): code,delay=429,"30"
         elif case=="exhaust" and n==5: call=write("continued.txt")
@@ -41,6 +42,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
             delay = "30" if case in ("cancel","long") else None
         message = dict(role="assistant", content="done")
         if call:
+            assert call[0] in {tool["function"]["name"] for tool in request["tools"]}, call[0]
             message.update(content=None, tool_calls=[dict(id=f"step-{n}",type="function",
                 function=dict(name=call[0],arguments=json.dumps(call[1])))])
         data = dict(choices=[dict(message=message,finish_reason="tool_calls" if call else "stop")])
@@ -82,12 +84,16 @@ def check(root):
     work.mkdir()
     for d in ("d0","d1","public"): (work/d).mkdir()
     page = work/"public/index.html"
-    page.write_text({"empty":"","exact":"a\nb","partial":"a\nb\n"}.get(case,"before"))
+    page.write_text({"empty":"","past-empty":"","exact":"a\nb","partial":"a\nb\n"}.get(case,"before"))
     owner = lib.dc_open(os.fsencode(state))
     assert owner and lib.dc_add_chat(owner,b"parent",b"Parent",os.fsencode(work))
     assert request(owner,"permissions.set","parent",mode="agent")["ok"]
     cfg = dict(base_url=f"http://127.0.0.1:{server.server_port}/v1",model="fixture",protocol="chat",
                stream=False,desktop_tools="ask",desktop_retry_policy="normal",max_rounds=32)
+    # 这些固定提案专门验证旧版 read、write_file 和 patch_file 的回执与恢复边界。
+    if case in ("resume","batch","read","empty","exact","partial","negative","missing","past","past-empty",
+                "pause-tools","missing-receipt","exhaust"):
+        cfg["desktop_file_profile"]="dsh-rc3"
     if case=="default": del cfg["desktop_retry_policy"]
     if case=="off":
         common=dict(endpoint=cfg["base_url"],protocolName="chat",authentication="none")
@@ -183,6 +189,8 @@ def check(root):
         assert (work/"effect.txt").stat().st_mtime_ns==saved.st_mtime_ns
     if case=="batch":
         for n in range(1,21): assert (work/f"d{n%2}/{n}.txt").read_text()==f"owned:d{n%2}/{n}.txt"
+    if case in ("past","past-empty"):
+        assert peer_calls[1][-1]["content"]=="line offset exceeds file length",peer_calls[1][-1]
     if case in ("negative","missing"):
         receipt=peer_calls[1][-1]["content"]
         assert "eof" not in receipt and ("offset" if case=="negative" else "missing") in receipt
@@ -190,7 +198,8 @@ def check(root):
         print(peer_calls[1][-1],flush=True)
         data=json.loads(peer_calls[1][-1]["content"])
         assert data["totalLines"]=={"read":1,"empty":0,"exact":2,"partial":2}[case]
-        assert len(data["lines"])==(1 if case in ("exact","partial") else 0)
+        assert len(data["lines"])==(1 if case in ("read","exact","partial") else 0)
+        if case=="read": assert data["lines"]==[dict(number=1,text="before")]
         assert data["eof"]==(case!="partial") and data["truncated"]==(case=="partial")
         assert data["nextOffset"]==(2 if case=="partial" else None)
     if case in ("batch","resume"):

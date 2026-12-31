@@ -16,6 +16,12 @@ live bytes. The registry keeps terminal identity records until the caller's
 storage lifecycle handles them and refuses additional admissions at its
 configured record limit.
 
+The desktop host reclaims the oldest completed, failed, or cancelled
+records down to half the limit before a new host_exec/SSH/Docker submission
+when the configured record limit is reached, while keeping running,
+cancelling, and unknown records; the registry itself still refuses admission
+at the hard limit.
+
 The companion Compact adapter verifies the captured workspace identity, copies
 the exact previously authorized arguments, and uses the existing POSIX process
 supervisor and workspace confinement. It exposes combined stdout/stderr.

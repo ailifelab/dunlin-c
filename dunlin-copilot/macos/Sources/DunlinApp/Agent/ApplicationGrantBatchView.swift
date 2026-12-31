@@ -24,7 +24,7 @@ extension WorkspaceStore {
         self.readLocalView(query, as: [StoredGrant].self) { reply in
           guard current() else { return }
           if reply.ok, let rows = reply.data { completion(.success(rows)) }
-          else { completion(.failure(.init(message: "工具授权记录暂不可读，请刷新后核对。"))) }
+          else { completion(.failure(.init(message: appText("application_grant_batch.tool_authorization_records_dbbe85f3e")))) }
         }
       },
       platforms: { [weak self] before, exact, completion in
@@ -34,13 +34,13 @@ extension WorkspaceStore {
         self.readLocalView(query, as: PlatformGrantPage.self) { reply in
           guard current() else { return }
           if reply.ok, let page = reply.data { completion(.success(page)) }
-          else { completion(.failure(.init(message: "系统或账号授权记录暂不可读，请刷新后核对。"))) }
+          else { completion(.failure(.init(message: appText("application_grant_batch.system_account_authorization_041b75cc9")))) }
         }
       },
       cancel: { row in current() && owners.contains(where: { $0.request(row.id) }) },
       revoke: { [weak self] row, completion in
-        guard current(), let self, let generation = row.generation else { completion(false); return }
-        self.revokePlatformGrant(row, expectedGeneration: generation) { reply in if current() { completion(reply.ok) } }
+        guard current(), let self else { completion(false); return }
+        self.revokePlatformGrant(row) { reply in if current() { completion(reply.ok) } }
       },
       schedule: ApplicationGrantBatchHost.scheduleOnMain
     ))
@@ -55,25 +55,25 @@ struct ApplicationGrantBatchView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text(batch.phase == .running || batch.phase == .done ? "批量撤销结果"
-        : batch.scopedRecovery ? "核对并重试这项授权" : "撤销全部应用授权")
+      Text(batch.phase == .running || batch.phase == .done ? appText("application_grant_batch.batch_withdrawal_result_38491dc5d")
+        : batch.scopedRecovery ? appText("application_grant_batch.check_retest_authorization_6c084c829") : appText("application_grant_batch.withdrawal_all_application_aut_550463218"))
         .font(.title2.weight(.semibold))
-      Text(batch.scopedRecovery ? "范围：仅下方这一项授权。已重新读取当前记录，确认后只重试这一个项目。"
-        : "范围：当前身份的全部聊天，包含生效中的工具调用授权，以及尚未确认撤销的系统和账号授权。当前列表的筛选条件不限制这个范围。")
+      Text(batch.scopedRecovery ? appText("application_grant_batch.scope_only_authorization_below_bbe4081fe")
+        : appText("application_grant_batch.scope_all_chats_about_8886ce9df"))
         .fixedSize(horizontal: false, vertical: true)
       if batch.phase == .preparing {
-        ProgressView("正在读取完整授权清单…")
+        ProgressView(appText("application_grant_batch.reading_full_authorization_lis_573745ec6"))
       } else if batch.phase == .review {
-        Text(batch.targets.isEmpty ? "当前没有需要处理的应用授权。" : "待处理 \(batch.targets.count) 项，请核对下方完整清单。")
+        Text(batch.targets.isEmpty ? appText("application_grant_batch.there_currently_application_b46ea4f3b") : appText("application_grant_batch.pending_check_complete_a8be542c7", "\(batch.targets.count)"))
           .font(.headline).accessibilityIdentifier("grant.batch.count")
-        Text("工具调用将请求停止并等待结算；系统和账号项目会调用对应的系统或远端撤销服务。结果未知或已经在撤销的项目只核对，不重复执行。需要手动处理或重试的项目会单独列出。已发生的效果保留。")
+        Text(appText("application_grant_batch.tool_call_stop_852845e5c"))
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       } else {
         Text(batch.summary).accessibilityIdentifier("grant.batch.summary")
         if batch.phase == .running {
-          ProgressView(batch.stopped ? "等待当前项目结算…" : "正在逐项处理…")
+          ProgressView(batch.stopped ? appText("application_grant_batch.waiting_project_e67f69922") : appText("application_grant_batch.processing_item_item_d5c180807"))
           if let current = batch.current {
-            Text("当前：\(current.title)").fixedSize(horizontal: false, vertical: true)
+            Text(appText("application_grant_batch.text_4c0a929bb", "\(current.title)")).fixedSize(horizontal: false, vertical: true)
           }
         }
       }
@@ -90,15 +90,19 @@ struct ApplicationGrantBatchView: View {
                   .accessibilityIdentifier("grant.batch.message.\(result.id)")
                 if batch.phase == .done {
                   if result.retryable {
-                    Button("核对并重试…") { recovery = batch.recovery(for: result.target) }
+                    Button(appText("application_grant_batch.check_try_again_5dfb8a6f9")) { recovery = batch.recovery(for: result.target) }
+                      .accessibilityLabel(appText("application_grant_batch.check_try_again_f2f3f8e82", "\(result.target.title)"))
                       .accessibilityIdentifier("grant.batch.retry.\(result.id)")
                   }
                   if case .platform(let row) = result.target, row.protocolName == "macos-tcc",
                      result.disposition == .needsReview {
-                    Button("打开系统设置") { openPrivacy(row) }
+                    Button(appText("application_grant_batch.open_system_settings_0407dbdaf")) { openPrivacy(row) }
                   }
                 }
-              }.accessibilityIdentifier("grant.batch.result.\(result.id)")
+              }
+              // 让结果、说明和重试按钮分别可定位，避免行标识覆盖多个同名按钮。
+              .accessibilityElement(children: .contain)
+              .accessibilityIdentifier("grant.batch.result.\(result.id)")
             }
           }
         // Review and receipt rows use the same record IDs but different content.
@@ -107,25 +111,25 @@ struct ApplicationGrantBatchView: View {
         }.id(batch.phase).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
       if !batch.issue.isEmpty { Text(batch.issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-      Text("只处理这次核对的清单；之后新产生的授权不在本批次中，也不会关闭将来的工具授权。")
+      Text(appText("application_grant_batch.only_checklist_processed_3c94e9b84"))
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
         if batch.phase == .running {
-          Button("停止后续项目", action: batch.stopRemaining).disabled(batch.stopped)
+          Button(appText("application_grant_batch.stop_follow_up_projects_1773a80de"), action: batch.stopRemaining).disabled(batch.stopped)
             .accessibilityIdentifier("grant.batch.stop")
           if batch.stopped {
-            Button("结束等待", action: batch.endWaiting)
-              .help("仅结束界面等待；当前操作仍在原执行器结算，结果稍后在授权记录核对。")
+            Button(appText("application_grant_batch.end_waiting_42845f300"), action: batch.endWaiting)
+              .help(appText("application_grant_batch.only_end_user_interface_waitin_29bb0ab9c"))
               .accessibilityIdentifier("grant.batch.endWaiting")
           }
         }
         Spacer()
         if batch.phase != .running {
-          Button(batch.phase == .review || batch.phase == .preparing ? "取消" : "完成") { dismiss() }
+          Button(batch.phase == .review || batch.phase == .preparing ? appText("common.cancel") : appText("common.done")) { dismiss() }
             .keyboardShortcut(.cancelAction).accessibilityIdentifier("grant.batch.close")
         }
         if batch.phase == .review, !batch.targets.isEmpty {
-          Button("确认撤销这 \(batch.targets.count) 项授权", role: .destructive, action: batch.confirm)
+          Button(appText("application_grant_batch.confirm_withdrawal_authorizati_5e8049aaf", "\(batch.targets.count)"), role: .destructive, action: batch.confirm)
             .accessibilityIdentifier("grant.batch.confirm")
         }
       }.fixedSize(horizontal: false, vertical: true)
@@ -138,8 +142,8 @@ struct ApplicationGrantBatchView: View {
   private func row(_ target: ApplicationGrantTarget) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(target.title).fontWeight(.semibold)
-      Text(store.chats.first { $0.id == target.chat }?.title ?? "未加载或已移除的聊天")
-      Text("聊天：\(target.chat)")
+      Text(store.chats.first { $0.id == target.chat }?.title ?? appText("application_grant_batch.chat_loaded_removed_b30ad8747"))
+      Text(appText("application_grant_batch.chat_9648c67a0", "\(target.chat)"))
       Text(target.detail).font(.system(.callout, design: .monospaced))
     }.fixedSize(horizontal: false, vertical: true).padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)

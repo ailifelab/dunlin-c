@@ -75,3 +75,22 @@ await fiber.dispose()
 ctx.emit('owned')
 await second.dispose()
 log('consumer:gone')
+
+let selfDuring
+const selfProvider = await ctx.plugin(child => {
+  child.provide('selfsvc', { ok: true })
+  selfDuring = child.get('selfsvc')
+  log('self:start=' + (selfDuring === undefined ? 'undefined' : 'visible'))
+})
+log('self:after=' + (ctx.get('selfsvc') ? 'visible' : 'missing'))
+await selfProvider.dispose()
+log('self:disposed=' + (ctx.get('selfsvc') ? 'visible' : 'missing'))
+
+const startEmitter = await ctx.plugin(child => {
+  child.on('start-em', () => log('start:listener'))
+  child.emit('start-em')
+  log('start:after-emit')
+})
+ctx.emit('start-em')
+await startEmitter.dispose()
+log('start:disposed')

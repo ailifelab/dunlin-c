@@ -26,6 +26,8 @@ static void presentation_move(GtkWidget *widget,GtkStack *destination,const char
 void copilot_show(LinuxClient *c,const gchar *page) {
  if(!strcmp(page,"chat-skills")){presentation_section(c,"Skills");copilot_library_chat_skills(c);return;}
  if(!strcmp(page,"settings")){presentation_section(c,"通用");return;}
+ if(!strcmp(page,"model-settings")){presentation_section(c,"模型");return;}
+ if(!strcmp(page,"provider-settings")){presentation_section(c,"服务商");return;}
  if(!strcmp(page,"permissions")||!strcmp(page,"data")||!strcmp(page,"extensions")){presentation_section(c,!strcmp(page,"permissions")?"授权记录":!strcmp(page,"data")?"权限与数据":"插件");return;}
  if(!strcmp(page,"library")){presentation_section(c,"记忆与知识库");return;}
  if(!strcmp(page,"search")){
@@ -104,15 +106,28 @@ static gboolean index_tick(gpointer data) {
 }
 static gboolean finish_transition(gpointer data) {
     LinuxClient *c=data;if(c->busy || c->native_dispatching || g_atomic_int_get(&c->indexing) || c->query_workers)return G_SOURCE_CONTINUE;
+    /* 先确认最后一次输入已保存，再关闭扩展或更换身份。失败时仍使用原窗口和存储。 */
+    if(!copilot_chat_try_flush(c)){
+        g_log("DunlinWindow",G_LOG_LEVEL_DEBUG,"transition waiting for draft save");
+        c->transition=0;
+        c->closing=FALSE;
+        g_clear_pointer(&c->pending_identity,g_free);
+        g_atomic_int_set(&c->service_cancel,0);
+        if(c->index_cancel)g_cancellable_reset(c->index_cancel);
+        copilot_show(c,"chat");
+        return G_SOURCE_REMOVE;
+    }
     if(!copilot_surface_close_all(c))return G_SOURCE_CONTINUE;
-    c->transition=0;copilot_chat_flush(c);
+    c->transition=0;
     char *raw=dc_extensions_call(c->store,"{\"op\":\"extensions.quiesce\"}",NULL);
     UiJson *quiesced=raw?json_tokener_parse(raw):NULL;dc_free(raw);
     if(!json_object_get_boolean(ui_get(quiesced,"ok"))){
+        g_log("DunlinWindow",G_LOG_LEVEL_DEBUG,"transition waiting for extensions");
         copilot_status(c,"扩展尚未完成停止，请查看插件日志后重试。");c->closing=FALSE;g_clear_pointer(&c->pending_identity,g_free);json_object_put(quiesced);return G_SOURCE_REMOVE;
     }
     json_object_put(quiesced);
     copilot_native_stop(c);
+    if(c->closing)g_log("DunlinWindow",G_LOG_LEVEL_DEBUG,"window owner stopped");
     if(c->closing){gtk_widget_destroy(GTK_WIDGET(c->window));c->window=NULL;c->status=NULL;return G_SOURCE_REMOVE;}
     if(c->pending_identity && select_domain(c,c->pending_identity)){
         g_atomic_int_set(&c->local_index_error,0);
@@ -128,13 +143,16 @@ static void transition(LinuxClient *c) {
     copilot_local_query_cancel(c);
     g_atomic_int_set(&c->service_cancel,1);
     if(c->approval)gtk_dialog_response(GTK_DIALOG(c->approval),GTK_RESPONSE_REJECT);
-    if(c->busy){copilot_chat_stop(c);copilot_activity_stop(c);}
+    if(c->busy&&!g_atomic_int_get(&c->native_finishing)){copilot_chat_stop(c);copilot_activity_stop(c);}
     if(!c->transition)c->transition=g_timeout_add(75,finish_transition,c);
 }
 static gboolean close_window(GtkWidget *w,GdkEvent *e,LinuxClient *c) {
     (void)w;(void)e;
+    /* 诊断仅记录事件和任务标志，以区分尚未收到关闭请求与等待保存。 */
+    g_log("DunlinWindow",G_LOG_LEVEL_DEBUG,"delete event busy=%d dispatch=%d index=%d queries=%d closing=%d",
+          !!c->busy,!!c->native_dispatching,!!g_atomic_int_get(&c->indexing),!!c->query_workers,!!c->closing);
     if(c->closing)return TRUE;
-    if(c->busy && !ui_confirm(c,"停止当前任务并关闭？","已写入的对话与工具记录会保留。","停止并关闭"))return TRUE;
+    if(c->busy && !g_atomic_int_get(&c->native_finishing) && !ui_confirm(c,"停止当前任务并关闭？","已写入的对话与工具记录会保留。","停止并关闭"))return TRUE;
     c->closing=TRUE;transition(c);return TRUE;
 }
 static char *new_identity(LinuxClient *c,UiJson *rows,gboolean family){
@@ -193,8 +211,14 @@ static void identity_chooser_response(GtkDialog *dialog,int result,gpointer data
     json_object_put(rows);
     g_free(id);
 }
+static void identity_selection_changed(GtkComboBox *combo,GtkDialog *dialog){
+    IdentityChooser *chooser=g_object_get_data(G_OBJECT(dialog),"identity-chooser");
+    const char *id=gtk_combo_box_get_active_id(combo);
+    gtk_dialog_set_response_sensitive(dialog,GTK_RESPONSE_ACCEPT,id&&g_strcmp0(id,chooser->client->identity_id));
+}
 static void choose_identity(GtkButton *sender,LinuxClient *c) {
-    (void)sender;if(c->closing || c->pending_identity)return;
+    if(c->closing || c->pending_identity)return;
+    const char *target=sender?g_object_get_data(G_OBJECT(sender),"row-id"):NULL;
     UiJson *rows=identity_call(c,ui_op("list"));if(!rows)return;
     GtkWidget *d=gtk_dialog_new_with_buttons("身份与家庭",c->window,GTK_DIALOG_MODAL|GTK_DIALOG_DESTROY_WITH_PARENT,
         "取消",GTK_RESPONSE_CANCEL,"创建个人身份",1,"创建家庭身份",2,"切换",GTK_RESPONSE_ACCEPT,NULL);
@@ -204,10 +228,14 @@ static void choose_identity(GtkButton *sender,LinuxClient *c) {
         UiJson *v=json_object_array_get_idx(rows,i);
         if(!json_object_get_boolean(ui_get(v,"hidden")))gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(combo),ui_text(v,"id"),ui_text(v,"name"));
     }
-    gtk_combo_box_set_active_id(GTK_COMBO_BOX(combo),c->identity_id);
+    /* 只从重新读取的可见身份中预选，不把旧列表的位置当作目标。 */
+    if(!target||!gtk_combo_box_set_active_id(GTK_COMBO_BOX(combo),target))
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(combo),c->identity_id);
     IdentityChooser *chooser=g_new(IdentityChooser,1);
     *chooser=(IdentityChooser){c,rows,GTK_COMBO_BOX(combo)};
     g_object_set_data_full(G_OBJECT(d),"identity-chooser",chooser,identity_chooser_free);
+    g_signal_connect_object(combo,"changed",G_CALLBACK(identity_selection_changed),d,0);
+    identity_selection_changed(GTK_COMBO_BOX(combo),GTK_DIALOG(d));
     g_signal_connect(d,"response",G_CALLBACK(identity_chooser_response),chooser);
     gtk_widget_show_all(d);
 }
@@ -236,8 +264,43 @@ static void presentation_section(LinuxClient *c,const char *section){
  gtk_window_present(c->settings_window);
 }
 static void presentation_identity(GtkButton *button,LinuxClient *c){choose_identity(button,c);}
+static GtkWidget *identity_settings_page(LinuxClient *c)
+{
+    GtkWidget *body,*page=ui_page("身份与家庭",&body);
+    gtk_box_pack_start(GTK_BOX(body),ui_label("每个身份有独立聊天、偏好与授权。"),FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(body),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),FALSE,FALSE,0);
+    UiJson *identities=identity_call(c,ui_op("list"));
+    for(size_t i=0;identities&&i<json_object_array_length(identities);i++){
+        UiJson *identity=json_object_array_get_idx(identities,i);
+        if(json_object_get_boolean(ui_get(identity,"hidden")))continue;
+        GtkWidget *row=ui_row(body,ui_text(identity,"name"),
+            !strcmp(ui_text(identity,"kind"),"shared")?"家庭共享空间":"个人空间");
+        if(json_object_get_boolean(ui_get(identity,"selected")))
+            gtk_box_pack_end(GTK_BOX(row),ui_label("当前身份"),FALSE,FALSE,0);
+        else{
+            GtkWidget *button=ui_button(row,"切换…",G_CALLBACK(choose_identity),c);
+            g_object_set_data_full(G_OBJECT(button),"row-id",g_strdup(ui_text(identity,"id")),g_free);
+        }
+    }
+    json_object_put(identities);
+    ui_button(body,"添加身份…",G_CALLBACK(choose_identity),c);
+    gtk_box_pack_start(GTK_BOX(body),ui_label("家庭空间只使用明确共享的聊天和资料。个人记忆保留在各自的空间。"),FALSE,FALSE,0);
+    return page;
+}
 static void build_window(LinuxClient *c) {
- c->window=GTK_WINDOW(gtk_application_window_new(c->application));c->settings_window=NULL;c->settings_pages=NULL;gtk_window_set_title(c->window,"Dunlin Copilot");ui_presentation_style(GTK_WIDGET(c->window));gtk_window_set_default_size(c->window,1360,830);gtk_widget_set_size_request(GTK_WIDGET(c->window),940,640);
+ c->window=GTK_WINDOW(gtk_application_window_new(c->application));c->settings_window=NULL;c->settings_pages=NULL;gtk_window_set_title(c->window,"Dunlin Copilot");ui_presentation_style(GTK_WIDGET(c->window));
+ /* 按桌面可用区域收窄初始窗口，给标题栏和面板留空间。Wayland 可能没有主显示器。 */
+ GdkDisplay *display=gtk_widget_get_display(GTK_WIDGET(c->window));
+ GdkMonitor *monitor=gdk_display_get_primary_monitor(display);
+ if(!monitor&&gdk_display_get_n_monitors(display)>0)monitor=gdk_display_get_monitor(display,0);
+ gint width=1360,height=830;
+ if(monitor){
+  GdkRectangle area;
+  gdk_monitor_get_workarea(monitor,&area);
+  width=CLAMP(area.width-32,940,width);
+  height=CLAMP(area.height-48,640,height);
+ }
+ gtk_window_set_default_size(c->window,width,height);gtk_widget_set_size_request(GTK_WIDGET(c->window),940,640);
  GtkWidget *shell=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0);gtk_container_add(GTK_CONTAINER(c->window),shell);
  c->pages=GTK_STACK(gtk_stack_new());gtk_stack_set_homogeneous(c->pages,FALSE);
  GtkWidget *chat=copilot_chat_new(c),*sidebar=g_object_get_data(G_OBJECT(chat),"presentation.sidebar");
@@ -253,7 +316,7 @@ static void build_window(LinuxClient *c) {
  gtk_box_pack_start(GTK_BOX(content),GTK_WIDGET(c->pages),TRUE,TRUE,0);c->status=ui_label("");gtk_widget_set_margin_start(c->status,32);gtk_style_context_add_class(gtk_widget_get_style_context(c->status),"dim-label");gtk_label_set_line_wrap(GTK_LABEL(c->status),FALSE);gtk_label_set_single_line_mode(GTK_LABEL(c->status),TRUE);gtk_label_set_ellipsize(GTK_LABEL(c->status),PANGO_ELLIPSIZE_END);gtk_box_pack_end(GTK_BOX(content),c->status,FALSE,FALSE,0);
  GtkWidget *projects=copilot_projects_new(c),*library=copilot_library_new(c),*activity=copilot_activity_new(c);g_object_set_data(G_OBJECT(c->window),"presentation.library",library);g_object_set_data(G_OBJECT(c->window),"presentation.activity",activity);
  gtk_stack_add_named(c->pages,chat,"chat");gtk_stack_add_named(c->pages,projects,"projects");gtk_stack_add_named(c->pages,activity,"activity");c->tools=copilot_records_new(c,FALSE);gtk_stack_add_named(c->pages,c->tools,"tools");gtk_stack_add_named(c->pages,library,"search");
- c->settings_window=GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));gtk_window_set_title(c->settings_window,"Dunlin Copilot 设置");gtk_window_set_default_size(c->settings_window,1360,830);gtk_window_set_transient_for(c->settings_window,c->window);gtk_window_set_destroy_with_parent(c->settings_window,TRUE);g_signal_connect(c->settings_window,"delete-event",G_CALLBACK(presentation_hide_settings),NULL);
+ c->settings_window=GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));gtk_window_set_title(c->settings_window,"Dunlin Copilot 设置");gtk_window_set_default_size(c->settings_window,width,height);gtk_window_set_transient_for(c->settings_window,c->window);gtk_window_set_destroy_with_parent(c->settings_window,TRUE);g_signal_connect(c->settings_window,"delete-event",G_CALLBACK(presentation_hide_settings),NULL);
  GtkWidget *settings_shell=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0),*settings_side=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);gtk_container_add(GTK_CONTAINER(c->settings_window),settings_shell);gtk_widget_set_size_request(settings_side,260,-1);gtk_widget_set_hexpand(settings_side,FALSE);gtk_style_context_add_class(gtk_widget_get_style_context(settings_side),"mac-sidebar");gtk_style_context_add_class(gtk_widget_get_style_context(settings_side),"mac-settings-sidebar");gtk_box_pack_start(GTK_BOX(settings_shell),settings_side,FALSE,FALSE,0);
  GtkWidget *heading=ui_label("设置");gtk_style_context_add_class(gtk_widget_get_style_context(heading),"mac-sidebar-title");gtk_box_pack_start(GTK_BOX(settings_side),heading,FALSE,FALSE,0);
  GtkWidget *settings_scroll=gtk_scrolled_window_new(NULL,NULL),*sections=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(settings_scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_container_add(GTK_CONTAINER(settings_scroll),sections);gtk_box_pack_start(GTK_BOX(settings_side),settings_scroll,TRUE,TRUE,0);g_object_set_data(G_OBJECT(c->settings_window),"presentation.sidebar",sections);
@@ -261,7 +324,7 @@ static void build_window(LinuxClient *c) {
  for(guint i=0;i<G_N_ELEMENTS(titles);i++){GtkWidget *button=gtk_toggle_button_new_with_label(titles[i]);gtk_widget_set_halign(gtk_bin_get_child(GTK_BIN(button)),GTK_ALIGN_START);gtk_box_pack_start(GTK_BOX(sections),button,FALSE,FALSE,0);g_object_set_data(G_OBJECT(button),"presentation.section",(gpointer)titles[i]);g_signal_connect(button,"clicked",G_CALLBACK(presentation_section_click),c);}
  GtkWidget *footer=ui_label("Dunlin Copilot");gtk_style_context_add_class(gtk_widget_get_style_context(footer),"dim-label");gtk_widget_set_margin_top(footer,20);gtk_box_pack_end(GTK_BOX(settings_side),footer,FALSE,FALSE,0);
  c->settings_pages=GTK_STACK(gtk_stack_new());gtk_stack_set_homogeneous(c->settings_pages,FALSE);gtk_box_pack_start(GTK_BOX(settings_shell),GTK_WIDGET(c->settings_pages),TRUE,TRUE,0);gtk_stack_add_named(c->settings_pages,copilot_settings_new(c),"settings");gtk_stack_add_named(c->settings_pages,copilot_trace_settings_new(c),"trace-settings");
- GtkWidget *identity_body,*identity_page=ui_page("身份与家庭",&identity_body);gtk_box_pack_start(GTK_BOX(identity_body),ui_label("每个身份有独立聊天、偏好与授权。"),FALSE,FALSE,0);gtk_box_pack_start(GTK_BOX(identity_body),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),FALSE,FALSE,0);UiJson *identities=identity_call(c,ui_op("list"));for(size_t i=0;i<json_object_array_length(identities);i++){UiJson *identity=json_object_array_get_idx(identities,i);if(json_object_get_boolean(ui_get(identity,"hidden")))continue;GtkWidget *row=ui_row(identity_body,ui_text(identity,"name"),!strcmp(ui_text(identity,"kind"),"shared")?"家庭共享空间":"个人空间");if(json_object_get_boolean(ui_get(identity,"selected")))gtk_box_pack_end(GTK_BOX(row),ui_label("当前身份"),FALSE,FALSE,0);else ui_button(row,"切换…",G_CALLBACK(choose_identity),c);}json_object_put(identities);ui_button(identity_body,"添加身份…",G_CALLBACK(choose_identity),c);gtk_box_pack_start(GTK_BOX(identity_body),ui_label("家庭空间只使用明确共享的聊天和资料。个人记忆保留在各自的空间。"),FALSE,FALSE,0);gtk_stack_add_named(c->settings_pages,identity_page,"identity");
+ gtk_stack_add_named(c->settings_pages,identity_settings_page(c),"identity");
  c->permissions=copilot_records_new(c,TRUE);gtk_stack_add_named(c->settings_pages,c->permissions,"permissions");gtk_stack_add_named(c->settings_pages,copilot_data_new(c),"data");c->extensions=copilot_extensions_new(c);gtk_stack_add_named(c->settings_pages,c->extensions,"extensions");
  g_signal_connect(c->window,"delete-event",G_CALLBACK(close_window),c);copilot_chat_refresh(c);gtk_widget_show_all(GTK_WIDGET(c->settings_window));gtk_widget_hide(GTK_WIDGET(c->settings_window));gtk_widget_show_all(GTK_WIDGET(c->window));copilot_show(c,"chat");copilot_extensions_start(c);
 }

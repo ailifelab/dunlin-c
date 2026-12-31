@@ -29,4 +29,8 @@ typedef struct {
  * a failed attempt, preserving any prior files. */
 int dunlin_worker_guest_stage_from_self(int task, dunlin_worker_guest_files *files);
 
+/* 与上述接口同一借用期、线程及错误约定，仅供独立脚本任务。
+ * 引导文件可为已校验的原始 cpio，不可用于追加插件包。 */
+int dunlin_worker_guest_stage_script_from_self(int task, dunlin_worker_guest_files *files);
+
 #endif

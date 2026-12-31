@@ -92,6 +92,7 @@ static int cancelled(void *user)
 
 #ifdef __APPLE__
 static int spool_append(job *,const void *,size_t);
+static dl_job_status spool_collect(dl_process_jobs *,unsigned *);
 #endif
 
 static int append(void *user,const void *bytes,size_t length)
@@ -392,6 +393,55 @@ dl_job_status dl_process_jobs_recover(dl_process_jobs *p)
         sqlite3_finalize(q);
         if(!ok)status=DL_JOB_STORAGE;
     }
+    pthread_mutex_unlock(&p->lock);
+    return status;
+}
+
+dl_job_status dl_process_jobs_prune_terminal(dl_process_jobs *p)
+{
+    if(!p)return DL_JOB_INVALID;
+    pthread_mutex_lock(&p->lock);
+    dl_job_status status=DL_JOB_OK;
+    if(!sqlite3_get_autocommit(p->db)){status=DL_JOB_CONFLICT;goto end;}
+    for(unsigned i=0;i<p->active_limit;i++)if(!harvest(p,i)){status=DL_JOB_STORAGE;goto end;}
+    sqlite3_stmt *q=prepare(p,"SELECT count(*) FROM process_jobs");
+    int count=-1;
+    if(!q)status=DL_JOB_STORAGE;
+    else if(sqlite3_step(q)!=SQLITE_ROW||sqlite3_column_type(q,0)!=SQLITE_INTEGER)status=DL_JOB_STORAGE;
+    else count=sqlite3_column_int(q,0);
+    sqlite3_finalize(q);
+    if(status!=DL_JOB_OK||count<(int)p->record_limit)goto end;
+    unsigned target=p->record_limit/2;
+    if(!target)target=1;
+    int remove=count-(int)target;
+    if(remove<=0)goto end;
+#ifdef __APPLE__
+    const char *sql="DELETE FROM process_jobs WHERE rowid IN ("
+        "SELECT j.rowid FROM process_jobs j LEFT JOIN process_job_admissions a "
+        "ON a.scope=j.scope AND a.id=j.id WHERE j.state IN (?,?,?) "
+        "ORDER BY COALESCE(a.at,0), j.rowid LIMIT ?)";
+#else
+    const char *sql="DELETE FROM process_jobs WHERE rowid IN ("
+        "SELECT rowid FROM process_jobs WHERE state IN (?,?,?) ORDER BY rowid LIMIT ?)";
+#endif
+    q=prepare(p,sql);
+    int ok=q&&sqlite3_bind_int(q,1,DL_JOB_COMPLETED)==SQLITE_OK&&
+        sqlite3_bind_int(q,2,DL_JOB_FAILED)==SQLITE_OK&&
+        sqlite3_bind_int(q,3,DL_JOB_CANCELLED)==SQLITE_OK&&
+        sqlite3_bind_int(q,4,remove)==SQLITE_OK&&sqlite3_step(q)==SQLITE_DONE;
+    sqlite3_finalize(q);
+    if(!ok){status=DL_JOB_STORAGE;goto end;}
+#ifdef __APPLE__
+    if(p->spool_dir>=0){unsigned removed=0;status=spool_collect(p,&removed);}
+#endif
+    if(status==DL_JOB_OK){
+        q=prepare(p,"SELECT count(*) FROM process_jobs");
+        if(!q)status=DL_JOB_STORAGE;
+        else if(sqlite3_step(q)!=SQLITE_ROW||sqlite3_column_type(q,0)!=SQLITE_INTEGER)status=DL_JOB_STORAGE;
+        else if(sqlite3_column_int(q,0)>=(int)p->record_limit)status=DL_JOB_CAPACITY;
+        sqlite3_finalize(q);
+    }
+end:
     pthread_mutex_unlock(&p->lock);
     return status;
 }

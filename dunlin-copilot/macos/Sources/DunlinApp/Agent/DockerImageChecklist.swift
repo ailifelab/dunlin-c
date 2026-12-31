@@ -28,7 +28,7 @@ struct LocalDockerImage: Identifiable, Hashable {
             [row.Repository, row.Tag, row.Size].allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (32...126).contains($0) } })
       else { return [] }
       if !seen.insert(row.ID).inserted { shared.insert(row.ID); continue }
-      result.append(Self(id: row.ID, name: row.Repository == "<none>" ? "无标签镜像" : row.Repository + ":" + row.Tag, size: row.Size))
+      result.append(Self(id: row.ID, name: row.Repository == "<none>" ? appText("docker_image_checklist.label_mirror_74981c700") : row.Repository + ":" + row.Tag, size: row.Size))
     }
     return result.filter { !shared.contains($0.id) }
   }
@@ -100,10 +100,10 @@ struct DockerImageChecklist: View {
   var body: some View {
     let reply = note.trimmingCharacters(in: .whitespacesAndNewlines)
     VStack(alignment: .leading, spacing: 8) {
-      Text("要删除哪些本机 Docker 镜像？").font(.headline)
-      Text("仅预选本次请求。其他镜像来自本机清单，可能正在使用。下一步核对后才可授权。")
+      Text(appText("docker_image_checklist.which_local_docker_mirrors_sho_d3f2f3367")).font(.headline)
+      Text(appText("docker_image_checklist.only_request_preselected_8bef7ad4e"))
         .font(.callout).foregroundStyle(.secondary)
-      if question.images.count > 5 { TextField("搜索名称或 ID", text: $search) }
+      if question.images.count > 5 { TextField(appText("docker_image_checklist.search_name_id_5b46bc7ba"), text: $search) }
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 8) {
           ForEach(question.images.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.contains(search) }) { image in
@@ -119,18 +119,18 @@ struct DockerImageChecklist: View {
           }
         }
       }.frame(height: min(148, CGFloat(question.images.count) * 60))
-      TextField("其他要求（发送给 AI，取消本次删除）", text: $note, axis: .vertical)
+      TextField(appText("docker_image_checklist.other_requirements_send_ai_4790a6825"), text: $note, axis: .vertical)
         .lineLimit(1...3).accessibilityIdentifier("image.revise")
       HStack {
-        Button("取消") { question.answer(.cancel) }
+        Button(appText("common.cancel")) { question.answer(.cancel) }
         Spacer()
         if reply.isEmpty {
-          Button("核对清单（\(selected.count)）") {
+          Button(appText("docker_image_checklist.checklist_43fac1958", "\(selected.count)")) {
             question.answer(.review(question.images.filter { selected.contains($0.id) }))
           }.disabled(selected.isEmpty || selected.count > 256).accessibilityIdentifier("image.review")
-          if selected.count > 256 { Text("每批最多 256 项") }
+          if selected.count > 256 { Text(appText("docker_image_checklist.maximum_items_per_batch_2828ef7f2")) }
         } else {
-          Button("发送修改意见") { question.answer(.revise(reply)) }
+          Button(appText("docker_image_checklist.send_changes_949b3c1e3")) { question.answer(.revise(reply)) }
             .disabled(reply.utf8.count > 65536).accessibilityIdentifier("image.reply")
         }
       }

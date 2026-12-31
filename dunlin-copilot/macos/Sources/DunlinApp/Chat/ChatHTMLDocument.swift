@@ -4,6 +4,14 @@ import CryptoKit
 // Only host templates become markup. Original model text remains the authority
 // for history, indexing, copying and subsequent requests.
 struct ChatHTMLDocument {
+  struct PlainParagraph {
+    let text: String
+    let size: Double
+    let foreground: UInt32
+    let background: UInt32
+  }
+  let plain: PlainParagraph?
+  let paragraphs: [PlainParagraph]
   let html: String
   let code: [String]
   let sourceID: String
@@ -17,13 +25,13 @@ struct ChatHTMLDocument {
       code.append(source)
       let svg = ["svg", "image/svg+xml"].contains(language.lowercased())
       let preview = svg && closed ? ChatSVGPreview.data(source) : nil
-      let label = svg ? "SVG 矢量图" : Self.formatLabel(language)
-      let header = "<header><span>\(Self.escape(label))\(closed ? "" : " · 生成中")</span><a href='dunlin-copy:\(sourceID)/\(index)'>\(svg ? "复制源码" : "复制代码")</a></header>"
+      let label = svg ? appText("chat_htmldocument.svg_vector_chart_ff7dbd5cc") : Self.formatLabel(language)
+      let header = "<header><span>\(Self.escape(label))\(closed ? "" : Self.escape(appText("chat_htmldocument.generating_ace13f21b")))</span><a href='dunlin-copy:\(sourceID)/\(index)'>\(svg ? Self.escape(appText("chat_htmldocument.copy_source_6c9ee200f")) : Self.escape(appText("chat_htmldocument.copy_code_420c20dd9")))</a></header>"
       let escaped = "<pre><code>\(Self.escape(source))</code></pre>"
       if let preview {
-        parts.append("<section class='code-block'>\(header)<figure><img alt='SVG 矢量图预览' src='data:image/svg+xml;base64,\(preview.base64EncodedString())'></figure></section>")
+        parts.append("<section class='code-block'>\(header)<figure><img alt='\(Self.escape(appText("interface.vector_preview")))' src='data:image/svg+xml;base64,\(preview.base64EncodedString())'></figure></section>")
       } else {
-        let fallback = svg && closed ? "<p class='preview-note'>此 SVG 仅显示源码</p>" : ""
+        let fallback = svg && closed ? "<p class='preview-note'>\(Self.escape(appText("interface.vector_source")))</p>" : ""
         parts.append("<section class='code-block'>\(header)\(fallback)\(escaped)</section>")
       }
     }
@@ -62,8 +70,24 @@ struct ChatHTMLDocument {
     let muted=color("secondary",dark ? "#a9adb7":"#747984")
     let surface=color("surface",dark ? "#2A2E35":"#FFFFFF")
     let link=color("accent",dark ? "#78b5ff":"#1769c2")
+    // 以正式解析器的输出为准。只有各段与原文转义结果逐字节相同，且段间恰好
+    // 一个空行时才交给原生文本。任一段有格式、链接或预览都保留整篇网页。
+    var native: [PlainParagraph] = []
+    if suppliedBlocks == nil, !source.isEmpty, source.utf8.count <= 4096, (1...16).contains(parts.count),
+       let foreground = UInt32(text.dropFirst(), radix: 16),
+       let background = UInt32(surface.dropFirst(), radix: 16) {
+      let lines = parts.count == 1 ? [source] : source.components(separatedBy: "\n\n")
+      if parts.count == lines.count && zip(parts, lines).allSatisfy({ markup, line in
+        !line.isEmpty && !line.contains(where: \.isNewline) &&
+          markup.utf8.elementsEqual("<p>\(Self.escape(line))</p>".utf8)
+      }) {
+        native = lines.map { PlainParagraph(text: $0, size: size, foreground: foreground, background: background) }
+      }
+    }
+    plain = native.count == 1 ? native[0] : nil
+    paragraphs = native.count > 1 ? native : []
     html = """
-    <!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+    <!doctype html><html lang="\(AppLanguage.shared.code)"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src data:; connect-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
     <style>
@@ -80,15 +104,15 @@ struct ChatHTMLDocument {
   }
   private static func formatLabel(_ language: String) -> String {
     switch language.lowercased() {
-    case "md", "markdown": return "Markdown 文档"
-    case "txt", "text", "plaintext": return "TXT 纯文本"
-    case "csv": return "CSV 表格"
-    case "tsv": return "TSV 表格"
-    case "json", "application/json": return "JSON 文档"
-    case "yaml", "yml": return "YAML 文档"
-    case "xml": return "XML 源码"
-    case "html", "htm": return "HTML 源码"
-    default: return language.isEmpty ? "代码" : language
+    case "md", "markdown": return appText("chat_htmldocument.markdown_document_7907b1e05")
+    case "txt", "text", "plaintext": return appText("chat_htmldocument.txt_plain_text_9cff1e772")
+    case "csv": return appText("chat_htmldocument.csv_table_b03159187")
+    case "tsv": return appText("chat_htmldocument.tsv_table_2ad105343")
+    case "json", "application/json": return appText("chat_htmldocument.json_documents_69763ac85")
+    case "yaml", "yml": return appText("chat_htmldocument.yaml_document_2e057c036")
+    case "xml": return appText("chat_htmldocument.xml_source_83bc1cd68")
+    case "html", "htm": return appText("chat_htmlanimation.html_source_b2d92a2e1")
+    default: return language.isEmpty ? appText("chat_htmldocument.code_e6f04ffba") : language
     }
   }
   static func externalLink(_ text: String) -> URL? {
@@ -211,7 +235,7 @@ struct ChatHTMLAnimation {
     <!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="\(blocked); frame-src about:">
     <style>html,body,iframe{margin:0;width:100%;height:100%;border:0;display:block;overflow:hidden;background:#121826}</style>
-    </head><body><iframe title="HTML 动画" sandbox="allow-scripts" referrerpolicy="no-referrer"
+    </head><body><iframe title="\(ChatHTMLDocument.escape(appText("interface.html_animation")))" sandbox="allow-scripts" referrerpolicy="no-referrer"
     allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
     srcdoc="\(ChatHTMLDocument.escape(inner))"></iframe></body></html>
     """

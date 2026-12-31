@@ -18,8 +18,8 @@ struct ChatAttachment: Codable, Identifiable, Equatable {
     let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     switch format {
     case "png": return "PNG · \(width) × \(height) · \(size)"
-    case "file": return "二进制文件 · \(size)"
-    default: return "UTF-8 文本 · \(size)"
+    case "file": return appText("attachment.binary_878ac7101", "\(size)")
+    default: return appText("attachment.utf_text_45d3917af", "\(size)")
     }
   }
 }
@@ -142,19 +142,27 @@ extension WorkspaceStore {
     add(0)
   }
   func receiveFileDrop(_ providers: [NSItemProvider], asPaths: Bool) -> Bool {
-    guard let chat = selected, !creatingChat,
-      asPaths || (route == "chat" && canOrganizeDraftAttachments) else { return false }
+    guard let chat = selected, !creatingChat, route == "chat", conversationPage == "chat",
+      !workspaceTransitioning, pendingIdentitySwitch == nil, !terminating,
+      asPaths || canOrganizeDraftAttachments else { return false }
     let epoch = identityEpoch, generation = fileDropGeneration
     let run = chatStreamRunID
+    let revision = draftRevisions[chat]
+    let original = draft
     let accepted = FileDropReader.read(providers) { result in
       guard self.identityEpoch == epoch, self.selected == chat,
         self.fileDropGeneration == generation else { return }
-      if !asPaths {
-        self.attachmentBusy = false
-        guard self.chatStreamRunID == run else {
-          self.attachmentError = "回合已变化，请重新拖入文件。"
-          return
-        }
+      if !asPaths { self.attachmentBusy = false }
+      guard self.route == "chat", self.conversationPage == "chat", !self.creatingChat,
+        !self.workspaceTransitioning, self.pendingIdentitySwitch == nil, !self.terminating else { return }
+      guard self.chatStreamRunID == run else {
+        self.attachmentError = appText("attachment.round_changed_drag_368483246")
+        return
+      }
+      // 排队回执可以直接清空正文，用户编辑又可能恢复成相同文字，需同时核对两者。
+      if asPaths && (self.draftRevisions[chat] != revision || self.draft != original) {
+        self.attachmentError = appText("attachment.draft_changed_7d3417cec")
+        return
       }
       switch result {
       case .success(let files):
@@ -162,8 +170,8 @@ extension WorkspaceStore {
           let separator = self.draft.isEmpty || self.draft.hasSuffix("\n") ? "" : "\n"
           self.editDraft(self.draft + separator + files.map(\.path).joined(separator: "\n"))
         } else { self.addAttachmentFiles(files) }
-      case .failure(.limit): self.attachmentError = "一次最多拖入 64 个文件，请分批添加。"
-      case .failure(.unreadable): self.attachmentError = "无法读取拖入的文件地址，请重新拖入；已有草稿和附件保留。"
+      case .failure(.limit): self.attachmentError = appText("attachment.drag_up_files_006a176c5")
+      case .failure(.unreadable): self.attachmentError = appText("attachment.couldnt_read_dropped_file_paths_d8ad12c6b")
       }
     }
     if accepted && !asPaths { attachmentBusy = true }
@@ -194,8 +202,8 @@ extension WorkspaceStore {
     if let row = selectedChat, row.workspaceAvailable == true, !row.workspace.isEmpty {
       panel.directoryURL = URL(fileURLWithPath: row.workspace, isDirectory: true)
     }
-    panel.message = "可多选文件，单个文件最多 1 MiB。二进制文件先发送基本信息，允许读取工具时模型可按需读取。"
-    panel.prompt = "添加附件"
+    panel.message = appText("attachment.multiple_files_selected_97dee3512")
+    panel.prompt = appText("attachment.add_attachment_c8a47d001")
     guard panel.runModal() == .OK, identityEpoch == epoch, selected == chat, chatStreamRunID == run else { return }
     addAttachmentFiles(panel.urls)
   }
@@ -226,7 +234,7 @@ extension WorkspaceStore {
   }
   func pasteAttachment(_ data: Data) {
     guard canEditAttachment else { return }
-    previewAttachmentBytes(data, name: "剪贴板图片.png", origin: "clipboard")
+    previewAttachmentBytes(data, name: appText("attachment.clipboard_pictures_png_a5a7a960b"), origin: "clipboard")
   }
   func previewAttachmentBytes(_ data: Data, name: String, origin: String) {
     guard canEditAttachment, let chat = selected, handle != nil else { return }
@@ -320,7 +328,7 @@ extension WorkspaceStore {
       try data.write(to: destination, options: .atomic)
       attachmentError = ""
     } catch {
-      attachmentError = "无法保存原文件。请检查所选位置的写入权限。"
+      attachmentError = appText("attachment.couldnt_save_original_file_check_5d6ba700c")
     }
   }
   func readAttachment(_ attachment: ChatAttachment, chat: String,
@@ -343,7 +351,7 @@ extension WorkspaceStore {
       guard let self, self.identityEpoch == epoch, self.selected == chat else { return }
       self.screenshotCapture = nil
       switch result {
-      case .success(let data): self.previewAttachmentBytes(data, name: "截图.png", origin: "screenshot")
+      case .success(let data): self.previewAttachmentBytes(data, name: appText("attachment.screenshot_png_c729c3ac2"), origin: "screenshot")
       case .failure(let error): self.attachmentError = error.localizedDescription
       case .none: break
       }
@@ -353,18 +361,18 @@ extension WorkspaceStore {
   }
   func attachmentMessage(_ error: String?) -> String {
     switch error {
-    case "attachment_queue_limit": return "待发文件最多 64 个，请发送或移除部分附件后再添加。"
+    case "attachment_queue_limit": return appText("attachment.maximum_number_documents_3728937fb")
     case "attachment_size_or_quota_limit", "attachment_file_type_or_size_limit":
-      return "单个文件最多 1 MiB，PNG 最长边 1024 像素。超过 64 KiB 的文本以原文件保存。"
+      return appText("attachment.single_file_maximum_mib_png_a3fab0836")
     case "attachment_file_changed_since_preview", "attachment_file_changed_during_read":
-      return "文件在预览后发生变化，请重新选择并检查。原待发附件保留。"
-    case "attachment_selection_changed": return "待发附件已变化，请重新读取后操作。"
-    case "attachment_active_checkpoint": return "请先恢复或结束当前回合，再修改待发附件。"
-    case "attachment_source_changed", "attachment_manifest_invalid": return "附件来源已变化，无法显示；原始数据保留。"
-    case "attachment_upgrade_backup_or_schema_failed": return "无法完成附件数据升级或保存升级前副本，原聊天保留。"
-    case "attachment_invalid_format_or_name", "attachment_payload_invalid": return "无法验证附件格式、文件名或原始内容。"
-    case "attachment_file_unreadable": return "无法读取所选文件，请检查位置与读取权限。"
-    default: return "附件操作未完成：" + (error ?? "无法读取本地数据")
+      return appText("attachment.document_changes_after_e18ea2f0e")
+    case "attachment_selection_changed": return appText("attachment.attachment_distributed_0073fa9cf")
+    case "attachment_active_checkpoint": return appText("attachment.restore_conclude_03126b51c")
+    case "attachment_source_changed", "attachment_manifest_invalid": return appText("attachment.source_attachment_8277ebc64")
+    case "attachment_upgrade_backup_or_schema_failed": return appText("attachment.couldnt_upgrade_attachments_save_backup_2404c1d90")
+    case "attachment_invalid_format_or_name", "attachment_payload_invalid": return appText("attachment.couldnt_verify_attachment_format_name_adf3f667c")
+    case "attachment_file_unreadable": return appText("attachment.couldnt_read_file_check_location_e2a554af7")
+    default: return appText("attachment.attachment_operation_completed_6e403a52f") + (error ?? appText("attachment.unable_read_local_data_7fbb30c4e"))
     }
   }
 }

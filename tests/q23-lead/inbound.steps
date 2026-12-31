@@ -1,0 +1,5 @@
+owner-turn
+wait .5
+expect 已收到 1
+save inbound
+end

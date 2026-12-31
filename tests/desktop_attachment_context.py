@@ -3,7 +3,7 @@
 import ctypes as C,http.server,json,pathlib,struct,sys,tempfile,threading,zlib
 lib=C.CDLL(str(pathlib.Path(sys.argv[1]).resolve()));P=C.c_void_p;S=C.c_char_p
 for name,args,result in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_add_chat',[P,S,S,S],C.c_int),
- ('dc_attachment_stage',[P,S,S,S,S,C.c_int,P,C.c_size_t],P),('dc_run_message_with_secret',[P,S,S,S,P,S,S,C.POINTER(C.c_int)],P)]:
+ ('dc_attachment_stage',[P,S,S,S,S,C.c_int,P,C.c_size_t],P),('dc_run_message_with_secret',[P,S,S,S,P,S,S,C.POINTER(C.c_int)],P),('dc_attachment_offload_oldest',[P,S,C.c_size_t,S,C.c_size_t],C.c_int)]:
  fn=getattr(lib,name);fn.argtypes=args;fn.restype=result
 def value(p):
  assert p
@@ -16,6 +16,10 @@ class Model(http.server.BaseHTTPRequestHandler):
  def do_POST(self):
   try:
    req=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append(req)
+   if getattr(self.server,'image_offload_once',False) and 'data:image' in json.dumps(req):
+    self.server.image_offload_once=False
+    body=json.dumps({'error':{'code':'IMAGE_OFFLOAD_REQUIRED','message':'too many images'}}).encode()
+    self.send_response(400);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
    summary=any('DUNLIN_CONTEXT_CHECKPOINT_V1' in str(m.get('content')) for m in req['messages'])
    answer='固定来源摘要。' if summary else '固定模型结果；没有证明视觉识别。'
    raw=enc(dict(choices=[dict(index=0,message=dict(role='assistant',content=answer),finish_reason='stop')]))
@@ -61,6 +65,18 @@ try:
   run('restore previous pictures')
   assert sum(isinstance(m.get('content'),list) for m in requests[-1]['messages'])==2
   print('PASS historical images omitted on request, current image still sent, both originals restored by switching preference off')
+  off_err=C.create_string_buffer(256)
+  assert lib.dc_attachment_offload_oldest(db,b'context',1,off_err,256)==1,off_err.value
+  run('after durable image offload')
+  assert sum(isinstance(m.get('content'),list) for m in requests[-1]['messages'])==1,requests[-1]['messages']
+  assert 'Image omitted by durable offload' in json.dumps(requests[-1],ensure_ascii=False)
+  print('PASS oldest input image durably offloaded, newer image retained and original chat preserved')
+  server.image_offload_once=True
+  before=len(requests)
+  run('provider image offload')
+  assert len(requests)-before==2,('retry after IMAGE_OFFLOAD_REQUIRED',len(requests)-before)
+  assert sum(isinstance(m.get('content'),list) for m in requests[-1]['messages'])==0,requests[-1]['messages']
+  print('PASS provider IMAGE_OFFLOAD_REQUIRED automatically offloaded oldest remaining image and retried')
   assert not errors,errors;lib.dc_close(db)
   print('PASS semantic summary receives only text references; protected quotations use original caption/sequence, not generated attachment guidance')
 finally:server.shutdown();server.server_close();worker.join(2)

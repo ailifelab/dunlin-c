@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 
-from desktop_context_summary_timeout import SMALLER_LIMIT, TimeoutPeer, chunk, completion_stream
+from desktop_context_summary_timeout import SMALLER_LIMIT, TimeoutPeer, chunk, completion_stream, deadline_segments
 from desktop_provider_context_recovery import (
     ANSWER, CHECKPOINT, FILES, OUTPUT_LIMIT_DETAIL, PROMPT, SECRET, SDK, SYSTEM,
     assert_paired, output, receipt_state, tool_results, verify_trace, wire,
@@ -40,6 +40,7 @@ class ChatPeer(TimeoutPeer):
             assert self.path == "/v1/chat/completions"
             assert self.headers["Authorization"] == "Bearer " + SECRET.decode()
             body = self.rfile.read(int(self.headers["Content-Length"]))
+            timing = dict(received=time.monotonic())
             request = json.loads(body)
             messages = request["messages"]
             last = messages[-1].get("content")
@@ -55,47 +56,50 @@ class ChatPeer(TimeoutPeer):
 
             # The archived peer checks exact receipts, contiguous byte coverage of
             # accepted summaries, and the final projection. Its base expects False.
-            peer.requests.append({})
-            index = len(peer.requests)
-            if peer.case == "main-length" and index > len(FILES) + 1:
-                assert index == len(FILES) + 2 and not request.get("tools")
-                assert_paired(messages)
-                assert tool_results(messages) == peer.full_receipts
-                assert MAIN_DRAFT in json.dumps(messages)
-                status, phase = 200, "main-continuation"
-                payload = output(dict(content=MAIN_DRAFT), index, "length")
-            else:
-                status, phase, payload = self.response(dict(request, stream=False), len(body))
-            stalled = False
-            if peer.case == "main-length" and phase == "overflow":
-                status, phase = 200, "main-length"
-                payload = output(dict(content=MAIN_DRAFT), index, "length")
-            elif phase == "summary" and len(body) > SMALLER_LIMIT:
-                if peer.case == "summary-length":
-                    phase, payload = "summary-length", output(dict(content=AUX_PARTIAL), index, "length")
+            # 记录完整阶段后再允许主线程取样，网络等待必须在锁外。
+            with peer.record_lock:
+                peer.requests.append({})
+                index = len(peer.requests)
+                if peer.case == "main-length" and index > len(FILES) + 1:
+                    assert index == len(FILES) + 2 and not request.get("tools")
+                    assert_paired(messages)
+                    assert tool_results(messages) == peer.full_receipts
+                    assert MAIN_DRAFT in json.dumps(messages)
+                    status, phase = 200, "main-continuation"
+                    payload = output(dict(content=MAIN_DRAFT), index, "length")
                 else:
-                    assert peer.case in TIMEOUTS, peer.case
-                    phase, stalled = "summary-timeout", True
+                    status, phase, payload = self.response(dict(request, stream=False), len(body))
+                stalled = False
+                if peer.case == "main-length" and phase == "overflow":
+                    status, phase = 200, "main-length"
+                    payload = output(dict(content=MAIN_DRAFT), index, "length")
+                elif phase == "summary" and len(body) > SMALLER_LIMIT:
+                    if peer.case == "summary-length":
+                        phase, payload = "summary-length", output(dict(content=AUX_PARTIAL), index, "length")
+                    else:
+                        assert peer.case in TIMEOUTS, peer.case
+                        phase, stalled = "summary-timeout", True
 
-            sse = status == 200 and request["stream"]
-            if phase in ("main-length", "main-continuation"):
-                # The archived SSE length control provides no usage frame.
-                choice, = payload["choices"]
-                response = (
-                    chunk(dict(index=0, delta=choice["message"], finish_reason=None))
-                    + chunk(dict(index=0, delta={}, finish_reason="length"))
-                    + b"data: [DONE]\n\n"
-                )
-                del payload["usage"]
-            else:
-                response = completion_stream(payload) if sse else wire(payload)
-            if stalled:
-                # Advertise a complete JSON body, send a prefix containing the
-                # marker, and keep the connection open until the turn returns.
-                response = wire(output(dict(content=AUX_PARTIAL), index))
-                prefix = response[:response.index(AUX_PARTIAL.encode()) + len(AUX_PARTIAL)]
-            peer.requests[-1] = dict(phase=phase, status=status, bytes=len(body),
-                                     stream=request["stream"], usage=None if stalled else payload.get("usage"))
+                sse = status == 200 and request["stream"]
+                if phase in ("main-length", "main-continuation"):
+                    # The archived SSE length control provides no usage frame.
+                    choice, = payload["choices"]
+                    response = (
+                        chunk(dict(index=0, delta=choice["message"], finish_reason=None))
+                        + chunk(dict(index=0, delta={}, finish_reason="length"))
+                        + b"data: [DONE]\n\n"
+                    )
+                    del payload["usage"]
+                else:
+                    response = completion_stream(payload) if sse else wire(payload)
+                if stalled:
+                    # Advertise a complete JSON body, send a prefix containing the
+                    # marker, and keep the connection open until the turn returns.
+                    response = wire(output(dict(content=AUX_PARTIAL), index))
+                    prefix = response[:response.index(AUX_PARTIAL.encode()) + len(AUX_PARTIAL)]
+                timing["ready"] = time.monotonic()
+                peer.requests[-1] = dict(phase=phase, status=status, bytes=len(body), timing=timing,
+                                         stream=request["stream"], usage=None if stalled else payload.get("usage"))
         except Exception:
             peer.errors.append(traceback.format_exc())
             self.send_error(500)
@@ -108,10 +112,14 @@ class ChatPeer(TimeoutPeer):
         if stalled:
             self.wfile.write(prefix)
             self.wfile.flush()
+            with peer.record_lock:
+                timing["prefix"] = time.monotonic()
             peer.sent_prefix.set()
             peer.release.wait(12)
         else:
             self.wfile.write(response)
+            with peer.record_lock:
+                timing["sent"] = time.monotonic()
 
 
 def run(sdk, base, case):
@@ -131,6 +139,7 @@ def run(sdk, base, case):
 
     hooks = Hooks(None, record_event, None, None)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ChatPeer) as peer:
+        peer.record_lock = threading.Lock()
         peer.case, peer.mode = case, "recover"
         peer.requests, peer.errors, peer.full_receipts, peer.covered = [], [], [], {}
         peer.release = threading.Event()
@@ -149,19 +158,24 @@ def run(sdk, base, case):
                     system_prompt=SYSTEM, enable_thinking=False, timeout_ms=request_ms, task_timeout_ms=task_ms,
                 ))
                 started = time.monotonic()
-                result = sdk.take(sdk.lib.dc_run_with_secret(
-                    store, b"owned", config, PROMPT.encode(), C.byref(hooks), SECRET))
+                raw = sdk.lib.dc_run_with_secret(store, b"owned", config, PROMPT.encode(), C.byref(hooks), SECRET)
+                returned = time.monotonic()
+                result = sdk.take(raw)
                 elapsed_ms = round((time.monotonic() - started) * 1000)
             finally:
                 peer.release.set()
                 sdk.lib.dc_close(store)
 
-            assert not peer.errors, peer.errors
-            phases = [row["phase"] for row in peer.requests]
+            with peer.record_lock:
+                assert not peer.errors, peer.errors
+                assert all("phase" in row for row in peer.requests), peer.requests
+                phases = [row["phase"] for row in peer.requests]
             fault = "summary-timeout" if case in TIMEOUTS else case
             print(json.dumps(dict(case=case, phases=phases, bytes=[row["bytes"] for row in peer.requests],
                                   stream=[row["stream"] for row in peer.requests], status=result["status"],
-                                  elapsedMs=elapsed_ms, requestMs=request_ms, taskMs=task_ms)), flush=True)
+                                  elapsedMs=elapsed_ms, requestMs=request_ms, taskMs=task_ms,
+                                  segments=deadline_segments(sdk, state, peer, started, returned, phases)
+                                  if case in TIMEOUTS else None)), flush=True)
             if case == "main-length":
                 assert phases == ["read"] * 4 + [fault, "main-continuation"], phases
                 assert (result["status"], result["text"], result.get("budgetKind")) == (

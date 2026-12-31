@@ -47,10 +47,14 @@ with tempfile.TemporaryDirectory(prefix='timeout-feedback-') as scratch:
             reply=decode(lib.dc_read_view(str(state).encode(),json.dumps(dict(op='chat.outcomes',chat=name)).encode()))
             assert reply['ok'],reply
             outcome,=reply['data'];assert outcome['timeoutReason']==reason and text in outcome['text'],outcome
+            if name=='hard':
+                # A connection timeout has the same stored detail as a request deadline.
+                assert '连接' in outcome['text'] and '达到显式总时限' not in outcome['text'],outcome
             if unknown:
                 assert not outcome['canContinue'],outcome
                 assert '未知' in outcome['text'] or '未确认' in outcome['text'],outcome
-            if name=='reserved':assert 'job_start' in outcome['text'] and '不小于工具时限' in outcome['text'],outcome
+            if name in ('reserved','tool'):assert 'job_start' not in outcome['text'],outcome
+            if name=='reserved':assert '预留时间' in outcome['text'] and '不小于工具时限' in outcome['text'],outcome
             with connect(state/'conversations.sqlite') as sql:
                 assert sql.execute('SELECT state FROM chats WHERE id=?',(name,)).fetchone()[0]==raw
             observations.append(dict(case=name,status='pass',outcome=outcome,checkpointUnchanged=True))

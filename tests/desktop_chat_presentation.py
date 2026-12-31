@@ -79,6 +79,26 @@ def approval(*_):errors.append('unexpected approval in fixed read-only fixture')
 @CA
 def cancelled(_):
  return int(cancel_on_receipt and bool(commits) and commits[-1][1][-1]['role']=='tool')
+
+for name,args,result_type in [('json_tokener_parse',[S],P),('json_object_put',[P],C.c_int),
+                              ('dc_context_text_tokens',[P],C.c_size_t),('dc_context_tool_tokens',[P],C.c_size_t)]:
+ function=getattr(lib,name);function.argtypes=args;function.restype=result_type
+
+def estimate(rows,measure):
+ # 与 desktop_context.py 一致，通过同一测试库分配、计量和释放 JSON。
+ node=lib.json_tokener_parse(enc(rows))
+ assert node
+ try:return measure(node)
+ finally:lib.json_object_put(node)
+
+def projection_cost(request,extra=()):
+ # 使用协议转换前的工具目录。Responses 线上工具格式与计费所用的目录不同。
+ tools=request['tools']
+ assert tools and request['protocol']=='responses'
+ rows=request['messages']+list(extra)
+ assert all(isinstance(row.get('content'),str) and not row.get('tool_calls') for row in rows)
+ return estimate(tools,lib.dc_context_tool_tokens)+estimate(rows,lib.dc_context_text_tokens)
+
 hooks=Hooks(None,event,approval,cancelled)
 class ThreadServer(socketserver.ThreadingMixIn,http.server.HTTPServer):daemon_threads=True
 server=ThreadServer(('127.0.0.1',0),Model);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
@@ -117,10 +137,17 @@ try:
     print('PASS actual '+protocol+(' stream' if stream else ' JSON')+': public reasoning, live durable tool/answer commits, hidden reasoning toggle, private continuation and portable model switch')
   (work/'observed.txt').write_text('Owned receipt start. '+('Complete synthetic observation. '*340)+' Owned receipt end.')
   protocol='responses';stream=False
-  for case,early_repeat,limit,threshold in [('crossing',55,14000,.42),
-                                           ('previous-compact',530,16384,.25),
-                                           ('hard-limit',55,6200,.95),
-                                           ('cancelled',55,14000,.42)]:
+  prompt='Read the owned fixture while preserving earlier context.'
+  projection_cases=[
+   ('fixed-window',55,14000,.42),
+   ('crossing',55,14000,.42),
+   ('previous-compact',530,16384,.25),
+   ('hard-limit',55,8000 if sys.platform=='darwin' else 6200,.95),
+   ('cancelled',55,14000,.42),
+  ]
+  if sys.platform=='darwin':
+   projection_cases.extend([('native-excerpt',55,8000,.95),('native-too-small',55,8000,.95)])
+  for case,early_repeat,limit,threshold in projection_cases:
    current_chat='active-projection-'+case
    assert lib.dc_add_chat(db,current_chat.encode(),b'Active projection',str(work).encode())
    config=dict(base_url=f'http://127.0.0.1:{server.server_port}/v1',model='fixture',protocol=protocol,
@@ -129,13 +156,30 @@ try:
    for i in range(3):
     result=run(config,f'Prior owned input {i}. '+('Earlier sample words. '*early_repeat))
     assert result['status']=='completed',result
+   # 最后一条种子请求还没有它的回复和本轮问题。先独立计量，再决定是否需要预留间距。
+   seed=json.loads(next(data for name,data in reversed(events) if name=='model.request'))
+   assert result['text']==fixtures.TEXT
+   full=projection_cost(seed,[dict(role='assistant',content=result['text']),dict(role='user',content=prompt)])
+   # 原硬上限必须在禁止恢复时拦住完整页。另以默认恢复策略分别测能放下和放不下摘录的窗口。
+   if sys.platform=='darwin' and case=='hard-limit':
+    config['desktop_context_recovery']=False
+   if case=='native-too-small':
+    limit=full*100//95+2+256+128
    stage=0;events.clear();commits.clear();requests.clear()
    policy=dict(modelLimit=limit,deploymentLimit=0,selectedLimit=limit,outputLimit=512,
                requestedOutput=256,reserve=128,strategy='semantic',automatic=True,
                threshold=threshold,retainTurns=1,summaryOutput=128)
+   budget=limit-policy['requestedOutput']-policy['reserve']
+   if case in ('crossing','cancelled'):
+    # 固定窗口照常复验。另使跨线场景在首请求和约 2700 词元的回执之间触发。
+    policy['threshold']=(full+1024)/budget
+    assert .25<=policy['threshold']<=.95
+   trigger=budget*policy['threshold']
+   initial_compaction=full>=trigger
+   print(f'Projection preflight {case}: input={full}, trigger={trigger:.2f}, hard={budget}, tools={len(seed["tools"])}',flush=True)
    cancel_on_receipt=case=='cancelled'
    try:
-    result=run(dict(config,desktop_context=policy),'Read the owned fixture while preserving earlier context.')
+    result=run(dict(config,desktop_context=policy),prompt)
    finally:
     cancel_on_receipt=False
    assert not errors,errors
@@ -144,17 +188,57 @@ try:
    primary=[req for (_,req),phase in zip(requests,phases) if phase=='primary']
    consistent=len(primary)<2 or primary[1]['input'][:len(primary[0]['input'])]==primary[0]['input']
    print(f'Active projection {case}: {phases}, same prefix={consistent}, terminal status {result["status"]}',flush=True)
-   if case=='hard-limit':
+   if case in ('hard-limit','native-too-small'):
     assert result['status']=='budget' and phases==['primary'],(result,phases)
    elif case=='cancelled':
     assert result['status']=='cancelled' and phases==['primary'],(result,phases)
    else:
     expected=['auxiliary','primary','primary'] if case=='previous-compact' else ['primary','primary']
+    if case=='fixed-window' and initial_compaction:
+     expected=['auxiliary','primary','primary']
     assert result['status']=='completed' and phases==expected and consistent,(result,phases,consistent)
     assert fixtures.OPAQUE in json.dumps(primary[1]['input'])
+   assert phases.count('auxiliary')==int(initial_compaction)
+   assert sum(name=='context.compacting' for name,_ in events)==int(initial_compaction)
+   first=json.loads(next(data for name,data in events if name=='model.request'))
+   if not initial_compaction:
+    assert projection_cost(first)==full
+    assert [row['content'] for row in first['messages'] if row['role']=='user']==[
+        f'Prior owned input {i}. '+('Earlier sample words. '*early_repeat) for i in range(3)]+[prompt]
    with fixture_sqlite.connect(root/'conversations.sqlite') as sql:
     [(stage_name,receipt)]=sql.execute('SELECT stage,result FROM tool_records WHERE chat=?',(current_chat,))
    assert stage_name=='committed' and json.loads(receipt)['text']==(work/'observed.txt').read_text()
+   if len(primary)==2:
+    sent=[(item['call_id'],item['output']) for item in primary[1]['input'] if item.get('type')=='function_call_output']
+    if case=='native-excerpt':
+     assert len(sent)==1 and sent[0][0]=='call_read'
+     page=json.loads(sent[0][1]);canonical=json.loads(receipt)
+     text=canonical.pop('text').encode()
+     assert page.pop('pageTextCompacted') is True
+     head,tail=page.pop('headText').encode(),page.pop('tailText').encode()
+     assert head and tail and text.startswith(head) and text.endswith(tail)
+     assert page.pop('omittedBytes')==len(text)-len(head)-len(tail)>0
+     quotes=page.pop('interiorQuotations')
+     assert quotes and len({q['pageByte'] for q in quotes})==len(quotes)
+     for q in quotes:
+      offset,fragment=q['pageByte'],q['quote'].encode()
+      assert fragment and len(head)<=offset and offset+len(fragment)<=len(text)-len(tail)
+      assert text[offset:offset+len(fragment)]==fragment
+     assert page==canonical and page['sha256']==hashlib.sha256(text).hexdigest()
+     outgoing=[json.loads(data) for name,data in events if name=='model.request']
+     assert len(outgoing)==2 and outgoing[1]['messages'][-1]['content']==sent[0][1]
+     actual=estimate(outgoing[1]['messages'],lib.dc_context_text_tokens)+estimate(outgoing[1]['tools'],lib.dc_context_tool_tokens)
+     assert full<actual<budget and sum(name=='context.compacted' for name,_ in events)==1
+     print(f'PASS exact native excerpt, input={actual}, hard={budget}, quotes={len(quotes)}, local bytes={len(text)}',flush=True)
+    else:
+     assert sent==[('call_read',receipt)],'续接请求必须逐字保留唯一的已提交回执'
+   # 只加回执就能证明越线，无需假设未计入的工具调用元数据大小。
+   lower_bound=full+estimate([dict(role='tool',content=receipt)],lib.dc_context_text_tokens)
+   if case in ('crossing','cancelled'):
+    assert full<trigger<=lower_bound<budget,(full,trigger,lower_bound,budget)
+   if case in ('hard-limit','native-excerpt','native-too-small'):
+    assert full<trigger<budget<=lower_bound,(full,trigger,budget,lower_bound)
+   print(f'PASS projection {case}: receipt lower bound={lower_bound}, one exact committed receipt',flush=True)
   for protocol in ('responses','anthropic','gemini'):
    stream=False;stage=0;overflow_at=2;events.clear();commits.clear();requests.clear()
    current_chat=protocol+'-private-overflow'

@@ -49,7 +49,11 @@ static const char *message(const char *code){
     if(!strcmp(code,"plan_storage_unavailable"))return "无法访问系统钥匙串，请解锁后重试。";
     if(!strcmp(code,"plan_sign_in_required")||!strcmp(code,"plan_refresh_failed"))return "请重新登录套餐账号；不会自动切换为 API 计费。";
     if(!strcmp(code,"plan_login_expired"))return "本次官方网页登录已过期，请重新发起。";
-    if(!strcmp(code,"plan_authorization_failed"))return "官方账号授权未完成，请检查网络后重新登录；若官方页面拒绝授权，请核对账号套餐资格。原连接保留。";
+    /* 获取链接失败和用户明确拒绝授权是不同阶段。前者不能当成旧登录失效。 */
+    if(!strcmp(code,"plan_authorization_transport_failed"))return "无法连接 Kimi 设备授权服务，尚未取得登录链接。请检查网络和代理后重试。原连接保留。";
+    if(!strcmp(code,"plan_authorization_response_invalid"))return "Kimi 设备授权响应无效，未打开登录链接。请稍后重试。原连接保留。";
+    if(!strcmp(code,"plan_authorization_failed")||!strcmp(code,"plan_authorization_rejected"))return "官方账号授权未完成，请检查网络后重新登录；若官方页面拒绝授权，请核对账号套餐资格。原连接保留。";
+    if(!strcmp(code,"plan_callback_invalid"))return "登录回调未通过校验，请重新登录。原连接保留。";
     if(!strcmp(code,"plan_token_validation_failed"))return "官方授权结果未通过校验，未保存本次登录。请重新授权，原连接保留。";
     if(!strcmp(code,"plan_callback_unavailable"))return "无法创建本机登录回调，请检查本机网络或稍后重试。";
     if(!strcmp(code,"plan_models_unavailable"))return "未能加载账号模型列表，请检查网络与套餐权限后刷新；不需要重新配置连接。";
@@ -140,7 +144,8 @@ static gboolean finish_job(gpointer raw){
         gtk_widget_set_sensitive(u->signin,!u->working&&!u->timer&&!u->client->busy);
         gtk_widget_set_sensitive(u->logout,!u->working&&u->connected&&!u->client->busy);
         gtk_widget_set_sensitive(u->refresh,!u->working&&u->signed_in);
-        gtk_widget_set_sensitive(u->apply,!u->working&&u->signed_in&&!u->client->busy);
+        /* 等待新授权时，状态响应中可能仍含上一次登录的有效引用。 */
+        gtk_widget_set_sensitive(u->apply,!u->working&&!u->waiting_browser&&u->signed_in&&!u->client->busy);
     }
     json_object_put(job->reply);g_free(job->body);g_free(job->operation);release(u);g_free(job);return G_SOURCE_REMOVE;
 }
@@ -159,23 +164,206 @@ static void signin(GtkButton *b,AccountUI *u){(void)b;if(u->working||u->closed)r
 static void signout(GtkButton *b,AccountUI *u){(void)b;submit(u,"logout");}
 static void refresh(GtkButton *b,AccountUI *u){(void)b;submit(u,"status");}
 static void cancel(GtkButton *b,AccountUI *u){(void)b;u->generation++;u->waiting_browser=FALSE;u->browser_failed=u->browser_cancelled=FALSE;stop_browser(u);cancel_native(u);if(!u->working)submit(u,"cancel");}
-static void add_model(GtkButton *button,AccountUI *u){
-    (void)button;LinuxClient *c=u->client;if(c->busy||g_strcmp0(c->data_dir,u->directory)){gtk_label_set_text(GTK_LABEL(u->status),"身份已变化或任务正在运行，请稍后重试。");return;}
-    UiJson *registry=ui_call(c,UI_WORKSPACE,ui_op("config.list"));if(!registry)return;
-    UiJson *providers=ui_get(registry,"providers"),*profiles=ui_get(registry,"models"),*old=NULL;gint64 revision=1;
-    for(gsize i=0;i<(gsize)json_object_array_length(providers);i++){UiJson *p=json_object_array_get_idx(providers,i);if(!strcmp(ui_text(p,"id"),account_mode(u))){old=p;revision=json_object_get_int64(ui_get(p,"credentialRevision"));if(g_strcmp0(ui_text(p,"credentialID"),u->credential)){if(revision==G_MAXINT64){gtk_label_set_text(GTK_LABEL(u->status),"凭据版本已达上限，无法安全替换。");json_object_put(registry);return;}revision++;}}}
-    if(old&&strcmp(ui_text(old,"authentication"),account_mode(u))){gtk_label_set_text(GTK_LABEL(u->status),"已有同名服务商，请先在设置中核对名称。");json_object_put(registry);return;}
-    UiJson *p=json_object_new_object();ui_string(p,"id",account_mode(u));ui_string(p,"name",account_label(u));ui_string(p,"routeID",account_mode(u));ui_string(p,"endpoint",account_endpoint(u));ui_string(p,"protocolName",account_protocol(u));ui_string(p,"authentication",account_mode(u));ui_string(p,"credentialID",u->credential);json_object_object_add(p,"credentialRevision",json_object_new_int64(revision));
-    UiJson *next_providers=json_object_new_array();for(gsize i=0;i<(gsize)json_object_array_length(providers);i++){UiJson *row=json_object_array_get_idx(providers,i);if(strcmp(ui_text(row,"id"),account_mode(u)))json_object_array_add(next_providers,json_object_get(row));}json_object_array_add(next_providers,p);
-    UiJson *next_models=json_object_new_array();
-    for(gsize i=0;i<(gsize)json_object_array_length(profiles);i++){
-        UiJson *row=json_object_array_get_idx(profiles,i);UiJson *copy=json_tokener_parse(json_object_to_json_string_ext(row,JSON_C_TO_STRING_PLAIN));
-        if(!strcmp(ui_text(row,"providerID"),account_mode(u))){
-            ui_string(copy,"credentialID",u->credential);json_object_object_add(copy,"credentialRevision",json_object_new_int64(revision));
-        }json_object_array_add(next_models,copy);
+/* 旧版单独保存的窗口没有来源，不能认作服务能力或手填部署值。
+ * 这里仅决定提供什么选择，写者还会对照旧快照校验路由和原值。 */
+static gboolean account_local_limit(UiJson *model)
+{
+    gint64 limit=json_object_get_int64(ui_get(model,"contextLimit"));
+    if(limit<1||limit>4194304)return FALSE;
+    const char *bound[]={"contextSource","inputLimit","advertisedOutputLimit","deploymentLimit","outputLimit",
+        "inputModalities","contextBudget","contextAdviceReceipt","capabilitiesRecord","deploymentCapabilitiesRecord",
+        "capabilityIssue","deploymentCapabilityIssue","keyEnvironment"};
+    for(guint i=0;i<G_N_ELEMENTS(bound);i++)
+        if(json_object_object_get_ex(model,bound[i],NULL))return FALSE;
+    return TRUE;
+}
+
+/* 只列出配置写者会随凭据绑定失效的项目。普通声明不能冒充服务观察或部署确认。 */
+static void account_limit_details(GString *details,UiJson *model,gboolean same_environment)
+{
+    const char *source=ui_text(model,"contextSource");
+    gboolean service=ui_get(model,"capabilitiesRecord")!=NULL;
+    gboolean deployment=ui_get(model,"deploymentCapabilitiesRecord")!=NULL;
+    /* 账号窗口只提交同一路由的下一代引用。只豁免写者允许保留的显式手填项。 */
+    gboolean manual=same_environment&&!deployment&&ui_get(model,"deploymentLimit")&&
+        !strcmp(source,"explicit-deployment");
+    const char *origin=service?"服务已核验":
+        (!strcmp(source,"服务模型目录声明")||!strcmp(source,"服务模型目录仅声明输入上限")||
+         !strcmp(source,"服务返回输入上限，作为保守总窗口使用"))?"目录声明，未核验":
+        !strcmp(source,"手动部署声明（未经服务核验）")?"手动声明，未核验":
+        !strcmp(source,"导入配置声明（尚未联调核验）")?"导入声明，未核验":"来源未确认";
+    const char *local=deployment?"已确认的部署":
+        !strcmp(source,"explicit-deployment")?"手动声明，未核验":"部署声明，未核验";
+    const struct {const char *key,*label,*kind;} limits[]={
+        {"contextLimit","上下文上限",origin},{"inputLimit","输入上限",origin},
+        {"advertisedOutputLimit","服务输出上限",origin},{"deploymentLimit","部署上限",local},
+        {"outputLimit","输出上限",deployment?local:origin},
+        {"contextBudget","上下文预算",ui_get(model,"contextAdviceReceipt")?"已采纳建议":"本地设置"}
+    };
+    gsize start=details->len;
+    g_autofree gchar *name=g_strdelimit(g_strdup(ui_text(model,"name")),"\r\n\t",' ');
+    g_string_append_printf(details,"%s%s（%s）\n",start?"\n":"",name,ui_text(model,"id"));
+    gsize heading=details->len;
+    if(service)g_string_append(details,"  服务能力核验记录将失效\n");
+    if(deployment)g_string_append(details,"  部署确认记录将失效\n");
+    if(ui_get(model,"keyEnvironment"))g_string_append(details,"  原密钥环境变量引用\n");
+    for(guint i=0;i<G_N_ELEMENTS(limits);i++){
+        if(manual&&(!strcmp(limits[i].key,"deploymentLimit")||
+           (!strcmp(limits[i].key,"contextBudget")&&!ui_get(model,"contextAdviceReceipt"))))continue;
+        UiJson *value=ui_get(model,limits[i].key);
+        if(value)g_string_append_printf(details,"  %s %"G_GINT64_FORMAT"（%s）\n",limits[i].label,
+                                        (gint64)json_object_get_int64(value),limits[i].kind);
     }
-    UiJson *save=ui_op("config.save");json_object_object_add(save,"revision",json_object_get(ui_get(registry,"revision")));json_object_object_add(save,"models",next_models);json_object_object_add(save,"providers",next_providers);UiJson *result=ui_call(c,UI_WORKSPACE,save);
-    gtk_label_set_text(GTK_LABEL(u->status),result?"账号连接已保存。请在模型区加载列表并勾选模型。":"配置保存失败，请先处理未完成回合。");if(result)copilot_settings_refresh(c);json_object_put(result);json_object_put(registry);
+    if(ui_get(model,"inputModalities"))g_string_append_printf(details,"  输入类型（%s）\n",origin);
+    if(details->len==heading&&!manual&&ui_get(model,"contextSource"))g_string_append(details,"  旧上下文来源声明\n");
+    if(details->len==heading)g_string_truncate(details,start);
+}
+
+static gboolean confirm_account_rotation(AccountUI *u,const char *details,gboolean *keep_local)
+{
+    if(!u->dialog){
+        gtk_label_set_text(GTK_LABEL(u->status),"请在账号窗口确认更换凭据。未保存。");
+        return FALSE;
+    }
+    /* 对话框运行期间父窗口可能关闭，身份或登录状态也可能改变。 */
+    retain(u);
+    g_autofree gchar *credential=g_strdup(u->credential);
+    guint generation=u->generation;
+    GtkWidget *dialog=gtk_dialog_new_with_buttons("更换账号凭据",GTK_WINDOW(u->dialog),
+        GTK_DIALOG_MODAL|GTK_DIALOG_DESTROY_WITH_PARENT,"取消",GTK_RESPONSE_CANCEL,
+        *details?"更换并清除所列设置":"更换凭据",GTK_RESPONSE_ACCEPT,NULL);
+    if(*keep_local)gtk_dialog_add_button(GTK_DIALOG(dialog),"更换并保留本地上限",GTK_RESPONSE_APPLY);
+    g_object_ref_sink(dialog);
+    gtk_window_set_default_size(GTK_WINDOW(dialog),560,*details?420:-1);
+    GtkWidget *box=gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(box),16);
+    gtk_box_pack_start(GTK_BOX(box),ui_label("此服务商的所有关联模型将改用新凭据，请核对账号和套餐。取消只保留原配置，无法恢复旧登录。"),FALSE,FALSE,6);
+    if(*keep_local)gtk_box_pack_start(GTK_BOX(box),ui_label(
+        "可保留标为“仅本地”的数值来限制预算，来源未确认，不能证明新账号支持该窗口。其余所列设置将清除，旧核验记录会失效。"),FALSE,FALSE,6);
+    else if(*details)gtk_box_pack_start(GTK_BOX(box),ui_label(
+        "保存将清除下列旧值，核验记录也会失效。可先复制需要保留的数值。"),FALSE,FALSE,6);
+    GtkWidget *scroll=gtk_scrolled_window_new(NULL,NULL),*view=gtk_text_view_new();
+    atk_object_set_name(gtk_widget_get_accessible(view),"更换凭据影响的模型设置");
+    gtk_widget_set_name(view,"account-rotation-details");
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view),FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view),GTK_WRAP_WORD_CHAR);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)),details,-1);
+    gtk_container_add(GTK_CONTAINER(scroll),view);
+    gtk_box_pack_start(GTK_BOX(box),scroll,TRUE,TRUE,8);
+    gtk_box_pack_start(GTK_BOX(box),ui_label("保存后到“模型”点“刷新模型列表”查看可用模型。刷新不会核验限额，请按新账号的实际限制在“参数…”设置部署上限和预算。"),FALSE,FALSE,6);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_CANCEL);
+    gtk_widget_grab_focus(gtk_dialog_get_widget_for_response(GTK_DIALOG(dialog),GTK_RESPONSE_CANCEL));
+    gtk_widget_show_all(dialog);
+    if(!*details)gtk_widget_hide(scroll);
+    gint response=gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);g_object_unref(dialog);
+    gboolean keep=*keep_local&&response==GTK_RESPONSE_APPLY;
+    gboolean confirmed=response==GTK_RESPONSE_ACCEPT||keep;
+    gboolean accepted=!u->closed&&confirmed&&!u->working&&!u->waiting_browser&&u->signed_in&&
+        generation==u->generation&&!g_strcmp0(credential,u->credential)&&!u->client->closing&&
+        !u->client->pending_identity&&!u->client->busy&&!g_strcmp0(u->directory,u->client->data_dir);
+    if(!accepted&&!u->closed)gtk_label_set_text(GTK_LABEL(u->status),confirmed?
+        "账号或任务状态已变化，未保存。请重新检查账号连接。":"已取消更换，原模型设置未改动。若要继续使用原账号，请重新登录。");
+    *keep_local=accepted&&keep;
+    release(u);
+    return accepted;
+}
+
+static void add_model(GtkButton *button,AccountUI *u){
+    LinuxClient *c=u->client;
+    if(u->closed||c->closing)return;
+    if(c->busy||c->pending_identity||g_strcmp0(c->data_dir,u->directory)){gtk_label_set_text(GTK_LABEL(u->status),"身份已变化或任务正在运行，请稍后重试。");return;}
+    if(u->waiting_browser){gtk_label_set_text(GTK_LABEL(u->status),"请先完成或取消网页登录，未保存。");return;}
+    if(u->working||!u->signed_in||!u->credential||!*u->credential){gtk_label_set_text(GTK_LABEL(u->status),"请先检查账号连接，未保存。");return;}
+    UiJson *registry=ui_call(c,UI_WORKSPACE,ui_op("config.list"));if(!registry)return;
+    UiJson *providers=ui_get(registry,"providers"),*profiles=ui_get(registry,"models"),*old=NULL;
+    for(gsize i=0;i<json_object_array_length(providers);i++){
+        UiJson *row=json_object_array_get_idx(providers,i);
+        if(!strcmp(ui_text(row,"id"),account_mode(u))){old=row;break;}
+    }
+    if(old&&strcmp(ui_text(old,"authentication"),account_mode(u))){gtk_label_set_text(GTK_LABEL(u->status),"已有同名服务商，请先在设置中核对名称。");json_object_put(registry);return;}
+    if(old&&(strcmp(ui_text(old,"endpoint"),account_endpoint(u))||strcmp(ui_text(old,"protocolName"),account_protocol(u)))){
+        gtk_label_set_text(GTK_LABEL(u->status),"已有连接的地址或协议不同，未替换账号。请先核对服务商。");
+        json_object_put(registry);return;
+    }
+    gboolean rotating=old&&g_strcmp0(ui_text(old,"credentialID"),u->credential);
+    gint64 revision=old?json_object_get_int64(ui_get(old,"credentialRevision")):1;
+    gboolean reviewed=FALSE,keep_local=FALSE;
+    if(rotating){
+        if(revision==G_MAXINT64){
+            gtk_label_set_text(GTK_LABEL(u->status),"凭据版本已达上限，无法安全替换。");
+            json_object_put(registry);return;
+        }
+        revision++;
+        GString *details=g_string_new(NULL),*local=g_string_new(NULL);
+        if(ui_get(old,"keyEnvironment"))g_string_append(details,"原服务商的密钥环境变量引用\n");
+        for(gsize i=0;i<json_object_array_length(profiles);i++){
+            UiJson *row=json_object_array_get_idx(profiles,i);
+            if(strcmp(ui_text(row,"providerID"),account_mode(u)))continue;
+            gboolean same_environment=!ui_get(old,"keyEnvironment")&&!ui_get(row,"keyEnvironment");
+            if(same_environment&&account_local_limit(row))account_limit_details(local,row,TRUE);
+            else account_limit_details(details,row,same_environment);
+        }
+        /* 窗口换号始终确认。无交互保存只允许无损更新，不能替用户同意清除。 */
+        gboolean require_confirmation=button||u->dialog||details->len;
+        keep_local=local->len>0;
+        if(keep_local){
+            if(details->len)g_string_prepend(details,"更换后清除\n");
+            g_string_append_printf(details,"%s仅本地（可选择保留）\n%s",details->len?"\n":"",local->str);
+        }
+        g_string_free(local,TRUE);
+        reviewed=details->len>0;
+        gboolean proceed=!require_confirmation||confirm_account_rotation(u,details->str,&keep_local);
+        g_string_free(details,TRUE);
+        if(!proceed){json_object_put(registry);return;}
+    }
+    /* 原引用重存直接复用旧行，不产生新版本。换凭据时只带入非认证的服务商偏好。 */
+    UiJson *p=old&&!rotating?json_object_get(old):json_object_new_object();
+    if(!old||rotating){
+        ui_string(p,"id",account_mode(u));ui_string(p,"name",account_label(u));
+        if(!old)ui_string(p,"routeID",account_mode(u));
+        ui_string(p,"endpoint",account_endpoint(u));
+        ui_string(p,"protocolName",account_protocol(u));ui_string(p,"authentication",account_mode(u));
+        ui_string(p,"credentialID",u->credential);
+        json_object_object_add(p,"credentialRevision",json_object_new_int64(revision));
+        const char *fields[]={"name","routeID","testModel","retryPolicy"};
+        for(guint i=0;old&&i<G_N_ELEMENTS(fields);i++){
+            UiJson *v=ui_get(old,fields[i]);
+            if(v)json_object_object_add(p,fields[i],json_object_get(v));
+        }
+    }
+    UiJson *next_providers=json_object_new_array();
+    for(gsize i=0;i<(gsize)json_object_array_length(providers);i++){
+        UiJson *row=json_object_array_get_idx(providers,i);
+        json_object_array_add(next_providers,row==old?p:json_object_get(row));
+    }
+    if(!old)json_object_array_add(next_providers,p);
+    /* 此次读取的注册表归本次调用独占。只修改已确认轮换的关联行，版本冲突由写者拒绝。 */
+    for(gsize i=0;rotating&&i<json_object_array_length(profiles);i++){
+        UiJson *row=json_object_array_get_idx(profiles,i);
+        if(strcmp(ui_text(row,"providerID"),account_mode(u)))continue;
+        if(keep_local&&account_local_limit(row)){
+            UiJson *limit=json_object_get(ui_get(row,"contextLimit"));
+            if(json_object_object_add(row,"retainLocalContextLimit",limit)){
+                json_object_put(limit);json_object_put(next_providers);json_object_put(registry);
+                gtk_label_set_text(GTK_LABEL(u->status),"无法保留本地上限，未保存。");return;
+            }
+        }
+        json_object_object_del(row,"keyEnvironment");
+        ui_string(row,"credentialID",u->credential);
+        json_object_object_add(row,"credentialRevision",json_object_new_int64(revision));
+    }
+    UiJson *save=ui_op("config.save");
+    json_object_object_add(save,"revision",json_object_get(ui_get(registry,"revision")));
+    json_object_object_add(save,"models",json_object_get(profiles));
+    json_object_object_add(save,"providers",next_providers);
+    UiJson *result=ui_call(c,UI_WORKSPACE,save);
+    gtk_label_set_text(GTK_LABEL(u->status),!result?"配置保存失败。请核对最新设置及未完成回合后重试。":
+        keep_local?"已更换凭据。本地上限仅用于限制预算，尚未核验。其余列出的旧设置已清除。":
+        reviewed?"已更换凭据，所列设置已清除。请刷新模型列表，核对后在“参数…”检查上限和预算。":
+        "账号连接已保存。请在模型区加载列表并勾选模型。");
+    if(result)copilot_settings_refresh(c);
+    json_object_put(result);json_object_put(registry);
 }
 static void account_responded(GtkDialog *dialog,gint response,gpointer unused){
     (void)response;(void)unused;gtk_widget_destroy(GTK_WIDGET(dialog));

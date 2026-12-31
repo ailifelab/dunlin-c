@@ -1,9 +1,11 @@
 #ifdef __APPLE__
 #include "macos_host_exec.h"
+#include "macos_docker_query.h"
 #include "macos_docker_policy.h"
 #include "macos_host_exec_policy.h"
 #include "macos_discovery_process.h"
 #include "authorization_v2.h"
+#include "project_files.h"
 #include "dunlin/compact/json.h"
 #include "dunlin/content_hash.h"
 #include <unistd.h>
@@ -19,7 +21,7 @@ static J *get(J *o,const char *k){J *v=NULL;if(json_object_is_type(o,json_type_o
 static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type(v,json_type_string))return NULL;const char *s=json_object_get_string(v);return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static void text(J *o,const char *k,const char *s){json_object_object_add(o,k,json_object_new_string(s?s:""));}
 static ah_status message(char **out,ah_status st,const char *s){*out=strdup(s);return *out?st:AH_FAILED;}
-static const char missing[]="Signed host_exec broker unavailable. Reinstall the current Dunlin Copilot macOS app including Contents/Helpers/dunlin-docker-broker, then call capabilities again. For Docker, install/open Docker Desktop and enable its CLI tools. No shell or legacy-tool fallback.";
+static const char missing[]="Signed host_exec broker unavailable. Reinstall the current Dunlin Copilot macOS app including Contents/Helpers/dunlin-docker-broker. No shell or legacy-tool fallback.";
 static int workspace(dc_host_exec_run *r){
  if(r->discovery->ordinary){
   int fd=dc_project_default_open(r->discovery->project);struct stat st;
@@ -33,9 +35,11 @@ static int workspace(dc_host_exec_run *r){
  int fd=open(r->root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);struct stat st;if(fd<0||fstat(fd,&st)||(uint64_t)st.st_dev!=r->device||(uint64_t)st.st_ino!=r->inode){if(fd>=0)close(fd);return -1;}return fd;}
 static int endpoint(dc_host_exec_run *,J *);
 static J *prepare(dc_host_exec_run *r,J *args,const char **why){
- *why="host_exec accepts exactly program and literal argv. Remove extra fields including timeout_ms and cwd. For Docker call capabilities query docker.version then retry with only program and argv.";
- if(!json_object_is_type(args,json_type_object)||json_object_object_length(args)!=2||!str(args,"program")||!get(args,"argv"))return NULL;
- J *pin=dc_discovery_program(r->discovery,str(args,"program"),why);if(!pin)return NULL;
+ *why="host_exec accepts program, literal argv and optional timeout_ms within 1..3600000.";
+ J *limit=get(args,"timeout_ms");
+ if(limit&&(!json_object_is_type(limit,json_type_int)||json_object_get_int64(limit)<1||json_object_get_int64(limit)>3600000))return NULL;
+ if(!json_object_is_type(args,json_type_object)||json_object_object_length(args)!=2+(limit!=NULL)||!str(args,"program")||!get(args,"argv"))return NULL;
+ J *pin=dc_discovery_resolve_cli(r->discovery,str(args,"program"),why);if(!pin)return NULL;
  int root=workspace(r);if(root<0){json_object_put(pin);*why="bound-workspace-identity-changed";return NULL;}
  J *plan=dc_host_action_plan(root,str(pin,"resolvedProgram"),get(args,"argv"),why);close(root);if(!plan){json_object_put(pin);return NULL;}
  if(dc_host_raw_container_cleanup(plan)){
@@ -45,7 +49,9 @@ static J *prepare(dc_host_exec_run *r,J *args,const char **why){
  }
  J *request=json_object_new_object();if(!request){json_object_put(pin);json_object_put(plan);return NULL;}
  text(request,"workspace",r->root);json_object_object_add(request,"device",json_object_new_uint64(r->device));json_object_object_add(request,"inode",json_object_new_uint64(r->inode));json_object_object_add(request,"identity",pin);json_object_object_add(request,"argv",json_object_get(get(args,"argv")));json_object_object_add(request,"plan",plan);
- if(!endpoint(r,request)){json_object_put(request);*why="Invalid explicit hostExecDockerHost configuration; fix settings.json, no fallback";return NULL;}
+ /* Docker 端点配置只属于 Docker，其他程序不得继承其地址或配置故障。 */
+ const char *leaf=strrchr(str(pin,"resolvedProgram"),'/');
+ if(leaf&&!strcmp(leaf+1,"docker")&&!endpoint(r,request)){json_object_put(request);*why="Invalid explicit hostExecDockerHost configuration; fix settings.json, no fallback";return NULL;}
  if(r->discovery->ordinary&&(get(plan,"projectDocker")||get(plan,"compose"))){
   json_object_put(request);*why="Bind a workspace before using Compose or dunlin-project. For local images use docker_images then image rm sha256:FULL_ID.";return NULL;
  }
@@ -65,9 +71,9 @@ static J *prepare(dc_host_exec_run *r,J *args,const char **why){
  if(!r->plans||(prior&&!json_object_equal(prior,request))){json_object_put(request);*why="checked-host-plan-changed-request-again";return NULL;}
  if(!prior)json_object_object_add(r->plans,key,json_object_get(request));*why=NULL;return request;
 }
-static J *schema(void *ctx){dc_host_exec_run *r=ctx;J *all=r->base->schema(r->base->ctx);if(!all||!r->effects)return all;
- J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"host_exec\",\"description\":\"Exactly two fields: program and argv. No timeout_ms, cwd or env. Use capabilities query program:NAME to locate installed CLIs. Execute a program discovered by capabilities in this session via the signed host broker. Use its absolute path and literal argv only, no shell/scripts. Fixed Docker observations such as network ls and bounded compose ps/logs/config run without approval. Assisted mode checks each resolved program and normalized argument list; full-access executes subject to hard refusals. Arbitrary subcommands, bounded workspace mounts/Compose config and derived project. Compose up starts detached and completes on return; read logs with compose logs without -f. Use logs --follow only when the user explicitly requests following; cancelling a follow retains unknown effect semantics. Returns job_id: job_status/job_output pagination and job_cancel use existing jobs. Docker Desktop: first call capabilities with query docker.version, then host_exec with program /usr/local/bin/docker. To stop without removing, use argv [compose,-f,ABSOLUTE_COMPOSE_PATH,stop,SERVICE]. Do not use down for stop-only. For a non-project unused local image, call docker_images then request argv [image,rm,sha256:FULL_ID] for one manual approval. For owned project removals use the following project commands. Broker argv [dunlin-project,containers] or [dunlin-project,images] lists this local Compose project even without its file. Use [dunlin-project,rm,FULL_CONTAINER_ID] for one stopped container or [dunlin-project,rmi,sha256:FULL_IMAGE_ID] for one unused project-built image. Read job_output and check exit_code. Use docker_compose_down only to tear down the whole deployment including its network. Never use shell, force, volumes or global prune for project cleanup.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128}},\"required\":[\"program\",\"argv\"],\"additionalProperties\":false}}}");if(entry&&r->discovery->ordinary)text(get(entry,"function"),"description",
-  "Local signed host broker, not SSH. Discover any installed CLI with capabilities query program:NAME. Use its returned absolute program and literal argv only. No shell, env, cwd or timeout fields. The default chat folder is the working directory. Read job_status and job_output. For a user-requested unused local image deletion, use program:docker then argv [image,rm,sha256:FULL_ID] from docker_images. Present candidates with names and sizes first. Submit one full ID per call. The user may confirm a checklist or change the request. Follow the latest selection only. No force or prune. For exited containers use docker_remove_stopped.");
+J *dc_host_exec_tool_schema(void *ctx){dc_host_exec_run *r=ctx;J *all=r->base->schema(r->base->ctx);if(!all||!r->effects)return all;
+ J *entry=json_tokener_parse("{\"type\":\"function\",\"function\":{\"name\":\"host_exec\",\"description\":\"Program and argv, optional timeout_ms. No cwd or env. Execute any installed local CLI directly through the signed broker. Pass a CLI name or installed absolute path and literal argv. Discovery is automatic. Use project shell for shell syntax and ssh_exec for remote commands. Fixed Docker observations such as network ls and bounded compose ps/logs/config run without approval. Assisted mode checks each resolved program and normalized argument list; full-access executes subject to hard refusals. Arbitrary subcommands, bounded workspace mounts/Compose config and derived project. Compose up starts detached and completes on return; read logs with compose logs without -f. Use logs --follow only when the user explicitly requests following; cancelling a follow retains unknown effect semantics. Returns job_id: job_status/job_output pagination and job_cancel use existing jobs. Docker Desktop: use program /usr/local/bin/docker. To stop without removing, use argv [compose,-f,ABSOLUTE_COMPOSE_PATH,stop,SERVICE]. Do not use down for stop-only. For a non-project unused local image, call docker_images then request argv [image,rm,sha256:FULL_ID] for one manual approval. For owned project removals use the following project commands. Broker argv [dunlin-project,containers] or [dunlin-project,images] lists this local Compose project even without its file. Use [dunlin-project,rm,FULL_CONTAINER_ID] for one stopped container or [dunlin-project,rmi,sha256:FULL_IMAGE_ID] for one unused project-built image. The submitted receipt reports resolvedProgram (the verified executable path); reuse it or call host_exec again instead of guessing absolute paths in shell. Read job_output and check exit_code. Use docker_compose_down only to tear down the whole deployment including its network. Never use shell, force, volumes or global prune for project cleanup.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600000},\"program\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128}},\"required\":[\"program\",\"argv\"],\"additionalProperties\":false}}}");if(entry&&r->discovery->ordinary)text(get(entry,"function"),"description",
+  "Local signed host broker, not SSH. Execute any installed CLI directly by name or absolute path and literal argv. Discovery is automatic. Optional timeout_ms. No shell, env or cwd fields. The default chat folder is the working directory. Read job_status and job_output. For a user-requested unused local image deletion, use program docker and argv [image,rm,sha256:FULL_ID] from docker_images. Present candidates with names and sizes first. Submit one full ID per call. The user may confirm a checklist or change the request. Follow the latest selection only. No force or prune. For exited containers use docker_remove_stopped.");
  if(entry)json_object_array_add(all,entry);return all;
 }
 /* Observations expose only columns already shown by image ls. Never
@@ -134,8 +140,7 @@ static int host_readonly(J *request){
  const char *op=str(plan,"projectDocker");
  if(op)return !get(request,"dockerHost")&&(!strcmp(op,"containers")||!strcmp(op,"images"));
  if(!first)return 0;
- if(n==1)return !strcmp(first,"ps")||!strcmp(first,"images")||
-   !strcmp(first,"version")||!strcmp(first,"--version");
+ if(n==1)return dc_docker_query(words,0);
  if(!second)return 0;
  if(!get(request,"dockerHost")&&image_metadata(words,n,first,second))return 1;
  const char *third=json_object_get_string(json_object_array_get_idx(words,2));
@@ -187,39 +192,10 @@ static int host_readonly(J *request){
      strspn(suffix,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(suffix);
   }
  }
- if((!strcmp(first,"ps")||!strcmp(first,"images"))&&n==2)
-  return !strcmp(second,"-a")||!strcmp(second,"--all")||!strcmp(second,"-q")||
-         !strcmp(second,"--quiet")||!strcmp(second,"-aq")||!strcmp(second,"-qa");
- if(!strcmp(first,"system")&&!strcmp(second,"df"))return n==2;
- if(!strcmp(second,"ls")&&(!strcmp(first,"container")||!strcmp(first,"image")||!strcmp(first,"volume")))
-  return n==2||(n==3&&third&&(!strcmp(third,"-q")||!strcmp(third,"--quiet")||
-      (strcmp(first,"volume")&&(!strcmp(third,"-a")||!strcmp(third,"--all")))));
- if(!strcmp(first,"network")&&!strcmp(second,"ls"))
-  return n==2||(n==4&&third&&fourth&&!strcmp(third,"--format")&&!strcmp(fourth,"{{.Name}}"));
- if(!get(plan,"compose")||strcmp(first,"compose"))return 0;
+ if(!strcmp(first,"compose")&&!get(plan,"compose"))return 0;
+ if(dc_docker_query(words,0))return 1;
+ if(strcmp(first,"compose"))return 0;
  if(!strcmp(second,"config"))return n==2;
- if(!strcmp(second,"ps")){
-  enum {all=1,quiet=2,full=4,json=8};
-  unsigned seen=0;
-  for(size_t i=2;i<n;i++){
-   const char *arg=json_object_get_string(json_object_array_get_idx(words,i));
-   unsigned flag;
-   if(!arg)return 0;
-   if(!strcmp(arg,"-a")||!strcmp(arg,"--all"))flag=all;
-   else if(!strcmp(arg,"-q")||!strcmp(arg,"--quiet"))flag=quiet;
-   else if(!strcmp(arg,"-aq")||!strcmp(arg,"-qa"))flag=all|quiet;
-   else if(!strcmp(arg,"--no-trunc"))flag=full;
-   else if(!strcmp(arg,"--format=json"))flag=json;
-   else if(!strcmp(arg,"--format")&&i+1<n){
-    const char *value=json_object_get_string(json_object_array_get_idx(words,++i));
-    if(!value||strcmp(value,"json"))return 0;
-    flag=json;
-   }else return 0;
-   if(seen&flag)return 0;
-   seen|=flag;
-  }
-  return (seen&(quiet|json))!=(quiet|json);
- }
  return !strcmp(second,"logs")&&(n==2||(n==3&&third&&!strcmp(third,"--no-color")));
 }
 static ah_status check(void *ctx,const char *name,J *args,int *approval,int *effect,char *error,size_t cap){dc_host_exec_run *r=ctx;if(strcmp(name,"host_exec"))return r->base->check(r->base->ctx,name,args,approval,effect,error,cap);*approval=*effect=1;const char *why=NULL;J *request=r->effects?prepare(r,args,&why):NULL;if(!r->effects)why="host effects disabled by project policy";int ok=request!=NULL;if(ok&&host_readonly(request))*approval=*effect=0;json_object_put(request);if(!ok){snprintf(error,cap,"%s",why?why:"host-exec preparation unavailable");return why?AH_DENIED:AH_FAILED;}return AH_DONE;}
@@ -284,8 +260,10 @@ J *dc_host_exec_risk(dc_host_exec_run *r,J *args){
  J *words=get(get(request,"plan"),"argv");
  if(words)for(size_t i=0;i<json_object_array_length(words);i++)json_object_array_add(argv,json_object_get(json_object_array_get_idx(words,i)));
  json_object_object_add(a,"argv",argv);
- J *risk=get(get(request,"plan"),"localImage")?dc_authorization_scoped(a,"host-effect","manual-local-image"):
+ J *risk=get(get(request,"plan"),"localImage")?dc_authorization_manual(a,"host-effect","manual-local-image"):
    host_scoped(request)?dc_authorization_scoped(a,"host-effect","scoped-host-command"):
+   request&&!host_readonly(request)&&(get(request,"dockerHost")||get(get(request,"plan"),"compose")||
+      dc_sensitive_arguments(program,words))?dc_authorization_manual(a,"host-effect","sensitive-target"):
    dc_authorization_risk(a,0,0,!request,host_readonly(request));
  json_object_put(a);json_object_put(request);return risk;
 }
@@ -298,7 +276,7 @@ static int audit(sqlite3 *db,host_job *j,int finish,int exit_code,const char *di
  else if(finish)sql="UPDATE host_exec_audit SET state='returned',exit_code=?2,output_sha256=?3,output_limited=?4 WHERE id=?1 AND state='admitted'";
  /* A fresh store may never have created the approval audit table. */
  else if(j->readonly)sql="INSERT INTO host_exec_audit(id,project,workspace,program,resolution,argv,executed_argv,risk,via,grant_id,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'readonly','host_policy',0,'admitted')";
- else sql="INSERT INTO host_exec_audit(id,project,workspace,program,resolution,argv,executed_argv,risk,via,grant_id,state) SELECT ?1,?2,?3,?4,?5,?6,?7,'host-effect',?8,?9,'admitted' WHERE EXISTS(SELECT 1 FROM grant_risk_v2 WHERE grant_id=?9 AND risk='host-effect')";
+ else sql="INSERT INTO host_exec_audit(id,project,workspace,program,resolution,argv,executed_argv,risk,via,grant_id,state) SELECT ?1,?2,?3,?4,?5,?6,?7,'host-effect',CASE WHEN via='model_review' AND decision='allow' THEN 'model_review' ELSE ?8 END,?9,'admitted' FROM grant_risk_v2 WHERE grant_id=?9 AND risk='host-effect'";
  if(sqlite3_prepare_v2(db,sql,-1,&q,NULL)!=SQLITE_OK)return 0;sqlite3_bind_text(q,1,j->id,-1,SQLITE_TRANSIENT);
  if(finish){sqlite3_bind_int(q,2,exit_code);sqlite3_bind_text(q,3,digest,-1,SQLITE_TRANSIENT);sqlite3_bind_int(q,4,limited);}else{
   J *pin=get(j->request,"identity"),*plan=get(j->request,"plan"),*actual=json_object_new_array();text(plan,"program",str(pin,"resolvedProgram"));
@@ -357,8 +335,9 @@ static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *h,size_
   r->manual_image_grant=0;
  }
  int project_hint=!get(request,"dockerHost")&&(get(get(request,"plan"),"compose")||get(get(request,"plan"),"projectDocker"));
- int automatic=approval&&dc_authorization_host_rule(r->turn->store,r->turn->grant,"scoped-host-command");
- if(automatic){
+ int scoped=approval&&dc_authorization_host_rule(r->turn->store,r->turn->grant,"scoped-host-command");
+ int automatic=scoped||(approval&&dc_authorization_host_rule(r->turn->store,r->turn->grant,DC_ORDINARY_RULE));
+ if(scoped){
   if(!host_scoped(request)){json_object_put(request);return message(out,AH_DENIED,"Host scope changed before dispatch");}
   if(get(get(request,"plan"),"compose")){
    const char *home=getenv("HOME");char socket[PATH_MAX];struct stat st;
@@ -371,6 +350,8 @@ static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *h,size_
   }
  }
  host_job *j=calloc(1,sizeof *j);if(!j){json_object_put(request);return AH_FAILED;}j->request=request;j->readonly=!approval;j->grant=approval?r->turn->grant:0;j->timeout=timeout;
+ J *limit=get(args,"timeout_ms");
+ if(limit&&json_object_get_int64(limit)<timeout)j->timeout=(unsigned)json_object_get_int64(limit);
  snprintf(j->broker,sizeof j->broker,"%s",broker);const char *database=sqlite3_db_filename(r->turn->store->db,"main"),*home=getenv("HOME");j->database=database?strdup(database):NULL;j->home=home?strdup(home):NULL;j->via=strdup((automatic||j->readonly)?"host_policy":r->permission_mode==DUNLIN_PERMISSION_FULL_ACCESS?"full_access":"manual");
  sqlite3_stmt *source=NULL;
  if(sqlite3_prepare_v2(r->turn->store->db,"SELECT via FROM grant_decision_audit WHERE grant_id=?",-1,&source,NULL)==SQLITE_OK){sqlite3_bind_int64(source,1,j->grant);if(sqlite3_step(source)==SQLITE_ROW){const char *via=(const char*)sqlite3_column_text(source,0);if(via&&(!strcmp(via,"manual")||!strcmp(via,"turn_class"))){free(j->via);j->via=strdup(via);}}}sqlite3_finalize(source);
@@ -386,6 +367,8 @@ static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *h,size_
   h->event(h->user,"approval.readonly",observed,sizeof observed-1);
  }
  J *receipt=json_object_new_object();text(receipt,"job_id",job_id);text(receipt,"state","submitted");text(receipt,"outputTool","job_output");text(receipt,"riskClass",approval?"host-effect":"readonly");
+ /* 返回经发现校验的可执行路径，供后续 shell/host_exec 复用，避免猜测不存在的 Homebrew 路径。 */
+ {const char *resolved=str(get(request,"identity"),"resolvedProgram");if(resolved)text(receipt,"resolvedProgram",resolved);}
  if(project_hint)text(receipt,"projectActions",
   "Verify job_status and job_output. Stop only: host_exec argv [compose,-f,ABS_PATH,stop,SERVICE]. "
   "For individual removal use host_exec argv [dunlin-project,containers] or [dunlin-project,images] for IDs, "
@@ -393,7 +376,7 @@ static ah_status call(void *ctx,const char *name,J *args,const ah_hooks *h,size_
   "Do not use compose rm, raw rm/rmi, names or force.");
  const char *raw=json_object_to_json_string_ext(receipt,JSON_C_TO_STRING_PLAIN);st=message(out,AH_DONE,raw);json_object_put(receipt);return st;
 }
-int dc_host_exec_tools(dc_host_exec_run *r,ah_tool_service *out){if(!r||!r->base||!r->turn||!r->discovery||!r->discovery->session||!r->root)return 0;*out=(ah_tool_service){r,schema,check,call};return 1;}
+int dc_host_exec_tools(dc_host_exec_run *r,ah_tool_service *out){if(!r||!r->base||!r->turn||!r->discovery||!r->discovery->session||!r->root)return 0;*out=(ah_tool_service){r,dc_host_exec_tool_schema,check,call};return 1;}
 void dc_host_exec_close(dc_host_exec_run *r){if(r){json_object_put(r->plans);r->plans=NULL;}}
 static int entropy(void *ctx,void *bytes,size_t n){dc_host_exec_run *r=ctx;return r->inner_effects&&r->inner_effects->fill_random&&r->inner_effects->fill_random(r->inner_effects->user,bytes,n);}
 static ah_status effect(void *ctx,const ah_tool_service *tools,const char *id,const char *name,J *args,const ah_hooks *h,size_t cap,unsigned timeout,char **out){dc_host_exec_run *r=ctx;if(!strcmp(name,"host_exec"))return tools->call(tools->ctx,name,args,h,cap,timeout,out);return r->inner_effects->execute(r->inner_effects->user,tools,id,name,args,h,cap,timeout,out);}

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Actual C request projection with owned fixture model, no live credentials."""
-import ctypes as C,json,sys,tempfile,pathlib,threading,http.server,sqlite3
+import ctypes as C,json,sys,tempfile,pathlib,threading,http.server
+# Linux 的桌面库内置 SQLite，试验写入使用独立进程，避免混用两个连接的文件锁。
+from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 lib=C.CDLL(sys.argv[1]);P=C.c_void_p;S=C.c_char_p
 for n,a,r in [('dc_open',[S],P),('dc_close',[P],None),('dc_free',[P],None),('dc_bind_identity',[P,S],C.c_int),('dc_knowledge_call',[P,S],P),('dc_add_chat',[P,S,S,S],C.c_int),('dc_messages',[P,S],P),('dc_run',[P,S,S,S,P],P)]:f=getattr(lib,n);f.argtypes=a;f.restype=r
 lib.json_tokener_parse.argtypes=[S];lib.json_tokener_parse.restype=P

@@ -13,6 +13,7 @@ if len(sys.argv)==2:
     sources=[str(p) for p in (repo/"dunlin-copilot/macos/Sources/DunlinApp").rglob("*.swift") if "@main" not in p.read_text()]
     subprocess.run(["xcrun","swiftc","-parse-as-library","-O","-whole-module-optimization","-num-threads","4",
         "-swift-version","5","-target","arm64-apple-macos26.0","-I",str(repo/"dunlin-copilot/macos/Sources/CDesktop"),
+        "-Xcc","-I"+str(repo/"include"),"-Xcc","-I/opt/homebrew/opt/json-c/include",
         *sources,str(here/"macos_agent_reference_selection.swift"),str(lib_path),"-o",str(proof)],check=True)
 peer_arrivals=[]
 workspace_tools={'read','read_file','list_files','write_file','patch_file','glob','grep','exec','shell'}
@@ -65,9 +66,9 @@ try:
    print('request evidence',peer_arrivals);raise SystemExit(proc.returncode)
   assert [x[0] for x in peer_arrivals]==['ordinary','no-selection','selected','worker-test'],peer_arrivals
   assert [x[1] for x in peer_arrivals[:3]]==[False,False,True],peer_arrivals
-  # An unbound ordinary chat can use global tools such as web_fetch. Only a
-  # chat with a confirmed workspace should receive workspace-scoped tools.
-  assert not peer_arrivals[0][2] and peer_arrivals[1][2],peer_arrivals
+  # 未绑定聊天只开放默认目录文件工具。项目目录和显式选择的引用单独核验。
+  assert peer_arrivals[0][2]==['list_files','read_file','write_file'],peer_arrivals
+  assert set(peer_arrivals[1][2])==workspace_tools,peer_arrivals
   print('request evidence',peer_arrivals,flush=True)
   assert not peer_arrivals[3][1],'unsolicited pinned reference observed in actual scheduled-worker HTTP request'
   print('PASS pinned file only transmitted after explicit interactive selection')

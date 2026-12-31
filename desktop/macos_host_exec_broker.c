@@ -98,7 +98,9 @@ int dc_host_broker_main(void){
  if(!plan)return refuse(why);
  if(dc_host_raw_container_cleanup(plan))return refuse("container-cleanup-requires-scoped-tool");
  if(!json_object_equal(plan,get(request,"plan")))return refuse("approved-plan-changed-no-replay");
- const char *endpoint=str(request,"dockerHost");if(get(request,"dockerHost")&&(!json_object_get_boolean(get(request,"dockerHostConfigured"))||!dc_host_docker_endpoint(endpoint)))return refuse("docker-host-needs-explicit-valid-host-configuration");
+ const char *endpoint=str(request,"dockerHost");
+ if(endpoint&&strcmp(strrchr(program,'/')+1,"docker"))return refuse("docker-host-requires-docker");
+ if(get(request,"dockerHost")&&(!json_object_get_boolean(get(request,"dockerHostConfigured"))||!dc_host_docker_endpoint(endpoint)))return refuse("docker-host-needs-explicit-valid-host-configuration");
  J *args=get(plan,"argv"),*compose=get(plan,"compose");char *command[DC_HOST_ARG_ITEMS+16];size_t count=0;command[count++]=(char*)program;
  char project[48],input[128],digest[65];snprintf(input,sizeof input,"%llu:%llu",(unsigned long long)st.st_dev,(unsigned long long)st.st_ino);dc_sha256(input,strlen(input),digest);snprintf(project,sizeof project,"dunlin-%.32s",digest);
  FILE *config=NULL;

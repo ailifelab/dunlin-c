@@ -35,7 +35,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.server.entered.set()
                 assert self.server.release.wait(12)
             delta = dict(role="assistant", tool_calls=[dict(index=0, id=marker, type="function",
-                         function=dict(name="read_file", arguments=json.dumps(dict(path="marker.txt"))))])
+                         function=dict(name="shell", arguments=json.dumps(dict(command="ls -la"))))])
             stop = "tool_calls"
         else:
             if latest in markers:
@@ -43,8 +43,19 @@ class Model(http.server.BaseHTTPRequestHandler):
                 reply = markers[latest] + " verified"
             else:
                 tools = {tool["function"]["name"] for tool in request.get("tools", [])}
-                assert not tools.intersection({"read", "read_file", "list_files", "glob", "grep",
-                                               "exec", "shell", "inspect_environment"}), tools
+                if self.server.temporary_access:
+                    # 与共享服务用例保持一致。未绑定项目时只有默认目录和逐次请求路径的接口。
+                    assert tools == {"read_file", "write_file", "request_directory_access",
+                                     "list_files", "web_fetch"}, tools
+                    prompts = [m["content"] for m in messages if m["role"] == "system"]
+                    assert any("no project binding" in p for p in prompts), prompts
+                    assert not any(folder in p for p in prompts for folder in self.server.folders)
+                else:
+                    # 无 shell 的普通聊天保留唯一只读/文件入口；不再隐藏旧名字。
+                    assert tools == {"read_file", "write_file", "request_directory_access",
+                                     "list_files", "web_fetch"}, tools
+                    assert not tools.intersection({"read", "glob", "grep", "exec", "shell",
+                                                   "inspect_environment"}), tools
                 reply = "Unbound response: " + latest
             delta = dict(role="assistant", content=reply)
             stop = "stop"
@@ -91,6 +102,9 @@ def seed(sdk_path, data, endpoint, first, second):
                 instructions="", model="owned", policy="readOnly", context=[])
         assert sdk.dc_add_chat(handle, b"legacy", b"Legacy owned chat", os.fsencode(first))
         assert sdk.dc_add_chat(handle, b"project", b"Owned project chat", os.fsencode(second))
+        # 收敛面默认只暴露 shell；测试绑定/切换/清空工作区的真实文件读取用完全访问
+        # 避免审批弹窗干扰，工作区范围仍由 shell 沙箱与路径校验约束。
+        request("permissions.set", chat="legacy", mode="full-access")
     finally:
         sdk.dc_close(handle)
     (data / "linux-settings.ini").write_text("[interface]\ndefault-model=owned\n")
@@ -177,16 +191,20 @@ def records(path):
 
 
 def main(executable, sdk, mode):
+    assert mode in ("baseline", "current", "temporary-access")
     with tempfile.TemporaryDirectory(prefix="gtk-optional-workspace-") as tmp, \
             Peer(("127.0.0.1", 0), Model) as peer:
         root = Path(tmp)
         data, first, second = (root / name for name in ("state", "First owned folder", "Second owned folder"))
         for path in (data, first, second):
             path.mkdir(mode=0o700)
-        (first / "marker.txt").write_text("FIRST_SELECTED_FOLDER")
-        (second / "marker.txt").write_text("SECOND_SELECTED_FOLDER")
+        # 绑定目录用各自唯一的文件名验证模型看到的是所选根，不依赖 cat 审批别名。
+        (first / "FIRST_SELECTED_FOLDER.txt").write_text("owned first")
+        (second / "SECOND_SELECTED_FOLDER.txt").write_text("owned second")
         seed(sdk, data, "http://127.0.0.1:{}/v1".format(peer.server_port), first, second)
         peer.entered, peer.release, peer.requests = threading.Event(), threading.Event(), []
+        peer.temporary_access = mode == "temporary-access"
+        peer.folders = (str(first), str(second))
         threading.Thread(target=peer.serve_forever, daemon=True).start()
         original = records(data)
         try:
@@ -255,7 +273,8 @@ def main(executable, sdk, mode):
                 assert len(peer.requests) == 6, len(peer.requests)
                 print("PASS actual GTK create, cancel, bind, root-scoped reads, change, busy guard, clear, and continued chat")
             with launch(executable, root, data) as ui:
-                ui.click("新聊天", "table cell")
+                # 当前客户端以首条输入生成标题。重启后按这个标题打开原会话，不能误点新建按钮。
+                ui.click("FIRST NO FOLDER", "table cell")
                 ui.wait(lambda: ui.item("设置工作区…"), "unbound control after cold reopen")
                 assert records(data)[chat] == before_restart
                 assert ui.editor().queryText().getText(0, -1) == "COLD DRAFT"

@@ -174,9 +174,29 @@ int dc_host_raw_container_cleanup(J *plan){
  return (!strcmp(first,"container")&&(!strcmp(second,"rm")||!strcmp(second,"remove")||!strcmp(second,"prune")))||
         ((!strcmp(first,"system")||!strcmp(first,"image"))&&!strcmp(second,"prune"));
 }
+/* 选路和代理共用同一参数边界，避免把原本需要项目执行器的语法送去代理后才拒绝。 */
+int dc_host_literal_argv(const char *program,J *argv){
+ if(!program||!json_object_is_type(argv,json_type_array)||json_object_array_length(argv)>DC_HOST_ARG_ITEMS)return 0;
+ size_t size=0;
+ for(size_t i=0;i<json_object_array_length(argv);i++){
+  const char *s=string(json_object_array_get_idx(argv,i));
+  if(!literal(s)||(size+=strlen(s)+1)>DC_HOST_ARG_BYTES)return 0;
+  if(s[0]=='-'&&(s[1]=='c'||s[1]=='e'))return 0;
+  if(!strncmp(leaf(program),"node",4)&&(!strncmp(s,"-p",2)||!strncmp(s,"--print",7)))return 0;
+  if(!strcmp(s,"--execute")||!strcmp(s,"--eval-file")||!strcasecmp(s,"--eval")||
+     !strncasecmp(s,"--eval=",7)||!strcasecmp(s,"--command")||!strcasecmp(s,"-EncodedCommand"))return 0;
+ }
+ return 1;
+}
 J *dc_host_action_plan(int root,const char *program,J *argv,const char **error){
  *error="literal-bounded-host-argv-required";if(!program||program[0]!='/'||wrapper(program)||!json_object_is_type(argv,json_type_array)||json_object_array_length(argv)>DC_HOST_ARG_ITEMS)return NULL;
- size_t size=0;for(size_t i=0;i<json_object_array_length(argv);i++){const char *s=string(json_object_array_get_idx(argv,i));if(!literal(s)||(size+=strlen(s)+1)>DC_HOST_ARG_BYTES||(s[0]=='-'&&s[1]&&s[1]!='-'&&(s[1]=='c'||s[1]=='e'))||(!strncmp(leaf(program),"node",4)&&(!strncmp(s,"-p",2)||!strncmp(s,"--print",7)))||!strcmp(s,"-c")||!strcmp(s,"-e")||!strcmp(s,"--execute")||!strcmp(s,"--eval-file")||!strcasecmp(s,"--eval")||!strncasecmp(s,"--eval=",7)||!strcasecmp(s,"--command")||!strcasecmp(s,"-EncodedCommand"))return NULL;}
+ /* 会话库存也可能包含远端客户端。两端均要求走已登记主机。 */
+ const char *name=leaf(program);
+ if(!strcmp(name,"ssh")||!strcmp(name,"scp")||!strcmp(name,"sftp")){
+  *error="use-registered-ssh_exec-for-remote-hosts";
+  return NULL;
+ }
+ if(!dc_host_literal_argv(program,argv))return NULL;
  char root_path[PATH_MAX];if(fcntl(root,F_GETPATH,root_path)<0)return NULL;int docker=!strcmp(leaf(program),"docker");if(!docker&&destructive_workspace_request(program,argv,root_path)){*error="hard-refusal";return NULL;}
  if(docker&&json_object_array_length(argv)){
   size_t count=json_object_array_length(argv);

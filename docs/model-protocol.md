@@ -12,7 +12,7 @@
 | `ollama` | `/chat` | 文本、`images` base64 数组、对象参数工具、thinking、JSON/NDJSON、原生用量 | 文本和图片分别保序。工具 wire ID 可缺失，适配器生成并持久保存本地随机 ID，原生回填使用 tool_name 和调用顺序。 |
 | `gemini` | `/models/{model}:generateContent` 或 `:streamGenerateContent?alt=sse` | 文本、PNG `inlineData`、客户端函数工具、函数结果续轮、SSE、usageMetadata 与不透明 thoughtSignature 持久续接 | 真实 Google 服务、音视频/文件、Cloud partialArgs/jsonPath/willContinue 和 Interactions 未验证。 |
 
-多附件队列保留每项来源及所属提问。启用历史图片省略时，本轮队列的 PNG 仍随其提问发送。摘要请求仅使用文本及来源引用，正式请求在压缩后为保留的源恢复图片。切模型预览校验草稿与队列版本，显式选用仅文字时保留原图和待发资料。工作区附件验证（本地记录）
+多附件队列保留每项来源及所属提问。仅启用历史图片省略时，本轮队列的 PNG 仍随其提问发送；下文的服务商要求持久卸载是另一条路径。摘要请求仅使用文本及来源引用，正式请求在压缩后为保留的源恢复图片。切模型预览校验草稿与队列版本，显式选用仅文字时保留原图和待发资料。工作区附件验证（本地记录）
 
 公共新增入口是 `dunlin_protocol_proposal()`，定义于 `include/dunlin/compact/protocol.h`。既有 `dunlin_model_config`、`dunlin_model_events`、`dunlin_http_request`、两个 Chat 函数与 service v1 布局保持。原生协议使用独立的 `dunlin_http_v2` 请求结构，提供受限附加 header 和明确 Accept；不会将 v1 指针强转后读取尾部字段。自定义原生网络宿主必须实现 v2 传输。
 
@@ -27,6 +27,8 @@
 ## 配置
 
 已有单模型配置可增加 `protocol`，也可由模型清单为每个 profile 指定。`show_reasoning` 缺省为 true；false 只关闭显示，不删除工具续轮所需的签名、思考文本或加密内容。只有供应商实际返回的公开文本会触发 `reasoning.delta` / `reasoning.summary`；不会解密、不生成或猜测隐藏推理。Responses 的 summary 分片按顺序拼接，不同 summary 项以显示用换行分开。
+
+macOS 的 Responses 流把 `response.output_item.added` 中的 `encrypted_content` 当作生成中状态，而非不可变化的结果。允许空占位或临时值更新；`output_item.done` 已给出非空值后，`response.completed` 必须保持一致。只提交最终响应中的原生状态，仍校验项目身份、公开摘要、文本与工具参数。若完成状态冲突且确认无工具动作，显示一次针对性提示，不建议依据不存在的工具结果继续。
 
 `reasoning_effort` 接受 `default`、`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`。default 不发送强度字段。非 default 需要 profile 显式声明 `reasoning_capabilities`：`none` 允许关闭；`levels` 保留旧含义，授权 low/medium/high 全部档位；也可分别声明 `low`、`medium`、`high`，精确授权模型提供的档位。`minimal`、`xhigh`、`max`、`ultra` 各自独立授权，不从 levels 推导。minimal/xhigh/ultra 仅支持 Chat/Responses。目录读取保留显式能力字段，刷新并保存会更新已有模型能力，移除已不支持的所选强度。Kimi Code 套餐目录缺少字段时，仅对官方文档列出的五个精确模型 ID 使用 low/high/max；K2.7 Highspeed 没有可调强度。其他未知模型不按名称推测能力。服务端仍可能因模型、版本或套餐权限拒绝请求，HTTP 错误不会变成成功。
 
@@ -86,21 +88,27 @@ dunlin --config local.json init
 通过 oMLX 使用 `Qwen3.5-4B-Uncensored-MLX-4bit` 的原模板时，Chat Completions 可配置为
 `http://127.0.0.1:<port>/v1`、`http://localhost:<port>/v1` 或 `http://[::1]:<port>/v1`。
 原模板要求参数有字符串类型名。客户端发给该模型的日程创建和更新请求把 `at` 参数表示为字符串，
-本地工具仍按注册规则接受字符串和包含日期、时间及时区的对象。
+本地工具仍按注册规则接受字符串和包含日期、时间及时区的对象。该适配器只为缺少说明的读取参数补充路径和分页单位，保留宿主已有说明。绝对路径与相对路径由宿主约定，给文件名加斜杠不能代替已核实的工作目录。调用次数与分页的字节或行数上限分开处理，模型提交的参数仍须按原规则验证。
+
+对同一个本地模型，Chat 适配器仅在单次 `read_file` 或 `read` 与紧邻的工具回执 ID 一致时，附加一条临时的格式及核对提示。计数只表示连续收到的回执数量，不表示读取成功。提示不含文件数据或用户参数。连续两次以上时，请求副本省去这些已配对步骤的历史思考字段，保留可见正文、调用顺序和回执。原始检查点及审计记录不变，不修改采样设置或增加纠错次数。
+
+运行时生成的临时续读提示仍位于消息末尾。只有同时带有步骤标记和临时标记、两个值均为布尔真的用户文本，才可在计算连续配对时跳过。此时不再追加第二条格式提示。真实用户消息和持久步骤输入均中断计数。显式顺序清单从头读取时只提示路径，续页按回执附带非零偏移。清单全部读完后提醒模型核对每个答项及用户所要求的来源，不推断答案或新增派发。
+
+Agent 在模型请求中复用续读路径校正，仅对有对应字节页回执的带多余引号或参数标签的 `read_file` 使用回执路径。执行前仍使用原工具校验。格式纠正不保证模型的标签、计算或最终答案正确。
 
 ## 本机 oMLX 复验
 
 Mac 上的 oMLX 已在端口 1234 提供服务。两个正式配置都使用 `http://host.docker.internal:1234/v1`，`key_env` 填环境变量名。Docker 从私有的 `dunlin-trial/model.env` 注入该变量。两个配置共用会话目录，给各模型使用不同会话 ID，以免混入另一模型的历史。
 
-在 Mac 上从任意目录启动，默认可以在同一会话中先问好、再请求本机任务。启动时显示命令实际执行的目标。各目标的会话目录分别是 `dunlin-trial/sessions-mac`、`dunlin-trial/sessions` 和 `dunlin-trial/sessions-noble`。同一目标和 ID 延续先前保存的对话。
+在 Mac 上从仓库根目录启动，默认可以在同一会话中先问好、再请求本机任务。启动时显示命令实际执行的目标。各目标的会话目录分别是 `dunlin-trial/sessions-mac`、`dunlin-trial/sessions` 和 `dunlin-trial/sessions-noble`。同一目标和 ID 延续先前保存的对话。
 
 ```sh
 # macOS 宿主机
-/Users/sherard/workspace/ailifelab/dunlin-c/scripts/qwen-chat.sh --mac
+./scripts/qwen-chat.sh --mac
 # Ubuntu 18.04 ARM64
-/Users/sherard/workspace/ailifelab/dunlin-c/scripts/qwen-chat.sh
+./scripts/qwen-chat.sh
 # Ubuntu 24.04 ARM64
-/Users/sherard/workspace/ailifelab/dunlin-c/scripts/qwen-chat.sh --noble
+./scripts/qwen-chat.sh --noble
 ```
 
 问候直接交给模型。交互中用 `/tool calc 给上次的结果加 8` 或 `/tool shell 查看当前系统信息` 显式指定本回合的工具。下一个普通回合自动恢复自由选择。检查本机状态时看终端显示的命令及 `exec.result`，输入 `yes` 只审批本次参数。工具走同一个 C Agent Loop。若业务要求每一轮必须有实际调用，启动参数加 `--task`，它会设置 `--require-tool shell`；`--auto` 与默认模式相同。交互终端输入单独一行 `quit`、`exit`、`/q`、`/quit`、`/exit` 或按 Ctrl-D 均可退出。退出指令不调用模型。上下文或消息数已达到会话上限时，可换 ID 开新会话。Mac 原生 CLI 连接 `127.0.0.1:1234/v1`，Docker CLI 连接 `host.docker.internal:1234/v1`。本次跨平台验收（本地记录）
@@ -166,7 +174,19 @@ CLI 的 `--image` 接受一个带文字提示的本地 PNG，适用于 `run` 和
 
 `model.metrics` 中 `request_bytes` 是交给传输层的请求 JSON 的 UTF-8 字节数，不证明整个请求已传到服务端。`response_bytes` 计传输层交给解析器的 2xx body 字节，包含 SSE/NDJSON 帧、但不含 HTTP 头；仅 `response_bytes_known=true` 时有这个测量意义。传输层不会将非 2xx 正文交给解析器，因此 HTTP 错误时该标志为 false，数值 0 不能理解为网络未收到正文。它们不是分词数，也不是完整网络流量。token 字段仅来自供应商 usage，未提供的字段不输出；缓存读取、缓存写入、reasoning 细分不能与已经包含它们的总数重复相加。Anthropic 仅当 uncached input、cache read、cache creation 都有统计时才给出归一化 input，总数还要求 output 已知。失败或取消可能没有最终 usage，未知不能记为零。`max_context_bytes` 仍是本地序列化消息/工具请求视图的资源边界，不是 token 上限或账单。
 
-桌面使用的 curl v2 适配器对 HTTP 400 最多读取 4096 字节。完整 JSON 的 `error.code` 精确匹配 `context_length_exceeded` 时，协议层将其识别为服务商拒绝当前输入窗口。其他 400 仍沿用通用错误。错误正文不进入流解析、用量或会话。
+### macOS 开发版：输入超限和图片卸载
+
+curl v2 对 HTTP 400、403、413、429 最多缓存 4,096 字节错误正文，只做本地分类，不进入流解析、用量、轨迹或界面。
+**429 单独处理额度与限流，不触发以下恢复。** 400、403、413 必须传输完整且能解析为完整 JSON 对象。
+优先取 `error` 字段，缺省时看顶层对象；按下列顺序判断：
+
+1. **图片卸载**：`code`（缺省时看 `type`）等于 `IMAGE_OFFLOAD_REQUIRED`，或 `message` 含这个标记，返回 `DUNLIN_HTTP_IMAGE_OFFLOAD`。
+2. **上下文超限**：`code` 或 `type` 匹配已知码（如 `context_length_exceeded`），或者 `message`（无字符串时看 `detail`）命中固定短语，如 `Input length exceeds the context length`。字符串形式的 `error` 也支持一组固定短语，如 `context-window-overflowed`。命中返回 `DUNLIN_HTTP_CONTEXT_LIMIT`。
+3. **未识别**：沿用原 HTTP 错误处理。未知码本身不触发恢复，也不阻止独立的短语匹配。把带下划线的错误码嵌进普通提示不等于命中短语。上述文本匹配仅检查不含内嵌 NUL 且不超过 2,048 字节的字符串；畸形、超长或传输不完整的正文不能触发恢复。
+
+模型适配器同时核对 HTTP 状态码和传输分类。桌面凭据传输层 `desktop/secret_transport.c` 对 403 另有校验：
+可保留匹配的上下文超限状态，当前不保留图片卸载分类对应的 403 状态码。因此不能把底层的 403 识别写成桌面图片自动恢复保证。
+运行时的两种回调和重发上限见[请求投影与恢复](runtime.md#请求投影与恢复)。
 
 启用自动上下文压缩时，桌面可从被拒绝的请求生成较短的派生视图，并在当前模型步骤内发送一次。摘要请求禁用工具，原始聊天和已提交的工具回执保留。摘要触发单次请求时限，或 OpenAI Chat 兼容服务明确因输出长度限制截断摘要时，只要回合仍可继续，就丢弃未完成摘要并改用更小的分段。停止操作和回合总时限仍然生效。原失败请求、摘要和缩短后的请求分别记录实际用量。派生视图必须缩小。若缩短后的请求仍被拒绝、限流、连接失败或超时，回合保留该次请求的原因与已提交的回执。继续生成需要用户发起。普通自动重试不会重建已被拒绝的原上下文。
 

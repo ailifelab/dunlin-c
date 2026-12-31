@@ -41,3 +41,10 @@ consumer:hook
 consumer:clean2
 consumer:clean1
 consumer:gone
+self:start=undefined
+self:after=visible
+self:disposed=missing
+start:listener
+start:after-emit
+start:listener
+start:disposed

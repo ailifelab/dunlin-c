@@ -194,6 +194,23 @@ static int identifier(const char *text,size_t max)
         strspn(text,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:/@+")==strlen(text);
 }
 
+/* 只复用设置和用量的读取逻辑，不把向量请求分派器暴露给只读连接。
+ * 调用方已开启快照，避免两次取值之间发生重建或换绑。 */
+J *dc_vector_local_overview(sqlite3 *db)
+{
+    Model model;
+    if(!db||sqlite3_get_autocommit(db)||!load_model(db,&model))return reply("storage_error",NULL);
+    J *result=usage(db),*data=field(result,"data");
+    if(!data)return result;
+    J *settings=local_settings(db);
+    if(!json_object_is_type(settings,json_type_object)||json_object_object_add(data,"settings",settings)){
+        json_object_put(settings);
+        json_object_put(result);
+        return reply("storage_error",NULL);
+    }
+    return result;
+}
+
 static J *change_local_settings(sqlite3 *db,const Model *model,J *request)
 {
     J *enabled=field(request,"enabled");

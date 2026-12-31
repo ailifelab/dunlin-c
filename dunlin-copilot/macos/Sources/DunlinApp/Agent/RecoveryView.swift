@@ -30,10 +30,10 @@ struct RecoveryView: View {
           checkpointDetails(state)
         }
       } else if error.isEmpty {
-        ProgressView("正在读取恢复记录…")
+        ProgressView(appText("recovery.reading_recovery_record_3ad506050"))
       } else {
-        Text("无法读取恢复记录").font(.title2.weight(.semibold))
-        SheetDismissButton("关闭", dismiss: dismiss)
+        Text(appText("recovery.couldnt_read_recovery_record_de8aa1d53")).font(.title2.weight(.semibold))
+        SheetDismissButton(appText("common.close"), dismiss: dismiss)
       }
       if !error.isEmpty {
         Text(message(error)).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -50,29 +50,29 @@ struct RecoveryView: View {
 
   private var unknownResult: some View {
     VStack(alignment: .leading, spacing: 18) {
-      Text("这次操作的结果尚未确认").font(.title2.weight(.semibold))
-      Text("上次运行在提交结果之前中断。").foregroundStyle(.secondary)
+      Text(appText("recovery.results_operation_6e6653354")).font(.title2.weight(.semibold))
+      Text(appText("recovery.last_run_interrupted_before_ffe88beea")).foregroundStyle(.secondary)
       VStack(alignment: .leading, spacing: 9) {
-        Label("为避免重复执行，暂时不能重试。", systemImage: "exclamationmark.triangle")
+        Label(appText("recovery.order_avoid_duplication_e453b3450"), systemImage: "exclamationmark.triangle")
           .font(.headline)
-        Text("最后一个已保存的步骤：请求已发出，结果未完整提交。")
-        Text("已提交的聊天仍然可读。请先检查外部工具的实际效果。")
+        Text(appText("recovery.last_saved_step_request_be9fa04cb"))
+        Text(appText("recovery.chat_92b78ae7c"))
       }
       .font(.callout).padding(18).frame(maxWidth: .infinity, alignment: .leading)
       .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
       HStack {
-        Button("查看已保存的聊天") {
+        Button(appText("recovery.view_saved_chats_47667b10d")) {
           if store.openChat(chatID) { dismiss() }
         }
-        Button("查看恢复详情") { showsDetails = true }
+        Button(appText("recovery.view_recovery_details_450f239ba")) { showsDetails = true }
           .accessibilityIdentifier("recovery.details")
       }
-      Text("新聊天不会自动重复上次操作，原检查点会保留。")
+      Text(appText("recovery.new_chats_do_automatically_4269ed1cc"))
         .font(.callout).foregroundStyle(.secondary)
       HStack {
         Spacer()
-        Button("保留并关闭") { dismiss() }
-        Button("开启新聊天") {
+        Button(appText("recovery.keep_close_01cb17f2c")) { dismiss() }
+        Button(appText("recovery.open_new_chat_155588b6c")) {
           // A disconnected project still allows reading its original chat.
           // Start an independent ordinary chat if its default folder is offline.
           let projectID = store.chats.first { $0.id == chatID }?.project
@@ -90,45 +90,45 @@ struct RecoveryView: View {
   @ViewBuilder
   private func checkpointDetails(_ state: RecoveryState) -> some View {
     HStack {
-      Text("恢复与未决结果").font(.title2.weight(.semibold))
+      Text(appText("recovery.recovery_outstanding_results_a954ae7d5")).font(.title2.weight(.semibold))
       Spacer()
-      SheetDismissButton("完成", dismiss: dismiss).disabled(busy)
+      SheetDismissButton(appText("common.done"), dismiss: dismiss).disabled(busy)
     }
     GroupBox {
       VStack(alignment: .leading, spacing: 12) {
-        Label(state.active ? "原回合尚未结束" : "当前没有活动回合",
+        Label(state.active ? appText("recovery.original_round_b67ab932e") : appText("recovery.active_round_currently_availab_c02edc8f2"),
               systemImage: state.active ? "clock.arrow.circlepath" : "checkmark.circle")
           .font(.headline)
         if !state.detail.isEmpty {
           Text(state.detail).font(.callout).foregroundStyle(.secondary)
         }
         if !state.pending.isEmpty {
-          Text("未决调用 · \(state.pending)").font(.callout.monospaced())
+          Text(appText("recovery.unresolved_calls_659a7e1ea", "\(state.pending)")).font(.callout.monospaced())
         }
         if state.unknownCount > 0 {
-          Text("此聊天保留了 \(state.unknownCount) 条结果未知的外部操作记录。")
+          Text(appText("recovery.chat_keeps_external_7df21d94b", "\(state.unknownCount)"))
             .foregroundStyle(.orange).font(.callout)
         }
       }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
     }
     if !state.arguments.isEmpty {
-      Text("当时批准的最终参数").font(.headline)
+      Text(appText("recovery.final_parameters_approved_196013933")).font(.headline)
       ScrollView {
         Text(state.arguments).font(.system(.callout, design: .monospaced))
           .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
       }.frame(maxHeight: 135)
     }
     if state.active {
-      Text("继续会使用当时冻结的模型、提示词、预算和 Skills。未知工具调用会保持未决。")
+      Text(appText("recovery.then_frozen_models_hints_db97d2f42"))
         .font(.callout).foregroundStyle(.secondary)
       if !state.pending.isEmpty {
-        Toggle("我理解外部效果可能已经发生，结束回合不会撤销或重试原调用", isOn: $acknowledge)
+        Toggle(appText("recovery.understand_external_effects_39efc30d2"), isOn: $acknowledge)
       } else if store.profileID.isEmpty {
-        Text("原模型配置不可用，请恢复配置后继续。").foregroundStyle(.secondary)
+        Text(appText("recovery.original_model_configuration_9a3c9d089")).foregroundStyle(.secondary)
       }
       HStack {
         if state.pending.isEmpty {
-          Button("继续原回合") {
+          Button(appText("recovery.continue_previous_round_67faf032e")) {
             guard store.selected == chatID else { return }
             dismiss()
             store.resume()
@@ -136,10 +136,10 @@ struct RecoveryView: View {
           .buttonStyle(.borderedProminent)
           .disabled(busy || store.busy || store.profileID.isEmpty || !store.configurationReady)
         } else {
-          Button("返回") { showsDetails = false }
+          Button(appText("common.back")) { showsDetails = false }
         }
         Spacer()
-        Button("结束回合并保留记录", role: .destructive) { abandon() }
+        Button(appText("recovery.end_round_keep_477b6b296"), role: .destructive) { abandon() }
           .disabled(busy || (!state.pending.isEmpty && !acknowledge))
       }
     }
@@ -171,17 +171,17 @@ struct RecoveryView: View {
         store.reload()
         store.prepareIndex()
       } else {
-        error = reply.error ?? "结束未完成"
+        error = reply.error ?? appText("recovery.end_completed_6365c234f")
       }
     }
   }
 
   private func message(_ code: String) -> String {
     switch code {
-    case "chat_not_found": return "找不到这段聊天。"
-    case "recovery_state_changed": return "回合状态已变化，请关闭后重新查看。"
-    case "invalid_recovery_checkpoint", "invalid_recovery_pairing": return "恢复记录不完整，原数据仍然保留。"
-    case "unknown_acknowledgement_required": return "请先确认对未知外部效果的说明。"
+    case "chat_not_found": return appText("recovery.get_folder_b2c277f77")
+    case "recovery_state_changed": return appText("recovery.turn_status_changed_d7836f2d1")
+    case "invalid_recovery_checkpoint", "invalid_recovery_pairing": return appText("recovery.recovering_records_incomplete_8475925e8")
+    case "unknown_acknowledgement_required": return appText("recovery.confirm_description_8bb19bb20")
     default: return code
     }
   }

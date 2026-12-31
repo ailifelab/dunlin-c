@@ -164,7 +164,7 @@ int dunlin_config_read(dunlin_config *c,const char *path,char *error,size_t size
 #endif
     struct json_object *o=c->document=dunlin_json_parse(buf,n);
     if(!o || !json_object_is_type(o,json_type_object)) return fail(error,size,"invalid config JSON");
-    static const char *const fields[]={"base_url","model","omlx_chat_template","max_tokens","temperature","enable_thinking","chat_tool_metadata","protocol","reasoning_effort","reasoning_capabilities","show_reasoning","models","active_model","system_prompt","tool_result_prompt","tool_result_for","key_env","workspace","session_dir","stream","timeout_ms","plugins","enabled_tools",
+    static const char *const fields[]={"base_url","model","omlx_chat_template","max_tokens","temperature","enable_thinking","chat_tool_metadata","protocol","reasoning_effort","reasoning_capabilities","show_reasoning","models","active_model","system_prompt","tool_result_prompt","tool_result_for","key_env","workspace","session_dir","stream","timeout_ms","plugins","enabled_tools","tool_surface",
         "max_rounds","max_messages","max_calls","max_context_bytes","max_message_bytes","max_output_bytes",
         "max_response_bytes","tool_timeout_ms","task_timeout_ms",NULL};
     json_object_object_foreach(o,key,unused) {
@@ -237,6 +237,12 @@ int dunlin_config_read(dunlin_config *c,const char *path,char *error,size_t size
        (!json_object_is_type(c->enabled_tools,json_type_array) || json_object_array_length(c->enabled_tools)>7))
         return fail(error,size,"invalid enabled_tools list");
     c->show_reasoning=1;
+    if(json_object_object_get_ex(o,"tool_surface",&v)) {
+        const char *surface=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;
+        if(!surface||(strcmp(surface,"shell")&&strcmp(surface,"legacy")))
+            return fail(error,size,"tool_surface must be shell or legacy");
+        c->tool_surface_legacy=!strcmp(surface,"legacy");
+    }
     if(json_object_object_get_ex(o,"show_reasoning",&v)) {
         if(!json_object_is_type(v,json_type_boolean)) return fail(error,size,"show_reasoning must be boolean");
         c->show_reasoning=json_object_get_boolean(v);

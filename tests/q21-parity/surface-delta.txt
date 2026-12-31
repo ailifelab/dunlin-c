@@ -1,0 +1,2 @@
+# raw14 后新增的 Swift 请求查询器。实时复核继续检查入口，不能将它追认到原快照。
+B05 dc_identity_snapshot dc_local_connect dc_local_request dunlin.command.local.v1

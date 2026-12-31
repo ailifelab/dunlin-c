@@ -1,4 +1,4 @@
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "authorization_v2.h"
 #include "dunlin/compact/json.h"
 #include <string.h>
@@ -10,6 +10,48 @@ static const char *str(J *o,const char *k){J *v=get(o,k);if(!json_object_is_type
 static int eq(const char *a,const char *b){return a&&b&&!strcmp(a,b);}
 static void text(J *o,const char *k,const char *v){json_object_object_add(o,k,json_object_new_string(v?v:""));}
 static int may(const char *risk){return eq(risk,"remote-connect");}
+#ifdef __APPLE__
+/* 风险类本身不是授权。只有准入后的具体文件操作或完整命令可交给模型，
+ * 专属人工计划、缺失计划和未解析的参数不能借用同类动作的结论。 */
+static int concrete_effect(J *action,const char *risk){
+ const char *tool=str(action,"tool"),*path=str(action,"path");
+ if(!eq(risk,"host-effect")&&!eq(risk,"system-effect"))return 0;
+ if(eq(tool,"write_file")||eq(tool,"patch_file")||eq(tool,"mkdir_workspace")||eq(tool,"write")||eq(tool,"edit"))
+  return path&&*path;
+ if(!eq(tool,"shell")&&!eq(tool,"exec")&&!eq(tool,"host_exec")&&!eq(tool,"ssh_exec")&&!eq(tool,"shell_session_run"))return 0;
+ if((eq(tool,"ssh_exec")||eq(tool,"shell_session_run"))&&!str(action,"target"))return 0;
+ const char *command=str(action,"command");
+ if(command&&*command)return eq(tool,"shell")||eq(tool,"ssh_exec")||eq(tool,"shell_session_run");
+ J *argv=get(action,"argv");
+ return json_object_is_type(argv,json_type_array)&&json_object_array_length(argv)>0;
+}
+#endif
+/* 只有宿主生成审批元数据。专用执行计划与普通动作均使用逐次授权。 */
+static J *classified(J *normalized,const char *risk,const char *rule,int automatic){
+ J *out=json_object_new_object();if(!out)return NULL;
+ text(out,"riskClass",risk);
+ text(out,"rule",rule);
+ json_object_object_add(out,"hostMayApprove",json_object_new_boolean(automatic));
+ int eligible=may(risk);
+#ifdef __APPLE__
+ if(!automatic&&(eq(rule,"sensitive-target")||eq(rule,"unverified-path")))
+  eligible=concrete_effect(normalized,risk);
+#endif
+ json_object_object_add(out,"modelMayApprove",json_object_new_boolean(eligible));
+ json_object_object_add(out,"action",json_object_get(normalized));
+ return out;
+}
+int dc_authorization_assisted(J *risk){
+ const char *kind=str(risk,"riskClass");
+ J *automatic=get(risk,"hostMayApprove");
+ return kind&&!eq(kind,"blocked")&&json_object_is_type(automatic,json_type_boolean)&&json_object_get_boolean(automatic);
+}
+J *dc_authorization_scoped(J *normalized,const char *risk,const char *rule){
+ return classified(normalized,risk,rule,1);
+}
+J *dc_authorization_manual(J *normalized,const char *risk,const char *rule){
+ return classified(normalized,risk,rule,0);
+}
 J *dc_authorization_risk(J *normalized,int checked,int configured,int blocked,int readonly){
  if(!json_object_is_type(normalized,json_type_object))return NULL;
  /* Deliberately reject unknown members rather than accidentally forwarding
@@ -17,19 +59,16 @@ J *dc_authorization_risk(J *normalized,int checked,int configured,int blocked,in
  json_object_object_foreach(normalized,key,value){(void)value;if(strcmp(key,"tool")&&strcmp(key,"argv")&&strcmp(key,"path")&&strcmp(key,"workspace")&&strcmp(key,"target"))return NULL;}
  const char *tool=str(normalized,"tool"),*path=str(normalized,"path");
  if(!tool)return NULL;
- const char *risk="host-effect",*rule="unclassified-host-effect";
+ /* 工具准入已通过。普通效果默认自动批准，额外授权边界须显式标记。 */
+ const char *risk="host-effect",*rule=DC_ORDINARY_RULE;
  if(blocked){risk="blocked";rule="hard-refusal";}
  else if(readonly){risk="readonly";rule="canonical-readonly-plan";}
  else if(checked&&path&&(eq(tool,"write_file")||eq(tool,"patch_file")||eq(tool,"mkdir_workspace")||eq(tool,"write")||eq(tool,"edit"))){risk="workspace-write";rule="workspace-nofollow-parent";}
  else if(configured){risk="remote-connect";rule="configured-ssh-connection-probe";}
- else if(path&&path[0]=='/'){risk="system-effect";rule="outside-bound-workspace";}
- return dc_authorization_scoped(normalized,risk,rule);
+ else if(path)return dc_authorization_manual(normalized,path[0]=='/'?"system-effect":"host-effect","unverified-path");
+ return classified(normalized,risk,rule,!blocked);
 }
-J *dc_authorization_scoped(J *normalized,const char *risk,const char *rule){
- J *out=json_object_new_object();if(!out)return NULL;
- text(out,"riskClass",risk);text(out,"rule",rule);json_object_object_add(out,"modelMayApprove",json_object_new_boolean(may(risk)));json_object_object_add(out,"action",json_object_get(normalized));return out;
-}
-J *dc_authorization_verdict(const char *answer,const char *risk){
+static J *verdict(const char *answer,int eligible){
  J *out=json_object_new_object();if(!out)return NULL;
  text(out,"decision","ask");text(out,"reason","review_unavailable_or_invalid");json_object_object_add(out,"downgraded",json_object_new_boolean(0));
  J *v=answer&&strlen(answer)<=4096?dunlin_json_parse(answer,strlen(answer)):NULL;
@@ -43,9 +82,18 @@ J *dc_authorization_verdict(const char *answer,const char *risk){
   for(const unsigned char *p=(const unsigned char*)reason;*p;p++)if(*p<32||*p==127)valid=0;
  }
  json_object_object_add(out,"validVerdict",json_object_new_boolean(valid));
- if(valid){int downgrade=eq(decision,"allow")&&!may(risk);text(out,"decision",downgrade?"ask":decision);text(out,"reason",downgrade?"outside_envelope_allow_downgraded":reason);json_object_object_add(out,"downgraded",json_object_new_boolean(downgrade));}
+ if(valid){int downgrade=eq(decision,"allow")&&!eligible;text(out,"decision",downgrade?"ask":decision);text(out,"reason",downgrade?"outside_envelope_allow_downgraded":reason);json_object_object_add(out,"downgraded",json_object_new_boolean(downgrade));}
  json_object_put(v);return out;
 }
+J *dc_authorization_verdict(const char *answer,const char *risk){
+ return verdict(answer,may(risk));
+}
+#ifdef __APPLE__
+J *dc_authorization_action_verdict(const char *answer,J *source){
+ const char *risk=str(source,"riskClass");
+ return verdict(answer,may(risk)||concrete_effect(get(source,"action"),risk));
+}
+#endif
 static int schema(dc_store *s){return sqlite3_exec(s->db,
  "CREATE TABLE IF NOT EXISTS grant_risk_v2(grant_id INTEGER PRIMARY KEY,risk TEXT NOT NULL,rule TEXT NOT NULL,via TEXT NOT NULL,model TEXT NOT NULL,decision TEXT NOT NULL,reason TEXT NOT NULL,downgraded INTEGER NOT NULL,at INTEGER NOT NULL);"
  "CREATE TRIGGER IF NOT EXISTS grant_risk_v2_delete AFTER DELETE ON grant_records BEGIN DELETE FROM grant_risk_v2 WHERE grant_id=OLD.id;END;",NULL,NULL,NULL)==SQLITE_OK;}

@@ -372,6 +372,17 @@ static ah_status temporary_default_call(files *s,const char *name,const char *pa
  close(dir);
  return status;
 }
+#ifdef __APPLE__
+/* 确认已有读写范围内的目录时只查现状，不创建目录或派生授权。调用方仍持有根描述符。 */
+static int temporary_covered_directory(int root,const char *base,const char *path){
+ if(root<0||!temporary_contains(base,path))return 0;
+ const char *relative=path+strlen(base);
+ int child=temporary_directory(root,*relative?relative+1:relative,0,1);
+ if(child<0)return 0;
+ close(child);
+ return 1;
+}
+#endif
 static ah_status temporary_call(files *s,const char *name,J *args,const ah_hooks *hooks,
                                 size_t cap,unsigned timeout,char **out){
  temporary_path_run *run=s->temporary;
@@ -392,6 +403,21 @@ static ah_status temporary_call(files *s,const char *name,J *args,const ah_hooks
  if(run->revoked)goto denied;
  temporary_grant *grant=temporary_find(run,path,scope);
  if((grant&&grant->denied)||(!grant&&scope==TEMP_DIRECTORY_LIST))goto denied;
+#ifdef __APPLE__
+ if(!grant&&scope==TEMP_DIRECTORY_WRITE){
+  if(temporary_contains(run->output,path)){
+   int root=temporary_default(run,0);
+   int covered=temporary_covered_directory(root,run->output,path);
+   if(root>=0)close(root);
+   if(!covered)goto denied;
+   pthread_mutex_unlock(&paths->lock);
+   return result(out,AH_DONE,"This directory is already in the default workspace.");
+  }
+  /* 列目录和读写文件已覆盖下级目录。复用时仍按原授权锚点校验身份和有效期。 */
+  temporary_grant *parent=temporary_find(run,path,TEMP_DIRECTORY_LIST);
+  if(parent&&!parent->denied&&parent->scope==TEMP_DIRECTORY_WRITE)grant=parent;
+ }
+#endif
  char base[NAME_MAX+1];
  struct stat identity;
  if(!grant){
@@ -432,6 +458,13 @@ static ah_status temporary_call(files *s,const char *name,J *args,const ah_hooks
   goto denied;
  }
  if(scope==TEMP_DIRECTORY_WRITE){
+#ifdef __APPLE__
+  if(!temporary_covered_directory(fd,grant->path,path)){
+   close(fd);
+   failure="The requested directory is outside the approved path or is unsafe.";
+   goto denied;
+  }
+#endif
   close(fd);
   pthread_mutex_unlock(&paths->lock);
   return result(out,AH_DONE,"Read/write access granted for this directory. Use absolute file paths inside it.");

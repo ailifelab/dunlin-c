@@ -116,6 +116,10 @@ int dc_request_runtime_snapshot(J *cfg, const char *runtime_workspace,
         "_mcp_resource_attachments", "_mcp_base_output_bytes", "_extension_context",
         "_public_settings", "_public_settings_raw", "_tool_policy",
         "_permission_mode", "_workspace_binding", "_background_jobs", "_web_fetch",
+#ifdef __linux__
+        /* 仅保存在桌面回合快照中，通用运行时不接收目录权限和作业查询策略。 */
+        "_unbound_job_queries",
+#endif
         "_web_search_revision", "_web_search_display", "_web_fetch_http_errors",
         "_web_fetch_redirect", "_web_fetch_display", "_ordinary_delegation",
         "_media_projection", "desktop_input_modalities", "desktop_profile_id",

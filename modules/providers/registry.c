@@ -3,6 +3,9 @@
 #include "retry_policy.h"
 #define _POSIX_C_SOURCE 200809L
 #include "../../desktop/config_registry.h"
+#ifdef __APPLE__
+#include "../../desktop/credential_route.h"
+#endif
 #include "../../desktop/config_import.h"
 #include "../../desktop/connection_test.h"
 #include "../../desktop/model_identity.h"
@@ -70,7 +73,7 @@ static const struct {const char *profile,*runtime;int64_t min,max;} model_limits
 static int capability_schema(dc_store *);
 static int capability_views(dc_store *,J *models);
 static void capability_strip_view(J *model);
-static const char *capability_normalize_models(J *old_models,J *models);
+static const char *capability_normalize_models(J *old_registry,J *models,J *providers);
 static int capability_remove_orphans(dc_store *,J *models);
 static int capability_stage_limits(J *,const dc_model_capabilities_facts *);
 static int deployment_schema(dc_store *);
@@ -91,6 +94,17 @@ int dc_config_provider_valid(J *v){
  return fields(v,provider_keys)&&connection(v)&&(!get(v,"routeID")||ident(text(v,"routeID")))&&optional_text(v,"keyEnvironment",256)&&(!get(v,"testModel")||valid_text(text(v,"testModel"),512,0))&&
      (!retry||dl_provider_retry_resolve(retry,&resolved));
 }
+/* 编辑器、批量修改和最终注册校验必须共享协议映射。 */
+#ifndef __APPLE__
+static
+#endif
+int dc_model_effort_available(const char *wire,const char *effort,unsigned capabilities){
+ if(!wire||!protocol(wire)||!effort)return 0;
+ const char *names[]={"default","none","low","medium","high","xhigh","max","minimal","ultra"};
+ dunlin_protocol protocol=eq(wire,"responses")?DUNLIN_PROTOCOL_RESPONSES:eq(wire,"anthropic")?DUNLIN_PROTOCOL_ANTHROPIC:eq(wire,"ollama")?DUNLIN_PROTOCOL_OLLAMA:eq(wire,"gemini")?DUNLIN_PROTOCOL_GEMINI:DUNLIN_PROTOCOL_CHAT;
+ for(unsigned i=0;i<9;i++)if(eq(effort,names[i]))return dunlin_reasoning_available((dunlin_reasoning_level)i,capabilities,protocol);
+ return 0;
+}
 static int request_options(J *v){
  const char *wire=text(v,"protocolName");J *temperature=get(v,"temperature");
  if(temperature){double value=json_object_get_double(temperature);if((!json_object_is_type(temperature,json_type_int)&&!json_object_is_type(temperature,json_type_double))||!(value>=0&&value<=2)||eq(wire,"anthropic"))return 0;}
@@ -99,10 +113,7 @@ static int request_options(J *v){
  unsigned capabilities=0;J *array=get(v,"reasoningCapabilities");
  if(array){if(!json_object_is_type(array,json_type_array)||json_object_array_length(array)>9)return 0;for(size_t i=0;i<json_object_array_length(array);i++){J *item=json_object_array_get_idx(array,i);const char *name=json_object_is_type(item,json_type_string)?json_object_get_string(item):NULL;unsigned bit=dunlin_reasoning_capability(name);if(!bit||strlen(name)!=(size_t)json_object_get_string_len(item)||(capabilities&bit))return 0;capabilities|=bit;}}
  const char *effort=text(v,"reasoningEffort");if(!get(v,"reasoningEffort")||eq(effort,"default"))return 1;
- const char *names[]={"default","none","low","medium","high","xhigh","max","minimal","ultra"};
- dunlin_protocol protocol=eq(wire,"responses")?DUNLIN_PROTOCOL_RESPONSES:eq(wire,"anthropic")?DUNLIN_PROTOCOL_ANTHROPIC:eq(wire,"ollama")?DUNLIN_PROTOCOL_OLLAMA:eq(wire,"gemini")?DUNLIN_PROTOCOL_GEMINI:DUNLIN_PROTOCOL_CHAT;
- for(unsigned i=0;i<9;i++)if(eq(effort,names[i]))return dunlin_reasoning_available((dunlin_reasoning_level)i,capabilities,protocol);
- return 0;
+ return dc_model_effort_available(wire,effort,capabilities);
 }
 int dc_config_stage_thinking_control(J *model,const char *control){
  if(!control||!*control||strlen(control)>sizeof "thinking-off"-1)return -1;
@@ -214,6 +225,19 @@ static int input_limits(dc_store *s,J *models){
  }
  return 1;
 }
+/* 空闲轮询只需要变更号。完整目录还会读每个模型的能力记录，不应在每帧重复组装。 */
+static J *registry_revision(dc_store *s){
+ sqlite3_stmt *q=prep(s,"SELECT revision FROM configuration_registry WHERE singleton=1");
+ int64_t version=q&&sqlite3_step(q)==SQLITE_ROW&&sqlite3_column_type(q,0)==SQLITE_INTEGER?
+     sqlite3_column_int64(q,0):-1;
+ sqlite3_finalize(q);
+ if(version<0)return fail("configuration_storage_error");
+ J *data=json_object_new_object(),*value=json_object_new_int64(version);
+ if(!data||!value||json_object_object_add(data,"revision",value)){
+  json_object_put(value);json_object_put(data);return fail("configuration_storage_error");
+ }
+ return reply(1,NULL,data);
+}
 static J *list(dc_store *s){
  sqlite3_stmt *q=prep(s,"SELECT revision,models,providers FROM configuration_registry WHERE singleton=1");J *v=NULL;
  if(q&&sqlite3_step(q)==SQLITE_ROW){J *m=dunlin_json_parse((const char*)sqlite3_column_text(q,1),(size_t)sqlite3_column_bytes(q,1)),*p=dunlin_json_parse((const char*)sqlite3_column_text(q,2),(size_t)sqlite3_column_bytes(q,2));if(validate_mode(m,p,1)&&presentation(s,m)&&input_limits(s,m)&&capability_views(s,m)&&deployment_views(s,m)&&advice_views(s,m)){v=json_object_new_object();json_object_object_add(v,"revision",json_object_new_int64(sqlite3_column_int64(q,0)));json_object_object_add(v,"models",m);json_object_object_add(v,"providers",p);J *issues=json_object_new_array();for(size_t i=0;i<json_object_array_length(m);i++){J *model=json_object_array_get_idx(m,i);if(!request_options(model)){J *issue=json_object_new_object();add(issue,"id",text(model,"id"));add(issue,"error","unsupported_request_options");json_object_array_add(issues,issue);}}json_object_object_add(v,"modelIssues",issues);J *tests=dc_connection_tests(s,p);if(tests)json_object_object_add(v,"connectionTests",tests);else{json_object_put(v);v=NULL;}}else{json_object_put(m);json_object_put(p);}}sqlite3_finalize(q);return v;
@@ -317,18 +341,25 @@ static J *save_registry(dc_store *s,J *r,int live_edits){
  int64_t rev=json_object_get_int64(get(old,"revision"));
  if(!integer(get(r,"revision"),0,INT64_MAX)||json_object_get_int64(get(r,"revision"))!=rev){json_object_put(models);json_object_put(old);return fail("configuration_revision_conflict");}
  for(size_t i=0;i<json_object_array_length(models);i++)advice_strip(json_object_array_get_idx(models,i));
- const char *normalization=capability_normalize_models(get(old,"models"),models);
+ const char *normalization=capability_normalize_models(old,models,providers);
  if(normalization){json_object_put(models);json_object_put(old);return fail(normalization);}
  if(!valid_update(models,providers,get(old,"models"))){json_object_put(models);json_object_put(old);return fail("configuration_invalid");}
- if(!active_guard_with_live_edits(s,old,models,live_edits)){json_object_put(models);json_object_put(old);return fail("configuration_active_route");}
  J *application=get(r,"contextAdviceApplication"),*receipt=NULL;const char *advice_error_code=NULL;
  if(application){
   receipt=dc_reference_advice_application(s,application,get(old,"models"),models,&advice_error_code);
   if(!receipt){json_object_put(models);json_object_put(old);return fail(advice_error_code?advice_error_code:"configuration_advice_invalid");}
  }
- json_object_put(old);
  int started=receipt?sql(s,"SAVEPOINT configuration_advice_application"):0;
  int ok=(!receipt||started)&&(!receipt||advice_application_current(s,receipt));
+ /* Check the active route in the same snapshot that publishes the models. */
+ int blocked=ok&&!active_guard_with_live_edits(s,old,models,live_edits);
+#ifdef __APPLE__
+ /* 仅接受宿主本次暂存的新引用。保留旧快照直到发布结果可核对，失败不生成清理依据。 */
+ J *rotation=get(r,"credentialRotation");
+ J *previous=rotation&&ok&&!blocked?json_object_get(old):NULL;
+#endif
+ json_object_put(old);
+ if(blocked)ok=0;
  if(ok)ok=publish(s,models,providers,rev);
  if(ok&&receipt)ok=advice_application_store(s,receipt,rev+1)&&advice_application_current(s,receipt);
  if(started){
@@ -336,12 +367,24 @@ static J *save_registry(dc_store *s,J *r,int live_edits){
   if(!ok){sql(s,"ROLLBACK TO configuration_advice_application");sql(s,"RELEASE configuration_advice_application");}
  }
  json_object_put(receipt);json_object_put(models);
- if(!ok)return fail(application?"configuration_advice_stale":"configuration_revision_or_storage_error");return reply(1,NULL,list(s));
+ if(blocked)return fail("configuration_active_route");
+ J *saved=ok?list(s):NULL;
+#ifdef __APPLE__
+ if(previous&&saved){
+  const char *ref=dc_credential_rotation_source(previous,saved,text(rotation,"section"),text(rotation,"id"),
+                                                text(rotation,"replacement"));
+  if(ref)add(saved,"retiredCredential",ref);
+ }
+ json_object_put(previous);
+#endif
+ if(!ok)return fail(application?"configuration_advice_stale":"configuration_revision_or_storage_error");
+ return reply(1,NULL,saved);
 }
 static J *save(dc_store *s,J *r,int live_edits){
 #ifdef __APPLE__
- /* Model switching can already hold the write transaction. */
- if(!sqlite3_get_autocommit(s->db))return save_registry(s,r,live_edits);
+ /* Switching already owns its transaction. Advice requires an autocommit
+    read-only preview, then owns a savepoint covering both writes. */
+ if(!sqlite3_get_autocommit(s->db)||get(r,"contextAdviceApplication"))return save_registry(s,r,live_edits);
  if(!sql(s,"BEGIN IMMEDIATE"))return fail("configuration_storage_error");
  J *result=save_registry(s,r,live_edits);
  if(json_object_get_boolean(get(result,"ok"))&&get(result,"data")&&sql(s,"COMMIT"))return result;
@@ -370,7 +413,23 @@ static J *model_settings(dc_store *s,J *r){
  copy_key(cfg,model,"inputModalities","desktop_input_modalities");
  if(eq(text(model,"reasoningEffort"),"default"))json_object_object_del(cfg,"reasoning_effort");
  J *caps=get(cfg,"reasoning_capabilities");if(caps&&!json_object_array_length(caps))json_object_object_del(cfg,"reasoning_capabilities");
- const char *prompt=text(model,"systemPrompt");add(cfg,"system_prompt",prompt?prompt:"You are a coding assistant. Reply to ordinary chat directly. For project changes use provided tools and rely on results. Read existing files first and pass their expected_sha256 to write_file or patch_file. Paths are project-relative and may include subdirectories. Never claim execution without tool evidence.");
+ const char *prompt=text(model,"systemPrompt");
+#ifdef __APPLE__
+ /* 绝对路径用于宿主文件。隔离写入要指向工作副本，不能误导模型直接改原文件。 */
+ #define DC_MACOS_RESULT_GUIDE \
+  "Never claim execution without evidence. " \
+  "Use absolute file paths for host file tools. For isolated shell or exec edits, use project-relative file operands inside the command. Follow the active tool schema for workspace-relative identifiers. " \
+  "Use only tools offered in this turn. Before editing, read the current file and pass expected_sha256 in the form required by the tool. " \
+  "Use complete results directly. Poll only pending jobs with a returned job_id."
+ if(!prompt)prompt=eq(text(model,"protocolName"),"chat")?
+  "Answer chat directly. When a tool is needed, send a native function call and wait for its result. "
+  "Do not reply with the function name and arguments as text. " DC_MACOS_RESULT_GUIDE:
+  "Answer chat directly. Use tools for requested actions. " DC_MACOS_RESULT_GUIDE;
+ #undef DC_MACOS_RESULT_GUIDE
+#else
+ if(!prompt)prompt="You are a coding assistant. Reply to ordinary chat directly. For project changes use provided tools and rely on results. Read existing files first and pass their expected_sha256 to write_file or patch_file. Paths are project-relative and may include subdirectories. Never claim execution without tool evidence.";
+#endif
+ add(cfg,"system_prompt",prompt);
  add(cfg,"desktop_auth",text(model,"authentication")?text(model,"authentication"):"auto");add(cfg,"desktop_tools","noTools");add(cfg,"desktop_profile_id",id);json_object_object_add(cfg,"desktop_credential_revision",json_object_new_int64(json_object_get_int64(get(model,"credentialRevision"))));
  if(eq(text(model,"authentication"),"chatgpt-account"))json_object_object_add(cfg,"stream",json_object_new_boolean(1));
  const char *provider=text(model,"providerID"),*credential=text(model,"credentialID");if(provider&&*provider)add(cfg,"desktop_provider_id",provider);if(credential||(provider&&*provider))add(cfg,"desktop_credential_id",credential?credential:provider);
@@ -511,6 +570,7 @@ static J *apply(dc_store *s,J *r){
 #include "advice_records.inc"
 J *dc_config_request(dc_store *s,J *r){
  const char *op=text(r,"op");if(eq(op,"config.list")){J *v=list(s);return v?reply(1,NULL,v):fail("configuration_storage_error");}
+ if(eq(op,"config.revision")&&json_object_object_length(r)==1)return registry_revision(s);
  if(eq(op,"config.model"))return model_settings(s,r);
  if(eq(op,"config.resolve"))return resolve_model(s,r);
  if(eq(op,"config.capabilities"))return apply_capabilities(s,r);

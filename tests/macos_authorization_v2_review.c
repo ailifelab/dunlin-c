@@ -14,6 +14,9 @@ static dunlin_http_result review_response(void *ctx,const dunlin_http_request *r
  (void)ctx;
  J *body=json_tokener_parse(request->json),*tokens=NULL,*tools=NULL;
  assert(body&&json_object_object_get_ex(body,"max_tokens",&tokens)&&json_object_get_int(tokens)==expected_tokens);
+ J *messages=json_object_object_get(body,"messages");
+ const char *policy=json_object_get_string(json_object_object_get(json_object_array_get_idx(messages,0),"content"));
+ assert(policy&&strstr(policy,"Ask only when uncertain")&&strstr(policy,"Deny clearly unsafe"));
  assert(!json_object_object_get_ex(body,"tools",&tools)&&request->timeout_ms>0&&request->timeout_ms<=5000);
  json_object_put(body);
  if(expected_tokens==256)return DUNLIN_HTTP_EXPIRED;

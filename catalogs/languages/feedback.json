@@ -1,0 +1,138 @@
+{
+  "feedback.counts_denied": {
+    "source": "已保存 {0} 次工具结果，其中 {1} 次失败；另有 {2} 次未执行、{3} 次未获授权、{4} 次结果待核对。",
+    "fields": "iiiii"
+  },
+  "feedback.counts": {
+    "source": "已保存 {0} 次工具结果，其中 {1} 次失败；另有 {2} 次未执行、{3} 次结果待核对。",
+    "fields": "iiii"
+  },
+  "feedback.http": {
+    "source": "本轮未完成。模型服务返回 HTTP {0}。{1}",
+    "fields": "cl"
+  },
+  "feedback.last": {
+    "source": "最近一步：{0}",
+    "fields": "p"
+  },
+  "feedback.advice": {
+    "source": "宿主建议：{0}",
+    "fields": "l"
+  },
+  "feedback.failed": {
+    "source": "已记录的失败工具：{0}",
+    "fields": "t"
+  },
+  "feedback.invalid": {
+    "source": "参数校验未通过的工具：{0}",
+    "fields": "t"
+  },
+  "feedback.note": {
+    "source": "模型在失败后的公开说明（原文）：{0}",
+    "fields": "t"
+  },
+  "feedback.excerpt": {
+    "source": "模型在失败后的公开说明（原文节选）：{0}",
+    "fields": "t"
+  },
+  "feedback.offset": {
+    "source": "读取文件：{0} · 工具未执行。原因：offset={1} 无效，必须是 0 到 INT64_MAX 的整数字节位置。",
+    "fields": "tt"
+  },
+  "feedback.reason": {
+    "source": "{0}。原因：{1}",
+    "fields": "rp"
+  },
+  "feedback.read": {
+    "source": "{0}：{1} · {2}，本次读取 {3} 字节",
+    "fields": "ltli"
+  },
+  "feedback.more": {
+    "source": "{0}：{1} · {2}，列出 {3} 个项目，还有更多",
+    "fields": "ltli"
+  },
+  "feedback.listed": {
+    "source": "{0}：{1} · {2}，列出 {3} 个项目",
+    "fields": "ltli"
+  },
+  "feedback.programs": {
+    "source": "查看系统与可用程序：只读检查，不运行程序 · {0}，在命令搜索路径中找到 {1}/{2} 个程序",
+    "fields": "lii"
+  },
+  "feedback.tasks": {
+    "source": "更新任务进度：清单标记完成 {0}/{1} · {2}",
+    "fields": "iil"
+  },
+  "feedback.action": {
+    "source": "{0}：{1} · {2}",
+    "fields": "ltl"
+  },
+  "feedback.arguments": {
+    "source": "参数不满足要求：{0}",
+    "fields": "t"
+  },
+  "feedback.summary_overall_plan": {
+    "source": "整体状态　{0}。{1}",
+    "fields": "lr"
+  },
+  "feedback.summary_overall": {
+    "source": "整体状态　{0}。",
+    "fields": "l"
+  },
+  "feedback.summary_plan": {
+    "source": "清单标记完成 {0}/{1}，未完成 {2} 项。",
+    "fields": "iii"
+  },
+  "feedback.summary_pending": {
+    "source": "清单标记完成 {0}/{1}，尚未通过核验。",
+    "fields": "ii"
+  },
+  "feedback.summary_done": {
+    "source": "标记完成 · {0}",
+    "fields": "t"
+  },
+  "feedback.summary_open": {
+    "source": "未完成 · {0}",
+    "fields": "t"
+  },
+  "feedback.summary_extra": {
+    "source": "另有 {0} 项，详见任务清单。",
+    "fields": "i"
+  },
+  "feedback.summary_children": {
+    "source": "子任务　正常返回 {0}/{1}，拒绝 {2}，取消 {3}，失败或结果未知 {4}。详情见子任务记录。",
+    "fields": "iiiii"
+  },
+  "feedback.summary_effects": {
+    "source": "子任务已答复但操作未完成　文件版本冲突未写入 {0} 项，未执行 {1} 项，执行失败 {2} 项。",
+    "fields": "iii"
+  },
+  "feedback.summary_paths": {
+    "source": "修改记录　直接文件写入 {0} 次 {1}，其他已返回的变更操作 {2} 次。",
+    "fields": "iti"
+  },
+  "feedback.summary_changes": {
+    "source": "修改记录　直接文件写入 {0} 次，其他已返回的变更操作 {1} 次。",
+    "fields": "ii"
+  },
+  "feedback.summary_blocked": {
+    "source": "验证回执　本轮直接调用成功 {0} 次，失败 {1} 次，未执行 {2} 次。{3}",
+    "fields": "iiir"
+  },
+  "feedback.summary_calls": {
+    "source": "验证回执　本轮直接调用成功 {0} 次，失败 {1} 次，未执行 {2} 次。",
+    "fields": "iii"
+  },
+  "feedback.summary_read": {
+    "source": "读取 {0} 失败，尚无该文件的成功读取回执。",
+    "fields": "t"
+  },
+  "feedback.summary_removed": {
+    "source": "原清单有 {0} 项待办被移除，尚无替代或完成记录。",
+    "fields": "i"
+  },
+  "feedback.summary_removed_named": {
+    "source": "原清单有 {0} 项待办被移除，尚无替代或完成记录。首项为 {1}",
+    "fields": "it"
+  }
+}

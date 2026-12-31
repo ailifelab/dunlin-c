@@ -8,7 +8,7 @@ struct ToolRecord: Decodable, Identifiable {
     let url: String
     let statusCode: Int
     let truncated: Bool
-    var status: String { "HTTP \(statusCode)" + (truncated ? " · 正文已截断" : "") }
+    var status: String { "HTTP \(statusCode)" + (truncated ? appText("tool_records.text_cut_5cbef98dc") : "") }
   }
   let webFetch: WebFetch?
   struct WebSearch: Decodable {
@@ -22,13 +22,13 @@ struct ToolRecord: Decodable, Identifiable {
     let firstSource: String?
     let truncated: Bool
     let sources: [Source]?
-    var status: String { "\(count) 条来源" + (truncated ? " · 结果已截断" : "") }
+    var status: String { appText("tool_records.sources_aeeae448b", "\(count)") + (truncated ? appText("tool_records.results_cut_df9a9d550") : "") }
   }
   let webSearch: WebSearch?
   let actionSummary: String?
   var presentationSummary: String {
     if let webFetch { return "\(webFetch.status)\n\(webFetch.url)" }
-    return actionSummary ?? "执行摘要暂不可显示，请查看诊断记录。"
+    return actionSummary ?? appText("tool_records.executive_summary_5fd09b3d7")
   }
   let id: Int64
   let chat: String
@@ -52,8 +52,8 @@ struct ToolRecord: Decodable, Identifiable {
   let grantStatus: String?
   let grantAllowed: Bool?
   var approvalDecision: String? {
-    if grantStatus == "denied" { return "已拒绝" }
-    if grantAllowed == true { return "单次授权" }
+    if grantStatus == "denied" { return appText("grant_cancellation.rejected_f098218a3") }
+    if grantAllowed == true { return appText("tool_records.single_delegation_a7e20e50f") }
     return nil
   }
   let fileReceiptID: String?
@@ -63,12 +63,12 @@ struct ToolRecord: Decodable, Identifiable {
     let waitMs: Int64
     var label: String {
       switch cause {
-      case "timeout": return "等待工具响应超时"
-      case "cancelled": return "等待响应时已取消"
-      case "disconnected": return "工具连接已断开"
-      case "protocol": return "工具响应格式无效"
-      case "limit", "result_limit": return "工具响应超过限制"
-      default: return "未能确定具体原因"
+      case "timeout": return appText("tool_records.waiting_tool_response_timeout_00eb1f81a")
+      case "cancelled": return appText("tool_records.canceled_pending_response_b0b9b9d58")
+      case "disconnected": return appText("tool_records.tool_connection_disconnected_6685fe063")
+      case "protocol": return appText("tool_records.tool_response_format_invalid_6bf2ad427")
+      case "limit", "result_limit": return appText("tool_records.tool_response_beyond_limit_26ac42d98")
+      default: return appText("tool_records.failure_identify_specific_reas_4634f9511")
       }
     }
   }
@@ -76,25 +76,25 @@ struct ToolRecord: Decodable, Identifiable {
   let unknownEffect: Bool?
   let schema: String?
   var status: String {
-    if unknownEffect == true || stage == "unknown" { return "效果未知" }
+    if unknownEffect == true || stage == "unknown" { return appText("tool_records.effect_unknown_f7ddf906e") }
     switch stage {
-    case "proposed": return "已提议"
-    case "validating": return "执行前检查"
-    case "awaiting": return "等待授权"
-    case "denied": return "授权已拒绝"
-    case "running": return "正在执行"
-    case "returned": return "已返回，待提交"
-    case "not_executed": return "未执行"
-    case "interrupted": return "已中断 · 结果未确认"
-    case "recorded": return "历史结果 · 状态未记录"
+    case "proposed": return appText("tool_records.proposed_8d81def9f")
+    case "validating": return appText("tool_records.pre_execution_check_8c63097ee")
+    case "awaiting": return appText("tool_records.wait_authorization_79209170a")
+    case "denied": return appText("tool_records.authorization_denied_d2b58167f")
+    case "running": return appText("agent_collaboration.under_implementation_8f38fd93b")
+    case "returned": return appText("tool_records.returned_pending_submission_a51741844")
+    case "not_executed": return appText("tool_records.not_run_231fe2204")
+    case "interrupted": return appText("tool_records.interrupted_results_confirmed_4e2b5860c")
+    case "recorded": return appText("tool_records.historical_results_status_unre_60d947188")
     case "committed":
       switch outcome {
-      case "completed": return "已完成"
-      case "denied": return "调用受阻"
-      case "execution_failed": return "命令执行失败"
-      case "cancelled": return "已停止"
-      case "timeout": return "执行超时"
-      default: return outcome == nil ? "结果已提交" : "执行失败"
+      case "completed": return appText("agent_collaboration.completed_f28461bb4")
+      case "denied": return appText("tool_records.call_blocked_092a2c5c2")
+      case "execution_failed": return appText("tool_records.command_execution_failed_512b190e1")
+      case "cancelled": return appText("grant.stopped_f006455e3")
+      case "timeout": return appText("tool_records.execute_timeout_01e46bb97")
+      default: return outcome == nil ? appText("tool_records.results_submitted_e5470f9a1") : appText("grant.execution_failed_9344597ef")
       }
     default: return stage
     }
@@ -134,7 +134,7 @@ struct ToolChatCard: View {
   let message: Message
   @State private var record: ToolRecord?
   private var actionSummary: String {
-    record?.presentationSummary ?? "工具结果暂不可显示，请查看执行记录。"
+    record?.presentationSummary ?? appText("tool_records.results_tool_d8b138c47")
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -155,12 +155,12 @@ struct ToolChatCard: View {
         Image(systemName: record?.webSearch != nil ? "magnifyingglass" : record?.webFetch != nil ? "globe" : (record?.symbol ?? "wrench.and.screwdriver")).foregroundStyle(
           record?.color ?? .secondary)
         VStack(alignment: .leading, spacing: 4) {
-          Text(record?.webSearch != nil ? "网页搜索" : record?.webFetch != nil ? "网页抓取" : (record?.name ?? "工具调用")).font(.callout.weight(.medium))
-          Text(record?.webSearch.map { $0.firstSource ?? "无搜索结果" } ?? record?.webFetch?.url ?? record?.target ?? (message.observation == "unknown" ? "效果未知" : "查看调用参数与结果"))
+          Text(record?.webSearch != nil ? appText("settings.search") : record?.webFetch != nil ? appText("tool_records.page_ripping_754a8d8eb") : (record?.name ?? appText("tool_records.tool_call_a8ca3c13e"))).font(.callout.weight(.medium))
+          Text(record?.webSearch.map { $0.firstSource ?? appText("tool_records.search_result_e7031f38e") } ?? record?.webFetch?.url ?? record?.target ?? (message.observation == "unknown" ? appText("tool_records.effect_unknown_f7ddf906e") : appText("tool_records.view_call_parameters_results_14ac23cc9")))
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         Spacer()
-        Text(record?.webSearch?.status ?? record?.webFetch?.status ?? record?.status ?? "查看记录")
+        Text(record?.webSearch?.status ?? record?.webFetch?.status ?? record?.status ?? appText("tool_records.view_records_d0557b30c"))
           .font(.caption).foregroundStyle((record?.webFetch?.statusCode ?? 0) >= 400 ? .orange : (record?.color ?? .secondary))
         Image(systemName: "arrow.up.right.square").font(.caption).foregroundStyle(.secondary)
       }.padding(12).background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
@@ -224,7 +224,7 @@ struct ChatToolHistorySection: View {
 
   private var summary: some View {
     VStack(alignment: .leading, spacing: 5) {
-      Text(messages.isEmpty ? "工具记录" : "工具记录（\(messages.count)）")
+      Text(messages.isEmpty ? appText("agent_collaboration.tool_recording_b2c89324c") : appText("tool_records.tool_record_bc9d7ae59", "\(messages.count)"))
       if let active {
         HStack(spacing: 7) {
           Group {
@@ -300,7 +300,7 @@ extension WorkspaceStore {
         self.conversationPage = "chat"
         self.jumpToMessage = sequence
       } else {
-        self.error = reply.error ?? "原文暂不可读，请刷新后重试。"
+        self.error = reply.error ?? appText("tool_records.text_which_4d2fc071f")
       }
     }
   }
@@ -340,62 +340,62 @@ struct ToolRecordsView: View {
   private var recordsBody: some View {
     VStack(spacing: 0) {
       HStack(spacing: 14) {
-        Text("工具执行记录").font(.title2.weight(.semibold))
+        Text(appText("tool_records.tool_execution_record_bfe6dcc87")).font(.title2.weight(.semibold))
         Spacer()
         if let onChat {
-          Button("返回聊天") { onChat(nil) }.accessibilityIdentifier("tools.backToChat")
+          Button(appText("tool_records.back_chat_5b8ac6b1b")) { onChat(nil) }.accessibilityIdentifier("tools.backToChat")
         } else if store.route != "chat", let selected = store.selected {
-          Button("返回聊天") {
+          Button(appText("tool_records.back_chat_5b8ac6b1b")) {
             if store.route == "chat" || store.busy { store.route = "chat"; store.conversationPage = "chat" }
             else { store.openChat(selected) }
           }.accessibilityIdentifier("tools.backToChat")
         }
         if store.busy {
-          Label("实时更新", systemImage: "circle.fill").font(.caption).foregroundStyle(.secondary)
+          Label(appText("tool_records.update_real_time_078202f00"), systemImage: "circle.fill").font(.caption).foregroundStyle(.secondary)
         }
         Button {
           load()
         } label: {
-          Label("刷新", systemImage: "arrow.clockwise")
+          Label(appText("common.refresh"), systemImage: "arrow.clockwise")
         }
         .accessibilityIdentifier("tools.refresh")
       }.padding(.horizontal, 24).padding(.vertical, 20)
       if let selected = store.chats.first(where: {$0.id == chat}) {
-        Text("来源聊天 · \(selected.title)").font(.callout).foregroundStyle(.secondary)
+        Text(appText("tool_records.source_chat_dfa30d325", "\(selected.title)")).font(.callout).foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 24).padding(.bottom, 12)
       }
       HStack(spacing: 12) {
-        TextField("查找工具、文件、命令或结果", text: $query).textFieldStyle(.roundedBorder)
+        TextField(appText("tool_records.find_tools_files_commands_e199b95ad"), text: $query).textFieldStyle(.roundedBorder)
           .onSubmit { resetAndLoad() }.accessibilityIdentifier("tools.search")
-        Picker("状态", selection: $stage) {
-          Text("全部状态").tag("")
-          Text("等待授权").tag("awaiting")
-          Text("运行中").tag("running")
-          Text("结果已提交").tag("committed")
-          Text("已拒绝").tag("denied")
-          Text("未执行").tag("not_executed")
-          Text("效果未知").tag("unknown")
-          Text("已中断").tag("interrupted")
+        Picker(appText("tool_records.status_6320b4a87"), selection: $stage) {
+          Text(appText("grant.all_status_0a379c1e7")).tag("")
+          Text(appText("tool_records.wait_authorization_79209170a")).tag("awaiting")
+          Text(appText("agent_activity.running_1f0eb99b7")).tag("running")
+          Text(appText("tool_records.results_submitted_e5470f9a1")).tag("committed")
+          Text(appText("grant_cancellation.rejected_f098218a3")).tag("denied")
+          Text(appText("tool_records.not_run_231fe2204")).tag("not_executed")
+          Text(appText("tool_records.effect_unknown_f7ddf906e")).tag("unknown")
+          Text(appText("permission_mode_picker.interrupted_88cf2dc00")).tag("interrupted")
         }.labelsHidden().frame(width: 140).accessibilityIdentifier("tools.filter")
-        Button("查找") { resetAndLoad() }
+        Button(appText("tool_records.find_3003318e7")) { resetAndLoad() }
       }.padding(.horizontal, 24).padding(.bottom, 16)
       Divider()
       HSplitView {
         VStack(spacing: 0) {
           if records.isEmpty {
             if loading {
-              ProgressView("正在读取执行记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+              ProgressView(appText("tool_records.reading_execution_record_acd0c7a8e")).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
               ContentUnavailableView(
-                query.isEmpty && stage.isEmpty ? "还没有工具执行记录" : "没有匹配的工具记录",
+                query.isEmpty && stage.isEmpty ? appText("tool_records.tool_execution_record_yet_9b9d170b0") : appText("tool_records.matching_tool_logs_5f95b7505"),
                 systemImage: "wrench.and.screwdriver",
-                description: Text(store.selected == nil ? "先从侧栏选择一段聊天，再打开工具记录。" : "工具调用记录与当前聊天关联。普通聊天可以不使用工具。"))
+                description: Text(store.selected == nil ? appText("tool_records.select_chat_sidebar_96bf89ac2") : appText("tool_records.tool_calls_records_associated_a0f3579bb")))
             }
           } else {
             ScrollViewReader { proxy in
               ScrollView {
                 LazyVStack(spacing: 0) {
-                  if more { Button("加载更早的调用") { load(older: true) }.padding(14).disabled(loading) }
+                  if more { Button(appText("tool_records.loading_earlier_calls_0a9989711")) { load(older: true) }.padding(14).disabled(loading) }
                   ForEach(records.sorted { $0.id < $1.id }) { record in
                     Button {
                       selectedID = record.id
@@ -419,7 +419,7 @@ struct ToolRecordsView: View {
             }
           }
           if !followsTail && store.busy {
-            Button("跟随最新调用") {
+            Button(appText("tool_records.follow_latest_call_ab954ac3d")) {
               followsTail = true
               load()
             }.padding(10)
@@ -476,10 +476,10 @@ struct ToolRecordsView: View {
         Text(record.target).font(.system(.callout, design: .monospaced)).lineLimit(2)
           .foregroundStyle(.secondary)
         HStack(spacing: 12) {
-          Text(record.historical ? "早期历史记录" : "回合 \(record.run.prefix(8))")
+          Text(record.historical ? appText("tool_records.early_history_a1be85382") : appText("tool_records.round_2c3d95052", "\(record.run.prefix(8))"))
           if let duration = record.executionMs { Text(toolDuration(duration)) }
           if record.grantID != nil {
-            Label("有审批记录", systemImage: "lock.shield").labelStyle(.titleOnly)
+            Label(appText("tool_records.record_approvals_5bdd39a0d"), systemImage: "lock.shield").labelStyle(.titleOnly)
           }
         }.font(.caption2).foregroundStyle(.tertiary)
       }
@@ -495,38 +495,38 @@ struct ToolRecordsView: View {
           Spacer()
           Text(detail.status).font(.caption).foregroundStyle(detail.color)
         }
-        Picker("详情", selection: $tab) {
-          Text("概览").tag("summary")
-          Text("参数").tag("arguments")
-          Text("结果").tag("result")
-          Text("定义").tag("schema")
-          Text("时间").tag("timing")
+        Picker(appText("tool_records.details_979a33295"), selection: $tab) {
+          Text(appText("tool_records.overview_fea405f9b")).tag("summary")
+          Text(appText("tool_records.parameters_9634fb083")).tag("arguments")
+          Text(appText("tool_records.result_bb7ef7349")).tag("result")
+          Text(appText("tool_records.definitions_b4d7d450f")).tag("schema")
+          Text(appText("tool_records.time_8b6ff4985")).tag("timing")
         }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("tools.detail.tabs")
         ScrollView {
           VStack(alignment: .leading, spacing: 18) {
             if tab == "summary" {
-              LabeledContent("工具", value: detail.name)
-              LabeledContent("结果提交", value: detail.resultSequence == nil ? "未确认" : "已持久保存")
-              LabeledContent("调用 ID", value: detail.callID).textSelection(.enabled)
+              LabeledContent(appText("tool_records.tools_5ca6730d4"), value: detail.name)
+              LabeledContent(appText("tool_records.results_presented_f578d9963"), value: detail.resultSequence == nil ? appText("tool_records.confirmed_c098e854e") : appText("tool_records.last_saved_0d18a1c42"))
+              LabeledContent(appText("tool_records.call_id_3fbb93469"), value: detail.callID).textSelection(.enabled)
               if detail.historical {
-                Text("早期历史没有完整的执行状态与时间记录；有结果文本不等于工具执行成功。").foregroundStyle(.secondary)
+                Text(appText("tool_records.there_complete_implementation_80450c733")).foregroundStyle(.secondary)
               }
               if detail.unknownEffect == true || detail.stage == "unknown" {
-                Label("外部效果尚未确认。停止或结束回合不会撤销已经发生的修改。", systemImage: "exclamationmark.triangle")
+                Label(appText("tool_records.external_effects_yet_17c19fa66"), systemImage: "exclamationmark.triangle")
                   .foregroundStyle(.orange)
               }
               if let diagnostic = detail.diagnostic {
-                LabeledContent("未确认原因", value: diagnostic.label)
-                LabeledContent("等待响应", value: "\(diagnostic.waitMs) ms / 上限 \(diagnostic.budgetMs) ms")
+                LabeledContent(appText("tool_records.reason_confirmed_fd1a912b3"), value: diagnostic.label)
+                LabeledContent(appText("tool_records.wait_response_29e0f1435"), value: appText("tool_records.ms_cap_ms_fd4cb6a66", "\(diagnostic.waitMs)", "\(diagnostic.budgetMs)"))
               } else if detail.unknownEffect == true || detail.stage == "unknown" {
-                Text("此历史调用未记录具体原因。").foregroundStyle(.secondary)
+                Text(appText("tool_records.history_calls_d15c552df")).foregroundStyle(.secondary)
               }
               if detail.grantID != nil {
                 if let decision = detail.approvalDecision {
-                  LabeledContent("审批决定", value: decision)
+                  LabeledContent(appText("tool_records.approval_decisions_81c7e92fd"), value: decision)
                 }
                 if let status = detail.grantStatus, status != "denied", status != "issued_once" {
-                  LabeledContent("审批状态", value: grantLabel(status))
+                  LabeledContent(appText("tool_records.status_approval_5d9f1d27b"), value: grantLabel(status))
                 }
               }
               if let search = detail.webSearch, let sources = search.sources {
@@ -543,15 +543,15 @@ struct ToolRecordsView: View {
               } else {
                 Text(detail.presentationSummary).textSelection(.enabled)
               }
-              DisclosureGroup("原始参数与结果（诊断）") {
+              DisclosureGroup(appText("tool_records.original_parameters_results_di_0dda0ebf2")) {
                 code(detail.arguments)
                 if let result = detail.result { code(result) }
               }
             } else if tab == "arguments" {
-              Text("原始调用参数").font(.subheadline.weight(.medium))
+              Text(appText("tool_records.original_call_parameters_084a6aeb8")).font(.subheadline.weight(.medium))
               code(detail.arguments)
               if let approved = detail.approvedArguments, approved != detail.arguments {
-                Text(detail.grantAllowed == true ? "实际批准的参数" : "送审参数")
+                Text(detail.grantAllowed == true ? appText("tool_records.actual_approved_parameters_8921945a3") : appText("tool_records.parameters_trial_cf62696e8"))
                   .font(.subheadline.weight(.medium))
                 code(approved)
               }
@@ -559,44 +559,44 @@ struct ToolRecordsView: View {
               if let result = detail.result {
                 code(result)
               } else {
-                Text("还没有持久提交的结果。运行中、被拒绝或效果未知的调用不会补造结果。").foregroundStyle(.secondary)
+                Text(appText("tool_records.result_5dbedd2c3")).foregroundStyle(.secondary)
               }
             } else if tab == "schema" {
               if let schema = detail.schema {
                 code(schema)
               } else {
-                Text("这个调用没有记录工具定义。").foregroundStyle(.secondary)
+                Text(appText("tool_records.call_does_c954d5945")).foregroundStyle(.secondary)
               }
             } else {
               if let start = detail.started {
                 LabeledContent(
-                  "开始时间",
+                  appText("grant.start_time_6a9906c79"),
                   value: Date(timeIntervalSince1970: Double(start)).formatted(
                     date: .abbreviated, time: .standard))
               }
-              if let wait = detail.waitMs { LabeledContent("授权等待", value: toolDuration(wait)) }
+              if let wait = detail.waitMs { LabeledContent(appText("tool_records.authorization_wait_8ba916960"), value: toolDuration(wait)) }
               if let execution = detail.executionMs {
-                LabeledContent("工具调用耗时", value: toolDuration(execution))
+                LabeledContent(appText("tool_records.time_consuming_tool_call_86cda7408"), value: toolDuration(execution))
               }
               if let commit = detail.committedMs {
-                LabeledContent("执行至结果确认", value: toolDuration(commit))
+                LabeledContent(appText("tool_records.implementation_result_confirme_a5f127778"), value: toolDuration(commit))
               }
-              if detail.executionMs == nil { Text("没有可用的执行时长记录。").foregroundStyle(.secondary) }
-              Text("授权等待、工具返回与结果提交分别计量。运行中的调用不显示推测的完成时长。").font(.caption).foregroundStyle(
+              if detail.executionMs == nil { Text(appText("tool_records.execution_time_records_b37f302e4")).foregroundStyle(.secondary) }
+              Text(appText("tool_records.authorizes_waiting_returns_too_b56dd6f1f")).font(.caption).foregroundStyle(
                 .secondary)
             }
           }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
         }
         Divider()
         HStack {
-          Button("聊天原文") {
+          Button(appText("tool_records.chat_original_07f73a698")) {
             let sequence = detail.resultSequence ?? detail.sourceSequence
             if let onChat { onChat(sequence) } else { store.jumpToToolSource(sequence) }
           }
             .accessibilityIdentifier("tools.source")
           Spacer()
           if !detail.historical {
-            Button("关联轨迹") {
+            Button(appText("tool_records.correlation_tracks_95773a140")) {
               if let onTrace { onTrace(detail.run, detail.callID); return }
               store.trajectoryRunFocus = detail.run
               store.trajectoryCallFocus = detail.callID
@@ -606,7 +606,7 @@ struct ToolRecordsView: View {
           }
         }
         if let id = detail.fileReceiptID {
-          Button("查看文件差异与回退…") {
+          Button(appText("tool_records.view_file_differences_back_b788178c7")) {
             let selection = FileReceiptSelection(id: id, chat: chat, origin: .tools)
             if initialChat.isEmpty { store.selectedReceipt = selection } else { embeddedReceipt = selection }
           }
@@ -615,7 +615,7 @@ struct ToolRecordsView: View {
       }.padding(20)
     } else {
       ContentUnavailableView(
-        "选择一个调用", systemImage: "sidebar.right", description: Text("在这里查看参数、结果、授权与时间记录。"))
+        appText("tool_records.select_call_31729f641"), systemImage: "sidebar.right", description: Text(appText("tool_records.check_here_parameters_results_fe84a3196")))
     }
   }
   private func code(_ value: String) -> some View {
@@ -623,11 +623,11 @@ struct ToolRecordsView: View {
   }
   private func grantLabel(_ status: String) -> String {
     switch status {
-    case "awaiting": return "等待决定"
-    case "issued_once": return "仅限这一次调用"
-    case "denied": return "已拒绝"
-    case "expired": return "已结束"
-    case "interrupted": return "已中断"
+    case "awaiting": return appText("tool_records.waiting_decision_4a613de62")
+    case "issued_once": return appText("tool_records.only_call_7aad58297")
+    case "denied": return appText("grant_cancellation.rejected_f098218a3")
+    case "expired": return appText("tool_records.closed_d79b1d0e5")
+    case "interrupted": return appText("permission_mode_picker.interrupted_88cf2dc00")
     default: return status
     }
   }
@@ -658,7 +658,7 @@ struct ToolRecordsView: View {
       guard token == requestID, owner == chat else { return }
       loading = false
       guard reply.ok, let page = reply.data else {
-        error = reply.error ?? "工具记录暂不可读。"
+        error = reply.error ?? appText("tool_records.tool_record_01b3da3bb")
         return
       }
       let incoming = Set(page.items.map(\.id))
@@ -686,7 +686,7 @@ struct ToolRecordsView: View {
         detail = reply.data
       } else {
         detail = nil
-        error = reply.error ?? "调用详情暂不可读。"
+        error = reply.error ?? appText("tool_records.call_details_readable_612c7a77a")
       }
     }
   }
@@ -704,7 +704,7 @@ struct ToolRecordsView: View {
         selectedID = row.id
         loadDetail()
       } else {
-        error = "这个消息没有可定位的工具调用记录。"
+        error = appText("tool_records.message_traceable_aec6c378d")
       }
     }
   }
@@ -726,16 +726,16 @@ private struct ToolPayloadView: View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
         if page > 0 || current.upperBound < value.endIndex {
-          Text("原文第 \(page+1) 段").foregroundStyle(.secondary)
-          Button("上一段") { page = max(0, page - 1) }.disabled(page == 0)
-          Button("下一段") { page += 1 }.disabled(current.upperBound == value.endIndex)
+          Text(appText("tool_records.original_paragraph_c15a74c7c", "\(page+1)")).foregroundStyle(.secondary)
+          Button(appText("tool_records.previous_paragraph_5c73eb92d")) { page = max(0, page - 1) }.disabled(page == 0)
+          Button(appText("tool_records.next_paragraph_4cd4dc1f0")) { page += 1 }.disabled(current.upperBound == value.endIndex)
         }
         Spacer()
         Button {
           NSPasteboard.general.clearContents()
           NSPasteboard.general.setString(value, forType: .string)
         } label: {
-          Label("复制完整原文", systemImage: "doc.on.doc")
+          Label(appText("tool_records.copy_full_original_c27a0940d"), systemImage: "doc.on.doc")
         }.buttonStyle(.borderless)
       }.font(.caption)
       Text(String(value[current])).font(.system(.callout, design: .monospaced)).textSelection(

@@ -18,6 +18,15 @@ static int client_data_digest(const char *value)
     return value && strlen(value) == 64 && strspn(value, "0123456789abcdef") == 64;
 }
 
+/* 同一 JSON 表示用于展示摘要和按摘要更新。调用方仍需验证身份、实例及数据来源。 */
+static int client_value_hash(J *value, char hash[65])
+{
+    const char *raw = value ? json_object_to_json_string_ext(value, JSON_C_TO_STRING_PLAIN) : NULL;
+    if (!raw) return 0;
+    dc_sha256(raw, strlen(raw), hash);
+    return 1;
+}
+
 static int client_data_text(sqlite3_stmt *q, int column, const char **value)
 {
     *value = NULL;
@@ -92,7 +101,14 @@ static const char *client_data_read(dc_store *s, const char *source, const char 
         size_t bytes = (size_t)sqlite3_column_bytes(q, 0);
         saved = raw && bytes <= 32768 ? dunlin_json_parse(raw, bytes) : NULL;
         if (!json_object_is_type(saved, json_type_object)) error = "extension_client_data_unavailable";
-        else if (json_object_object_length(saved)) {
+        else if (!json_object_object_length(saved) && sqlite3_column_type(q, 3) != SQLITE_NULL) {
+            /* 空对象可以跨表示迁移，但有摘要的记录不能因为变成空对象就跳过完整性校验。 */
+            const char *stored_sha = NULL;
+            char actual_sha[65];
+            dc_sha256(raw, bytes, actual_sha);
+            if (!client_data_text(q, 3, &stored_sha) || !eq(stored_sha, actual_sha))
+                error = "extension_client_data_unknown";
+        } else if (json_object_object_length(saved)) {
             const char *writer = NULL, *schema = NULL, *stored_sha = NULL;
             const char *declared = str(manifest, "clientDataSchema");
             int valid = client_data_text(q, 1, &writer) && client_data_text(q, 2, &schema) &&

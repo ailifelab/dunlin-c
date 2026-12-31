@@ -86,24 +86,35 @@ static int mac_decimal(const char *s){
     for(;*s;s++){if(*s<'0'||*s>'9'||value>100000)return 0;value=value*10+(unsigned)(*s-'0');}
     return value>0&&value<=100000;
 }
-/* sed is only a numeric line selector. Never accept a script, additional
- * expression, file instruction, in-place flag or a second command. */
-static int mac_print_lines(J *a){
+/* 仅项目内的独立单区间可读到文件末尾。命令解析器先排除变量替换，
+ * 因此这里的 $ 只能是字面量，且后面必须立即以 p 结束整个参数。 */
+static int mac_print_to_end(J *a){
+    const char *p=arg(a,2);
+    size_t n=strspn(p,"0123456789");
+    return !strcmp(arg(a,1),"-n")&&n&&n<=6&&*p!='0'&&!strcmp(p+n,",$p");
+}
+/* 多段必须逐项完全匹配，不能退化为接受任意 sed 脚本。 */
+static int mac_print_lines(J *a,unsigned limit){
     if(strcmp(arg(a,1),"-n"))return 0;
     const char *p=arg(a,2);
-    for(int field=0;field<2;field++){
+    for(unsigned i=0;i<limit;i++){
         size_t length=strspn(p,"0123456789");
         if(!length||length>6||*p=='0')return 0;
         p+=length;
-        if(!strcmp(p,"p"))return 1;
-        if(*p!=',')return 0;
-        p++;
+        if(*p==','){
+            length=strspn(++p,"0123456789");
+            if(!length||length>6||*p=='0')return 0;
+            p+=length;
+        }
+        if(*p++!='p')return 0;
+        if(!*p)return 1;
+        if(*p++!=';')return 0;
     }
     return 0;
 }
 static int mac_filter(J *a,const char *base){
     size_t n=json_object_array_length(a);
-    if(!strcmp(base,"sed"))return n==3&&mac_print_lines(a);
+    if(!strcmp(base,"sed"))return n==3&&mac_print_lines(a,1);
     if(!strcmp(base,"head")||!strcmp(base,"tail"))
         return n==1||(n==3&&!strcmp(arg(a,1),"-n")&&mac_decimal(arg(a,2)));
     if(!strcmp(base,"wc"))return n==1||(n==2&&(!strcmp(arg(a,1),"-l")||!strcmp(arg(a,1),"-c")||!strcmp(arg(a,1),"-w")));
@@ -157,19 +168,30 @@ static int mac_git(J *a,const char *workspace,const char *home){
     }
     return 1;
 }
-static int mac_grep(J *a,const char *workspace,const char *home,int filter){
-    size_t n=json_object_array_length(a),i=1;int recursive=0;
+static int mac_grep(J *a,const char *workspace,const char *home,int filter,J *standalone){
+    size_t n=json_object_array_length(a),i=1;int recursive=0,extended=0,fixed=0;
     for(;i<n&&arg(a,i)[0]=='-';i++){
-        const char *v=arg(a,i);if(!v[1]||strspn(v+1,filter?"FEincv":"Finvr")!=strlen(v+1))return 0;
+        const char *v=arg(a,i);if(!v[1]||strspn(v+1,filter?"FEincv":"FEinvr")!=strlen(v+1))return 0;
         recursive|=strchr(v,'r')!=NULL;
+        extended|=strchr(v,'E')!=NULL;
+        fixed|=strchr(v,'F')!=NULL;
     }
     if(i>=n||!arg(a,i)[0])return 0;i++;
     if(filter)return i==n;
+    /* 扩展表达式只交给固定的系统 grep 读取一个项目文件。过滤器沿用原规则，
+     * 不能把含重定向、回退、递归或多文件的整条命令降为单文件观察。 */
+    if(extended){
+        if(!standalone||fixed||recursive||n-i!=1||arg(a,i-1)[0]=='/')return 0;
+        J *words=dc_literal_broker_words(text(standalone,"command"));
+        int exact=words&&json_object_equal(words,a);
+        json_object_put(words);
+        return exact&&mac_operand(a,i,workspace,NULL,1,1);
+    }
     if(i==n||(recursive&&n-i!=1))return 0;
     for(;i<n;i++)if(!mac_operand(a,i,workspace,home,!recursive,recursive))return 0;
     return 1;
 }
-static int mac_first(J *a,const char *workspace,const char *home,char selected[256]){
+static int mac_first(J *a,const char *workspace,const char *home,char selected[256],J *standalone){
     const char *name=arg(a,0),*base=strrchr(name,'/');base=base?base+1:name;
     size_t n=json_object_array_length(a);
     if(!strcmp(base,"command")){
@@ -200,8 +222,18 @@ static int mac_first(J *a,const char *workspace,const char *home,char selected[2
         }
         return mac_operand(a,n-1,workspace,home,1,0);
     }
-    if(!strcmp(base,"sed"))
-        return n==4&&mac_print_lines(a)&&arg(a,3)[0]!='-'&&mac_operand(a,3,workspace,home,1,0);
+    if(!strcmp(base,"sed")){
+        if(n!=4||arg(a,3)[0]=='-')return 0;
+        if(mac_print_lines(a,1))return mac_operand(a,3,workspace,home,1,0);
+        // 只处理项目内单个普通文件。严格取词，连 2>/dev/null 也不能在校验前被消去。
+        if(!standalone||(!mac_print_lines(a,8)&&!mac_print_to_end(a)))return 0;
+        J *original=dc_literal_broker_words(text(standalone,"command"));
+        int exact=original&&json_object_equal(original,a);
+        json_object_put(original);
+        struct stat st;
+        return exact&&mac_operand(a,3,workspace,home,1,1)&&!lstat(arg(a,3),&st)&&
+               S_ISREG(st.st_mode)&&st.st_nlink==1;
+    }
     if(!strcmp(base,"cat")){
         size_t i=n>1&&!strcmp(arg(a,1),"--")?2:1;if(i==n)return 0;
         for(;i<n;i++)if(!mac_operand(a,i,workspace,home,1,0))return 0;return 1;
@@ -216,7 +248,7 @@ static int mac_first(J *a,const char *workspace,const char *home,char selected[2
         return 1;
     }
     if(!strcmp(base,"git"))return workspace&&mac_git(a,workspace,home);
-    if(!strcmp(base,"grep"))return mac_grep(a,workspace,home,0);
+    if(!strcmp(base,"grep"))return mac_grep(a,workspace,home,0,standalone);
     if(!strcmp(base,"find")){
         if(n<2||!mac_operand(a,1,workspace,home,0,1))return 0;
         for(size_t i=2;i<n;i++){
@@ -250,13 +282,14 @@ static int mac_first(J *a,const char *workspace,const char *home,char selected[2
 J *dc_macos_readonly_plan(const char *tool,J *args,const char *workspace,const char *home){
     J *plan=mac_pipeline(tool,args);
     if(!plan)return NULL;
+    J *standalone=!strcmp(tool,"shell")&&json_object_object_length(args)==1&&json_object_array_length(plan)==1?args:NULL;
     for(size_t i=0;i<json_object_array_length(plan);i++){
         J *a=json_object_array_get_idx(plan,i);char selected[256];
         const char *name=arg(a,0),*base=strrchr(name,'/');base=base?base+1:name;
         if(!i&&json_object_array_length(plan)>1&&(!strcmp(base,"sleep")||!strcmp(base,"lsof"))){
             json_object_put(plan);return NULL;
         }
-        if(!(i?system_program(name,base,selected)&&(!strcmp(base,"grep")?mac_grep(a,workspace,home,1):mac_filter(a,base)):mac_first(a,workspace,home,selected))){json_object_put(plan);return NULL;}
+        if(!(i?system_program(name,base,selected)&&(!strcmp(base,"grep")?mac_grep(a,workspace,home,1,NULL):mac_filter(a,base)):mac_first(a,workspace,home,selected,standalone))){json_object_put(plan);return NULL;}
         J *v=json_object_new_string(selected);
         if(!v||json_object_array_put_idx(a,0,v)){json_object_put(v);json_object_put(plan);return NULL;}
     }

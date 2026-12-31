@@ -5,11 +5,15 @@
 当前逐项功能行为验收遵循 [DSH 行为验收标准](dsh-behavior-standard.md)。旧库存标签、
 下表的阶段记录以及新增模块存在，都不能代替固定原版与当前 Dunlin 的双边行为证据。
 
+2026-12-27 的 [macOS 六项复核与人工抽查](../reports/mac-focused-20261227/README.md) 记录原生 Guest 冷启动、并载、索引检索和真实模型回执。人工抽查在原 Xcode 工程选择 `DunlinCopilot-Acceptance` → My Mac → ⌘R。该方案复用 Debug 目标，测试项目、会话和窗口主目录在 `build/macos-acceptance/`，保留此目录才能回看本机样本。默认运行方案不变。
+
+2026-12-26 至 27 日的 [macOS 本机验收](../reports/mac-live-20261226/README.md) 记录正式工程签名、两端实际交互、六个固定原包、原生 Worker Guest、并发和记忆回归。可按 [窗口与命令行对照](../reports/mac-live-20261226/gui/README.md) 复查单项证据。该结果仅覆盖所列 macOS 候选、模型与操作范围。
+
 ## 版本锁
 
-本阶段延续望仔实际测试的 DSH 预发布版 `dsh-v0.2.1-rc.3`，Git commit 为 `1f81c047fc48fa190a683e469daa699857e9afe8`。望仔 `foundation/dsh/lock-tested.json` 和 `foundation/dsh/RESULTS.md` 指向这个提交。较早的 `foundation/upstream/dsh-ref.txt` 是一次 master 采样 `22ddee3792402c3e70ec5f86a63c3e3e895a2f60`。本次从官方 Git tag 重新检出，不混用两个源码树。[rc.3 发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.1-rc.3)
+本阶段锁定 DSH 预发布版 `dsh-v0.2.1-rc.3`，Git commit 为 `1f81c047fc48fa190a683e469daa699857e9afe8`。本次从官方 Git tag 重新检出，不混用两个源码树。[rc.3 发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.1-rc.3)
 
-2026-11-04 按官方 Releases API 的发布时间、官方 Git tag 对照核查。rc.3 发布于 2026-10-23，之后同系列的 rc.4 指向 `504a01a9578abc2c6f1fb896b1dc322c9fe24f66`，rc.5 指向 `b830ec950faba0a46dda564be3e2d854afed94f1`。较新的 0.2.2-alpha.2 指向 `f3803c96974ad4a94195fb97e5c637e9c2a3afe3`，查询时最近发布的 0.2.2-alpha.3（11 月 3 日）指向 `05b1cae8db6e674c5685101494d4eec24652424a`。上述均为预发布。本轮选择 rc.3 是为了与望仔已保存的实际基准可比，后续迁移需要重新生成对照清单及语义轨迹。[官方发布列表](https://github.com/deepseek-ai/deepseek-harness/releases)
+2026-11-04 按官方 Releases API 的发布时间、官方 Git tag 对照核查。rc.3 发布于 2026-10-23，之后同系列的 rc.4 指向 `504a01a9578abc2c6f1fb896b1dc322c9fe24f66`，rc.5 指向 `b830ec950faba0a46dda564be3e2d854afed94f1`。较新的 0.2.2-alpha.2 指向 `f3803c96974ad4a94195fb97e5c637e9c2a3afe3`，查询时最近发布的 0.2.2-alpha.3（11 月 3 日）指向 `05b1cae8db6e674c5685101494d4eec24652424a`。上述均为预发布。本轮选择 rc.3 是为了与既有基准可比，后续迁移需要重新生成对照清单及语义轨迹。[官方发布列表](https://github.com/deepseek-ai/deepseek-harness/releases)
 
 | 对照输入 | 精确身份 |
 |---|---|
@@ -19,17 +23,6 @@
 | vendor 补丁清单 | 固定版本 `vendor/README.md`，SHA-256 `463f0475336df70f35805c60ea897b94d15cdd295595d8a50074dedd4555d311`；逐文件轨迹输入哈希见 `tests/cordis/source.sha256` |
 
 DSH 以整棵 vendor 源码树交付这些修改。版本号相同的 npm 包也不能代替这个输入。vendor 日志的 1–5、7、10、16–17 包括打包、类型和文档变更；6 涉及 effect 设置/卸载重入、部分失败、子 fiber 所有权与异步清理；8–9、11–15、18–20、23 涉及 loader/include/HMR、持久写入和延迟配置；21 固定 logger exporter 的 disposer 身份；22 涉及 volatile config 判等与热更新；24 是 timer 本地化。C 内核测试采用已包含这些修改的官方源码。C 与上游在异步生命周期和重入上的差异另列于内核契约。[官方 vendor 变更逐项说明](https://github.com/deepseek-ai/deepseek-harness/blob/1f81c047fc48fa190a683e469daa699857e9afe8/vendor/README.md)
-
-## HomeView 审计
-
-输入目录为 `/Users/sherard/workspace/ailifelab/homeview`，独立维护目录为 `/Users/sherard/workspace/ailifelab/dunlin`。两处根目录审计时均无 Git 工作树。本阶段只读检查 HomeView，未向其中写入源码、构建结果或测试状态。已读取根 `AGENTS.md`，遵循其容器编译、隔离测试状态和证据分级要求。源码目录未发现针对本任务的项目 `SKILL.md`。范围基于 `foundation/docs/PROTOCOL.md`、`DSH-ADAPTER.md`、各模块说明及实际实现。
-
-| 望仔输入 | 审计与处理 |
-|---|---|
-| foundation/core/wz_core.c、wz_tasks.c | C 状态机用 epoch/ID 拒绝迟到或重复结果；队列容量 8，ledger 64 项，能力白名单包括望仔专用的相机与设置接口。DUNLIN 延续有限资源和取消原则，用通用服务、每会话租约与工具策略实现，没有将设备权限表带入微内核。 |
-| foundation/agent/main.cpp、TaskJournal.h | Qt 事件循环、stdin JSON、请求准入、取消和超时已可运行；C Agent Loop 另在 DUNLIN 的插件层实现。 |
-| foundation/host/DshToolBridge.cpp、PluginHost.cpp | 原宿主负责子进程启动、输出校验和结果提交。独立 C 运行库从平台服务取得这些能力，望仔可在 Qt 侧调用公开 C 接口。 |
-| foundation/dsh/real-todo-tests.mjs、c-bridge-real-tests.mjs、lock-tested.json | 实际运行过选定的 TS Cordis/todo/session 子集，也测试过 C 准入、磁盘提交与 pending 禁止重放。此次另运行固定源码的 Cordis oracle，对照新 C 事件与生命周期。todo 业务工具在 DUNLIN 仍属后续阶段。 |
 
 ## 核心机制与产品行为
 

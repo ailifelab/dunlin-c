@@ -3,6 +3,8 @@
 #define DC_FOLLOWUP_SINGLE_OWNER_PREFIX "followup-single-"
 #define DC_QUEUED_ATTACHMENT_PARENT "_dunlin_queued_attachment_parent"
 #include "attachments.h"
+/* 同一读事务内校验队首及内容版本。成功返回调用方释放的公开清单，正文随清单借用。 */
+struct json_object *dc_attachment_frozen_preview(dc_store *,struct json_object *,char scope[112]);
 int dc_attachment_queue_has_files(dc_store *,const char *);
 struct json_object *dc_attachment_queue_request(dc_store *,struct json_object *);
 struct json_object *dc_attachment_queue_stage(dc_store *,struct json_object *request,const char *chat,const char *,dl_attachment_format,const void *,size_t);

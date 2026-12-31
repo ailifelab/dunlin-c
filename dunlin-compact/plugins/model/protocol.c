@@ -137,6 +137,203 @@ int ahp_metadata(ahp_context *c,ahp_json *msg,const char *protocol,ahp_json *nat
     }
     return 1;
 }
+/* 宿主路由会在收到新提案后改写工具名与参数（例如 shell→host_exec）。
+ * 原生协议在续接时会把 _dunlin_provider.output 原样回放并严格比对已保存的
+ * tool_calls；这里只同步被改写调用的名称与参数，保留 id、thinking 等字段。
+ * 参数无法解析或协议未知时不改动，让原有严格校验继续拒绝不一致历史。 */
+static int native_put(ahp_json *object,const char *key,ahp_json *value){
+    if(!value)return 0;
+    if(json_object_object_add(object,key,value)){json_object_put(value);return 0;}
+    return 1;
+}
+static ahp_json *native_parse_args(ahp_json *call){
+    ahp_json *fn=ahp_field(call,"function");
+    const char *encoded=ahp_str(fn,"arguments");
+    if(!encoded)return NULL;
+    ahp_json *args=dunlin_json_parse(encoded,strlen(encoded));
+    if(!json_object_is_type(args,json_type_object)){if(args)json_object_put(args);return NULL;}
+    return args;
+}
+static ahp_json *native_call_with_id(ahp_json *calls,const char *id){
+    if(!id||!json_object_is_type(calls,json_type_array))return NULL;
+    for(size_t i=0;i<(size_t)json_object_array_length(calls);i++){
+        ahp_json *call=json_object_array_get_idx(calls,i);
+        if(ahp_is(ahp_str(call,"id"),id))return call;
+    }
+    return NULL;
+}
+static void native_sync_text(ahp_json *object,const char *key,const char *value){
+    if(value)native_put(object,key,json_object_new_string(value));
+}
+int ahp_sync_native_calls(ahp_json *assistant){
+    if(!json_object_is_type(assistant,json_type_object))return 0;
+    ahp_json *capsule=ahp_field(assistant,"_dunlin_provider");
+    ahp_json *calls=ahp_field(assistant,"tool_calls");
+    if(!json_object_is_type(capsule,json_type_object)||!json_object_is_type(calls,json_type_array)||
+       !json_object_array_length(calls))return 1;
+    const char *protocol=ahp_str(capsule,"protocol");
+    ahp_json *native=ahp_field(capsule,"output");
+    if(!protocol||!native)return 1;
+    size_t count=(size_t)json_object_array_length(calls);
+    if(ahp_is(protocol,"anthropic")||ahp_is(protocol,"responses")){
+        if(!json_object_is_type(native,json_type_array))return 1;
+        int anthropic=ahp_is(protocol,"anthropic");
+        for(size_t i=0;i<(size_t)json_object_array_length(native);i++){
+            ahp_json *item=json_object_array_get_idx(native,i);
+            if(anthropic?!ahp_is(ahp_str(item,"type"),"tool_use"):!ahp_is(ahp_str(item,"type"),"function_call"))continue;
+            ahp_json *call=anthropic?native_call_with_id(calls,ahp_str(item,"id")):
+                                   native_call_with_id(calls,ahp_str(item,"call_id"));
+            if(!call)continue;
+            ahp_json *fn=ahp_field(call,"function");
+            const char *name=ahp_str(fn,"name"),*encoded=ahp_str(fn,"arguments");
+            if(!name||!encoded)continue;
+            if(anthropic){
+                ahp_json *input=native_parse_args(call);
+                if(!input)continue;
+                native_sync_text(item,"name",name);
+                native_put(item,"input",input);
+            }else{
+                native_sync_text(item,"name",name);
+                native_sync_text(item,"arguments",encoded);
+            }
+        }
+        return 1;
+    }
+    if(ahp_is(protocol,"ollama")){
+        if(!json_object_is_type(native,json_type_object))return 1;
+        ahp_json *native_calls=ahp_field(native,"tool_calls");
+        if(!json_object_is_type(native_calls,json_type_array))return 1;
+        size_t limit=(size_t)json_object_array_length(native_calls);
+        for(size_t i=0;i<count&&i<limit;i++){
+            ahp_json *target=json_object_array_get_idx(native_calls,i),*fn=ahp_field(target,"function");
+            ahp_json *source=ahp_field(json_object_array_get_idx(calls,i),"function");
+            const char *name=ahp_str(source,"name");
+            ahp_json *args=native_parse_args(json_object_array_get_idx(calls,i));
+            if(!json_object_is_type(fn,json_type_object)||!name||!args){if(args)json_object_put(args);continue;}
+            native_sync_text(fn,"name",name);
+            native_put(fn,"arguments",args);
+        }
+        return 1;
+    }
+    if(ahp_is(protocol,"gemini")){
+        if(!json_object_is_type(native,json_type_object))return 1;
+        ahp_json *parts=ahp_field(native,"parts");
+        if(!json_object_is_type(parts,json_type_array))return 1;
+        size_t index=0;
+        for(size_t i=0;i<(size_t)json_object_array_length(parts)&&index<count;i++){
+            ahp_json *fc=ahp_field(json_object_array_get_idx(parts,i),"functionCall");
+            if(!fc)continue;
+            ahp_json *call=json_object_array_get_idx(calls,index++);
+            const char *name=ahp_str(ahp_field(call,"function"),"name");
+            ahp_json *args=native_parse_args(call);
+            if(!json_object_is_type(fc,json_type_object)||!name||!args){if(args)json_object_put(args);continue;}
+            native_sync_text(fc,"name",name);
+            native_put(fc,"args",args);
+        }
+        return 1;
+    }
+    return 1;
+}
+/* 提取 provider 原生胶囊里的工具调用，供桌面恢复旧历史时核验宿主路由改写。
+ * 无法识别的协议或畸形胶囊返回 NULL，不猜测字段；id 缺失时由调用方按顺序补齐。 */
+ahp_json *ahp_native_tool_calls(ahp_json *message){
+    if(!json_object_is_type(message,json_type_object))return NULL;
+    ahp_json *capsule=ahp_field(message,"_dunlin_provider");
+    const char *protocol=json_object_is_type(capsule,json_type_object)?ahp_str(capsule,"protocol"):NULL;
+    ahp_json *native=json_object_is_type(capsule,json_type_object)?ahp_field(capsule,"output"):NULL;
+    if(!protocol||!native)return NULL;
+    ahp_json *calls=json_object_new_array();
+    if(!calls)return NULL;
+    if((ahp_is(protocol,"anthropic")&&json_object_is_type(native,json_type_array))){
+        for(size_t i=0;i<(size_t)json_object_array_length(native);i++){
+            ahp_json *block=json_object_array_get_idx(native,i);
+            if(!ahp_is(ahp_str(block,"type"),"tool_use"))continue;
+            const char *id=ahp_str(block,"id"),*name=ahp_str(block,"name");
+            ahp_json *input=ahp_field(block,"input");
+            const char *encoded=json_object_is_type(input,json_type_object)?
+                json_object_to_json_string_ext(input,JSON_C_TO_STRING_PLAIN):NULL;
+            ahp_json *call=json_object_new_object(),*fn=json_object_new_object();
+            if(!id||!*id||!name||!encoded||!call||!fn||
+               !native_put(call,"function",fn)||
+               !native_put(call,"id",json_object_new_string(id))||
+               !native_put(call,"type",json_object_new_string("function"))||
+               !native_put(fn,"name",json_object_new_string(name))||
+               !native_put(fn,"arguments",json_object_new_string(encoded))){
+                if(call)json_object_put(call);else if(fn)json_object_put(fn);
+                json_object_put(calls);return NULL;
+            }
+            json_object_array_add(calls,call);
+        }
+        return calls;
+    }
+    if(ahp_is(protocol,"responses")&&json_object_is_type(native,json_type_array)){
+        for(size_t i=0;i<(size_t)json_object_array_length(native);i++){
+            ahp_json *item=json_object_array_get_idx(native,i);
+            if(!ahp_is(ahp_str(item,"type"),"function_call"))continue;
+            const char *id=ahp_str(item,"call_id"),*name=ahp_str(item,"name"),*encoded=ahp_str(item,"arguments");
+            ahp_json *call=json_object_new_object(),*fn=json_object_new_object();
+            if(!id||!*id||!name||!encoded||!call||!fn||
+               !native_put(call,"function",fn)||
+               !native_put(call,"id",json_object_new_string(id))||
+               !native_put(call,"type",json_object_new_string("function"))||
+               !native_put(fn,"name",json_object_new_string(name))||
+               !native_put(fn,"arguments",json_object_new_string(encoded))){
+                if(call)json_object_put(call);else if(fn)json_object_put(fn);
+                json_object_put(calls);return NULL;
+            }
+            json_object_array_add(calls,call);
+        }
+        return calls;
+    }
+    if(ahp_is(protocol,"ollama")&&json_object_is_type(native,json_type_object)){
+        ahp_json *items=ahp_field(native,"tool_calls");
+        if(!json_object_is_type(items,json_type_array)){json_object_put(calls);return NULL;}
+        for(size_t i=0;i<(size_t)json_object_array_length(items);i++){
+            ahp_json *item=json_object_array_get_idx(items,i),*src=ahp_field(item,"function");
+            const char *name=ahp_str(src,"name");
+            ahp_json *args=ahp_field(src,"arguments");
+            const char *encoded=json_object_is_type(args,json_type_object)?
+                json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN):NULL;
+            ahp_json *call=json_object_new_object(),*fn=json_object_new_object();
+            if(!name||!encoded||!call||!fn||
+               !native_put(call,"function",fn)||
+               !native_put(call,"type",json_object_new_string("function"))||
+               !native_put(fn,"name",json_object_new_string(name))||
+               !native_put(fn,"arguments",json_object_new_string(encoded))){
+                if(call)json_object_put(call);else if(fn)json_object_put(fn);
+                json_object_put(calls);return NULL;
+            }
+            const char *id=ahp_str(item,"id");
+            if(id&&!native_put(call,"id",json_object_new_string(id))){json_object_put(call);json_object_put(calls);return NULL;}
+            json_object_array_add(calls,call);
+        }
+        return calls;
+    }
+    if(ahp_is(protocol,"gemini")&&json_object_is_type(native,json_type_object)){
+        ahp_json *parts=ahp_field(native,"parts");
+        if(!json_object_is_type(parts,json_type_array)){json_object_put(calls);return NULL;}
+        for(size_t i=0;i<(size_t)json_object_array_length(parts);i++){
+            ahp_json *fc=ahp_field(json_object_array_get_idx(parts,i),"functionCall");
+            if(!fc)continue;
+            const char *name=ahp_str(fc,"name");
+            ahp_json *args=ahp_field(fc,"args");
+            const char *encoded=json_object_is_type(args,json_type_object)?
+                json_object_to_json_string_ext(args,JSON_C_TO_STRING_PLAIN):NULL;
+            ahp_json *call=json_object_new_object(),*fn=json_object_new_object();
+            if(!name||!encoded||!call||!fn||
+               !native_put(call,"function",fn)||
+               !native_put(call,"type",json_object_new_string("function"))||
+               !native_put(fn,"name",json_object_new_string(name))||
+               !native_put(fn,"arguments",json_object_new_string(encoded))){
+                if(call)json_object_put(call);else if(fn)json_object_put(fn);
+                json_object_put(calls);return NULL;
+            }
+            json_object_array_add(calls,call);
+        }
+        return calls;
+    }
+    json_object_put(calls);return NULL;
+}
 int ahp_metric(ahp_context *c,ahp_json *usage,const char *name,unsigned flag,uint64_t *value) {
     ahp_json *v=ahp_field(usage,name);
     if(!v)return 1;
@@ -276,9 +473,11 @@ int ahp_exchange(ahp_context *c,const char *suffix,ahp_json *request,ahp_framing
     if(!transport->post)return ahp_fail(c,DUNLIN_MODEL_INVALID,"missing v2 HTTP transport");
     long code=0;dunlin_http_result result=transport->post(transport->user,&req,&code);
     if(c->options->metrics)c->options->metrics->response_bytes_known=code>=200 && code<300;
-    if(code==400 && result==DUNLIN_HTTP_CONTEXT_LIMIT)
+    if((code==400 || code==403 || code==413) && result==DUNLIN_HTTP_IMAGE_OFFLOAD)
+        ahp_fail(c,DUNLIN_MODEL_IMAGE_OFFLOAD,"model image offload required");
+    else if((code==400 || code==403 || code==413) && result==DUNLIN_HTTP_CONTEXT_LIMIT)
         ahp_fail(c,DUNLIN_MODEL_CONTEXT_LIMIT,"model context window exceeded");
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     else if(code==429&&result==DUNLIN_HTTP_QUOTA_EXHAUSTED)
         ahp_fail(c,DUNLIN_MODEL_RATE_LIMIT,"model HTTP 429 (quota exhausted)");
 #endif

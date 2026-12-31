@@ -3,6 +3,7 @@
 #include "schedules.h"
 #include "internal.h"
 #include "dunlin/compact/json.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -59,13 +60,54 @@ static J *schema(void *raw)
     return array;
 }
 
+#ifdef __APPLE__
+/* 自动换轮不能成为重放授权。只认本目标同一修订、已有真实文件变更的同一
+ * 完整调用。普通观察可重复，新版本仍须通过原工具的版本检查与逐动作审批。 */
+static ah_status check_previous_write(dc_goal_tools *tools,const char *name,J *args,char *error,size_t size)
+{
+    const dc_goal_round *round=tools->round;
+    if(!round||!round->after_context_boundary||!tools->autonomous)return AH_DONE;
+    sqlite3_stmt *q=NULL;
+    const char *sql="SELECT t.arguments FROM chat_goal_rounds r JOIN tool_records t "
+        "ON t.chat=r.chat AND t.run=r.run WHERE r.chat=?1 AND r.goal=?2 AND r.revision=?3 AND r.round<?4 "
+        "AND t.name=?5 AND t.historical=0 AND EXISTS(SELECT 1 FROM file_operations f "
+        "WHERE f.chat=t.chat AND f.run=t.run AND f.call_id=t.call_id AND f.proposal=t.proposal AND f.state='applied')";
+    if(sqlite3_prepare_v2(tools->store->db,sql,-1,&q,NULL)!=SQLITE_OK)return AH_FAILED;
+    sqlite3_bind_text(q,1,tools->chat,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(q,2,round->id,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q,3,round->revision);sqlite3_bind_int64(q,4,round->number);
+    sqlite3_bind_text(q,5,name,-1,SQLITE_TRANSIENT);
+    int rc;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        const char *raw=(const char *)sqlite3_column_text(q,0);
+        J *previous=raw?dunlin_json_parse(raw,(size_t)sqlite3_column_bytes(q,0)):NULL;
+        if(!previous){rc=SQLITE_ERROR;break;}
+        int same=json_object_equal(previous,args);
+        json_object_put(previous);
+        if(same)break;
+    }
+    sqlite3_finalize(q);
+    if(rc==SQLITE_ROW){
+        snprintf(error,size,"The same goal already applied this file change. Inspect the current version instead of replaying it.");
+        return AH_TOOL_UNAVAILABLE;
+    }
+    return rc==SQLITE_DONE?AH_DONE:AH_FAILED;
+}
+#endif
+
 static ah_status check(void *raw,const char *name,J *args,int *approval,int *effect,char *error,size_t size)
 {
     dc_goal_tools *tools=raw;
     int tool=kind(name);
     if(tool<0){
         int schedule=dc_schedule_tool_index(name);
-        if(schedule<0)return tools->base->check(tools->base->ctx,name,args,approval,effect,error,size);
+        if(schedule<0){
+            ah_status result=tools->base->check(tools->base->ctx,name,args,approval,effect,error,size);
+#ifdef __APPLE__
+            if(result==AH_DONE&&*effect)return check_previous_write(tools,name,args,error,size);
+#endif
+            return result;
+        }
         *approval=0;
         *effect=schedule!=DC_SCHEDULE_LIST;
         return AH_DONE;
@@ -150,6 +192,19 @@ static ah_status call(void *raw,const char *name,J *args,const ah_hooks *hooks,s
     }
     if(reply){
         J *value=json_object_get_boolean(get(reply,"ok"))?get(reply,"data"):reply;
+#ifdef __APPLE__
+        /* 同一轮只能登记一个阻塞原因。补充后续步骤，不把登记回执当成终态，
+         * 不改错误码，也不挤占小预算宿主原有的错误信息。 */
+        const char *code=json_object_get_string(get(reply,"error"));
+        if(tools->autonomous&&tool==GOAL_UPDATE&&code&&
+           (!strcmp(code,"goal_blocker_needs_confirmation")||!strcmp(code,"goal_blocker_conflict"))){
+            json_object_object_add(reply,"nextStep",json_object_new_string(
+                "A blocker is already recorded for this round. Do not resubmit it now. "
+                "Continue independent work or report remaining items. Recheck in the next round."));
+            if(strlen(json_object_to_json_string_ext(reply,JSON_C_TO_STRING_PLAIN))>limit)
+                json_object_object_del(reply,"nextStep");
+        }
+#endif
         if(value)*out=strdup(json_object_to_json_string_ext(value,JSON_C_TO_STRING_PLAIN));
     }
     json_object_put(reply);

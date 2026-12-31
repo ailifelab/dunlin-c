@@ -127,7 +127,11 @@ static UiJson *invoke(Surface *s,const char *method,UiJson *args,gchar **error){
         if(!strcmp(method,"native.session.open")){
             const char *id=ui_text(args,"id");UiJson *sessions=ui_get(ui_get(context,"sessions"),"byId");
             if(!ui_get(sessions,id)){json_object_put(context);*error=g_strdup("会话不存在");return NULL;}
-            copilot_chat_flush(s->c);g_free(s->c->chat_id);s->c->chat_id=g_strdup(id);copilot_chat_refresh(s->c);copilot_show(s->c,"chat");
+            if(!copilot_chat_open(s->c,id)){
+                json_object_put(context);
+                *error=g_strdup("无法打开目标聊天，请先在聊天窗口核对草稿并重新加载。");
+                return NULL;
+            }
             UiJson *o=json_object_new_object();json_object_object_add(o,"value",json_object_new_boolean(TRUE));json_object_object_add(o,"snapshot",context);return o;
         }
         const char *action=method+7;gchar *remapped=NULL;UiJson *arguments=args;

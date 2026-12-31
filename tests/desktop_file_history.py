@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
   r=req('projects.create',id=id,name=id,path=str(path),instructions='',model='',policy='ask',context=[],revision=0);assert r['ok'],r
  project('project',work);project('other',other)
  for chat in ('chat','fault','unknown','denied'):assert lib.dc_add_chat(db,chat.encode(),chat.encode(),str(work).encode())
- config={'base_url':f'http://127.0.0.1:{server.server_port}/v1','model':'owned-fixture','protocol':'chat','stream':False,'desktop_tools':'ask'}
+ config={'base_url':f'http://127.0.0.1:{server.server_port}/v1','model':'owned-fixture','protocol':'chat','stream':False,'desktop_tools':'ask','desktop_file_profile':'dsh-rc3'}
  def run(chat='chat',settings=None,**action):
   cfg=json.dumps({**config,**(settings or {})}).encode()
   return val(lib.dc_run(db,chat.encode(),cfg,('FILE '+json.dumps(action,ensure_ascii=False)).encode(),C.byref(hooks)))
@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix='dunlin-file-history-') as tmp:
   r=req('receipts.preview',chat=chat,id=id,**kw);assert r['ok'],r;return r['data']['plan']
  def restore(plan,chat='chat',**kw):return req('receipts.restore',chat=chat,plan=plan,confirmed=True,**kw)
  r=run(path='note.txt',text='v1 中文',expected_sha256='new');assert r['status']=='completed',r;first=entries()[0];assert first['state']=='applied' and first['grant']>0 and first['proposal']>=0 and first['call']=='file-call'
- assert {'write','edit'}.isdisjoint(t['function']['name'] for t in requests[-1]['tools'])
+ assert {'write_file','patch_file','write','edit'} <= {t['function']['name'] for t in requests[-1]['tools']}
  assert (work/'note.txt').read_text()=='v1 中文';source=detail(first['id'])['data'];assert source['before']=='' and source['after']=='v1 中文' and not source['existed'] and source['canRestore']
  assert read('receipts.list',chat='chat')['data']['items'][0]['id']==first['id'];assert read('receipts.detail',chat='chat',id=first['id'])['data']['after']=='v1 中文';assert read('grants.list',chat='chat')['data'][0]['id']==first['grant'];assert not read('receipts.preview',chat='chat',id=first['id'])['ok'] and not read('receipts.restore',chat='chat',plan='nope',confirmed=True)['ok']
  assert not detail(first['id'],chat='fault')['ok'];assert req('receipts.preview',chat='chat',id=first['id'],acknowledgeUnknown='false')['error']=='invalid_file_history_acknowledgement'

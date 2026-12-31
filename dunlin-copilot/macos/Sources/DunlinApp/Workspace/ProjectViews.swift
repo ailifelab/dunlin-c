@@ -1,59 +1,105 @@
 import AppKit
 import SwiftUI
 
+struct ProjectFilter: Equatable {
+  var query = ""
+  var policy: String?
+  var model: String?
+  var available: Bool?
+
+  func matches(_ project: ProjectRecord) -> Bool {
+    // 空模型 ID 表示跟随全局默认，只有 nil 表示不限模型。
+    if let model, project.model != model { return false }
+    if let policy, project.policy != policy { return false }
+    if let available, project.available != available { return false }
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return term.isEmpty || project.name.localizedCaseInsensitiveContains(term)
+      || project.path.localizedCaseInsensitiveContains(term)
+  }
+}
+
 struct ProjectsView: View {
   @EnvironmentObject var store: WorkspaceStore
-  @State private var query = ""
+  @State private var filter = ProjectFilter()
   var body: some View {
+    let visible = store.projects.filter(filter.matches)
     VStack(alignment: .leading, spacing: 24) {
       HStack {
         VStack(alignment: .leading, spacing: 7) {
-          Text("你的项目").font(.title.weight(.semibold))
-          Text("把文件夹、项目指令和相关聊天放在一起。").foregroundStyle(.secondary)
+          Text(appText("project_views.project_60702e3cb")).font(.title.weight(.semibold))
+          Text(appText("project_views.delete_folder_2755e827a")).foregroundStyle(.secondary)
         }
         Spacer()
-        Button(action: store.addProject) { Label("新建项目", systemImage: "plus") }
-          .buttonStyle(.borderedProminent).accessibilityIdentifier("projects.create")
+        Button(action: store.addProject) { Label(appText("project_views.new_item_0e1a70403"), systemImage: "plus") }
+          .buttonStyle(.borderedProminent).accessibilityIdentifier("projects.create").disabled(store.busy)
       }
-      TextField("搜索项目名称或路径", text: $query).textFieldStyle(.roundedBorder)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          TextField(appText("project_views.search_project_name_c732fd5fa"), text: $filter.query).textFieldStyle(.roundedBorder)
+            .help(appText("project_views.searches_name_path_b50b59860")).accessibilityIdentifier("projects.search")
+          Text(appText("project_views.projects_b6e97f2ab", "\(visible.count)", "\(store.projects.count)")).foregroundStyle(.secondary)
+          Button(appText("grant.clear_filter_657d9cbf4")) { filter = ProjectFilter() }.disabled(filter == ProjectFilter())
+            .help(appText("project_views.emptys_search_word_595c8cea9")).accessibilityIdentifier("projects.reset")
+        }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], alignment: .leading) {
+          Picker(appText("project_views.tools_policy_348e4e0d9"), selection: $filter.policy) {
+            Text(appText("project_views.all_tool_policies_27bf2aaa4")).tag(String?.none)
+            Text(appText("project_views.operational_authorization_f2de589ce")).tag(Optional("ask"))
+            Text(appText("project_views.read_only_file_tool_a35d64406")).tag(Optional("readOnly"))
+            Text(appText("project_views.do_use_tools_0e9f66d55")).tag(Optional("noTools"))
+          }.help(appText("project_views.filter_project_according_525849003")).accessibilityIdentifier("projects.policy")
+          Picker(appText("settings.default_model_1e2933c6b"), selection: $filter.model) {
+            Text(appText("project_views.all_default_models_32d0d74bc")).tag(String?.none)
+            Text(appText("project_views.follow_global_defaults_804fede62")).tag(Optional(""))
+            ForEach(modelIDs, id: \.self) { id in
+              Text(modelTitle(id)).tag(Optional(id))
+            }
+          }.help(appText("project_views.filters_items_88d1cf8b4")).accessibilityIdentifier("projects.model")
+          Picker(appText("project_views.directory_usability_c72bedefa"), selection: $filter.available) {
+            Text(appText("project_views.all_directories_dcce9197d")).tag(Bool?.none)
+            Text(appText("project_views.directory_available_dc7ff86dd")).tag(Optional(true))
+            Text(appText("project_views.directory_available_2c44a2de8")).tag(Optional(false))
+          }.help(appText("project_views.filters_according_last_c0191586a")).accessibilityIdentifier("projects.available")
+        }.labelsHidden().pickerStyle(.menu)
+      }
       if store.projects.isEmpty {
         ContentUnavailableView {
-          Label("还没有项目", systemImage: "folder")
+          Label(appText("project_views.project_yet_c1fe7fb67"), systemImage: "folder")
         } description: {
-          Text("选择一个本地文件夹开始，无需 Git 仓库。")
+          Text(appText("project_views.select_local_folder_start_5c2942c83"))
         } actions: {
-          Button("新建项目", action: store.addProject)
+          Button(appText("project_views.new_item_0e1a70403"), action: store.addProject)
         }
-      } else if !store.projects.contains(where: { matches($0) }) {
+      } else if visible.isEmpty {
         ContentUnavailableView {
-          Label("没有找到匹配的项目", systemImage: "magnifyingglass")
+          Label(appText("project_views.matching_items_found_4306af5ef"), systemImage: "magnifyingglass")
         } description: {
-          Text("试试其他项目名称或路径。")
+          Text(appText("project_views.try_another_project_name_path_d66fd96c7"))
         } actions: {
-          Button("清除搜索") { query = "" }
+          Button(appText("project_views.clear_search_ee32f25f7")) { filter = ProjectFilter() }
         }
       } else {
         ScrollView {
           VStack(alignment: .leading, spacing: 24) {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 350), spacing: 18)], spacing: 18) {
-              ForEach(
-                store.projects.filter { matches($0) }
-              ) { project in
+              ForEach(visible) { project in
                 VStack(alignment: .leading, spacing: 14) {
                   HStack {
                     Button { store.editProject(project) } label: {
                       Image(systemName: project.available ? "folder" : "folder.badge.questionmark")
                         .font(.title2).foregroundStyle(project.available ? Color.accentColor : .orange)
-                    }.buttonStyle(.plain).help("项目属性")
-                      .accessibilityLabel("项目属性：" + project.name)
-                      .accessibilityIdentifier("projects.settings." + project.id)
+                    }.buttonStyle(.plain).help(appText("project_sidebar_header.item_properties_46a4a8d0e"))
+                      .accessibilityLabel(appText("project_sidebar_header.item_properties_94e86bd5d") + project.name)
+                      .accessibilityIdentifier("projects.settings." + project.id).disabled(store.busy)
                     Spacer()
                     Menu {
-                      Button("项目属性…") { store.editProject(project) }
-                      Button("在访达中显示") {
+                      Button(appText("project_sidebar_header.item_properties_2ac8aa72c")) { store.editProject(project) }.disabled(store.busy)
+                      Button(appText("project_sidebar_header.visit_ded07da9e")) {
                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.path)
                       }
-                      Button("移除项目…", role: .destructive) { store.removeProject(project) }
+                      Button(appText("project_sidebar_header.remove_item_22821855a")) { store.removeProject(project) }
+                        .disabled(store.projectHasRunningChats(project.id))
+                        .help(appText("project_views.checks_scope_c3d23116c"))
                     } label: {
                       Image(systemName: "ellipsis")
                     }.menuStyle(.borderlessButton).fixedSize()
@@ -66,22 +112,22 @@ struct ProjectsView: View {
                       Text(project.path).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                       Text(
                         project.available
-                          ? "\(project.chatCount) 段聊天 · \(project.context.count) 份资料"
-                          : project.availability
+                          ? appText("project_views.chat_sessions_files_de3ad9ce1", "\(project.chatCount)", "\(project.context.count)")
+                          : appLabel(project.availability)
                       )
                       .font(.caption).foregroundStyle(project.available ? Color.secondary : .orange)
-                      Label("打开项目", systemImage: "arrow.right").labelStyle(.titleAndIcon)
+                      Label(appText("project_views.open_item_c565a6aa5"), systemImage: "arrow.right").labelStyle(.titleAndIcon)
                         .font(.callout.weight(.medium)).foregroundStyle(store.themeTint)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                  }.buttonStyle(.plain).accessibilityIdentifier("projects.open.\(project.id)")
+                  }.buttonStyle(.plain).accessibilityIdentifier("projects.open.\(project.id)").disabled(!store.canBrowseProjects)
                 }.padding(20).frame(maxWidth: .infinity, minHeight: 155, alignment: .topLeading)
                   .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 13))
               }
             }
             VStack(alignment: .leading, spacing: 8) {
-              Text("新项目，从一个文件夹开始。").font(.headline)
-              Text("项目指令会用于后续请求。文件内容仅在你选择或允许读取时发送。")
-              Text("移除项目会删除应用内的项目聊天和相关缓存，磁盘上的文件夹和文件会保留。")
+              Text(appText("project_views.new_items_starting_folder_425ebda80")).font(.headline)
+              Text(appText("project_views.project_instructions_41269928d"))
+              Text(appText("project_views.keep_archive_d89b2d6cc"))
             }
             .font(.callout).foregroundStyle(.secondary).padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -91,16 +137,24 @@ struct ProjectsView: View {
       }
       Spacer(minLength: 0)
     }.padding(32)
+      .onChange(of: store.identityEpoch) { filter = ProjectFilter() }
   }
-  private func matches(_ project: ProjectRecord) -> Bool {
-    query.isEmpty || project.name.localizedCaseInsensitiveContains(query)
-      || project.path.localizedCaseInsensitiveContains(query)
+  private var modelIDs: [String] {
+    var ids = Set(store.projects.map(\.model))
+    if let selected = filter.model { ids.insert(selected) }
+    return ids.filter { !$0.isEmpty }.sorted()
+  }
+
+  private func modelTitle(_ id: String) -> String {
+    guard let profile = store.profiles.first(where: { $0.id == id }) else { return appText("project_views.unconfigured_0d9590b0a", "\(id)") }
+    return "\(profile.name) · \(id)"
   }
 }
 struct ProjectHomeView: View {
   @EnvironmentObject var store: WorkspaceStore
   let project: ProjectRecord
   @State private var showingFiles = false
+  @State private var chatBatch: ChatBatchScope?
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 26) {
@@ -110,52 +164,57 @@ struct ProjectHomeView: View {
             Text(project.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
           }
           Spacer()
-          Button("项目设置") { store.editProject(project) }.accessibilityIdentifier(
-            "project.properties")
-          Button("新聊天") { store.newChat(workspace: project.path) }.buttonStyle(.borderedProminent)
-            .disabled(!project.available).accessibilityIdentifier("project.home.newChat")
+          Button(appText("project_views.item_settings_a2923487e")) { store.editProject(project) }.accessibilityIdentifier(
+            "project.properties").disabled(store.busy)
+          Button(appText("common.new_chat")) { store.newChat(workspace: project.path) }.buttonStyle(.borderedProminent)
+            .disabled(!project.available || !store.canBrowseProjects || store.projectHasRunningChats(project.id))
+            .accessibilityIdentifier("project.home.newChat")
         }
         if !project.available {
           unavailableProject
-          Text("已保存的聊天").font(.title2.weight(.semibold))
+          Text(appText("project_views.saved_chats_6229558cf")).font(.title2.weight(.semibold))
           chatsContent
-          Text("更换为另一个目录会用于新聊天，已有聊天保留原工作区。")
+          Text(appText("project_views.replace_another_directory_6c4070851"))
             .font(.caption).foregroundStyle(.secondary)
         } else {
           HStack(spacing: 16) {
-            Label("目录可访问", systemImage: "checkmark.circle")
+            Label(appText("project_views.directory_accessible_ca0d177db"), systemImage: "checkmark.circle")
               .foregroundStyle(.green)
             Label(
               project.policy == "readOnly"
-                ? "只读工具" : project.policy == "noTools" ? "不使用工具" : "可编辑 · 可执行",
+                ? appText("project_views.read_only_tool_ab4555f8d") : project.policy == "noTools" ? appText("project_views.do_use_tools_0e9f66d55") : appText("project_views.editable_executable_f2593744f"),
               systemImage: "lock.shield"
             ).foregroundStyle(.secondary)
           }.font(.callout)
           HStack(spacing: 24) {
-            tab("聊天", page: "chats")
-            tab("上下文  \(project.context.count)", page: "context")
+            tab(appText("common.chat"), page: "chats")
+            tab(appText("project_views.context_d066a43c4", "\(project.context.count)"), page: "context")
             Spacer()
           }.overlay(alignment: .bottom) { Divider() }
           if store.projectPage == "context" { contextContent } else { chatsContent }
         }
       }.padding(32)
     }.accessibilityIdentifier("project.home")
-      .onChange(of: project.id) { _, _ in showingFiles = false }
+      .onChange(of: project.id) { _, _ in showingFiles = false; chatBatch = nil }
+      .onChange(of: store.identityEpoch) { _, _ in chatBatch = nil }
+      .sheet(item: $chatBatch) { scope in ChatBatchView(scope: scope) }
   }
   private var unavailableProject: some View {
-    HStack(alignment: .center, spacing: 24) {
+    let replaced = ["native.workspace_10ffe5a9c", "native.chat_workspace_e446e5985"]
+      .contains(appSourceKey(project.availability) ?? "")
+    return HStack(alignment: .center, spacing: 24) {
       VStack(alignment: .leading, spacing: 8) {
-        Label(project.availability.contains("身份") ? "项目文件夹已更换" : "找不到项目文件夹",
+        Label(replaced ? appText("project_views.project_folder_replaced_4d64865f4") : appText("project_views.project_folder_not_found_0138b9aa4"),
               systemImage: "exclamationmark.triangle").font(.headline)
-        Text(project.availability.contains("身份")
-             ? "当前位置的文件夹和项目记录不一致。" : "可能是磁盘未连接，或文件夹已经移动。")
-        Text("仍然可以阅读已保存的聊天，重新连接前不能读取此目录的新文件。")
+        Text(replaced
+             ? appText("project_views.folder_item_record_36cc4e604") : appText("project_views.could_disk_851fc9696"))
+        Text(appText("project_views.still_read_saved_chats_946c049b2"))
       }
       .font(.callout)
       Spacer()
       VStack(spacing: 10) {
-        Button("重新选择文件夹…") { store.chooseProjectDefaultFolder(project) }
-        Button("重试访问", action: store.reloadProjects)
+        Button(appText("project_views.reselect_folder_90f2cb847")) { store.chooseProjectDefaultFolder(project) }.disabled(store.busy)
+        Button(appText("project_views.retry_access_075da55fe"), action: store.reloadProjects)
       }
     }
     .padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -178,10 +237,23 @@ struct ProjectHomeView: View {
   private var chatsContent: some View {
     VStack(alignment: .leading, spacing: 18) {
       let chats = store.chats.filter { $0.project == project.id && !$0.archived }
+      if !chats.isEmpty {
+        HStack {
+          Text(appText("chat_batch.total", "\(chats.count)")).foregroundStyle(.secondary)
+          Spacer()
+          Button {
+            chatBatch = ChatBatchScope(epoch: store.identityEpoch, project: project.id, initial: nil)
+          } label: {
+            Label(appText("chat_batch.manage"), systemImage: "checklist")
+          }
+          .accessibilityIdentifier("project.manageChats")
+          .disabled(store.workspaceTransitioning || !store.chatCatalogLoaded)
+        }
+      }
       if chats.isEmpty {
         ContentUnavailableView(
-          "还没有项目聊天", systemImage: "bubble.left.and.bubble.right",
-          description: Text("新建一段聊天，一起处理这个项目。"))
+          appText("project_views.item_chat_yet_b7f7efc6e"), systemImage: "bubble.left.and.bubble.right",
+          description: Text(appText("project_views.creates_new_chat_deal_0e512fd4d")))
       }
       ForEach(chats) { chat in
         HStack(spacing: 14) {
@@ -192,7 +264,7 @@ struct ProjectHomeView: View {
               Label(chat.title, systemImage: chat.pinned ? "pin" : "bubble.left")
                 .font(.headline.weight(.medium))
               Text(
-                "\(store.profiles.first(where: {$0.id == chat.model})?.name ?? "跟随默认模型") · \(chat.statusLabel)"
+                "\(store.profiles.first(where: {$0.id == chat.model})?.name ?? appText("project_views.follow_default_model_b1eff27ce")) · \(chat.statusLabel)"
               )
               .font(.caption).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -202,20 +274,20 @@ struct ProjectHomeView: View {
               .foregroundStyle(.secondary)
           }
           Menu {
-            Button("重命名…") { store.renameChat(chat) }
-            Button(chat.pinned ? "取消置顶" : "置顶") {
+            Button(appText("catalog.rename_ec4cd05f5")) { store.renameChat(chat) }
+            Button(chat.pinned ? appText("project_views.untop_c92179b74") : appText("project_views.top_173f88d28")) {
               store.updateChat(chat, field: "pinned", value: !chat.pinned)
             }
-            Menu("移动到…") {
-              Button("普通聊天") { store.updateChat(chat, field: "project", value: "") }
+            Menu(appText("project_views.move_0bee1672c")) {
+              Button(appText("agent_collaboration.normal_chat_3a7d27ba0")) { store.updateChat(chat, field: "project", value: "") }
               ForEach(store.projects.filter { $0.id != project.id }) { destination in
                 Button(destination.name) {
                   store.updateChat(chat, field: "project", value: destination.id)
                 }
               }
             }
-            Button("归档") { store.updateChat(chat, field: "archived", value: true) }
-            Button("删除聊天…", role: .destructive) { store.removeChat(chat) }
+            Button(appText("project_views.archive_5292ab1a3")) { store.updateChat(chat, field: "archived", value: true) }
+            Button(appText("project_views.delete_chat_159f97e25"), role: .destructive) { store.removeChat(chat) }
           } label: {
             Image(systemName: "ellipsis")
           }.menuStyle(.borderlessButton).fixedSize()
@@ -223,7 +295,7 @@ struct ProjectHomeView: View {
           .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
       }
       if !project.instructions.isEmpty {
-        Text("项目指令已启用 · 下一次请求使用最新保存的版本").font(.caption).foregroundStyle(.secondary).padding(
+        Text(appText("project_views.project_command_enabled_8d8eecfb2")).font(.caption).foregroundStyle(.secondary).padding(
           .top, 24)
       }
     }
@@ -231,64 +303,67 @@ struct ProjectHomeView: View {
   private var contextContent: some View {
     VStack(alignment: .leading, spacing: 22) {
       HStack {
-        Text("项目上下文").font(.title2.weight(.semibold))
+        Text(appText("project_views.project_context_a1d0d4ae8")).font(.title2.weight(.semibold))
         Spacer()
         Button {
           showingFiles.toggle()
           store.listProjectFiles(project.id, path: "")
         } label: {
-          Label("添加项目文件", systemImage: "plus")
+          Label(appText("project_views.add_item_file_efcb2d62e"), systemImage: "plus")
         }
-        .disabled(!project.available).accessibilityIdentifier("project.context.add")
+        .disabled(!project.available || store.busy).accessibilityIdentifier("project.context.add")
         Button {
           store.reloadProjectReferences(project)
         } label: {
           Image(systemName: "arrow.clockwise")
         }
-        .help("检查文件版本").accessibilityIdentifier("project.context.refresh")
+        .help(appText("project_views.check_file_version_939bed87d")).accessibilityIdentifier("project.context.refresh")
       }
       VStack(alignment: .leading, spacing: 10) {
-        Text("新聊天会列出这些资料，发送前可以逐项选择。")
-        Text("只在本轮确认使用后读取和发送；不会后台持续上传。")
+        Text(appText("project_views.new_chat_lists_26c0d3885"))
+        Text(appText("project_views.read_send_only_after_7ee0050db"))
       }.font(.callout).foregroundStyle(.secondary).padding(20).frame(
         maxWidth: .infinity, alignment: .leading
       )
       .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-      if project.context.isEmpty { Text("还没有固定资料。添加项目中的文本文件，供聊天选择。").foregroundStyle(.secondary) }
+      if project.context.isEmpty { Text(appText("project_views.fixed_information_available_54443bc5d")).foregroundStyle(.secondary) }
       ForEach(project.context, id: \.self) { path in
         let row = store.projectReferences.first { $0.path == path }
         HStack(spacing: 18) {
           VStack(alignment: .leading, spacing: 10) {
             Label(path, systemImage: "doc.text").font(.headline)
-            Text(row?.message ?? "正在检查文件版本…").font(.caption)
+            Text(row?.message ?? appText("project_views.checking_file_version_a49df2dfa")).font(.caption)
               .foregroundStyle(
                 row?.state == "changed" || row?.state == "unavailable"
                   ? Color.orange : Color.secondary)
           }.frame(maxWidth: .infinity, alignment: .leading)
-          Button("预览") { store.readProjectDocument(project, path: path) }.disabled(
+          Button(appText("data_settings.preview_13d61fea9")) { store.readProjectDocument(project, path: path) }.disabled(
             row?.currentSHA == nil)
           if row?.state == "changed" || row?.state == "unverified" {
-            Button("确认当前版本") { store.acknowledgeProjectReference(project, path: path) }
+            Button(appText("project_views.confirm_version_78b880c96")) { store.acknowledgeProjectReference(project, path: path) }
               .disabled(
-                store.referencePreviews[path]?.sha256 != row?.currentSHA || row?.currentSHA == nil)
+                store.busy || store.referencePreviews[path]?.sha256 != row?.currentSHA || row?.currentSHA == nil)
           }
-          Button("移除引用") { store.unpinContext(project, path: path) }
+          Button(appText("project_views.remove_reference_0f7f6afb9")) { store.unpinContext(project, path: path) }.disabled(store.busy)
         }.padding(22).frame(minHeight: 100)
           .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
       }
-      if showingFiles { filesBrowser }
-      Text("资料内容是参考信息，不会自动变成高优先级项目指令。").font(.caption).foregroundStyle(.secondary)
-      Button("‹  返回项目聊天") { store.projectPage = "chats" }.buttonStyle(.plain)
-    }.accessibilityIdentifier("project.context")
+      if showingFiles { filesBrowser.disabled(store.busy) }
+      Text(appText("project_views.information_reference_b24cf3366")).font(.caption).foregroundStyle(.secondary)
+      Button(appText("project_views.unk_return_item_chat_7a1835252")) { store.projectPage = "chats" }.buttonStyle(.plain)
+    }
+    // 分组标识只属于容器，避免 SwiftUI 把添加、刷新等子控件标成同一项。
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("project.context")
   }
   private var filesBrowser: some View {
     GroupBox {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Label(store.fileDirectory.isEmpty ? "项目文件" : store.fileDirectory, systemImage: "folder")
+          Label(store.fileDirectory.isEmpty ? appText("project_views.project_documents_07e577ff8") : store.fileDirectory, systemImage: "folder")
           Spacer()
           if !store.fileDirectory.isEmpty {
-            Button("上一级") {
+            Button(appText("project_views.upper_8e7847be6")) {
               store.listProjectFiles(
                 project.id,
                 path: store.fileDirectory.split(separator: "/").dropLast().joined(separator: "/"))
@@ -301,7 +376,7 @@ struct ProjectHomeView: View {
           }
         }
         Divider()
-        if store.projectFiles.isEmpty { Text("此文件夹为空，或没有可展示的普通文件。").foregroundStyle(.secondary) }
+        if store.projectFiles.isEmpty { Text(appText("project_views.folder_empty_38a6dc082")).foregroundStyle(.secondary) }
         ForEach(store.projectFiles) { file in
           HStack {
             Button {
@@ -318,14 +393,14 @@ struct ProjectHomeView: View {
               Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)).font(
                 .caption
               ).foregroundStyle(.secondary)
-              Button(project.context.contains(file.path) ? "已固定" : "固定资料") {
+              Button(project.context.contains(file.path) ? appText("project_views.fixed_317c1a85e") : appText("project_views.fixed_information_1fa2654b1")) {
                 store.pinContext(project, path: file.path)
               }
               .disabled(project.context.contains(file.path))
             }
           }.padding(.vertical, 5)
         }
-        Text("按目录读取，最多 1000 项。不跟随符号链接。").font(.caption).foregroundStyle(.secondary)
+        Text(appText("project_views.reads_directory_maximum_cb142f30a")).font(.caption).foregroundStyle(.secondary)
       }.padding(12)
     }.disabled(!project.available)
   }
@@ -337,7 +412,7 @@ struct ProjectEditor: View {
   let embedded: Bool
   @State private var draft: ProjectRecord
   @State private var relink = false
-  @State private var section = "基本信息"
+  @State private var section = "basic"
   @State private var ownerEpoch: Int64?
   init(project: ProjectRecord, embedded: Bool = false) {
     _draft = State(initialValue: project)
@@ -354,47 +429,47 @@ struct ProjectEditor: View {
   }
   private var content: some View {
     VStack(alignment: .leading, spacing: 20) {
-      Text(draft.revision == 0 ? "新建项目" : "项目属性").font(.title2.weight(.semibold))
+      Text(draft.revision == 0 ? appText("project_views.new_item_0e1a70403") : appText("project_sidebar_header.item_properties_46a4a8d0e")).font(.title2.weight(.semibold))
       if draft.revision == 0 {
-        Text("将相关聊天和资料放在一起。").font(.callout).foregroundStyle(.secondary)
+        Text(appText("project_views.we_ll_put_chats_20264fe66")).font(.callout).foregroundStyle(.secondary)
       }
       if draft.revision > 0 {
-        Picker("配置", selection: $section) {
-          Text("基本信息").tag("基本信息")
-          Text("Skills").tag("Skills")
-          Text("协作与权限").tag("协作与权限")
+        Picker(appText("project_views.configure_148d195e2"), selection: $section) {
+          Text(appText("project_views.basic_information_e8df05872")).tag("basic")
+          Text(appText("settings.skills")).tag("Skills")
+          Text(appText("project_views.collaboration_authority_56da1e9f5")).tag("collaboration")
         }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("project.properties.tab")
       }
-      if section == "基本信息" {
+      if section == "basic" {
         ScrollView {
           VStack(alignment: .leading, spacing: 24) {
-            field("项目名称") {
-              TextField("项目名称", text: $draft.name).accessibilityIdentifier("project.name")
+            field(appText("project_views.project_name_867698fb7")) {
+              TextField(appText("project_views.project_name_867698fb7"), text: $draft.name).accessibilityIdentifier("project.name")
             }
-            field("本地文件夹") {
+            field(appText("project_views.local_folders_ff2af2563")) {
               HStack {
-                TextField("尚未选择", text: $draft.path).accessibilityIdentifier("project.path")
-                Button("选择文件夹…", action: selectFolder).accessibilityIdentifier(
+                TextField(appText("provider_configuration.selected_c5768ca97"), text: $draft.path).accessibilityIdentifier("project.path")
+                Button(appText("project_views.select_folder_93e76151b"), action: selectFolder).accessibilityIdentifier(
                   "project.chooseFolder")
               }
             }
-            Text("文件夹需与应用数据目录分开；不会自动扫描或上传整个目录。").font(.caption).foregroundStyle(.secondary)
-            HStack(alignment: .top, spacing: 24) {
-              field("默认模型") {
-                Picker("默认模型", selection: $draft.model) {
-                  Text("跟随全局默认").tag("")
-                  ForEach(store.profiles) { Text($0.name).tag($0.id) }
-                }.labelsHidden().accessibilityIdentifier("project.defaultModel")
+            Text(appText("project_views.folders_need_separated_c25adad7a")).font(.caption).foregroundStyle(.secondary)
+            if draft.revision > 0 {
+              // 长译文和模型名会挤压另一侧的选择器。按两列的理想宽度决定是否改为上下排列。
+              ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 24) {
+                  projectModelField
+                  projectPolicyField
+                }
+                VStack(alignment: .leading, spacing: 24) {
+                  projectModelField
+                  projectPolicyField
+                }
               }
-              if draft.revision > 0 { field("工具策略") {
-                Picker("工具策略", selection: $draft.policy) {
-                  Text("编辑和命令 · 按操作授权").tag("ask")
-                  Text("只读文件工具").tag("readOnly")
-                  Text("不使用工具").tag("noTools")
-                }.labelsHidden().accessibilityIdentifier("project.policy")
-              } }
+            } else {
+              projectModelField
             }
-            field("项目指令\(draft.revision == 0 ? "（可选）" : "")") {
+            field(appText("project_views.project_directive_74403f2cd", "\(draft.revision == 0 ? appText("project_views.optional_3d5c3c3db") : "")")) {
               TextEditor(text: $draft.instructions).font(.body).frame(
                 minHeight: 110, idealHeight: 160
               )
@@ -403,7 +478,7 @@ struct ProjectEditor: View {
               )
               .accessibilityIdentifier("project.instructions")
             }
-            Text(draft.revision == 0 ? "只建立关联；不会复制、上传或修改文件夹内容。" : "从下一回合生效。不同默认目录用于新聊天，已有聊天保留各自工作区。")
+            Text(draft.revision == 0 ? appText("project_views.only_create_connections_copy_a45b9d570") : appText("project_views.effective_next_round_7052064fd"))
               .font(.caption).foregroundStyle(.secondary)
           }.textFieldStyle(.roundedBorder).controlSize(.large).padding(.vertical, 8)
         }
@@ -411,14 +486,14 @@ struct ProjectEditor: View {
         ScrollView { SkillsView(scope: "project", scopeID: draft.id) }
       } else {
         VStack(alignment: .leading, spacing: 22) {
-          GroupBox("文件协同") {
-            Text("项目聊天共用这个文件夹。受控文件修改在写入前检查原文件版本；遇到外部修改会拒绝覆盖，保留冲突信息。")
+          GroupBox(appText("project_views.document_synergy_2e42fb931")) {
+            Text(appText("project_views.item_chats_share_folder_528db03f1"))
               .frame(maxWidth: .infinity, alignment: .leading).padding(16)
           }
-          GroupBox("命令与授权") {
+          GroupBox(appText("project_views.orders_authorizations_9823d9cba")) {
             VStack(alignment: .leading, spacing: 14) {
-              Text("工具策略由本项目设置决定。修改文件和执行命令仍需对应操作的授权；Skills 不能自行扩大权限。")
-              Button("查看授权记录") {
+              Text(appText("project_views.tool_strategy_determined_fb11b0dd5"))
+              Button(appText("project_views.view_authorized_records_12884d168")) {
                 store.showSettings("授权记录", using: openSettings)
               }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
@@ -431,10 +506,17 @@ struct ProjectEditor: View {
           .accessibilityIdentifier("project.error")
       }
       HStack {
-        if draft.revision > 0 { Button("移除项目…", role: .destructive) { store.removeProject(draft) } }
+        if draft.revision > 0 {
+          Button(appText("project_sidebar_header.remove_item_22821855a")) {
+            guard ownerEpoch == store.identityEpoch else { return }
+            store.removeProject(draft)
+          }.help(appText("project_views.checks_saved_items_select_901523bb5"))
+            .accessibilityIdentifier("project.settings.remove")
+            .disabled(ownerEpoch != store.identityEpoch || store.workspaceTransitioning || store.projectSaving)
+        }
         Spacer()
-        Button("取消", action: close)
-        Button(draft.revision == 0 ? "创建项目" : "保存更改") {
+        Button(appText("common.cancel"), action: close).accessibilityIdentifier("project.settings.cancel")
+        Button(draft.revision == 0 ? appText("project_views.create_item_43d7d2b51") : appText("project_views.save_changes_ecf0ea011")) {
           guard ownerEpoch == store.identityEpoch else { return }
           draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
           store.saveProject(draft, relink: relink)
@@ -442,12 +524,29 @@ struct ProjectEditor: View {
           .accessibilityIdentifier("project.save")
       }
       if embedded {
-        Button("固定资料：\(draft.context.count) 份  →") {
+        Button(appText("project_views.fixed_data_f4dc1c303", "\(draft.context.count)")) {
           close()
           store.projectPage = "context"
           if let current = store.currentProject { store.reloadProjectReferences(current) }
         }.buttonStyle(.plain).foregroundStyle(.secondary)
       }
+    }
+  }
+  private var projectModelField: some View {
+    field(appText("settings.default_model_1e2933c6b")) {
+      Picker(appText("settings.default_model_1e2933c6b"), selection: $draft.model) {
+        Text(appText("project_views.follow_global_defaults_804fede62")).tag("")
+        ForEach(store.profiles) { Text($0.name).tag($0.id) }
+      }.labelsHidden().accessibilityIdentifier("project.defaultModel")
+    }
+  }
+  private var projectPolicyField: some View {
+    field(appText("project_views.tools_policy_348e4e0d9")) {
+      Picker(appText("project_views.tools_policy_348e4e0d9"), selection: $draft.policy) {
+        Text(appText("project_views.edit_command_per_f770fe37d")).tag("ask")
+        Text(appText("project_views.read_only_file_tool_a35d64406")).tag("readOnly")
+        Text(appText("project_views.do_use_tools_0e9f66d55")).tag("noTools")
+      }.labelsHidden().accessibilityIdentifier("project.policy")
     }
   }
   private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content)
@@ -472,7 +571,7 @@ struct ProjectEditor: View {
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
-    panel.prompt = "选择项目文件夹"
+    panel.prompt = appText("project_views.select_item_folder_f91460668")
     guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
     draft.path = url.path
     relink = true
@@ -488,7 +587,7 @@ struct ProjectDocumentView: View {
       HStack {
         Label(document.path, systemImage: "doc.text").font(.headline)
         Spacer()
-        SheetDismissButton("完成", dismiss: dismiss)
+        SheetDismissButton(appText("common.done"), dismiss: dismiss)
       }
       ScrollView([.horizontal, .vertical]) {
         Text(document.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
@@ -501,9 +600,12 @@ struct ProjectDocumentView: View {
 }
 
 
-private struct ChatCleanupPreview: Decodable {
+struct ChatCleanupPreview: Decodable, Equatable {
   let exclusiveBytes: Int64
   let messages, memories, preservable: Int
+  let canDelete, stoppedSchedule, stoppedTurn: Bool?
+  var canConfirmDeletion: Bool { canDelete == true || stoppedSchedule == true || stoppedTurn == true }
+  let review: String?
 }
 
 struct ChatCleanupView: View {
@@ -511,57 +613,75 @@ struct ChatCleanupView: View {
   @Environment(\.dismiss) private var dismiss
   let chat: Chat
   @State private var preview: ChatCleanupPreview?
+  @State private var ownerEpoch: Int64?
   @State private var keepMemories = false
   @State private var feedback = ""
   @State private var working = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      Text("删除聊天并清理？").font(.title2.weight(.semibold))
+      Text(appText("project_views.delete_chat_clear_50802b42b")).font(.title2.weight(.semibold))
       Text("「"+chat.title+"」"+(store.projects.first { $0.id == chat.project }.map { " · "+$0.name } ?? ""))
         .foregroundStyle(.secondary)
       if store.isChatRunning(chat.id) {
-        Label("此聊天的任务仍在运行，请等任务停止后再删除。",systemImage:"hourglass")
+        Label(appText("project_views.chat_still_running_e60e360ef"),systemImage:"hourglass")
           .foregroundStyle(.orange)
+      } else if preview?.stoppedSchedule == true {
+        Text(appText("project_views.schedule_chat_3b75e426f"))
+          .foregroundStyle(.orange)
+      } else if preview?.stoppedTurn == true {
+        Text(appText("project_views.round_stopped_1b622ac4a")).foregroundStyle(.orange)
+      } else if preview?.canDelete == false {
+        Text(appText("project_views.chat_still_f26cfd9e5")).foregroundStyle(.orange)
       }
       VStack(alignment: .leading, spacing: 12) {
-        Label("聊天消息与搜索索引", systemImage:"text.bubble")
-        Label("专属附件、草稿和文件快照", systemImage:"paperclip")
-        Label("来自这段聊天的记忆", systemImage:"person.crop.circle")
+        Label(appText("project_views.chat_messages_search_index_7292a08fe"), systemImage:"text.bubble")
+        Label(appText("project_views.exclusive_attachments_drafts_d_fcc9610c5"), systemImage:"paperclip")
+        Label(appText("project_views.memory_chat_cff837caa"), systemImage:"person.crop.circle")
         if let preview,preview.preservable > 0 {
-          Toggle("保留原作用域中的 \(preview.preservable) 条全局或项目记忆",isOn:$keepMemories)
+          Toggle(appText("project_views.keep_global_project_memories_efc9198b0", "\(preview.preservable)"),isOn:$keepMemories)
             .toggleStyle(.checkbox)
         }
       }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
       if let preview {
-        Text("预计清理 "+ByteCountFormatter.string(fromByteCount:preview.exclusiveBytes,countStyle:.file)+" 专属数据").font(.headline)
-        Text("已有 \(preview.messages) 条消息、\(preview.memories) 条来源记忆。按记录、草稿和独占内容计量，磁盘文件大小取决于数据库回收。")
+        Text(appText("chat.cleanup_estimate", ByteCountFormatter.string(fromByteCount:preview.exclusiveBytes,countStyle:.file))).font(.headline)
+        Text(appText("project_views.messages_source_memories_54eaf4c0d", "\(preview.messages)", "\(preview.memories)"))
           .font(.callout).foregroundStyle(.secondary)
-      } else if feedback.isEmpty {ProgressView("正在计算专属数据…").controlSize(.small)}
-      Text("项目文件与已执行命令的效果会保留。其他聊天仍在引用的内容及独立保存的记忆会保留。")
+      } else if feedback.isEmpty {ProgressView(appText("project_views.calculating_proprietary_data_3f0bebfc4")).controlSize(.small)}
+      Text(appText("project_views.effects_project_a96335343"))
         .font(.callout).foregroundStyle(.secondary)
       if !feedback.isEmpty {Text(feedback).foregroundStyle(.red)}
       HStack {
-        if preview == nil && !feedback.isEmpty {Button("重新计算",action:load)}
+        if preview == nil && !feedback.isEmpty {Button(appText("project_views.recalculations_99a713a13"),action:load)}
         Spacer()
-        SheetDismissButton("取消", dismiss: dismiss).keyboardShortcut(.cancelAction)
-        Button("删除并清理",role:.destructive){
+        SheetDismissButton(appText("common.cancel"), dismiss: dismiss).keyboardShortcut(.cancelAction)
+        Button(appText("project_views.delete_clear_566166daf"),role:.destructive){
+          guard ownerEpoch == store.identityEpoch, let preview, let review = preview.review,
+                preview.canConfirmDeletion else { return }
           working=true
-          store.deleteReviewedChats([chat],preserveMemories:keepMemories){count in
+          store.deleteReviewedChats([chat],preserveMemories:keepMemories,reviews:[chat.id:review],
+                                    stoppedSchedule:preview.stoppedSchedule == true, stoppedTurn:preview.stoppedTurn == true){count in
             working=false
-            if count==1 {dismiss()} else {feedback="未能删除聊天，请核对正在运行的任务或本地存储状态。"}
+            if count==1 {dismiss()} else {
+              self.preview=nil
+              feedback=appText("project_views.chat_status_changed_196270f36")
+            }
           }
-        }.disabled(preview == nil || store.isChatRunning(chat.id))
+        }.disabled(ownerEpoch != store.identityEpoch || preview?.review == nil ||
+          preview?.canConfirmDeletion != true || store.isChatRunning(chat.id))
           .accessibilityIdentifier("chat.cleanup.confirm")
       }.disabled(working)
     }.padding(28).frame(width:590).interactiveDismissDisabled(working).onAppear(perform:load)
+      .onChange(of:store.identityEpoch){_,_ in dismiss()}
   }
 
   private func load(){
     feedback=""
-    store.workspaceRequest(["op":"chats.cleanup.preview","id":chat.id],as:ChatCleanupPreview.self){reply in
+    ownerEpoch=store.identityEpoch
+    keepMemories=false
+    store.workspaceRequest(["op":"chats.cleanup.preview","id":chat.id,"review":true],as:ChatCleanupPreview.self){reply in
       preview=reply.data
-      if !reply.ok {feedback="无法计算该聊天的独占数据。"}
+      if !reply.ok || preview?.review == nil {preview=nil;feedback=appText("project_views.couldnt_calculate_data_used_only_822fd5eee")}
     }
   }
 }

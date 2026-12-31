@@ -54,6 +54,7 @@ struct fixture {
     atomic_uint bodies[2];
     unsigned opens, closes, approvals, model_requests, order;
     unsigned approval_order, pending_order, effect_order, pair_saves;
+    unsigned expected_timeout;
     unsigned save_failures, ack_saves, callback_count;
     int effect, parallel_mode, deny_approval, cancel_after_prepare, legacy;
     int cancel, null_ticket, null_output, invalid_utf8, embedded_role;
@@ -163,6 +164,7 @@ static ah_status call_tool(void *user,const char *name,J *args,const ah_hooks *h
     CHECK(!f->cancel_after_prepare);
     unsigned slot=same(name,"put")?1:(unsigned)json_object_get_int(field(args,"slot"));
     CHECK(slot>=1&&slot<=2&&cap>=64&&timeout&&hooks&&hooks->now_ms);
+    if(f->expected_timeout)CHECK(timeout==f->expected_timeout);
     ticket *t=&f->tickets[slot-1];CHECK(f->legacy||(t->prepared==1&&!t->finished));
     if(f->parallel_mode) {
         CHECK(!pthread_equal(pthread_self(),f->coordinator));
@@ -406,9 +408,53 @@ static void parallel_contracts(void) {
     CHECK(f.tickets[0].returned==1&&f.tickets[0].finished==1&&atomic_load(&f.bodies[0])==1);
     CHECK(f.tickets[1].prepared==1&&f.tickets[1].finished==1&&!f.tickets[1].returned&&!atomic_load(&f.bodies[1])&&f.tickets[1].disposition==AH_RESERVATION_NOT_DISPATCHED);end(&f);
 }
+static uint64_t window_clock(void *user) {
+    fixture *f=user;
+    return f->approvals?1001:1000;
+}
+static void effect_windows(void) {
+    fixture f;
+    ah_tool_reservation_v2 service;
+    const char *labels[]={"short effect window before prepare",
+        "approval consumes remaining effect window", "exact effect window",
+        "read-only calls retain clipped timeout"};
+    for(unsigned i=0;i<4;i++){
+        begin(&f,labels[i],i!=3,0);
+        service.base=f.service;
+        service.base.abi_version=AH_TOOL_RESERVATION_ABI_V2;
+        service.base.struct_size=sizeof service;
+        service.flags=AH_RESERVE_EFFECT_WINDOW;
+        f.options.reservation=&service.base;
+        f.agent.base.hooks.now_ms=window_clock;
+        f.agent.base.limits.task_timeout_ms=i==3?1000:4999+i;
+        f.expected_timeout=i==3?1000:5000;
+        expect(&f,i<2?AH_BUDGET:AH_DONE);
+        ticket *t=&f.tickets[0];
+        CHECK(f.approvals==(i==1||i==2));
+        CHECK(t->prepared==(i!=0)&&t->finished==t->prepared);
+        CHECK(t->returned==(i>=2)&&atomic_load(&f.bodies[0])==(i>=2));
+        if(i<2){
+            CHECK(!f.pending_order&&!f.effect_order);
+            if(i==1)CHECK(t->disposition==AH_RESERVATION_NOT_DISPATCHED&&t->finish_status==AH_BUDGET);
+            J *state=snapshot(&f);
+            CHECK(!field(state,"pending")&&!field(state,AH_PENDING_OPERATION_KEY));
+            json_object_put(state);
+        }
+        end(&f);
+    }
+}
 static void invalid_api(void) {
     fixture f;begin(&f,"invalid service/wrapper fails before session open and model",0,0);
     CHECK(ah_tool_reservation_valid(NULL)&&ah_tool_reservation_valid(&f.service));
+    ah_tool_reservation_v2 bad={f.service,AH_RESERVE_EFFECT_WINDOW|2u};
+    bad.base.abi_version=AH_TOOL_RESERVATION_ABI_V2;
+    bad.base.struct_size=sizeof bad;
+    CHECK(!ah_tool_reservation_valid(&bad.base));
+    bad.flags=0;
+    CHECK(!ah_tool_reservation_valid(&bad.base));
+    bad.flags=AH_RESERVE_EFFECT_WINDOW;
+    bad.base.finish=NULL;
+    CHECK(!ah_tool_reservation_valid(&bad.base));
     f.service.abi_version++;CHECK(!ah_tool_reservation_valid(&f.service));expect(&f,AH_FAILED);f.service.abi_version=AH_TOOL_RESERVATION_ABI;
     f.service.struct_size=0;expect(&f,AH_FAILED);f.service.struct_size=sizeof f.service;
     f.service.returned=NULL;expect(&f,AH_FAILED);f.service.returned=returned;
@@ -424,6 +470,7 @@ int main(int argc,char **argv) {
         return 0;
     }
     serial_contracts();save_contracts();parallel_prepare_cancel();embedded_role_contract();parallel_contracts();invalid_api();
+    effect_windows();
     fixture legacy;begin(&legacy,"NULL reservation explicitly retains legacy Loop execution",0,0);
     legacy.legacy=1;legacy.options.reservation=NULL;expect(&legacy,AH_DONE);
     CHECK(!legacy.callback_count&&atomic_load(&legacy.bodies[0])==1&&legacy.tickets[0].saved_pair);

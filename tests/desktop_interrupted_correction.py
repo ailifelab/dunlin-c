@@ -76,6 +76,8 @@ def worker(library, root, port, mode, token=""):
         "start": [(write_args(FIRST, BEFORE), BEFORE), (write_args(FINAL, BEFORE), FIRST)],
         "retry": [(write_args(FINAL, FIRST), FIRST)],
     }.get(mode, [])
+    if root.name == "crash" and mode == "resume":
+        expected = [(write_args(FINAL, FIRST), FIRST)]
     if root.name in SAVED_SIBLING_CASES and mode == "resume":
         current = EXTERNAL if root.name == "saved-sibling-external" else FIRST
         expected = [(write_args(FINAL, BEFORE), current)]
@@ -218,7 +220,7 @@ class Peer(BaseHTTPRequestHandler):
         if step == 3:
             saved = checkpoint(fixture.root)
             assert saved["active"] and not saved.get("pending"), saved
-            assert saved["repair"]["phase"] == "sent" and saved["repair"]["id"] == "stale-write", saved
+            assert saved["repair"]["phase"] == "used" and saved["repair"]["kind"] == "observation" and saved["repair"]["id"] == "stale-write", saved
             fixture.receipts = [tools["first-write"], tools["stale-write"]]
             fixture.interrupted_file = file_stamp(target)
             assert fixture.interrupted_file[0] == FIRST.encode()
@@ -393,7 +395,7 @@ def saved_sibling(library, root, target, peer, command, invoke):
             assert read_outcomes(library, root) == []
             with conn:
                 conn.execute("UPDATE tool_records SET result=? WHERE call_id='first-write'", (written["content"],))
-        assert read_outcomes(library, root) == [interrupted]
+            assert read_outcomes(library, root) == [interrupted]
 
     result = invoke("resume")
     closed = checkpoint(root)
@@ -440,7 +442,10 @@ def saved_pending_effect(library, root, target, peer, command, invoke):
     assert saved["pending"] == "first-write" and stamp[0] == FIRST.encode()
     [unknown] = invoke("inspect")["outcomes"]
     assert unknown["requiresRecovery"] and not unknown.get("resumeRun") and not unknown.get("retryRun")
-    assert checkpoint(root) == saved and len(peer.requests) == 2 and file_stamp(target) == stamp
+    actual = checkpoint(root)
+    assert actual["status"] == 5 and "replay" in actual["detail"]
+    assert actual == dict(saved, status=5, detail=actual["detail"])
+    assert len(peer.requests) == 2 and file_stamp(target) == stamp
     result = invoke("resume")
     assert result["result"]["status"] == "unknown" and not result["starts"] and not result["approvals"]
     assert len(peer.requests) == 2 and file_stamp(target) == stamp
@@ -482,14 +487,20 @@ def scenario(library, root, name):
                             start.kill()
                         peer.release.set()
                 active = checkpoint(root)
-                assert active["active"] and active["repair"]["phase"] == "sent", active
+                assert active["active"] and active["repair"]["phase"] == "used", active
                 premature = invoke("stale", active["_dunlin_run"])
                 assert premature["result"]["status"] == "busy", premature
                 assert not premature["approvals"] and not premature["starts"]
-                assert checkpoint(root)["repair"]["phase"] == "sent"
+                assert checkpoint(root)["repair"]["phase"] == "used"
                 settled = invoke("resume")
-                assert settled["result"]["status"] == "failed" and settled["result"]["text"] == CONSUMED, settled
-                assert not settled["approvals"] and not settled["starts"], settled
+                assert settled["result"]["status"] == "completed" and settled["result"]["text"] == ANSWER, settled
+                assert settled["approvals"] == [write_args(FINAL, FIRST)]
+                assert settled["starts"] == ["retry-read", "retry-write"]
+                assert sorted(row["call"] for row in settled["receipts"]) == ["first-write","retry-write"]
+                assert len(peer.requests) == 6 and target.read_bytes() == FINAL.encode()
+                assert not checkpoint(root)["active"]
+                print("PASS explicit resume after model interruption preserved the original write and authorized only the edit")
+                return True
             else:
                 initial = invoke("start")
                 assert initial["result"]["status"] == "failed" and initial["result"].get("retryRun"), initial
@@ -504,12 +515,12 @@ def scenario(library, root, name):
             assert first_receipt["call"] == "first-write" and first_receipt["state"] == "applied", first_receipt
             saved = checkpoint(root)
             assert not saved["active"] and not saved.get("pending"), saved
-            assert saved["rounds"] == 2 and saved["repair"]["phase"] == "sent", saved
+            assert saved["rounds"] == 2 and saved["repair"]["phase"] == "used" and saved["repair"]["kind"] == "observation", saved
             check_prefix(saved["messages"], peer.receipts)
             failed = settled["outcomes"][-1]
             token = failed["retryRun"]
             assert failed["canContinue"] and token == saved["_dunlin_run"], failed
-            print(f"{name}: durable sent checkpoint; cold outcome {failed['detail']!r}; "
+            print(f"{name}: durable failure observation; cold outcome {failed['detail']!r}; "
                   f"{saved['rounds']} rounds; retryRun available", flush=True)
 
             def assert_inert():

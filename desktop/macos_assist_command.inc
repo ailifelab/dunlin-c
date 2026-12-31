@@ -1,20 +1,128 @@
+#include "macos_docker_query.h"
+
+typedef enum { assisted_local, assisted_session, assisted_ssh } assisted_scope;
+
+/* 远端路径不交给本机 realpath。目录创建只接受明确的数据区子路径，
+ * 避免跟随 cd、环境变量或选项切换写入目标。 */
+static int assisted_data_path(const char *word){
+ const char *roots[]={"/home/","/Users/","/srv/","/tmp/","/var/tmp/"};
+ for(size_t i=0;i<sizeof roots/sizeof *roots;i++){
+  size_t n=strlen(roots[i]);
+  if(strncmp(word,roots[i],n))continue;
+  const char *relative=word+n;
+  if(!strncmp(roots[i],"/home/",6)||!strcmp(roots[i],"/Users/")){
+   if(!strchr(relative,'/'))return 0;
+  }
+  return path_ok(relative,0)&&!strstr(word,"/.")&&!strpbrk(word,"*?[]{}~\n\r")&&
+      !credential_path(word)&&!git_control_path(word);
+ }
+ return 0;
+}
+
+static int assisted_ssh_query(J *words){
+ size_t n=json_object_array_length(words);
+ const char *program=probe_arg(words,0),*first=n>1?probe_arg(words,1):"";
+ const char *second=n>2?probe_arg(words,2):"";
+ if(!strcmp(program,"command"))
+  return n==3&&!strcmp(first,"-v")&&*second&&*second!='-'&&
+   strspn(second,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")==strlen(second);
+ if(strcmp(program,"docker")&&strcmp(program,"/usr/bin/docker"))return 0;
+ if(dc_docker_query(words,1))return 1;
+ return !strcmp(first,"compose")&&!strcmp(second,"config")&&n==4&&!strcmp(probe_arg(words,3),"--services");
+}
+
+/* 按工具效果约束参数。持久会话和远程命令共用文本、元数据和管道规则，
+ * 不把本机隔离执行器可运行的脚本、安装或覆盖操作推给远端。 */
+static int assisted_observation(const char *leaf,J *words,assisted_scope scope,int piped){
+ size_t n=json_object_array_length(words);
+ /* 过滤器只消费输入流。其他查询只能作为管道首段，防止把写入器当成过滤器。 */
+ static const struct {const char *program,*flags;int filter;} reads[]={
+  {"wc","clwmL",1},{"grep","EFivnchqsxw",1},{"cat","benstuv",1},{"head","cnqv",1},
+  {"tail","cnqv",1},{"cut","bcdfsv",1},{"tr","cdst",1},
+  {"stat","Lft",0},{"id","ugGnrz",0},{"shasum","a",0},{"sha256sum","bt",0},
+  {"sha512sum","bt",0},{"md5sum","bt",0},{"cksum","",0},{"cmp","sl",0},
+  {"basename","",0},{"dirname","",0},{"realpath","emqs",0},{"which","a",0},
+  {"ls","lahsdFirtun0123456789",0},{"du","ahsd0123456789",0},{"pwd","LP",0},
+  {"uname","amsnriv",0},{"whoami","",0},{"df","ahi",0},{"uptime","",0},
+  {"echo","n",0},{"true","",0},{"false","",0}
+ };
+ for(size_t i=0;i<sizeof reads/sizeof *reads;i++){
+  if(strcmp(leaf,reads[i].program))continue;
+  if(piped&&!reads[i].filter)return 0;
+  if(scope==assisted_local)return 1;
+  for(size_t j=1;j<n;j++){
+   const char *word=probe_arg(words,j);
+   if(word[0]!='-'||!word[1]||!strcmp(word,"--"))continue;
+   if(scope==assisted_ssh&&!strcmp(leaf,"ls")&&!strcmp(word,"--time-style=long-iso"))continue;
+   if(strspn(word+1,reads[i].flags)!=strlen(word+1))return 0;
+  }
+  return 1;
+ }
+ if(piped)return scope==assisted_local&&!strcmp(leaf,"uniq");
+ if(!strcmp(leaf,"hostname")||!strcmp(leaf,"date"))return n==1||(scope==assisted_local&&!strcmp(leaf,"date"));
+ if(scope==assisted_local&&(!strcmp(leaf,"printf")||!strcmp(leaf,"test")))return 1;
+ if(!strcmp(leaf,"printf")){
+  const char *format=n>1?probe_arg(words,1):"";
+  return (n==2&&*format&&*format!='-'&&!strpbrk(format,"%\\"))||
+         (n==3&&!strcmp(format,"%s"));
+ }
+ if(!strcmp(leaf,"test")){
+  const char *op=n==3?probe_arg(words,1):"";
+  return op[0]=='-'&&op[1]&&!op[2]&&strchr("efdrwxsz",op[1])&&*probe_arg(words,2)!='-';
+ }
+ return 0;
+}
+
+/* 仅允许系统 Base64 读取工作区路径并写入工作区。私有副本沿用原有路径映射。 */
+static int assisted_base64(J *words,const char *root){
+ if(!root||json_object_array_length(words)!=5||
+    strcmp(probe_arg(words,1),"-i")||strcmp(probe_arg(words,3),"-o"))return 0;
+ size_t n=strlen(root);
+ for(size_t i=2;i<=4;i+=2){
+  const char *path=probe_arg(words,i);
+  if(*path=='/'){
+   if(strncmp(path,root,n)||path[n]!='/')return 0;
+   path+=n+1;
+  }else if(!strncmp(path,"./",2))path+=2;
+  if(!path_ok(path,0)||*path=='-'||credential_path(path)||git_control_path(path))return 0;
+ }
+ return 1;
+}
+
 /* Approval only. Never execute the parser's copy or downgrade an effect to a
  * read. Remote shells and persistent sessions have no fresh local sandbox. */
-static int assisted_words(J *words,int restricted,const char *root){
+static int assisted_words(J *words,assisted_scope restricted,const char *root,int piped,int *creates){
  if(!json_object_is_type(words,json_type_array)||!json_object_array_length(words))return 0;
  const char *program=probe_arg(words,0);
  if(!program||!*program)return 0;
+ size_t count=json_object_array_length(words);
+ if(!piped&&restricted==assisted_ssh){
+  if(!strcmp(program,"cd"))return count==2&&assisted_data_path(probe_arg(words,1));
+  if(assisted_ssh_query(words))return 1;
+ }
  const char *leaf=strrchr(program,'/');
  if(leaf&&strncmp(program,"/bin/",5)&&strncmp(program,"/usr/bin/",9))return 0;
  if(leaf&&strchr(program+(program[1]=='b'?5:9),'/'))return 0;
  leaf=leaf?leaf+1:program;
- static const char *const inspect[]={"ls","du","pwd","uname","whoami","id","df","uptime","date","wc","head","tail","stat","echo","true","false"};
- static const char *const local[]={"cat","git","rg","grep","sed","awk","sort","uniq","cut","diff","cmp","file","find","mkdir","touch","cp","mv","rm","rmdir","make","cmake","ninja","swift","swiftc","clang","cc","gcc","xcodebuild","go","cargo","npm","npx","pnpm","yarn","python","python3","pytest","ruby","java","javac","curl","tar","zip","unzip","shasum","printf","cd","test","which","realpath","dirname","basename","tr","tee","jq"};
- int known=0;
- for(size_t i=0;i<sizeof inspect/sizeof *inspect;i++)if(!strcmp(leaf,inspect[i]))known=1;
- if(!restricted)for(size_t i=0;i<sizeof local/sizeof *local;i++)if(!strcmp(leaf,local[i]))known=1;
+ int directory=!piped&&restricted==assisted_ssh&&!strcmp(leaf,"mkdir");
+ if(directory){
+  size_t start=count>1&&!strcmp(probe_arg(words,1),"-p")?2:1;
+  if(start==count)return 0;
+  for(size_t i=start;i<count;i++)if(!assisted_data_path(probe_arg(words,i)))return 0;
+  if(creates)*creates=1;
+  return 1;
+ }
+ int known=assisted_observation(leaf,words,restricted,piped);
+ if(!known&&!restricted&&!piped){
+  static const char *const local[]={
+   "git","rg","sed","awk","sort","uniq","diff","file","find","mkdir","touch","cp","mv","rm",
+   "rmdir","make","cmake","ninja","swift","swiftc","clang","cc","gcc","xcodebuild","go",
+   "cargo","npm","npx","pnpm","yarn","python","python3","pytest","ruby","java","javac",
+   "curl","tar","zip","unzip","cd","tee","jq"
+  };
+  for(size_t i=0;i<sizeof local/sizeof *local;i++)if(!strcmp(leaf,local[i]))known=1;
+ }
  if(!known)return 0;
- if(restricted&&(!strcmp(leaf,"date")||!strcmp(leaf,"stat")||!strcmp(leaf,"id"))&&json_object_array_length(words)>1)return 0;
  for(size_t i=1;i<json_object_array_length(words);i++){
   const char *word=probe_arg(words,i);
   if(!word||credential_path(word)||git_control_path(word)||strstr(word,"../")||!strcmp(word,"..")||strstr(word,"/.."))return 0;
@@ -28,7 +136,7 @@ static int assisted_words(J *words,int restricted,const char *root){
   }
   if(restricted){
    if(strpbrk(word,"*?[]{}~\n\r")||strstr(word,"/etc/")||strstr(word,"/proc/")||strstr(word,"/dev/"))return 0;
-   if(*word=='-'&&strspn(word,"-lahsdFirtun0123456789")!=strlen(word))return 0;
+   if(*word=='/'&&!assisted_data_path(word))return 0;
   }else if(*word=='/'&&(!root||strncmp(word,root,strlen(root))||
             (word[strlen(root)]&&word[strlen(root)]!='/'))&&strcmp(word,"/dev/null"))return 0;
  }
@@ -40,7 +148,7 @@ static int snapshot_operand(const char *word,const char *root){
 }
 /* Keep input producers visible together with an unverified consumer. Only
  * permit simple inspection filters to consume a pipeline automatically. */
-static const char *assisted_reason(char *part,int restricted,const char *root,int piped){
+static const char *assisted_reason(char *part,assisted_scope restricted,const char *root,int piped,int *creates){
  if(!restricted)for(char *p=part;*p;p++){
   if(*p=='*'&&p>part&&p[-1]=='/'&&(!p[1]||strchr(" \t",p[1]))) *p='@';
  }
@@ -49,15 +157,8 @@ static const char *assisted_reason(char *part,int restricted,const char *root,in
  J *words=item?get(item,"argv"):NULL;
  const char *reason="syntax";
  if(item&&!json_object_array_length(get(item,"statusVariables"))){
-  int safe=assisted_words(words,restricted,root);
+  int safe=assisted_words(words,restricted,root,piped,creates);
   reason=safe?NULL:restricted?"remote":"scope";
-  if(safe&&piped){
-   const char *program=probe_arg(words,0),*leaf=strrchr(program,'/');
-   leaf=leaf?leaf+1:program;
-   const char *filters[]={"grep","wc","head","tail","cut","tr","cat","uniq"};
-   reason="pipeline";
-   for(size_t j=0;j<sizeof filters/sizeof *filters;j++)if(!strcmp(leaf,filters[j]))reason=NULL;
-  }
   if(!safe)for(size_t j=1;j<json_object_array_length(words);j++){
    const char *word=probe_arg(words,j);
    if(credential_path(word)){reason="credential";break;}
@@ -71,7 +172,7 @@ static const char *assisted_reason(char *part,int restricted,const char *root,in
 /* Only split shell lists at unquoted top-level boundaries. The offsets refer
  * to the original UTF-8 input, never the copy used for classification. A
  * compound shell grammar we cannot delimit must remain visible in full. */
-static int assisted_list(const char *command,int restricted,const char *root,J **review){
+static int assisted_list(const char *command,assisted_scope restricted,const char *root,J **review,int *creates){
  if(review)*review=NULL;
  if(!command||!*command||strlen(command)>16384)return 0;
  char *copy=strdup(command);
@@ -132,7 +233,7 @@ static int assisted_list(const char *command,int restricted,const char *root,J *
    const char *syntax[]={"if","then","elif","else","fi","while","until","do","done","for","case","esac","function","select","alias","eval","source",".","exec","trap","set"};
    for(size_t j=0;j<sizeof syntax/sizeof *syntax;j++)
     if(strlen(syntax[j])==n&&!memcmp(part,syntax[j],n))goto uncertain;
-   const char *reason=assisted_reason(part,restricted,root,piped);
+   const char *reason=assisted_reason(part,restricted,root,piped,creates);
    if(!problem)problem=reason;
    if(!pipe&&problem){
     J *row=json_object_new_object();
@@ -164,18 +265,318 @@ static int assisted_list(const char *command,int restricted,const char *root,J *
 uncertain:
  free(copy);json_object_put(items);return 0;
 }
-static int assisted_command(J *args,int restricted,const char *root,J **review){
+static int assisted_command(const char *name,J *args,assisted_scope restricted,const char *root,J **review,int *creates){
  const char *command=str(args,"command");
- if(command)return assisted_list(command,restricted,root,review);
+ if(command)return assisted_list(command,restricted,root,review,creates);
  J *words=dc_literal_command_argv("exec",args);
- int ok=assisted_words(words,restricted,root);json_object_put(words);return ok;
+ int ok=!strcmp(name,"exec")&&literal_argv_valid(words)&&restricted==assisted_local&&!strcmp(probe_arg(words,0),"/usr/bin/base64")
+  ?assisted_base64(words,root):assisted_words(words,restricted,root,0,creates);
+ json_object_put(words);return ok;
+}
+/* 解析 shell 文本中的 heredoc 边界，供风险扫描与路径改写跳过字面正文。
+ * 只接受能确定结束行的写法；遇到不支持的语法返回 0，调用方保留原文。 */
+typedef struct { size_t body_start,body_end,header_start,header_end; int quoted; } mac_heredoc_span;
+#define MAC_HEREDOC_MAX 8
+static int mac_heredoc_spans(const char *source,mac_heredoc_span spans[],size_t max,size_t *count){
+ *count=0;
+ if(!source)return 0;
+ size_t n=strlen(source);
+ if(!n||n>65536)return 0;
+ size_t pos=0;
+ while(pos<n){
+  size_t line_start=pos,header_end=pos;
+  char quote=0;int comment=0;
+  struct { char delimiter[129]; int quoted,strip_tabs; } pending[MAC_HEREDOC_MAX];
+  size_t pending_count=0;
+  while(pos<n){
+   char c=source[pos];
+   if(comment){if(c=='\n')break;pos++;continue;}
+   if(quote=='\''){
+    if(c=='\n')return 0;
+    if(c=='\'')quote=0;
+    pos++;continue;
+   }
+   if(quote=='"'){
+    if(c=='\\'){if(pos+1>=n||source[pos+1]=='\n')return 0;pos+=2;continue;}
+    if(c=='\n')return 0;
+    if(c=='"')quote=0;
+    pos++;continue;
+   }
+   if(c=='\n')break;
+   if(c=='\\'){if(pos+1>=n||source[pos+1]=='\n')return 0;pos+=2;continue;}
+   if(c=='\''||c=='"'){quote=c;pos++;continue;}
+   if(c=='#'&&(pos==line_start||source[pos-1]==' '||source[pos-1]=='\t'||source[pos-1]==';'||source[pos-1]=='&'||source[pos-1]=='|')){comment=1;pos++;continue;}
+   if(c=='<'&&pos+1<n&&source[pos+1]=='<'){
+    if(pos+2<n&&source[pos+2]=='<')return 0;
+    size_t q=pos+2;int strip=0;
+    if(q<n&&source[q]=='-'){strip=1;q++;}
+    while(q<n&&(source[q]==' '||source[q]=='\t'))q++;
+    if(q>=n||source[q]=='\n')return 0;
+    char delimiter[129];size_t length=0;int quoted=0;
+    while(q<n){
+     char d=source[q];
+     if(d==' '||d=='\t'||d=='\n'||strchr(";|&<>()",d))break;
+     if(d=='\''||d=='"'){
+      char end=d;quoted=1;q++;
+      while(q<n&&source[q]!=end){
+       if(source[q]=='\n')return 0;
+       if(end=='"'&&source[q]=='\\'){if(q+1>=n||source[q+1]=='\n')return 0;q++;}
+       if(length>=128)return 0;
+       delimiter[length++]=source[q++];
+      }
+      if(q>=n)return 0;
+      q++;continue;
+     }
+     if(d=='\\'){
+      quoted=1;if(q+1>=n||source[q+1]=='\n')return 0;
+      if(length>=128)return 0;
+      delimiter[length++]=source[q+1];q+=2;continue;
+     }
+     if((unsigned char)d<32||d==127)return 0;
+     if(length>=128)return 0;
+     delimiter[length++]=d;q++;
+    }
+    if(!length||pending_count>=MAC_HEREDOC_MAX)return 0;
+    delimiter[length]=0;
+    pending[pending_count].strip_tabs=strip;
+    pending[pending_count].quoted=quoted;
+    memcpy(pending[pending_count].delimiter,delimiter,length+1);
+    pending_count++;pos=q;continue;
+   }
+   pos++;
+  }
+  header_end=pos;
+  if(quote)return 0;
+  if(!pending_count){if(pos<n)pos++;continue;}
+  if(pos>=n)return 0;
+  pos++;
+  for(size_t k=0;k<pending_count;k++){
+   size_t body_start=pos;int found=0;
+   while(pos<=n){
+    size_t line=pos,end=pos;
+    while(end<n&&source[end]!='\n')end++;
+    size_t compare=line;
+    if(pending[k].strip_tabs)while(compare<end&&source[compare]=='\t')compare++;
+    size_t length=strlen(pending[k].delimiter);
+    if(end-compare==length&&!memcmp(source+compare,pending[k].delimiter,length)){
+     size_t body_end=end<n?end+1:n;
+     if(*count>=max)return 0;
+     spans[(*count)++]=(mac_heredoc_span){body_start,body_end,line_start,header_end,pending[k].quoted};
+     pos=body_end;found=1;break;
+    }
+    if(end>=n)break;
+    pos=end+1;
+   }
+   if(!found)return 0;
+  }
+ }
+ return 1;
+}
+/* 只有带引号分隔符、由数据写入/过滤程序消费的 heredoc 正文才是字面数据；
+ * 解释器 stdin、管道、命令替换或未引号分隔符继续按原命令扫描。 */
+static int mac_heredoc_data_header(const char *source,const mac_heredoc_span *span){
+ const char *p=source+span->header_start,*end=source+span->header_end;
+ char quote=0;int comment=0;
+ for(const char *q=p;q<end;q++){
+  char c=*q;
+  if(comment)break;
+  if(quote=='\''){if(c=='\'')quote=0;continue;}
+  if(quote=='"'){
+   if(c=='\\'){if(q+1>=end)return 0;q++;continue;}
+   if(c=='"')quote=0;
+   else if(c=='`'||(c=='$'&&q+1<end&&q[1]=='('))return 0;
+   continue;
+  }
+  if(c=='\\'){if(q+1>=end)return 0;q++;continue;}
+  if(c=='\''||c=='"'){quote=c;continue;}
+  if(c=='#'&&(q==p||q[-1]==' '||q[-1]=='\t'||q[-1]==';'||q[-1]=='&'||q[-1]=='|')){comment=1;break;}
+  if(c=='`'||(c=='$'&&q+1<end&&q[1]=='('))return 0;
+  if(c==';'||c=='|'||c=='&'||c=='('||c==')'||c=='{'||c=='}')return 0;
+ }
+ if(quote)return 0;
+ const char *q=p;
+ while(q<end&&(*q==' '||*q=='\t'))q++;
+ const char *start=q;
+ while(q<end&&*q!=' '&&*q!='\t'&&!strchr("<>;|&()",*q))q++;
+ size_t length=(size_t)(q-start);
+ if(!length||length>128)return 0;
+ char name[129];memcpy(name,start,length);name[length]=0;
+ if(strchr(name,'\'')||strchr(name,'"')||strchr(name,'\\'))return 0;
+ const char *base=strrchr(name,'/');base=base?base+1:name;
+ static const char *const data[]={"cat","tee","head","tail","wc","grep","sort","uniq","tr","cut",
+  "base64","shasum","sha256sum","md5sum","cksum","diff","jq","printf"};
+ for(size_t i=0;i<sizeof data/sizeof *data;i++)if(!strcmp(base,data[i]))return 1;
+ return 0;
+}
+/* 敏感扫描用：把已确认的数据 heredoc 正文替换为空白；无法确认返回 NULL，
+ * 调用方按原文扫描，保持原有保守判定。 */
+static char *mac_shell_without_data_heredocs(const char *source){
+ mac_heredoc_span spans[MAC_HEREDOC_MAX];
+ size_t count=0;
+ if(!source||!mac_heredoc_spans(source,spans,MAC_HEREDOC_MAX,&count)||!count)return NULL;
+ for(size_t i=0;i<count;i++)
+  if(!spans[i].quoted||!mac_heredoc_data_header(source,&spans[i]))return NULL;
+ char *copy=strdup(source);
+ if(!copy)return NULL;
+ for(size_t i=0;i<count;i++)
+  for(size_t at=spans[i].body_start;at<spans[i].body_end;at++)
+   if(copy[at]!='\n')copy[at]=' ';
+ return copy;
+}
+/* 隔离执行器只看到私有工作树，命令中的工程绝对路径必须改写到快照内。
+ * 仅改写命令行中的完整工程路径操作数；heredoc 正文、注释和 echo/printf/
+ * cd 等可能影响输出或工作目录的命令保持原样，失败时返回 NULL 不做改写。 */
+static char *mac_local_shell_map(const char *command,const char *root){
+ if(!command||!root||root[0]!='/'||!root[1])return NULL;
+ size_t n=strlen(command),r=strlen(root);
+ if(!n||n>16384||!strstr(command,root))return NULL;
+ mac_heredoc_span spans[MAC_HEREDOC_MAX];
+ size_t span_count=0;
+ if(!mac_heredoc_spans(command,spans,MAC_HEREDOC_MAX,&span_count))return NULL;
+ char *out=malloc(n+1);
+ if(!out)return NULL;
+ size_t used=0,at=0,next_span=0;
+ int first=1,changed=0;
+ while(at<n){
+  if(next_span<span_count&&at==spans[next_span].body_start){
+   size_t end=spans[next_span].body_end;
+   memcpy(out+used,command+at,end-at);used+=end-at;at=end;
+   next_span++;first=1;continue;
+  }
+  char c=command[at];
+  if(c=='\n'){out[used++]=c;at++;first=1;continue;}
+  if(c==' '||c=='\t'){out[used++]=c;at++;continue;}
+  if(c==';'||c=='&'||c=='|'){
+   if((c=='&'||c=='|')&&at+1<n&&command[at+1]==c){out[used++]=c;out[used++]=c;at+=2;}
+   else{out[used++]=c;at++;}
+   first=1;continue;
+  }
+  if(c=='('||c==')'||c=='{'||c=='}'){free(out);return NULL;}
+  if(c=='<'||c=='>'){out[used++]=c;at++;continue;}
+  if(c=='#'&&(at==0||command[at-1]==' '||command[at-1]=='\t'||command[at-1]=='\n'||
+     command[at-1]==';'||command[at-1]=='&'||command[at-1]=='|')){
+   while(at<n&&command[at]!='\n'){
+    if(next_span<span_count&&at==spans[next_span].body_start)break;
+    out[used++]=command[at++];
+   }
+   continue;
+  }
+  size_t start=at;char quote=0;
+  while(at<n){
+   if(next_span<span_count&&at==spans[next_span].body_start)break;
+   char d=command[at];
+   if(quote=='\''){
+    if(d=='\n'){free(out);return NULL;}
+    if(d=='\'')quote=0;
+    at++;continue;
+   }
+   if(quote=='"'){
+    if(d=='\\'){if(at+1>=n||command[at+1]=='\n'){free(out);return NULL;}at+=2;continue;}
+    if(d=='\n'){free(out);return NULL;}
+    if(d=='`'||(d=='$'&&at+1<n&&command[at+1]=='(')){free(out);return NULL;}
+    if(d=='"')quote=0;
+    at++;continue;
+   }
+   if(d=='\\'){if(at+1>=n||command[at+1]=='\n'){free(out);return NULL;}at+=2;continue;}
+   if(d=='\''||d=='"'){quote=d;at++;continue;}
+   if(d=='`'||(d=='$'&&at+1<n&&command[at+1]=='(')){free(out);return NULL;}
+   if(d==' '||d=='\t'||d=='\n'||d==';'||d=='&'||d=='|'||d=='<'||d=='>'||
+      d=='('||d==')'||d=='{'||d=='}')break;
+   at++;
+  }
+  if(quote||at==start){free(out);return NULL;}
+  size_t end=at;
+  if(first){
+   if(memchr(command+start,'\'',end-start)||memchr(command+start,'"',end-start)||
+      memchr(command+start,'\\',end-start)){free(out);return NULL;}
+   size_t length=end-start;
+   if(length>128){free(out);return NULL;}
+   char name[129];memcpy(name,command+start,length);name[length]=0;
+   const char *base=strrchr(name,'/');base=base?base+1:name;
+   if(!strcmp(base,"echo")||!strcmp(base,"printf")||!strcmp(base,"cd")||
+      !strcmp(base,"eval")||!strcmp(base,"exec")||!strcmp(base,"source")||
+      !strcmp(base,".")||!strcmp(base,"trap")||!strcmp(base,"set")){free(out);return NULL;}
+   first=0;
+   memcpy(out+used,command+start,length);used+=length;continue;
+  }
+  size_t content=start;char lead=0;
+  if(content<end&&(command[content]=='\''||command[content]=='"')){lead=command[content];content++;}
+  size_t content_length=end-content;
+  int map=content_length>=r&&!memcmp(command+content,root,r);
+  size_t after=content+r;
+  if(map&&after<end){
+   char next=command[after];
+   if(next!='/'&&!(lead&&next==lead&&after+1==end))map=0;
+  }
+  if(map){
+   size_t content_end=end;
+   if(lead&&content_end>content&&command[content_end-1]==lead)content_end--;
+   for(size_t k=after;k+2<content_end;k++){
+    if(command[k]!='/'||command[k+1]!='.'||command[k+2]!='.')continue;
+    if(k+3==content_end||command[k+3]=='/'){free(out);return NULL;}
+   }
+   if(lead)out[used++]=lead;
+   out[used++]='.';
+   memcpy(out+used,command+after,end-after);used+=end-after;
+   changed=1;
+  }else{
+   memcpy(out+used,command+start,end-start);used+=end-start;
+  }
+ }
+ out[used]=0;
+ if(!changed){free(out);return NULL;}
+ return out;
+}
+/* 换行只允许出现在单引号脚本内部。只在校验副本上换成空格，复用严格取词；
+ * 派发时只缩短已声明版本的末尾文件操作数。脚本、审批原文和风险扫描不变。 */
+static char *mac_multiline_edit_map(const char *command,const char *root,J *versions){
+ if(!command||!versions||!strchr(command,'\n')||strlen(command)>16384||!root[1])return NULL;
+ char *copy=strdup(command);
+ if(!copy)return NULL;
+ char *start=copy;
+ int quoted=0;
+ for(char *p=copy;*p;p++){
+  if(*p=='\''){quoted=!quoted;continue;}
+  if(quoted){if(*p=='\n')*p=' ';continue;}
+  if(*p=='\n'||*p=='\\'||*p=='"'){free(copy);return NULL;}
+  if(*p==' '||*p=='\t')start=p+1;
+ }
+ J *words=quoted?NULL:dc_literal_broker_words(copy);
+ size_t n=words?json_object_array_length(words):0;
+ int edit=0;
+ if(n>=5){
+  const char *tool=probe_arg(words,0);
+  if(!strcmp(tool,"sed")||!strcmp(tool,"/usr/bin/sed")){
+   edit=!strcmp(probe_arg(words,1),"-i")&&!*probe_arg(words,2);
+   if(n!=5){
+    edit=edit&&!(n%2);
+    for(size_t i=3;edit&&i+1<n;i+=2)edit=!strcmp(probe_arg(words,i),"-e");
+   }
+  }else if(!strcmp(tool,"perl")||!strcmp(tool,"/usr/bin/perl")){
+   size_t i=!strcmp(probe_arg(words,1),"-0777")?2:1;
+   edit=n==i+4&&!strcmp(probe_arg(words,i),"-i")&&!strcmp(probe_arg(words,i+1),"-pe");
+  }
+ }
+ const char *path=edit?probe_arg(words,n-1):NULL;
+ size_t r=strlen(root);
+ char *target=start+(*start=='\'');
+ int valid=path&&snapshot_operand(path,root)&&path[r]=='/'&&get(versions,path+r+1)&&
+  !strncmp(target,root,r)&&target[r]=='/'&&!strchr(command+(start-copy),'\n');
+ json_object_put(words);
+ if(!valid){free(copy);return NULL;}
+ memcpy(copy,command,strlen(command)+1);
+ *target='.';
+ memmove(target+1,target+r,strlen(target+r)+1);
+ return copy;
 }
 /* The signed helper starts at the root of its private copy. Translate only
  * complete path operands of a literal command. Never substitute inside code,
  * assignments, regexes, or URLs. No replacement contains shell syntax. */
 static J *snapshot_arguments(const files *s,const char *name,J *args){
  const char *root=s->bound_read_path;
- if(!root||s->isolated_commands!=2||!assisted_command(args,0,root,NULL))return NULL;
+ if(!root||s->isolated_commands!=2)return NULL;
+ int assisted=assisted_command(name,args,assisted_local,root,NULL,NULL);
+ if(!assisted&&strcmp(name,"shell"))return NULL;
  const char *command=str(args,"command");
  J *copy=NULL;
  if(json_object_deep_copy(args,&copy,NULL))return NULL;
@@ -192,6 +593,13 @@ static J *snapshot_arguments(const files *s,const char *name,J *args){
    }
   }
   return copy;
+ }
+ if(!assisted){
+  char *mapped_shell=mac_local_shell_map(command,root);
+  if(!mapped_shell)mapped_shell=mac_multiline_edit_map(command,root,get(args,"expected_sha256"));
+  if(!mapped_shell){json_object_put(copy);return NULL;}
+  json_object_object_add(copy,"command",json_object_new_string(mapped_shell));
+  free(mapped_shell);return copy;
  }
  if(!command||!strstr(command,root))goto unchanged;
  char *mapped=strdup(command);

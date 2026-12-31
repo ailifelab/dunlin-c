@@ -5,6 +5,7 @@ import errno
 import os
 from pathlib import Path
 import shutil
+import re
 import sys
 import tempfile
 import time
@@ -116,6 +117,31 @@ def main():
         return result, c.get_errno() if result else 0, code.value, bytes(received)
 
     try:
+        # 只给正在等待的真实子进程计时，核对两次心跳和已收集的合并输出。
+        event = c.CFUNCTYPE(None, c.c_void_p, c.c_char_p, c.c_char_p, c.c_size_t)
+        class Hooks(c.Structure):
+            _fields_ = [("user", c.c_void_p), ("cancel", c.c_void_p), ("approve", c.c_void_p),
+                        ("event", event), ("clock", c.c_void_p)]
+
+        ticks = []
+        @event
+        def observe(_, kind, data, size):
+            ticks.append((kind, data[:size]))
+
+        observed = lib.workspace_local_command_run_observed
+        observed.argtypes = launch.argtypes + [c.POINTER(Hooks)]
+        observed.restype = c.c_int
+        argv = (c.c_char_p * 4)(b"/bin/sh", b"-c", b"printf out; printf err >&2; /bin/sleep 11", None)
+        command = Command(os.fsencode(supervisor), os.fsencode(runner), argv, 16000, 4096,
+                          Cancelled(), Output(), None)
+        code = c.c_int(-1)
+        assert observed(c.byref(command), stage_fd, c.byref(code), c.byref(Hooks(event=observe))) == 0
+        assert code.value == 0 and len(ticks) == 2, ticks
+        for index, (kind, data) in enumerate(ticks, 1):
+            match = re.fullmatch(rb"elapsed_ms=(\d+) output_bytes=6", data)
+            assert kind == b"exec.progress" and match and int(match[1]) >= index * 5000, ticks
+        print("PASS signed helper live progress", ticks)
+
         script = 'printf "out\\n"; printf "err\\n" >&2; printf fixture > marker; exit 19'
         assert execute(("/bin/sh", "-c", script)) == (0, 0, 19, b"out\nerr\n")
         assert (stage / "marker").read_text() == "fixture"

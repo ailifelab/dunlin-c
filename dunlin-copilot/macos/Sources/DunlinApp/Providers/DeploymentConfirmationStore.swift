@@ -5,21 +5,21 @@ extension WorkspaceStore {
   func deploymentConfirmationIssue(_ review: ModelDeploymentReview) -> String? {
     guard review.matches(profiles.first(where: { $0.id == review.profile.id }),
       epoch: identityEpoch, revision: configRevision) else {
-      return "保存的配置、版本或身份已变化，请取消后重新审核。"
+      return appText("deployment_confirmation.configuration_version_identity_6f0171aad")
     }
     guard configurationReady, handle != nil, !configSaving, !checkingConnection,
       !busy, !hasChatRuns, !creatingChat, !switchingModel, !workspaceTransitioning,
       pendingIdentitySwitch == nil, !terminating else {
-      return "配置正在使用或切换，请结束当前操作后重新审核。"
+      return appText("deployment_confirmation.configure_being_used_ed827236b")
     }
     guard !chats.contains(where: { $0.model == review.profile.id && $0.locksModelConfiguration }) else {
-      return "此模型还有活动或待恢复回合，请先处理原回合，再确认部署。"
+      return appText("deployment_confirmation.model_also_activities_184178995")
     }
     let window = review.profile.deploymentLimit ?? 0
     let output = review.profile.outputLimit ?? 0
     guard window >= 0, output >= 0, window <= Int(Int32.max), output <= Int(Int32.max),
       window > 0 || output > 0 else {
-      return "请先保存至少一项有效的部署窗口或最大输出声明；0 表示未知。"
+      return appText("deployment_confirmation.save_least_one_valid_4bbe77daf")
     }
     return nil
   }
@@ -28,7 +28,7 @@ extension WorkspaceStore {
     completion: @escaping (Bool, String) -> Void) {
     if let issue = deploymentConfirmationIssue(review) { completion(false, issue); return }
     guard let h = handle, let declaration = review.declarationJSON else {
-      completion(false, "无法编码已审核的部署声明。"); return
+      completion(false, appText("deployment_confirmation.could_encode_audited_6d192f893")); return
     }
     let request = UUID()
     deploymentConfirmationRequest = request
@@ -42,19 +42,19 @@ extension WorkspaceStore {
       DispatchQueue.main.async {
         guard self.identityEpoch == review.epoch, self.handle === h,
           self.deploymentConfirmationRequest == request else {
-          completion(false, "身份或请求已变化，回执未应用到当前身份。请重新读取保存配置。")
+          completion(false, appText("deployment_confirmation.identity_request_4b7536c1c"))
           return
         }
         self.deploymentConfirmationRequest = nil
         self.configSaving = false
         guard review.matches(self.profiles.first(where: { $0.id == review.profile.id }),
           epoch: self.identityEpoch, revision: self.configRevision) else {
-          completion(false, "配置已变化，旧回执未覆盖当前配置。请重新读取后审核。")
+          completion(false, appText("deployment_confirmation.configuration_changed_77e7af6ea"))
           return
         }
         guard let latest, latest.revision >= review.revision else {
           self.configurationReady = false
-          completion(false, "未能核对确认结果。请重新读取保存配置后再审核；不要直接重试确认。")
+          completion(false, appText("deployment_confirmation.could_check_confirmation_84a8072b7"))
           return
         }
         self.acceptConfiguration(latest)
@@ -67,7 +67,7 @@ extension WorkspaceStore {
           completion(false, self.deploymentConfirmationError(reply?.error))
           return
         }
-        completion(true, "已记录用户确认；服务观察仍独立保存，确认不代表实测容量或精确 token 计量。")
+        completion(true, appText("deployment_confirmation.user_confirmation_recorded_caebc9cd6"))
       }
     }
   }
@@ -77,7 +77,7 @@ extension WorkspaceStore {
     guard let h = handle, !busy, !hasChatRuns, !configSaving, !checkingConnection,
       !creatingChat, !switchingModel, !workspaceTransitioning,
       pendingIdentitySwitch == nil, !terminating else {
-      completion(false, "配置正在使用，请稍后重新读取。"); return
+      completion(false, appText("deployment_confirmation.configuration_use_db944db98")); return
     }
     let epoch = identityEpoch, revision = configRevision
     let request = UUID()
@@ -91,14 +91,14 @@ extension WorkspaceStore {
         self.deploymentConfirmationRequest = nil
         self.configSaving = false
         guard self.configRevision == revision else {
-          completion(false, "配置已变化，旧读取结果未覆盖当前配置。"); return
+          completion(false, appText("deployment_confirmation.configuration_changed_5946c35eb")); return
         }
         guard let latest, latest.revision >= revision else {
           self.configurationReady = false
-          completion(false, "保存配置未能读取，请重新读取成功后再审核。"); return
+          completion(false, appText("deployment_confirmation.save_configuration_read_421a14689")); return
         }
         self.acceptConfiguration(latest)
-        completion(true, "已重新读取保存配置；未执行确认，也未请求服务。")
+        completion(true, appText("deployment_confirmation.rereading_save_configuration_c_44290277b"))
       }
     }
   }
@@ -106,13 +106,13 @@ extension WorkspaceStore {
   private func deploymentConfirmationError(_ code: String?) -> String {
     switch code {
     case "configuration_active_route":
-      return "模型还有活动或待恢复回合。请先处理原回合；尚未取得新的部署确认。"
+      return appText("deployment_confirmation.model_also_activities_8ef9528eb")
     case "configuration_deployment_declaration_changed", "configuration_revision_conflict":
-      return "保存的声明或配置版本已变化；已重新读取，请核对后重新审核。"
+      return appText("deployment_confirmation.saved_version_a4e188675")
     case "configuration_invalid":
-      return "保存的部署声明无效。请核对窗口与输出数值后重新保存、审核。"
+      return appText("deployment_confirmation.stored_deployment_statement_10be829fa")
     default:
-      return "未取得有效的新确认回执；已重新读取保存配置。请核对所示状态后再审核。"
+      return appText("deployment_confirmation.valid_new_confirmation_reply_6feefa41e")
     }
   }
 }

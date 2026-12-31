@@ -24,7 +24,7 @@ ah_parallel_tool_audit_v1 dc_tool_records_parallel_audit(dc_tool_record_run *);
 void dc_tool_records_event(dc_tool_record_run *,const char *,const char *,size_t);
 /* Owned JSON projection of the current call's running summary. */
 char *dc_tool_records_running_summary(dc_tool_record_run *, const char *id, size_t length);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 /* A missing serial admission provides no proof of a fresh proposal. */
 int dc_tool_records_serial_before(const dc_tool_record_run *,size_t message_count);
 #endif

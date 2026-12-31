@@ -35,10 +35,10 @@ struct FileReceipt: Decodable, Identifiable {
   let planLifetimeSeconds: Int?
   var status: String {
     switch state {
-    case "applied": return afterExists ? "变更已提交" : "移除已提交"
-    case "prepared": return "结果未结算"
-    case "unknown": return "效果未决"
-    case "failed": return "未发布成功"
+    case "applied": return afterExists ? appText("file_history.changes_submitted_ba4470bcb") : appText("file_history.remove_submitted_74655607b")
+    case "prepared": return appText("file_history.results_settled_e54a0b25c")
+    case "unknown": return appText("file_history.effect_outstanding_2e2496a06")
+    case "failed": return appText("file_history.published_successfully_4c48db243")
     default: return state
     }
   }
@@ -54,10 +54,10 @@ enum FileReceiptOrigin {
 
   var backLabel: String {
     switch self {
-    case .chat: "返回聊天"
-    case .inspector: "返回文件变更"
-    case .history: "返回变更记录"
-    case .tools: "返回工具记录"
+    case .chat: appText("tool_records.back_chat_5b8ac6b1b")
+    case .inspector: appText("file_history.return_file_change_400ee5183")
+    case .history: appText("file_history.return_change_record_ae990209c")
+    case .tools: appText("file_history.return_tool_record_d1e8f6580")
     }
   }
 }
@@ -73,16 +73,16 @@ struct FileRestoreResult: Decodable {
 }
 func fileHistoryError(_ value: String?) -> String {
   switch value {
-  case "file_restore_conflict_or_active": return "文件已发生后续变化，或原回合尚未结束。请刷新并核对当前文件。"
-  case "file_restore_conflict_or_failed": return "回退未完成；文件哈希、目录或写入条件可能已经变化。原始快照仍保留。"
-  case "file_restore_outcome_unknown": return "回退效果尚未结算，文件可能已改变。请核对当前文件，不要重复提交旧计划。"
-  case "file_restore_plan_stale": return "回退计划已过期、已使用或来源已变化，请重新预览。"
-  case "file_history_snapshot_invalid": return "文件历史快照未通过校验，已停止回退。"
-  case "file_unknown_acknowledgement_required": return "请先核对实际文件，并确认对未决效果的理解。"
-  case "active_checkpoint": return "原回合尚未结束，请先处理恢复与未决结果。"
-  case "file_history_storage_error": return "文件历史读写未完成，原始数据保持保留。"
-  case "file_receipt_not_found", "chat_not_found": return "这条文件历史或所属聊天已移除。"
-  default: return value ?? "文件历史操作未完成"
+  case "file_restore_conflict_or_active": return appText("file_history.document_changed_since_2b1145b9d")
+  case "file_restore_conflict_or_failed": return appText("file_history.return_07b3472d0")
+  case "file_restore_outcome_unknown": return appText("file_history.refunds_yet_settled_1d1fd51da")
+  case "file_restore_plan_stale": return appText("file_history.re_approve_f6e87e1d4")
+  case "file_history_snapshot_invalid": return appText("file_history.document_history_snapshots_396ef6ed6")
+  case "file_unknown_acknowledgement_required": return appText("file_history.first_check_actual_ef220cb35")
+  case "active_checkpoint": return appText("file_history.previous_round_7511d490d")
+  case "file_history_storage_error": return appText("file_history.document_history_incomplete_9efc5f588")
+  case "file_receipt_not_found", "chat_not_found": return appText("file_history.delete_folder_73dd58413")
+  default: return value ?? appText("file_history.document_history_operation_com_735098756")
   }
 }
 extension WorkspaceStore {
@@ -116,12 +116,12 @@ struct FileHistoryListView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text("文件变更记录").font(.title2.weight(.semibold))
+        Text(appText("file_history.document_change_records_7f11706f7")).font(.title2.weight(.semibold))
         Spacer()
-        Button("刷新") { store.reloadReceipts() }
-        Button("返回聊天", action: onClose).accessibilityIdentifier("fileHistory.back")
+        Button(appText("common.refresh")) { store.reloadReceipts() }
+        Button(appText("tool_records.back_chat_5b8ac6b1b"), action: onClose).accessibilityIdentifier("fileHistory.back")
       }
-      Text("当前聊天的受控文件工具与手动回退记录。命令产生的其他文件变化需另行核对，不能从这里推断全部工作区状态。").font(.callout).foregroundStyle(
+      Text(appText("file_history.currently_chatted_controlled_f_545f1eee3")).font(.callout).foregroundStyle(
         .secondary)
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 10) {
@@ -148,11 +148,11 @@ struct FileHistoryListView: View {
                 Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
             }.buttonStyle(.plain).accessibilityIdentifier("receipt.row.\(r.id)")
           }
-          if store.receiptMore { Button("加载更早的记录") { store.reloadReceipts(older: true) } }
+          if store.receiptMore { Button(appText("grant.loading_earlier_records_5164b0352")) { store.reloadReceipts(older: true) } }
           if store.receiptRows.isEmpty {
             ContentUnavailableView(
-              "还没有 C 文件回执", systemImage: "doc.text.magnifyingglass",
-              description: Text("后续文件写入、补丁和回退会保留可校验的前后快照。"))
+              appText("file_history.yet_document_reconciling_346debdbc"), systemImage: "doc.text.magnifyingglass",
+              description: Text(appText("file_history.subsequent_documents_written_p_12268631c")))
           }
         }
       }
@@ -183,16 +183,16 @@ struct FileReceiptView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Label(receipt?.path ?? "文件变更", systemImage: "doc.text").font(.title3.weight(.semibold))
+        Label(receipt?.path ?? appText("file_history.document_changes_4d016b2f1"), systemImage: "doc.text").font(.title3.weight(.semibold))
         Spacer()
         if let receipt {
           Text(receipt.status).foregroundStyle(receipt.color)
           if let root = receipt.currentRoot, !root.isEmpty, receipt.currentState == "matches_after", receipt.afterExists {
-            Button("在编辑器打开") {
+            Button(appText("file_history.open_editor_60e38465e")) {
               let file = URL(fileURLWithPath: root).appendingPathComponent(receipt.path).standardizedFileURL
               guard file.resolvingSymlinksInPath().path == file.path,
                 let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit")
-              else { error = "文件位置已变化或未找到文本编辑器，请刷新后重试。"; return }
+              else { error = appText("file_history.file_moved_no_text_editor_22329b028"); return }
               NSWorkspace.shared.open([file], withApplicationAt: editor, configuration: .init()) { _, failure in
                 if let failure { DispatchQueue.main.async { error = failure.localizedDescription } }
               }
@@ -200,33 +200,33 @@ struct FileReceiptView: View {
           }
         }
         if let receipt, candidate == nil {
-          Button(receipt.operation == "restore_file" ? "恢复回退前内容…" : "回退此修改…") { prepare() }
+          Button(receipt.operation == "restore_file" ? appText("file_history.restore_backtopurpose_1de00a256") : appText("file_history.revert_change_1722ded17")) { prepare() }
             .disabled(working || store.busy || chatActive || receipt.currentState != "matches_after"
               || (!(receipt.canRestore ?? false) && !acknowledge))
             .accessibilityIdentifier("receipt.restore.preview")
         }
       }
       if let receipt {
-        Text("记录时项目：" + receipt.root).font(.caption).foregroundStyle(.secondary).textSelection(
+        Text(appText("file_history.recording_items_b6639f988") + receipt.root).font(.caption).foregroundStyle(.secondary).textSelection(
           .enabled)
         if let candidate {
-          Label("回退预览", systemImage: "arrow.uturn.backward.circle").font(.headline)
-          Text("仅回退这个文件的内容。计划约 \(candidate.planLifetimeSeconds ?? 300) 秒内有效，确认时仍会重新检查文件哈希和目录身份。")
+          Label(appText("file_history.revert_preview_2dea91f9e"), systemImage: "arrow.uturn.backward.circle").font(.headline)
+          Text(appText("file_history.reverts_only_contents_5817ce8d0", "\(candidate.planLifetimeSeconds ?? 300)"))
             .font(.callout).foregroundStyle(.secondary)
           if let currentRoot = candidate.currentRoot, !currentRoot.isEmpty {
             Text(
-              "目标：" + URL(fileURLWithPath: currentRoot).appendingPathComponent(candidate.path).path
+              appText("file_history.objectives_4d2d25a28") + URL(fileURLWithPath: currentRoot).appendingPathComponent(candidate.path).path
             ).font(.caption).textSelection(.enabled)
           }
           diff(
-            before: candidate.afterExists ? candidate.after ?? "" : "（当前文件不存在）",
-            after: candidate.existed ? candidate.before ?? "" : "（将移除这个新建文件；快照仍保留）",
-            beforeTitle: "当前应匹配的内容", afterTitle: "回退后的内容")
+            before: candidate.afterExists ? candidate.after ?? "" : appText("file_history.file_does_22e8055b8"),
+            after: candidate.existed ? candidate.before ?? "" : appText("file_history.new_document_09f0ebca2"),
+            beforeTitle: appText("file_history.matchable_contents_8bb386c13"), afterTitle: appText("file_history.what_going_5ca7ff7c7"))
           HStack {
-            Button("返回差异") { self.candidate = nil }
+            Button(appText("file_history.return_difference_b2d0309da")) { self.candidate = nil }
             Spacer()
             if working { ProgressView().controlSize(.small) }
-            Button("确认回退") { restore(candidate) }.buttonStyle(.borderedProminent).disabled(
+            Button(appText("file_history.confirm_retreat_ed0830570")) { restore(candidate) }.buttonStyle(.borderedProminent).disabled(
               working || store.busy || chatActive
             ).accessibilityIdentifier("receipt.restore.confirm")
           }
@@ -237,28 +237,28 @@ struct FileReceiptView: View {
               Label(currentState(receipt.currentState), systemImage: "exclamationmark.triangle")
                 .font(.callout).foregroundStyle(.orange)
               Spacer()
-              Button("重新加载差异") { reload() }.disabled(working).accessibilityIdentifier("receipt.reload")
+              Button(appText("file_history.reload_difference_fe990e749")) { reload() }.disabled(working).accessibilityIdentifier("receipt.reload")
             }.padding(14).background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
           }
           if receipt.unknownAcknowledgementRequired == true {
-            Toggle("我已核对实际文件，理解未决效果没有被判定成功、失败或撤销", isOn: $acknowledge).font(.callout)
+            Toggle(appText("file_history.checked_actual_documents_a3543d45e"), isOn: $acknowledge).font(.callout)
           }
           if chatActive {
-            Text("原回合仍未结束，请先处理恢复与未决结果，再考虑回退。").font(.caption).foregroundStyle(.orange)
+            Text(appText("file_history.original_round_9a4ed4878")).font(.caption).foregroundStyle(.orange)
           }
           HStack {
-            Menu("保存完整快照…") {
-              Button("修改前…") { save(receipt.before ?? "", suffix: "before") }.disabled(
+            Menu(appText("file_history.save_full_snapshot_bf0a38ddc")) {
+              Button(appText("file_history.before_modifying_872fba77b")) { save(receipt.before ?? "", suffix: "before") }.disabled(
                 !receipt.existed)
-              Button("修改后…") { save(receipt.after ?? "", suffix: "after") }.disabled(
+              Button(appText("file_history.modified_875e249b7")) { save(receipt.after ?? "", suffix: "after") }.disabled(
                 !receipt.afterExists)
             }
             if receipt.currentState == "matches_after" {
-              Button("重新加载差异") { reload() }.disabled(working).accessibilityIdentifier("receipt.reload")
+              Button(appText("file_history.reload_difference_fe990e749")) { reload() }.disabled(working).accessibilityIdentifier("receipt.reload")
             }
             Spacer()
           }
-          Text("回合 \(receipt.run.prefix(8)) · \(receipt.operation) · 修订 \(receipt.revision)").font(
+          Text(appText("file_history.round_revision_c06e51f6e", "\(receipt.run.prefix(8))", "\(receipt.operation)", "\(receipt.revision)")).font(
             .caption.monospaced()
           ).foregroundStyle(.secondary)
         }
@@ -266,7 +266,7 @@ struct FileReceiptView: View {
         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         ContentUnavailableView(
-          "文件历史暂不可用", systemImage: "doc.badge.ellipsis", description: Text("原始数据保持保留，请核对来源后重试。"))
+          appText("file_history.document_history_available_adc43b01a"), systemImage: "doc.badge.ellipsis", description: Text(appText("file_history.original_data_kept_728fcb042")))
       }
       if !notice.isEmpty { Text(notice).foregroundStyle(.green).font(.callout) }
       if !error.isEmpty {
@@ -282,9 +282,9 @@ struct FileReceiptView: View {
   }
   private func currentState(_ value: String?) -> String {
     switch value {
-    case "conflict": return "当前文件已发生后续变化，不能直接回退这一版本。"
-    case "project_unavailable": return "原目录未关联或目录身份已变化，请先在项目属性中核对。"
-    default: return "当前文件无法安全读取，原始快照保留。"
+    case "conflict": return appText("file_history.document_had_undergone_61add24fc")
+    case "project_unavailable": return appText("file_history.original_directory_f10ffb4fb")
+    default: return appText("file_history.document_e77da30cf")
     }
   }
   private func diff(before: String, after: String, beforeTitle: String, afterTitle: String)
@@ -299,7 +299,7 @@ struct FileReceiptView: View {
     VStack(alignment: .leading, spacing: 12) {
       Text(title).font(.headline)
       if text.utf8.count > 65536 {
-        Text("界面显示前 20,000 个字符；可保存完整快照。").font(.caption).foregroundStyle(.secondary)
+        Text(appText("file_history.before_user_interface_displays_752beaf7e")).font(.caption).foregroundStyle(.secondary)
       }
       ScrollView([.horizontal, .vertical]) {
         Text(text.utf8.count > 65536 ? String(text.prefix(20_000)) : text).font(
@@ -365,7 +365,7 @@ struct FileReceiptView: View {
         receipt = nil
         acknowledge = false
       }
-      if r.ok { notice = "回退已提交，已追加新的文件记录。" } else { error = fileHistoryError(r.error) }
+      if r.ok { notice = appText("file_history.return_submitted_5b2b22a07") } else { error = fileHistoryError(r.error) }
       store.reloadReceipts()
       store.reload()
       reload(preserveError: !r.ok)
@@ -399,10 +399,10 @@ private struct ReceiptLineDiff: View {
     VStack(alignment: .leading, spacing: 8) {
       if ready {
         if truncated {
-          Text("大文件仅预览两份快照的开头，可保存完整快照进行比较。").font(.caption)
+          Text(appText("file_history.big_document_previews_only_1a1b47cbd")).font(.caption)
         } else {
           Text("+\(lines.filter { $0.marker == "+" }.count)  −\(lines.filter { $0.marker == "−" }.count)")
-            .font(.caption.monospaced()).accessibilityLabel("变更行数")
+            .font(.caption.monospaced()).accessibilityLabel(appText("file_history.change_number_lines_4d4915310"))
         }
         ScrollView([.horizontal, .vertical]) {
           LazyVStack(alignment: .leading, spacing: 0) {
@@ -417,7 +417,7 @@ private struct ReceiptLineDiff: View {
             }
           }
         }
-      } else { ProgressView("正在比较文件…") }
+      } else { ProgressView(appText("file_history.comparing_files_84e9d703a")) }
     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .padding(12).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
       .task(id: receipt.beforeHash + ":" + receipt.afterHash) {
@@ -441,8 +441,8 @@ private struct ReceiptLineDiff: View {
       rows.append(Line(id: rows.count, number: index + 1, marker: marker, text: text))
     }
     if large {
-      for (i,text) in old.prefix(100).enumerated() { add(i, "前", String(text.prefix(800))) }
-      for (i,text) in new.prefix(100).enumerated() { add(i, "后", String(text.prefix(800))) }
+      for (i,text) in old.prefix(100).enumerated() { add(i, appText("file_history.text_6044e9f09"), String(text.prefix(800))) }
+      for (i,text) in new.prefix(100).enumerated() { add(i, appText("file_history.text_60be66d61"), String(text.prefix(800))) }
       return (rows, true)
     }
     var removed = Set<Int>(), added = Set<Int>()

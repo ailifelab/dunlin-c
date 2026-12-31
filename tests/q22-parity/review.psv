@@ -1,0 +1,29 @@
+# 每条额外核对一个实际调用位置，补足旧表按功能组给出的锚点。
+A11|DataSettingsView|chats.workspace.migration|desktop_workspace.inc|cli_ws_migration(
+B05|SettingsCommandEnvironment|CommandLookupPanel|desktop_providers.c|command_exchange(
+B08|WorkspaceStore|dc_live_permissions_set|desktop_settings.inc|permissions.set
+B08|AgentCollaborationView|dc_live_permissions_set|desktop_collab.inc|dc_live_permissions_open(
+C02|QueuedMessagesView|item.text|desktop_attachments.inc|cli_attachments_project(
+C05|PermissionModePicker|plan.setActive|desktop_plans.inc|plan.set
+C09|ChatScheduleView|schedule.listPage|desktop_schedules.inc|schedule.pausedPage
+C09|ChatScheduleView|schedule.listPage|desktop_schedules.inc|schedule.history
+C10|ChatScheduleView|schedule.update|desktop_schedules.inc|schedule.pause
+D04|AgentCollaborationView|agents.dispatchPending|desktop_collab.inc|agents.flushReports
+E04|ModelInventoryField|dc_list_models|desktop_owner.c|row(get(registry,"providers"),id)
+E08|ProviderUsageView|dc_provider_usage_query|desktop_probe.inc|row(get(config,"providers"),id)
+E08|ProviderModelSelection|ProviderUsageView(model:|desktop_probe.inc|dc_provider_usage_query
+E11|QuotaLimitBanner|pauseQuotaWait|desktop_history.inc|dc_retry_chat_turn(
+E12|GeneralSettingsView|store.generalPreferences.defaultPermissionMode|desktop_prefs.inc|cli_prefs_snapshot(
+F03|KnowledgeView|独立保存，删除来源聊天后仍保留|desktop_knowledge.inc|!linked
+F04|KnowledgeView|memory.update|desktop_knowledge.inc|Enter replacement text on one line
+F06|LocalIndexControls|knowledge.index.status|desktop_knowledge.inc|knowledge.index.rebuild
+F06|LocalIndexControls|local.configure|desktop_knowledge.inc|CLI_KB_SWEEP
+G01|ToolRecordsView|detail.approvedArguments|desktop_history.inc|argumentBytes
+G06|TrajectoryView|detail.body.formatted|desktop_history.inc|cli_history_event(
+G06|TrajectoryView|value.formatted|desktop_history.inc|cli_history_bool(out,"payloadsIncluded",0)
+H01|ExtensionsView|value.config.formatted|desktop_plugins.inc|cli_plugins_digest(out,checked,"hash")
+H07|CatalogView|readJSON(max:4194304)|desktop_plugins.inc|1048576u
+H08|DiscoveryView|catalog.community.sync|desktop_plugins.inc|catalog.community.import
+H08|DiscoveryView|link.absoluteString|desktop_plugins.inc|json_object_new_string(name)
+H08|DiscoveryView|entry.url|desktop_plugins.inc|add_text(q,"repository",url)
+H10|CatalogView|readJSON(max:12582912)|desktop_tools.inc|desktop_input(1048576)

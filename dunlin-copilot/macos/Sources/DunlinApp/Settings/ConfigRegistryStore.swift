@@ -44,7 +44,7 @@ enum ProviderRetryPolicy: Codable, Hashable {
 
 struct ProviderProfile: Codable, Identifiable, Hashable {
   var id = UUID().uuidString
-  var name = "新服务商"
+  var name = appText("config_registry.new_service_provider_ba3a56fe6")
   var endpoint = "http://127.0.0.1:8080/v1"
   var protocolName = "chat"
   var authentication: String?
@@ -111,6 +111,8 @@ struct ConfigRegistry: Decodable {
   let providers: [ProviderProfile]
   let connectionTests: [ProviderConnectionTest]?
   let modelIssues: [ModelConfigIssue]?
+  // 仅出现在这次轮换的保存回执，不写入偏好或下次查询。
+  var retiredCredential: String?
 }
 struct ModelConfigIssue: Decodable, Identifiable {
   let id: String
@@ -132,26 +134,90 @@ struct ProviderConnectionTest: Decodable, Identifiable {
   var message: String {
     let http = httpStatus.map { " · HTTP \($0)" } ?? ""
     switch status {
-    case "passed": return "测试通过 · 已收到模型文本回复\(http)"
-    case "cancelled": return "测试已取消\(http)"
-    case "interrupted": return "上次测试中断，请重新发送测试请求。"
-    case "running": return "测试尚未结算。"
+    case "passed": return appText("config_registry.testing_passed_response_receiv_aa0a18eab", "\(http)")
+    case "cancelled": return appText("config_registry.test_cancelled_29fb73ce3", "\(http)")
+    case "interrupted": return appText("config_registry.last_test_interrupted_8b7610bb1")
+    case "running": return appText("config_registry.test_yet_settled_5a93c5b7c")
     default:
       let reason: String
       switch error {
-      case "test_http_error": reason = "服务返回错误，请检查地址、认证与模型 ID。"
-      case "test_rate_limit": reason = "服务正在限流，请稍后重试。"
-      case "test_timeout": reason = "等待模型回复已满 2 分钟。模型列表可访问并不代表推理已就绪，请检查模型加载状态后重试。"
-      case "test_protocol_error": reason = "返回格式与所选协议不一致。"
-      case "test_transport_error": reason = "连接失败，请检查服务与网络。"
-      case "test_output_token_limit": reason = "服务已响应，但测试的输出 token 预算耗尽，尚未确认完整文本回复。"
-      case "test_response_limit": reason = "返回内容超过测试上限。"
-      case "test_no_text": reason = "模型未返回可显示的文本。"
-      case "test_unexpected_tool_call": reason = "模型返回工具调用；测试没有执行它。"
-      default: reason = "模型测试未通过，请核对连接与模型 ID。"
+      case "test_http_error": return ModelConnectionFeedback.http(httpStatus)
+      case "test_rate_limit": reason = appText("config_registry.service_being_restricted_d86692951")
+      case "test_timeout": reason = appText("config_registry.waiting_model_3b947f874")
+      case "test_protocol_error": reason = appText("config_registry.return_format_d1b01ff50")
+      case "test_transport_error": reason = appText("config_registry.connection_failed_check_service_network_57034ec31")
+      case "test_output_token_limit": reason = appText("config_registry.service_responded_but_ba56cc81e")
+      case "test_response_limit": reason = appText("config_registry.returns_content_above_test_6be3bcd4b")
+      case "test_no_text": reason = appText("config_registry.model_does_return_5cb1da703")
+      case "test_unexpected_tool_call": reason = appText("config_registry.model_returns_tool_call_e20219d6c")
+      default: reason = appText("config_registry.model_test_2a1b4cbae")
       }
       return reason + http
     }
+  }
+}
+enum ModelConnectionFeedback {
+  static func http(_ status: Int?, authentication: String? = nil, inventory: Bool = false) -> String {
+    guard let status, status > 0 else { return appText("config_registry.service_a92472d9b") }
+    let reason: String
+    switch status {
+    case 300...399: reason = appText("config_registry.service_requires_redirection_a5d3cef5c")
+    case 401:
+      switch authentication {
+      case "chatgpt-account", "kimi-account", "deepseek-account":
+        reason = appText("config_registry.account_authentication_f0e1281fc")
+      case "none": reason = appText("config_registry.service_requires_authenticatio_d3a353e94")
+      case "bearer": reason = appText("config_registry.authentication_failed_check_api_key_9c1fc7075")
+      default: reason = appText("config_registry.authentication_failed_check_api_key_7741a0954")
+      }
+    case 402: reason = appText("config_registry.service_provider_requests_fee_7cc53fd4f")
+    case 403: reason = inventory
+      ? appText("config_registry.service_providers_refuse_acces_7c493d724")
+      : appText("config_registry.service_provider_refuses_f6ed6c3ec")
+    case 404: reason = inventory
+      ? appText("config_registry.model_directory_found_check_647b3d917")
+      : appText("config_registry.interface_model_9d6c202cc")
+    case 408, 504: reason = appText("config_registry.try_again_later_cbcc51596")
+    case 429: reason = appText("config_registry.service_being_restricted_d86692951")
+    case 500...599: reason = appText("config_registry.service_provider_temporarily_7c02c1835")
+    default: reason = appText("config_registry.service_returns_error_ff9120446")
+    }
+    return reason + " · HTTP \(status)"
+  }
+
+  static func inventory(httpStatus: Int?, error: String?, authentication: String? = nil) -> String {
+    // 收到状态行后仍可能断流。传输未完成时，不能从残留的状态码推断凭据失效。
+    switch error {
+    case "cancelled": return appText("config_registry.catalog_check_canceled_509e96b63")
+    case "model_inventory_timeout", "account_models_timeout": return appText("config_registry.read_directory_timed_out_558ed2838")
+    case "model_inventory_transport_failed": return appText("config_registry.connection_broken_8f8924a3a")
+    case "model_inventory_exceeds_limit": return appText("config_registry.directory_goes_beyond_readable_82b5afae6")
+    case "model_inventory_invalid", "model_inventory_invalid_pagination":
+      return appText("config_registry.possible_776f1c0b3")
+    case "configuration_revision_conflict": return appText("config_registry.configure_changed_retest_027880e39")
+    case "configuration_storage_error": return appText("config_registry.could_read_local_configuration_35b7e4d9c")
+    case "configuration_invalid": return appText("config_registry.connection_configuration_inval_0f14ae4b1")
+    case "credential_unavailable": return appText("config_registry.possible_fe744ea83")
+    case "account_listing_unauthorized", "account_sign_in_required", "plan_sign_in_required":
+      return appText("config_registry.account_number_authorization_1025a5d1d")
+    default: return http(httpStatus, authentication: authentication, inventory: true)
+    }
+  }
+
+  static func chat(_ result: [String: String], authentication: String?) -> String? {
+    guard result["status"] == "failed" else { return nil }
+    switch result["error"] {
+    case "account_token_expired": return appText("config_registry.service_provider_does_7ee9146c1")
+    case "kimi_account_rejected": return appText("config_registry.kimi_does_accept_ec5925c8b")
+    default: break
+    }
+    // 仅识别两条协议内置的固定错误，保留其他错误的具体原因。
+    guard let text = result["text"], text.hasPrefix("model HTTP "),
+      let code = Int(text.dropFirst("model HTTP ".count).prefix(3)), (300...599).contains(code),
+      text == "model HTTP \(code) (check endpoint, credentials and tool support)" ||
+      text == "model HTTP \(code) (check protocol, credentials and model capabilities)"
+    else { return nil }
+    return http(code, authentication: authentication)
   }
 }
 struct ConfigImportSource: Decodable {
@@ -181,7 +247,7 @@ extension WorkspaceStore {
   func deleteConfiguration(provider: ProviderProfile? = nil, model: ModelProfile? = nil,
                            completion: @escaping (Bool, String) -> Void) {
     guard managingConfigurationAvailable, !configurationWaitingForAdmission else {
-      completion(false, "配置暂不可用，请稍后重试。")
+      completion(false, appText("config_registry.configuration_available_7af7ced40"))
       return
     }
     let epoch = identityEpoch
@@ -189,31 +255,31 @@ extension WorkspaceStore {
     let removed = profiles.filter { provider != nil ? $0.providerID == provider?.id : $0.id == model?.id }
     let removedIDs = Set(removed.map(\.id))
     guard !removedIDs.contains(where: modelInUse) else {
-      completion(false, "此配置关联正在运行或待恢复的回合，暂时无法删除。")
+      completion(false, appText("config_registry.configuration_link_running_c76ec4c2e"))
       return
     }
     let alert = NSAlert()
-    alert.messageText = provider.map { "删除服务商“" + $0.name + "”？" }
-      ?? ("删除模型“" + (model?.name ?? "") + "”？")
-    alert.informativeText = (provider == nil ? "" : "同时删除 \(removed.count) 个关联模型配置。\n")
-      + removed.map(\.name).joined(separator: "、") + "\n已有聊天保留，使用已删除模型的聊天需要重新选择模型。"
-    alert.addButton(withTitle: "删除")
-    alert.addButton(withTitle: "取消")
+    alert.messageText = provider.map { appText("provider.confirm_delete", $0.name) }
+      ?? appText("model.confirm_delete", model?.name ?? "")
+    alert.informativeText = (provider == nil ? "" : appText("config_registry.also_delete_associated_model_c_bdb434dd9", "\(removed.count)"))
+      + removed.map(\.name).joined(separator: appText("common.list_separator")) + appText("config_registry.chats_reserved_44be34a1f")
+    alert.addButton(withTitle: appText("common.delete"))
+    alert.addButton(withTitle: appText("common.cancel"))
     alert.buttons[0].keyEquivalent = ""
     alert.window.defaultButtonCell = nil
     guard alert.runModal() == .alertFirstButtonReturn else { return }
     guard epoch == identityEpoch, revision == configRevision else {
-      completion(false, "配置或身份已变化，请重新确认删除。")
+      completion(false, appText("config_registry.delete_folder_09b6e1cb0"))
       return
     }
     guard !removedIDs.contains(where: modelInUse) else {
-      completion(false, "此配置关联正在运行或待恢复的回合，暂时无法删除。")
+      completion(false, appText("config_registry.configuration_link_running_c76ec4c2e"))
       return
     }
     let remainingModels = profiles.filter { !removedIDs.contains($0.id) }
     let remainingProviders = providers.filter { $0.id != provider?.id }
     guard let worker = configurationWorker ?? handle, let principal = currentIdentity?.id else {
-      completion(false, "身份配置尚未就绪。")
+      completion(false, appText("config_registry.identification_ready_4c6b8c2fc"))
       return
     }
     let workQueue = configurationWorker == nil ? queue : configurationQueue
@@ -229,14 +295,15 @@ extension WorkspaceStore {
         let failed = references.filter { reference in
           switch self.credentialRetained(worker, principal: principal, reference: reference) {
           case .some(true): return false
-          case .some(false): return !deleteProviderCredential(reference)
+          // 用户已确认删除配置。清理孤立凭据不再弹窗，系统拒绝时保留失败提示。
+          case .some(false): return !deleteProviderCredential(reference, allowInteraction: false)
           case .none: return true
           }
         }
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else { return }
           self.configSaving = false
-          completion(true, failed.isEmpty ? "" : "配置已删除，钥匙串中仍有凭据未能清理，请在钥匙串访问中核对。")
+          completion(true, failed.isEmpty ? "" : appText("config_registry.configuration_deleted_1bf1fcb16"))
         }
       }
     }
@@ -246,7 +313,7 @@ extension WorkspaceStore {
     completion: @escaping (Bool, String) -> Void
   ) {
     guard configurationReady, !busy, !configSaving, !checkingConnection else {
-      completion(false, "配置正在使用，请稍后重试。")
+      completion(false, appText("config_registry.configuration_use_5dcf6f5ff"))
       return
     }
     configSaving = true
@@ -325,7 +392,7 @@ extension WorkspaceStore {
   // Connection updates preserve model selection and parameters. The C registry
   // still validates active routes and commits providers/models atomically.
   func saveProviderConnection(
-    _ provider: ProviderProfile, reportCommittedOnOwnerChange: Bool = false,
+    _ provider: ProviderProfile, stagedCredential: String? = nil,
     completion: @escaping (Bool, String) -> Void
   ) {
     var providers = self.providers
@@ -333,18 +400,20 @@ extension WorkspaceStore {
     else { providers.append(provider) }
     let models = profiles.map { $0.providerID == provider.id ? provider.applying(to: $0) : $0 }
     saveConfiguration(
-      models: models, providers: providers, reportCommittedOnOwnerChange: reportCommittedOnOwnerChange,
+      models: models, providers: providers, credentialRotation: stagedCredential.map {
+        ["section": "providers", "id": provider.id, "replacement": $0]
+      },
       completion: completion)
   }
   func saveConfiguration(
-    models: [ModelProfile], providers: [ProviderProfile], reportCommittedOnOwnerChange: Bool = false,
+    models: [ModelProfile], providers: [ProviderProfile], credentialRotation: [String: String]? = nil,
     contextAdviceApplication: ContextAdviceApplication? = nil,
     completion: @escaping (Bool, String) -> Void
   ) {
     guard managingConfigurationAvailable, !configurationWaitingForAdmission,
       let h = configurationWorker ?? handle
     else {
-      completion(false, "配置正在使用或尚未就绪，请稍后重试。")
+      completion(false, appText("config_registry.configuration_use_14fe74d51"))
       return
     }
     guard runningModelIDs.allSatisfy({ id in
@@ -354,46 +423,82 @@ extension WorkspaceStore {
       completion(false, configurationError("configuration_active_route"))
       return
     }
-    do {
+    // JSONEncoder 会拒绝这两个浮点字段的非有限值。仍同步返回，避免阻塞紧接着的合法提交。
+    guard !models.contains(where: { $0.temperature?.isFinite == false }),
+      !providers.contains(where: { provider in
+        guard case .configured(let options) = provider.retryPolicy else { return false }
+        return options.backoff?.jitterRatio?.isFinite == false
+      })
+    else {
+      completion(false, appText("config_registry.configuration_code_failed_chec_ce1791c3f"))
+      return
+    }
+    // 只编码发起时的值。后台不能重读当前身份、版本或编辑中的配置。
+    let revision = configRevision
+    @Sendable func encodeRequest() throws -> String? {
       let m = try JSONSerialization.jsonObject(with: JSONEncoder().encode(models))
       let p = try JSONSerialization.jsonObject(with: JSONEncoder().encode(providers))
       var payload: [String: Any] = [
-        "op": "config.save", "revision": configRevision, "models": m, "providers": p,
+        "op": "config.save", "revision": revision, "models": m, "providers": p,
       ]
+      if let credentialRotation { payload["credentialRotation"] = credentialRotation }
       if let contextAdviceApplication {
         payload["contextAdviceApplication"] = try JSONSerialization.jsonObject(
           with: JSONEncoder().encode(contextAdviceApplication))
       }
       let bytes = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
-      guard let raw = String(data: bytes, encoding: .utf8) else {
-        completion(false, "配置编码失败。")
-        return
-      }
-      configSaving = true
-      let epoch = identityEpoch
-      let principal = currentIdentity?.id
-      let workQueue = configurationWorker == nil ? queue : configurationQueue
-      workQueue.async {
+      return String(data: bytes, encoding: .utf8)
+    }
+    let epoch = identityEpoch
+    let principal = currentIdentity?.id
+    let workQueue = configurationWorker == nil ? queue : configurationQueue
+    configSaving = true
+    workQueue.async {
+      // 大目录的 Foundation 临时对象随本次提交释放，不延长到下次队列任务。
+      autoreleasepool {
         let reply: WorkspaceReply<ConfigRegistry>?
-        if let principal, let error = dc_identity_access_error(h.raw, principal) {
-          reply = WorkspaceReply(ok: false, error: String(cString: error), data: nil)
-        } else {
-          reply = self.decode(dc_workspace_request(h.raw, raw), as: WorkspaceReply<ConfigRegistry>.self)
+        let encodingError: String?
+        do {
+          if let raw = try encodeRequest() {
+            encodingError = nil
+            if let principal, let error = dc_identity_access_error(h.raw, principal) {
+              reply = WorkspaceReply(ok: false, error: String(cString: error), data: nil)
+            } else {
+              reply = self.decode(dc_workspace_request(h.raw, raw), as: WorkspaceReply<ConfigRegistry>.self)
+            }
+          } else {
+            reply = nil
+            encodingError = appText("config_registry.couldnt_encode_settings_81c7b80f0")
+          }
+        } catch {
+          reply = nil
+          encodingError = error.localizedDescription
         }
+        // 与配置提交共用同一条队列。占用、身份或回执不明确时不能删除，更不能回滚已提交的新引用。
+        let cleanupIssue: Bool
+        if let principal, let credentialRotation, reply?.ok == true,
+          let previous = reply?.data?.retiredCredential, previous != credentialRotation["replacement"] {
+          switch self.credentialRetained(h, principal: principal, reference: previous) {
+          case .some(false): cleanupIssue = !retireCommandCredential(previous)
+          case .some(true): cleanupIssue = false
+          case .none: cleanupIssue = true
+          }
+        } else { cleanupIssue = false }
         DispatchQueue.main.async {
           guard self.identityEpoch == epoch else {
-            // A successful reply already refers to a durable commit in the old identity.
-            completion(reportCommittedOnOwnerChange && reply?.ok == true,
-                       "身份已变化，配置未应用到当前身份。")
+            // 身份切换不改变原身份中已经完成的提交，不能误清理新凭据。
+            completion(credentialRotation != nil && reply?.ok == true,
+                       appText("config_registry.identity_changed_configuration_1d11f10d6"))
             return
           }
           self.configSaving = false
           guard reply?.ok == true, let value = reply?.data else {
-            completion(false, self.configurationError(reply?.error))
+            completion(false, encodingError ?? self.configurationError(reply?.error))
             return
           }
           let firstManualModel = self.profiles.isEmpty ? value.models.first(where:{$0.isChatVisible})?.id : nil
           self.acceptConfiguration(value)
+          if cleanupIssue { self.error = appText("config_registry.new_key_saved_e834dfc59") }
           if let firstManualModel {
             self.defaultProfileID = firstManualModel
             self.profileID = firstManualModel
@@ -402,19 +507,21 @@ extension WorkspaceStore {
           completion(true, "")
         }
       }
-    } catch { completion(false, error.localizedDescription) }
+    }
   }
   func testProvider(
     _ provider: ProviderProfile, secret: String?, cancel: Callbacks,
     completion: @escaping (ProviderConnectionTest?, String?) -> Void
   ) {
+    if let secret, secret.utf8.count > 16384 || secret.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) {
+      completion(nil, ModelCredentialError.invalid.localizedDescription)
+      return
+    }
     guard managingConfigurationAvailable, let h = configurationWorker ?? handle,
-      (secret ?? "").utf8.count <= 16384, !(secret ?? "").contains("\r"), !(secret ?? "").contains("\n"),
-      !(secret ?? "").utf8.contains(0),
       let bytes = try? JSONEncoder().encode(provider),
       let raw = String(data: bytes, encoding: .utf8)
     else {
-      completion(nil, "配置正在使用或测试参数无效，请稍后重试。")
+      completion(nil, appText("config_registry.configure_use_ee7fcc415"))
       return
     }
     let epoch = identityEpoch
@@ -425,7 +532,7 @@ extension WorkspaceStore {
       let token: String
       if let secret { token = secret }
       else {
-        switch modelCredential(provider.applying(to: ModelProfile()), directory: credentialDirectory, allowInteraction: true) {
+        switch modelCredential(provider.applying(to: ModelProfile()), directory: credentialDirectory, allowInteraction: false) {
         case .success(let value): token = value
         case .failure(let failure):
           DispatchQueue.main.async {
@@ -458,10 +565,10 @@ extension WorkspaceStore {
           completion(
             nil,
             result?.error == "test_result_storage_error"
-              ? "请求已经结束，但测试结果未能保存。请重新测试。"
+              ? appText("config_registry.request_closed_but_8c68630fc")
               : result?.error == "test_configuration_invalid"
-                ? "测试参数无效，请检查服务地址、协议和模型 ID。"
-                : "测试未能开始或本地记录不可用，请稍后重试。")
+                ? appText("config_registry.test_parameters_invalid_check_4a87a3104")
+                : appText("config_registry.test_couldnt_start_local_records_22a457e93"))
         }
       }
     }
@@ -469,30 +576,30 @@ extension WorkspaceStore {
   func configurationError(_ value: String?, diagnostic: ConfigDiagnostic? = nil) -> String {
     if let diagnostic { return configDiagnosticMessage(diagnostic) }
     switch value {
-    case "configuration_active_route": return "这项更改会影响正在运行或待恢复的回合。请先结束相关回合，再删除配置或修改关联服务商。"
-    case "configuration_invalid": return "配置包含无效或不支持的模型参数，请核对协议、能力与预算。"
-    case "configuration_turn_changed": return "原回合已变化。请刷新聊天后再继续。"
-    case "configuration_model_missing": return "模型配置已移除，请重新选择模型。"
-    case "configuration_model_options_unsupported": return "这个模型含有与协议不兼容的旧参数，请在模型设置中修复后保存。"
-    case "configuration_capability_conflict": return "服务窗口无法容纳当前协议余量，请核对部署能力与预留后重新检查。"
-    case "configuration_capabilities_readonly": return "服务观察是只读记录。请重新检查服务；手动限制请填写部署能力，不能改写服务报告。"
+    case "configuration_active_route": return appText("config_registry.change_affects_running_9c4ad5de1")
+    case "configuration_invalid": return appText("config_registry.configuration_contains_invalid_0d32d4130")
+    case "configuration_turn_changed": return appText("config_registry.original_round_changed_e358a9247")
+    case "configuration_model_missing": return appText("config_registry.model_configuration_8449fc5a4")
+    case "configuration_model_options_unsupported": return appText("config_registry.model_contains_old_parameters_2d1cee2ee")
+    case "configuration_capability_conflict": return appText("config_registry.service_window_accommodate_8df748b4b")
+    case "configuration_capabilities_readonly": return appText("config_registry.service_observation_read_only_56968a9c1")
     case "configuration_advice_invalid", "configuration_advice_stale", "configuration_advice_unavailable":
-      return "费用建议的来源、价格或配置快照已失效，尚未保存。请刷新草稿与公开价格，核对后重新应用建议。"
-    case "reference_price_invalid": return "公开价格数据格式或精度不受支持，未更新价格。"
-    case "reference_price_route_unavailable": return "当前模型线路尚未建立这份公开价格的适用关系，未更新价格。"
-    case "configuration_busy": return "本地配置正在使用，公开价格未更新，请稍后刷新。"
+      return appText("config_registry.source_price_configuration_9ab8417df")
+    case "reference_price_invalid": return appText("config_registry.open_price_data_formats_cc768b23e")
+    case "reference_price_route_unavailable": return appText("config_registry.model_line_e88c1686e")
+    case "configuration_busy": return appText("config_registry.local_configurations_use_233c3992d")
     case "configuration_revision_conflict", "configuration_revision_or_storage_error":
-      return "配置版本已变化或保存失败，请关闭后重新打开此页面。"
+      return appText("config_registry.initialise_evolution_mail_comp_ec565d2a9")
     case "configuration_unsupported_or_invalid":
-      return "配置含不支持或无效的字段。仅支持静态 JSON／YAML；动态标签、脚本和 includes 不会执行。"
-    case "configuration_source_invalid": return "配置文件无效，请选择有效的 UTF-8 静态 JSON／YAML。"
-    case "configuration_plan_stale_or_storage_error": return "导入预览已过期、已使用或当前配置发生变化，请重新选择文件预览。"
-    default: return "配置未应用：\(value ?? "本地服务暂时不可用")"
+      return appText("config_registry.configure_fields_do_0beb5dd8b")
+    case "configuration_source_invalid": return appText("config_registry.profile_invalid_select_67a22c8ab")
+    case "configuration_plan_stale_or_storage_error": return appText("config_registry.import_previews_expired_used_8cb4b2ae1")
+    default: return appText("config_registry.configure_applied_ef5d8b644", "\(value ?? appText("config_registry.local_services_temporarily_una_6130ce44c"))")
     }
   }
   func previewConfiguration(_ source: String, reviewFirst: Bool = false) {
     guard !busy, !configSaving, configurationReady else {
-      configImportIssue = "配置服务尚未就绪。"
+      configImportIssue = appText("config_registry.configuration_service_4fc75069b")
       return
     }
     let request=UUID()
@@ -511,7 +618,7 @@ extension WorkspaceStore {
   }
   func applyConfiguration(_ plan: ConfigImportPlan, completion: @escaping (String?) -> Void) {
     guard !busy, !configSaving, configurationReady else {
-      completion("配置正在使用，请稍后重试。")
+      completion(appText("config_registry.configuration_use_5dcf6f5ff"))
       return
     }
     configSaving = true
@@ -523,7 +630,8 @@ extension WorkspaceStore {
         self.acceptConfiguration(value)
         self.saveSettings()
         self.resetImportReview()
-        self.connectionStatus = "已导入 \(plan.models.count) 个新模型；凭据需单独填写，连接尚未测试。"
+        self.connectionStatus = appText("config_registry.new_models_imported_7a66fe48b", "\(plan.models.count)")
+        self.importedModelCount = plan.models.count
         completion(nil)
       } else {
         completion(self.configurationError(result.error))

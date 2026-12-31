@@ -1,7 +1,7 @@
 #ifndef DUNLIN_CURL_PERFORM_H
 #define DUNLIN_CURL_PERFORM_H
 #include "dunlin/compact/http_observation.h"
-#include <curl/curl.h>
+#include "curl_http.h"
 #include <time.h>
 #include <stdint.h>
 #ifdef _WIN32
@@ -58,24 +58,6 @@ static int dl_http_poll(CURLM *multi,CURL *easy,CURLcode *result){
     }
     return 0;
 }
-static int dl_http_wait(CURLM *multi){
-#if LIBCURL_VERSION_NUM >= 0x074200
-    return curl_multi_poll(multi,NULL,0,100,NULL)==CURLM_OK;
-#else
-    int activity=0;
-    if(curl_multi_wait(multi,NULL,0,100,&activity)!=CURLM_OK)return 0;
-    /* Older curl may return immediately when it has no sockets. */
-    if(!activity){
-#ifdef _WIN32
-        Sleep(10);
-#else
-        struct timespec pause={0,10000000};
-        nanosleep(&pause,NULL);
-#endif
-    }
-    return 1;
-#endif
-}
 #define DL_HTTP_NATIVE_TRANSFER 1
 static CURLcode dl_http_transfer(CURL *easy,const dunlin_http_request *r,
                                 uint64_t started,dunlin_http_result *deadline){
@@ -114,7 +96,7 @@ static CURLcode dl_http_transfer(CURL *easy,const dunlin_http_request *r,
             result=CURLE_OPERATION_TIMEDOUT;break;
         }
 #endif
-        if(!dl_http_wait(multi))break;
+        if(!dl_curl_wait(multi,100))break;
     }
     dl_http_finish(multi,easy);
     return result;

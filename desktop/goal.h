@@ -20,7 +20,14 @@ int dc_goal_fork(dc_store *store,const char *parent,const char *child,size_t sou
 typedef struct {
     const char *id;
     int64_t revision,number;
+#ifdef __APPLE__
+    int after_context_boundary,context_boundary;
+#endif
 } dc_goal_round;
+#ifdef __APPLE__
+/* 当前写队列内核对仍属本目标、已经结算的批次。只建议结束当前轮，不授予续跑。 */
+int dc_goal_can_yield_context(dc_store *,const char *chat,const char *run,const dc_goal_round *);
+#endif
 
 const char *dc_goal_offer(dc_store *,const char *chat,dc_goal_round *,char **prompt);
 int dc_goal_admit(dc_store *,const char *chat,const char *run,const dc_goal_round *,int64_t source_count);
@@ -33,6 +40,9 @@ typedef struct {
     const int *input_committed;
     int human_candidate;
     int autonomous;
+#ifdef __APPLE__
+    const dc_goal_round *round;
+#endif
 } dc_goal_tools;
 
 /* The caller supplies host-attested provenance and the live commit flag.

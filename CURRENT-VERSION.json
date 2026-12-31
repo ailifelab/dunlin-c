@@ -2,8 +2,8 @@
   "project": "Dunlin C",
   "status": "current working tree",
   "compact": "0.2.12-dev",
-  "desktop": "0.4.0",
-  "app": "0.4.0",
+  "desktop": "0.4.1",
+  "app": "0.4.1",
   "architecture": "docs/desktop.md",
   "design": "dunlin-copilot/macos/design/2026-11-07-v5.1",
   "source": {

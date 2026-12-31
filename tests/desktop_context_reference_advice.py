@@ -114,8 +114,27 @@ try:
         short = require_advice(preview)
         assert short["maximumInput"] <= 8192
         preview["input"] = "Capture this relevant material. " * 410
+        # macOS 切换为无工具短提示后，旧样本已能容纳。保留原输入作正例，
+        # 用同一服务和相同计量算法验证更长草稿确实越过已保存的输入上限。
+        if sys.platform == "darwin":
+            # 自动策略还须低于 80% 触发线。单独测量关闭自动策略时的硬上限，
+            # 原来的自动策略和输入上限始终不变。
+            fitting = success(request(**dict(preview, context=dict(preview["context"], automatic=False))))
+            assert fitting["canFit"] and fitting["fullInput"] < short["maximumInput"] == 4096 - 128, fitting
+            assert fitting["referenceAdvice"]["available"] and fitting["toolCount"] == 0, fitting
+            regular = success(request(**preview))
+            assert regular["canFit"] and regular["fullInput"] == fitting["fullInput"]
+            assert regular["fullInput"] >= short["maximumInput"] * preview["context"]["threshold"]
+            assert not regular["referenceAdvice"]["available"]
+            assert regular["referenceAdvice"]["reason"] == "confirmed_capacity_insufficient_for_strategy"
+            preview["input"] = "Capture this relevant material. " * 620
         measured = success(request(**preview))
         advice = measured["referenceAdvice"]
+        if sys.platform == "darwin":
+            assert fitting["measure"] == measured["measure"] and fitting["scope"] == measured["scope"]
+            assert measured["fullInput"] - fitting["fullInput"] == (620 - 410) * 32 // 4
+            print("input_limit", short["maximumInput"], "410", fitting["fullInput"],
+                  "620", measured["fullInput"], "reason", advice["reason"], flush=True)
         assert measured["fullInput"] > 4096 and measured["fullInput"] < 8000, measured
         assert short["maximumInput"] == 4096 - 128 and not advice["available"], (
             "Advice used capacity above the saved input limit")
@@ -161,6 +180,20 @@ try:
                            contextAdviceApplication=bad)
         assert not rejected["ok"] and rejected["error"] == "configuration_advice_stale", rejected
         assert success(request(op="config.list"))["revision"] == rev
+        # A failed receipt must roll back the registry update in the same transaction.
+        original = success(request(op="config.list"))
+        fault = sqlite3.connect(db, isolation_level=None)
+        try:
+            fault.execute("CREATE TRIGGER reject_receipt BEFORE INSERT ON configuration_context_advice "
+                          "BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END")
+            failed = request(op="config.save", revision=rev, models=[candidate], providers=[provider],
+                             contextAdviceApplication=application())
+            assert not failed["ok"] and failed["error"] == "configuration_advice_stale", failed
+            assert success(request(op="config.list")) == original
+            assert fault.execute("SELECT count(*) FROM configuration_context_advice").fetchone() == (0,)
+            fault.execute("DROP TRIGGER reject_receipt")
+        finally:
+            fault.close()
         saved = success(request(op="config.save", revision=rev, models=[candidate], providers=[provider],
                                 contextAdviceApplication=application()))
         rev = saved["revision"]

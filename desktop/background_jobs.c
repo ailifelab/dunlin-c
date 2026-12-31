@@ -8,7 +8,6 @@
 #include "dunlin/content_hash.h"
 #include "dunlin/process_jobs_workspace.h"
 #ifdef __APPLE__
-#include "workspace_guest.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -34,7 +33,7 @@ typedef dl_job_info background_job_info;
 #endif
 #ifdef __APPLE__
 static const char workspace_backend_unavailable[]=
-    "macOS background commands require a configured Dunlin workspace guest";
+    "macOS background command execution is unavailable";
 #endif
 struct dc_background_jobs {
     sqlite3 *db;
@@ -223,7 +222,7 @@ static J *schema(void *opaque)
         for(int i=0;i<JOB_TOOL_COUNT;i++) {
             if(!run->effects&&dc_background_tool_effect(names[i]))continue;
 #ifdef __APPLE__
-            if(i==START&&!run->turn->store->workspace_guest)continue;
+            if(i==START)continue;
 #endif
             if(!push(array,definition(i)))goto failure;
         }
@@ -292,7 +291,7 @@ static ah_status check(void *opaque,const char *name,J *args,int *approval,int *
             &ignored_approval,&ignored_effect,error,cap);
         json_object_put(projected);
 #ifdef __APPLE__
-        if(result==AH_DONE&&!run->turn->store->workspace_guest){
+        if(result==AH_DONE){
             snprintf(error,cap,"%s",workspace_backend_unavailable);
             return AH_DENIED;
         }
@@ -532,6 +531,17 @@ static ah_status wait_for_job(dl_process_jobs *jobs,const char *chat,const char 
     }
 }
 
+#ifdef __APPLE__
+ah_status dc_background_wait_page(struct dc_background_jobs *service,const char *chat,const char *id,
+    const ah_hooks *hooks,unsigned wait,size_t cap,J **result)
+{
+    uint64_t start=0;
+    *result=NULL;
+    if(!service||!service->jobs||!monotonic_ms(&start))return AH_UNKNOWN;
+    return wait_for_job(service->jobs,chat,id,hooks,start+wait,cap,result);
+}
+#endif
+
 static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hooks,size_t cap,unsigned timeout,char **out)
 {
     dc_background_tool_run *run=opaque;
@@ -571,15 +581,11 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
         unsigned process_timeout=requested?(unsigned)json_object_get_int(requested):60000;
         const char *process_tool=get(projected,"command")?"shell":"exec";
 #ifdef __APPLE__
-        if(!turn->store->workspace_guest){
-            json_object_put(projected);
-            *out=strdup(workspace_backend_unavailable);
-            return AH_DENIED;
-        }
-        dl_workspace_job_runner runner=dc_workspace_guest_job_runner(turn->store->workspace_guest);
-        status=dl_workspace_job_start_with_runner(jobs,turn->chat,generated,run->root,run->device,
-            run->inode,process_tool,projected,process_timeout,&runner);
-        if(status!=DL_JOB_OK)runner.release(runner.user);
+        (void)process_timeout;
+        (void)process_tool;
+        json_object_put(projected);
+        *out=strdup(workspace_backend_unavailable);
+        return AH_DENIED;
 #else
         status=dl_workspace_job_start(jobs,turn->chat,generated,run->root,run->device,run->inode,
             process_tool,projected,process_timeout);
@@ -634,9 +640,18 @@ static ah_status call(void *opaque,const char *name,J *args,const ah_hooks *hook
     return *out?AH_DONE:effect?AH_UNKNOWN:AH_READ_FAILED;
 }
 
-int dc_background_tools(dc_background_tool_run *run,ah_tool_service *out)
+static int background_service(dc_background_tool_run *run,ah_tool_service *out)
 {
-    if(!run->base||!run->root||!run->inode||!run->turn->store->background_jobs)return 0;
+    if(!run->base)return 0;
+    int definitions_only=0;
+#if defined(__APPLE__) || defined(__linux__)
+    /* 只读预算快照不能打开作业写者，否则启动恢复会改动正在运行的作业。
+     * 与正式回合共用定义和冲突检查，但不交付检查、派发或取消入口。 */
+    dc_store *store=run->turn->store;
+    definitions_only=!store->background_jobs&&run->turn->run&&!strcmp(run->turn->run,"preview")&&
+        sqlite3_db_readonly(store->db,"main")==1&&!sqlite3_get_autocommit(store->db);
+#endif
+    if(!definitions_only&&!run->turn->store->background_jobs)return 0;
     J *existing=run->base->schema(run->base->ctx);
     if(!json_object_is_type(existing,json_type_array)){
         json_object_put(existing);
@@ -649,11 +664,30 @@ int dc_background_tools(dc_background_tool_run *run,ah_tool_service *out)
     }
     json_object_put(existing);
     if(collision)return 0;
-    *out=(ah_tool_service){run,schema,check,call};
+    *out=definitions_only?(ah_tool_service){.ctx=run,.schema=schema}:(ah_tool_service){run,schema,check,call};
     return 1;
 }
+int dc_background_tools(dc_background_tool_run *run,ah_tool_service *out)
+{
+    if(!run->root||!run->inode)return 0;
+    return background_service(run,out);
+}
+#ifdef __linux__
+int dc_background_query_tools(dc_background_tool_run *run,ah_tool_service *out)
+{
+    /* 查询只按当前聊天过滤作业表，不借用临时目录。目录缺失时绝不能启用启动或取消。 */
+    if(run->effects||(run->root&&*run->root)||run->inode||run->device)return 0;
+    return background_service(run,out);
+}
+#endif
 #ifdef __APPLE__
-dl_process_jobs *dc_background_job_registry(struct dc_background_jobs *p){return p?p->jobs:NULL;}
+dl_process_jobs *dc_background_job_registry(struct dc_background_jobs *p){
+ if(!p||!p->jobs)return NULL;
+ /* 宿主在取得注册表准备新提交前回收满额历史，避免 512 条已结算记录永久阻塞
+  * host_exec/SSH/Docker broker；运行中与 unknown 记录保留，失败不改变提交结果。 */
+ (void)dl_process_jobs_prune_terminal(p->jobs);
+ return p->jobs;
+}
 #endif
 #ifdef __APPLE__
 /* SSH needs existing job inspection in a chat without a local workspace.

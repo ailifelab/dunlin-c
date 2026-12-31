@@ -5,7 +5,7 @@ import SwiftUI
 
 struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   var id = UUID().uuidString
-  var name = "本地模型"
+  var name = appText("models.local_model_44ac53906")
   var endpoint = "http://127.0.0.1:8080/v1"
   var model = "local-model"
   var protocolName = "chat"
@@ -47,7 +47,13 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     min(Int(DUNLIN_OUTPUT_TOKENS_MAX), [outputLimit, advertisedOutputLimit].compactMap { $0 }.filter { $0 > 0 }.min() ?? Int(DUNLIN_OUTPUT_TOKENS_MAX))
   }
   var hasValidOutputLimit: Bool {
-    maxOutput >= (protocolName == "anthropic" ? 1 : 0) && maxOutput <= effectiveOutputLimit
+    maxOutput >= minimumOutputLimit && maxOutput <= effectiveOutputLimit
+  }
+  private var minimumOutputLimit: Int { protocolName == "anthropic" ? 1 : 0 }
+  var outputLimitIssue: String? {
+    guard !hasValidOutputLimit else { return nil }
+    let over = maxOutput > effectiveOutputLimit ? appText("models.over_501801b89", "\(maxOutput - effectiveOutputLimit)") : ""
+    return appText("models.maximum_output_09fb72e93", "\(minimumOutputLimit)", "\(effectiveOutputLimit)", "\(over)")
   }
   var plannedOutput: Int { Int(contextValidation.1.output) }
   var contextBudget: Int?
@@ -62,30 +68,34 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
   }
   var hasKnownContextWindow: Bool { (contextLimit ?? 0) > 0 || (deploymentLimit ?? 0) > 0 }
   mutating func resetConnectionCapabilities() {
-    contextLimit = nil
-    inputLimit = nil
-    advertisedOutputLimit = nil
-    contextSource = nil
-    capabilitiesRecord = nil
-    capabilitiesRevision = nil
-    capabilityIssue = nil
-    deploymentCapabilitiesRecord = nil
-    deploymentCapabilitiesRevision = nil
-    deploymentCapabilityIssue = nil
-    contextBudget = nil
-    contextPlanningInputLimit = nil
-    contextAdviceReceipt = nil
-    deploymentLimit = nil
-    outputLimit = nil
-    inputModalities = nil
-    reasoningSupported = nil
-    thinkingToggleSupported = nil
-    reasoningCapabilities = nil
-    reasoningEffort = nil
-    temperature = nil
+    setConnectionCapabilities(from: nil)
+  }
+  // 清空与撤销使用同一组字段，不能覆盖编辑期间另改的名称、可见性或其他参数。
+  mutating func setConnectionCapabilities(from source: ModelProfile?) {
+    contextLimit = source?.contextLimit
+    inputLimit = source?.inputLimit
+    advertisedOutputLimit = source?.advertisedOutputLimit
+    contextSource = source?.contextSource
+    capabilitiesRecord = source?.capabilitiesRecord
+    capabilitiesRevision = source?.capabilitiesRevision
+    capabilityIssue = source?.capabilityIssue
+    deploymentCapabilitiesRecord = source?.deploymentCapabilitiesRecord
+    deploymentCapabilitiesRevision = source?.deploymentCapabilitiesRevision
+    deploymentCapabilityIssue = source?.deploymentCapabilityIssue
+    contextBudget = source?.contextBudget
+    contextPlanningInputLimit = source?.contextPlanningInputLimit
+    contextAdviceReceipt = source?.contextAdviceReceipt
+    deploymentLimit = source?.deploymentLimit
+    outputLimit = source?.outputLimit
+    inputModalities = source?.inputModalities
+    reasoningSupported = source?.reasoningSupported
+    thinkingToggleSupported = source?.thinkingToggleSupported
+    reasoningCapabilities = source?.reasoningCapabilities
+    reasoningEffort = source?.reasoningEffort
+    temperature = source?.temperature
     if protocolName != "chat" {
-      enableThinking = nil
-      chatTemplate = nil
+      enableThinking = source?.enableThinking
+      chatTemplate = source?.chatTemplate
     }
   }
   private var contextCapabilities: dc_context_capabilities {
@@ -98,6 +108,8 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
       overhead_reserve: UInt64(max(0, contextReserve ?? 512)))
   }
   private var contextValidation: (dc_context_status, dc_context_range) {
+    // 在转无符号数前拒绝负值及不支持默认输出的零值，避免无效输入也显示可用预算。
+    guard maxOutput >= minimumOutputLimit else { return (DC_CONTEXT_INVALID, dc_context_range()) }
     var caps = contextCapabilities
     var result = dc_context_range()
     let status = dc_context_budget_with_input_limit(&caps, UInt64(knownInputLimit ?? 0), &result)
@@ -115,8 +127,9 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     editorContextRange(choice: contextBudget == 0 ? nil : contextBudget)
   }
   func editorContextRange(choice: Int?, protectedInput: UInt64? = nil) -> dc_context_range? {
-    ModelContextBudget.preview(contextCapabilities, inputLimit: UInt64(knownInputLimit ?? 0),
-      choice: choice, protectedInput: protectedInput)
+    guard maxOutput >= minimumOutputLimit else { return nil }
+    return ModelContextBudget.preview(contextCapabilities, inputLimit: UInt64(knownInputLimit ?? 0),
+      choice: choice, protectedInput: protectedInput, providerDefaultOutput: maxOutput == 0)
   }
   // Planning is editor metadata, absent from the assembled model request. Keep
   // its edits from invalidating the saved-connection protected-input preview.
@@ -126,6 +139,7 @@ struct ModelProfile: Codable, Identifiable, Hashable, Sendable {
     return preview
   }
   func contextRecommendation(protectedInput: UInt64) -> (dc_context_status, dc_context_range) {
+    guard maxOutput >= minimumOutputLimit else { return (DC_CONTEXT_INVALID, dc_context_range()) }
     var caps = contextCapabilities
     var result = dc_context_range()
     let serviceWindow = capabilitiesRecord?.source.kind == "service_reported"
@@ -160,6 +174,12 @@ struct ContextPreferences: Codable, Equatable {
   var threshold = 0.8
   var retainTurns = 2
   var summaryOutput = 1024
+  /* DSH compaction-basic 参数；旧 settings.json 无这两个字段时使用设计默认值，
+   * 不改变既有 Codable 回读和 CLI retain-turns 兼容字段。 */
+  var headroomTokens: Int?
+  var retainRatio: Double?
+  // 旧设置不带此标记，继续沿用各入口的默认策略。显式选择完整轮次时保留另一种模式的参数。
+  var retainCompleteTurns: Bool?
   func request(for p:ModelProfile, budget:dc_context_range?) -> [String:Any] {
     var policy: [String:Any] = [
       "modelLimit": p.contextLimit ?? 0, "deploymentLimit": p.deploymentLimit ?? 0,
@@ -171,16 +191,28 @@ struct ContextPreferences: Codable, Equatable {
       "threshold": self.threshold, "retainTurns": self.retainTurns,
       "summaryOutput": min(self.summaryOutput, budget.map { Int($0.output) } ?? p.plannedOutput),
     ]
+    if retainCompleteTurns != true {
+      policy["headroomTokens"] = headroomTokens ?? 65536
+      policy["retainRatio"] = retainRatio ?? 0.16
+    }
+    if !p.hasKnownContextWindow && p.knownInputLimit == nil && automatic {
+      policy["localTriggerOnly"] = true
+    }
     if let input = p.knownInputLimit { policy["inputLimit"] = input }
-    if let record = p.capabilitiesRecord, let revision = p.capabilitiesRevision,
-       let data = try? JSONEncoder().encode(record),
-       let value = try? JSONSerialization.jsonObject(with: data) {
+    // C 注册表明确写入空修订。Codable 默认省略 nil，预算请求必须保留完整能力记录。
+    func projection(_ record: ModelCapabilityRecord) -> [String: Any]? {
+      guard let data = try? JSONEncoder().encode(record),
+            var value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      if record.modelRevision == nil { value["modelRevision"] = NSNull() }
+      if record.tokenizerRevision == nil { value["tokenizerRevision"] = NSNull() }
+      return value
+    }
+    if let record = p.capabilitiesRecord, let revision = p.capabilitiesRevision, let value = projection(record) {
       policy["capabilitiesRevision"] = revision
       policy["modelCapabilities"] = value
     }
     if let record = p.confirmedDeploymentRecord, let revision = p.deploymentCapabilitiesRevision,
-       let data = try? JSONEncoder().encode(record),
-       let value = try? JSONSerialization.jsonObject(with: data) {
+       let value = projection(record) {
       policy["deploymentCapabilitiesRevision"] = revision
       policy["deploymentCapabilities"] = value
     }
@@ -225,16 +257,16 @@ struct Chat: Codable, Identifiable, Hashable {
   let updated: Int64?
   let lastStatus: String?
   var statusLabel: String {
-    if unsupportedCheckpoint == true { return "不支持的存档格式" }
-    if active { return locksModelConfiguration ? "未完成 · 等待恢复" : "结果未知 · 待核对" }
+    if unsupportedCheckpoint == true { return appText("models.unsupported_archive_format_8b8c75ecc") }
+    if active { return locksModelConfiguration ? appText("models.completed_pending_recovery_786fc103c") : appText("models.results_unknown_29123347c") }
     switch lastStatus {
-    case "completed": return "已完成"
-    case "cancelled": return "已停止"
-    case "failed", "timeout", "denied": return "未完成"
-    case "budget_exhausted": return "预算已用尽"
-    case "abandoned_unknown": return "已结束 · 结果未知"
-    case "abandoned": return "已结束"
-    default: return "尚无已完成回合"
+    case "completed": return appText("agent_collaboration.completed_f28461bb4")
+    case "cancelled": return appText("grant.stopped_f006455e3")
+    case "failed", "timeout", "denied": return appText("agent_collaboration.completed_6707de42c")
+    case "budget_exhausted": return appText("models.budget_exhausted_d2eacce9b")
+    case "abandoned_unknown": return appText("models.over_results_7b8248164")
+    case "abandoned": return appText("tool_records.closed_d79b1d0e5")
+    default: return appText("models.round_completed_4e0966531")
     }
   }
 }
@@ -276,10 +308,10 @@ struct ProjectReferenceState: Decodable, Identifiable {
   let state: String
   var message: String {
     switch state {
-    case "current": return "已固定 · 当前版本可访问"
-    case "changed": return "文件已更新 · 使用前请重新预览"
-    case "unavailable": return "文件不可访问或格式不支持"
-    default: return "旧版引用 · 尚未确认文件版本"
+    case "current": return appText("models.fixed_version_accessible_0df0e5af7")
+    case "changed": return appText("models.file_updated_30f11cc03")
+    case "unavailable": return appText("models.file_unaccessible_format_not_supported_fa1ec29cb")
+    default: return appText("models.old_quoted_document_version_ff2a33c15")
     }
   }
 }
@@ -319,6 +351,7 @@ struct ChatMetadata: Decodable {
 }
 struct NoData: Decodable {}
 struct DesktopIdentity: Codable, Identifiable, Hashable {
+  var guestRevision: Int64? = nil
   var deletionPending: Bool? = nil
   let id: String
   let name: String
@@ -405,10 +438,10 @@ struct ToolGrantOrigin: Decodable {
   let capability: String
   var label: String {
     switch kind {
-    case "host": return "宿主工具"
-    case "extension": return "插件：\(source) / \(package)" + (version.isEmpty ? "" : " · \(version)")
-    case "mcp": return "MCP 服务：\(source)"
-    default: return "来源未记录"
+    case "host": return appText("grant.host_tool_8c0c2a0ef")
+    case "extension": return appText("models.plugin_e15b531fe", "\(source)", "\(package)") + (version.isEmpty ? "" : " · \(version)")
+    case "mcp": return appText("models.mcp_service_ae9a7c54d", "\(source)")
+    default: return appText("grant.source_recorded_3b310b297")
     }
   }
 }
@@ -419,23 +452,23 @@ struct ToolGrantExecution: Decodable {
   let status: String
   var label: String {
     switch status {
-    case "completed", "concluded", "concludes_batch": return "已完成"
-    case "cancelled": return "已取消"
-    case "denied": return "未获授权，未执行"
-    case "unknown": return "结果未知"
-    case "interrupted": return "已中断，结果待核对"
-    case "unconfirmed": return "结果尚未确认"
-    case "not_started": return "尚未开始"
-    case "not_executed": return "未执行"
-    case "running": return "正在执行"
-    case "settling": return "等待结算"
-    case "timeout": return "已超时"
-    case "failed", "execution_failed": return "执行失败"
-    case "invalid_arguments": return "参数错误"
-    case "tool_unavailable": return "工具不可用"
-    case "budget", "round_paused": return "预算已用尽"
-    case "busy": return "暂时无法执行"
-    default: return "执行情况未记录或无法关联"
+    case "completed", "concluded", "concludes_batch": return appText("agent_collaboration.completed_f28461bb4")
+    case "cancelled": return appText("agent_collaboration.canceled_a37778f17")
+    case "denied": return appText("models.not_authorized_did_not_run_a7b9e99fa")
+    case "unknown": return appText("grant.result_unknown_fb7e71452")
+    case "interrupted": return appText("models.interrupted_results_pending_ve_ecf6e055f")
+    case "unconfirmed": return appText("grant.results_yet_faca3713a")
+    case "not_started": return appText("grant.started_541e65533")
+    case "not_executed": return appText("tool_records.not_run_231fe2204")
+    case "running": return appText("agent_collaboration.under_implementation_8f38fd93b")
+    case "settling": return appText("grant.waiting_settlement_48e294edd")
+    case "timeout": return appText("grant.timeout_73ce15fee")
+    case "failed", "execution_failed": return appText("grant.execution_failed_9344597ef")
+    case "invalid_arguments": return appText("models.parameter_error_889c2534b")
+    case "tool_unavailable": return appText("agent_collaboration.tools_available_965d56766")
+    case "budget", "round_paused": return appText("models.budget_exhausted_d2eacce9b")
+    case "busy": return appText("models.not_implemented_time_being_847a2e23d")
+    default: return appText("grant.status_implementation_recorded_b3cac1e25")
     }
   }
 }

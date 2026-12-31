@@ -57,18 +57,41 @@ int main(int argc,char **argv){
     CHECK(!dc_project_file_query_bound(root,new_dev,new_ino,query));
     struct json_object *content=dc_project_file_query_bound(relocated,new_dev,new_ino,query),*v=NULL;CHECK(content);
     CHECK(json_object_object_get_ex(content,"text",&v)&&!strcmp(json_object_get_string(v),"replacement"));json_object_put(content);json_object_put(query);
-    /* Reviewed deterministic service-level fixture, no model/Loop approval.
-     * The public check must still require exact host approval for /bin/pwd. */
+    /* macOS 对固定 pwd 使用只读计划，其他平台保留原执行路径。 */
     struct json_object *args=json_tokener_parse("{\"executable\":\"/bin/pwd\",\"argv\":[]}");CHECK(args);
-    int approval=0,effect=0;char error[256]={0};CHECK(pinned.check(pinned.ctx,"exec",args,&approval,&effect,error,sizeof error)==AH_DONE);CHECK(approval==1&&effect==1);
+#ifdef __APPLE__
+    CHECK(dc_project_tools_bound_reads(&pinned,relocated));
+#endif
+    int approval=0,effect=0;char error[256]={0};CHECK(pinned.check(pinned.ctx,"exec",args,&approval,&effect,error,sizeof error)==AH_DONE);
+#ifdef __APPLE__
+    CHECK(approval==0&&effect==0);
+#else
+    CHECK(approval==1&&effect==1);
+#endif
     ah_hooks hooks={.now_ms=clock_ms,.event=event};
-    char *output=NULL;CHECK(pinned.call(pinned.ctx,"exec",args,&hooks,4096,2000,&output)==AH_DONE);CHECK(output&&result_events==1);
-    char canonical[4096],expected[4100];CHECK(realpath(relocated,canonical));CHECK(snprintf(expected,sizeof expected,"%s\n",canonical)<(int)sizeof expected);CHECK(!strcmp(output,expected));
+    char *output=NULL;CHECK(pinned.call(pinned.ctx,"exec",args,&hooks,4096,2000,&output)==AH_DONE);
+#ifdef __APPLE__
+    CHECK(output&&result_events==0);
+    struct json_object *receipt=json_tokener_parse(output);
+    CHECK(receipt&&json_object_object_get_ex(receipt,"execution",&v));
+    CHECK(!strcmp(json_object_get_string(v),"bounded_read_observation"));
+    CHECK(json_object_object_get_ex(receipt,"effectApplied",&v)&&!json_object_get_boolean(v));
+    CHECK(json_object_object_get_ex(receipt,"exit_code",&v)&&json_object_get_int(v)==0);
+    CHECK(json_object_object_get_ex(receipt,"output",&v));
+    const char *actual=json_object_get_string(v);
+#else
+    CHECK(output&&result_events==1);
+    const char *actual=output;
+#endif
+    char canonical[4096],expected[4100];CHECK(realpath(relocated,canonical));CHECK(snprintf(expected,sizeof expected,"%s\n",canonical)<(int)sizeof expected);CHECK(!strcmp(actual,expected));
+#ifdef __APPLE__
+    json_object_put(receipt);
+#endif
     free(output);json_object_put(args);dc_project_tools_close(&pinned);
     ah_tool_service commands={0};CHECK(!ah_linux_tools(&commands,relocated));uint64_t device=0,inode=0;CHECK(ah_linux_tools_root_identity(&commands,&device,&inode));
     struct stat st;CHECK(!stat(relocated,&st));CHECK(device==(uint64_t)st.st_dev&&inode==(uint64_t)st.st_ino);ah_linux_tools_close(&commands);
     ah_tool_service foreign={.ctx=(void*)1};device=99;inode=99;CHECK(!ah_linux_tools_root_identity(&foreign,&device,&inode)&&!device&&!inode);CHECK(!dc_project_tools_identity(&foreign,new_dev,new_ino));
     CHECK(!ah_linux_tools_root_identity(NULL,&device,&inode));
-    puts("PASS real descriptor snapshots: deterministic split-open replacement rejects both identities; held file/command roots survive path rename; bound reads reject replacement; reviewed pwd executes in held original directory; foreign-service queries fail closed");
+    puts("PASS real descriptor snapshots: deterministic split-open replacement rejects both identities; held file/command roots survive path rename; bound reads reject replacement; pwd resolves to relocated directory; foreign-service queries fail closed");
     const char *paths[]={root,moved,relocated};for(unsigned i=0;i<3;i++){char p[4096];CHECK(snprintf(p,sizeof p,"%s/source.txt",paths[i])<(int)sizeof p);CHECK(!unlink(p));CHECK(!rmdir(paths[i]));}CHECK(!rmdir(parent));return 0;
 }

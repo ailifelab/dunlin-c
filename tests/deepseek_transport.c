@@ -15,9 +15,14 @@ static dunlin_http_result record(void *unused,const dunlin_http_request_v2 *r,lo
  }
  assert(token==1&&ua==1);*status=unauthorized?401:200;return DUNLIN_HTTP_OK;
 }
-static dunlin_http_result forbidden(void *p,const dunlin_http_request *r,long *s){(void)p;(void)r;(void)s;assert(0);return DUNLIN_HTTP_FAILED;}
-const dunlin_http_v1 dunlin_curl_http={forbidden,NULL};
-const dunlin_http_v2 dunlin_curl_http_v2={record,NULL};
+/* 在实际传输边界截获请求，动态库内部调用也不能接触网络。 */
+static dunlin_http_result fixture_post(const dunlin_http_request_v2 *r,long *status,dunlin_http_observation_v2 *facts){
+ facts->base.attempts=1;
+ return record(NULL,r,status);
+}
+#define dunlin_curl_post_observed_v2 fixture_post
+#include "../desktop/secret_transport.c"
+#undef dunlin_curl_post_observed_v2
 int main(void){
  dc_secret_transport t;const char *endpoint="https://api.deepseek.com/anthropic";
  assert(dc_secret_transport_init(&t,endpoint,"anthropic","deepseek-account","PUBLIC_ACCOUNT_FIXTURE"));

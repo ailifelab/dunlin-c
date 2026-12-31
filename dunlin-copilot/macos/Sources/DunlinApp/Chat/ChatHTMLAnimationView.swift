@@ -11,9 +11,9 @@ struct ChatHTMLAnimationCard<Source: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Label("HTML 动画", systemImage: "play.rectangle").font(.headline)
+        Label(appText("interface.html_animation"), systemImage: "play.rectangle").font(.headline)
         Spacer()
-        Button(playing ? "停止" : "播放") {
+        Button(playing ? appText("common.stop") : appText("chat_htmlanimation.play_c3396195e")) {
           problem = nil
           playing.toggle()
         }.accessibilityIdentifier("chat.animation.toggle")
@@ -25,7 +25,7 @@ struct ChatHTMLAnimationCard<Source: View>: View {
           .accessibilityIdentifier("chat.animation.player")
         if let problem { Text(problem).font(.callout).foregroundStyle(.secondary) }
       }
-      DisclosureGroup("HTML 源码", content: sourceView)
+      DisclosureGroup(appText("chat_htmlanimation.html_source_b2d92a2e1"), content: sourceView)
         .accessibilityIdentifier("chat.animation.source")
     }.padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
       .onDisappear { playing = false }
@@ -84,7 +84,7 @@ struct ChatHTMLAnimationPlayer: NSViewRepresentable {
           if !self.installedRules {
             guard let rules = try await WKContentRuleListStore.default().compileContentRuleList(
               forIdentifier: "DunlinOfflineHTMLAnimation", encodedContentRuleList: Self.rules)
-            else { self.problem.wrappedValue = "无法建立动画隔离环境。"; return }
+            else { self.problem.wrappedValue = appText("chat_htmlanimation.animated_isolation_created_780276c9e"); return }
             guard !Task.isCancelled else { return }
             view.configuration.userContentController.add(rules)
             self.installedRules = true
@@ -92,7 +92,7 @@ struct ChatHTMLAnimationPlayer: NSViewRepresentable {
           guard !Task.isCancelled else { return }
           view.loadHTMLString(html, baseURL: nil)
         } catch {
-          if !Task.isCancelled { self?.problem.wrappedValue = "无法建立动画隔离环境。" }
+          if !Task.isCancelled { self?.problem.wrappedValue = appText("chat_htmlanimation.animated_isolation_created_780276c9e") }
         }
       }
     }
@@ -106,7 +106,7 @@ struct ChatHTMLAnimationPlayer: NSViewRepresentable {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-      problem.wrappedValue = "动画已停止。可以停止后重新播放。"
+      problem.wrappedValue = appText("chat_htmlanimation.animation_stopped_f9f69a386")
     }
   }
 }

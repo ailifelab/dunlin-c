@@ -29,11 +29,13 @@ def digest(path):
 
 def inputs():
     paths = [ROOT / 'Makefile']
-    for folder in ('include', 'dunlin-compact', 'dunlin-command', 'dunlin-copilot/esp32', 'tests', 'scripts'):
+    for folder in ('include', 'dunlin-compact', 'dunlin-command', 'dunlin-copilot/esp32',
+                   'desktop', 'modules', 'tests', 'scripts'):
         for directory, subdirs, files in os.walk(str(ROOT / folder)):
             subdirs[:] = [s for s in subdirs if s not in ('.pio', '__pycache__')]
             paths.extend(Path(directory) / name for name in files
-                         if Path(name).suffix in ('.c', '.h', '.py', '.sh', '.trace', '.ini', '.mjs'))
+                         if Path(name).suffix in ('.c', '.h', '.inc', '.cpp', '.hpp', '.m', '.mm',
+                                                  '.py', '.sh', '.trace', '.ini', '.mjs'))
     return {str(p.relative_to(ROOT)): digest(p) for p in sorted(set(paths))}
 
 
@@ -101,10 +103,12 @@ def main():
         flags = '-std=c11 -Wall -Wextra -Wpedantic -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined'
         if sys.platform.startswith('linux'):
             flags += ' -fno-pie -no-pie'
+    # C++ 宿主也要链接同一套检测运行库。语言标准由各自的 Make 目标指定。
+    cxxflags = ' '.join(flag for flag in flags.split() if not flag.startswith('-std='))
     record = dict(started_at=stamp(), platform=platform.platform(), machine=platform.machine(),
                   python=platform.python_version(), mode='sanitizer' if args.sanitize else 'release',
                   toolchain=toolchain(),
-                  cflags=flags, requested_groups=requested, selected_groups=selected, inputs=inputs(), commands=[],
+                  cflags=flags, cxxflags=cxxflags, requested_groups=requested, selected_groups=selected, inputs=inputs(), commands=[],
                   limits=['Deterministic fixtures only; no real-model or ESP32 hardware evidence.',
                           'Elapsed time covers each command; not model inference latency.',
                           'No memory or token efficiency claim follows from these acceptance runs.'])
@@ -116,13 +120,13 @@ def main():
             record['limits'].append('Apple AddressSanitizer does not support LeakSanitizer; leak detection is enabled in the Linux runs only.')
     with tempfile.TemporaryDirectory(prefix='dunlin-agent-acceptance-') as isolated:
         env = dict(os.environ)
-        for key in ('MAKEFLAGS', 'MFLAGS', 'CFLAGS', 'CPPFLAGS', 'LDFLAGS', 'PYTHONOPTIMIZE'):
+        for key in ('MAKEFLAGS', 'MFLAGS', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'PYTHONOPTIMIZE'):
             env.pop(key, None)
         env.update(HOME=isolated, XDG_CONFIG_HOME=isolated, TMPDIR=isolated,
                    PYTHONDONTWRITEBYTECODE='1', LC_ALL='C.UTF-8', CFLAGS=flags,
                    ASAN_OPTIONS=asan_options, UBSAN_OPTIONS='halt_on_error=1')
         for group in selected:
-            command = ['make', '-j2', 'BUILD=' + str(build), 'CFLAGS=' + flags, group]
+            command = ['make', '-j2', 'BUILD=' + str(build), 'CFLAGS=' + flags, 'CXXFLAGS=' + cxxflags, group]
             log = report / (group + '.log')
             print('RUN ' + group, flush=True)
             start = time.monotonic()

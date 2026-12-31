@@ -320,6 +320,23 @@ void protocol_responses_tests(void)
     json_object_array_add(continued, json_object_get(assistant));
     json_object_array_add(continued, rf_parse("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"你好\"}"));
     f.opt.required_tool = NULL;
+#ifdef __APPLE__
+    /* 切换前的 Chat 纯文本答复没有 Responses 原生项，兼容服务依赖显式消息类型。
+       保持原回答文字、角色和位置，不能虚构服务端 ID 或改写持久化源消息。 */
+    J *switched = rf_clone(history);
+    json_object_array_add(switched, rf_parse("{\"role\":\"assistant\",\"content\":\"901\"}"));
+    json_object_array_add(switched, rf_parse("{\"role\":\"user\",\"content\":\"add 73\"}"));
+    J *switch_result = rf_run(&f, switched, tools, rf_text_response, DUNLIN_MODEL_OK);
+    J *switch_input = rf_field(f.request, "input");
+    assert(json_object_array_length(switch_input) == 4);
+    J *prior = rf_at(switch_input, 2);
+    assert(rf_str(prior, "type") && !strcmp(rf_str(prior, "type"), "message"));
+    assert(!strcmp(rf_str(prior, "role"), "assistant") && !strcmp(rf_str(prior, "content"), "901"));
+    assert(!rf_field(prior, "id") && !rf_field(rf_at(switched, 2), "type"));
+    assert(!strcmp(rf_str(rf_at(switch_input, 3), "content"), "add 73"));
+    json_object_put(switch_result);
+    json_object_put(switched);
+#endif
     f.opt.reasoning_effort = DUNLIN_REASONING_XHIGH;
     f.opt.reasoning_supported = DUNLIN_REASONING_CAN_EFFORT;
     rf_run(&f, history, tools, rf_text_response, DUNLIN_MODEL_INVALID);

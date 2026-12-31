@@ -1,0 +1,6 @@
+// 仅交互逐行参考。菜单可能阻塞，禁止点击截图项。
+expect composer.add 1 AXMenuButton
+info composer.add
+requests 0 GET
+press composer.add
+find 'attachment[.]screenshot|截图…|AXMenuItem' 15

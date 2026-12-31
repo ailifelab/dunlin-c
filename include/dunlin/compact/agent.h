@@ -20,7 +20,18 @@ typedef enum { AH_DONE=0, AH_FAILED=1, AH_CANCELLED=2, AH_DENIED=3,
                AH_TOOL_REPORTED_FAILURE=14,
                /* check() only. Host recognizes the tool but its resource is
                 * absent. Pair an unexecuted result and continue reasoning. */
-               AH_TOOL_UNAVAILABLE=15 } ah_status;
+               AH_TOOL_UNAVAILABLE=15,
+#ifdef __APPLE__
+               /* 仅同步工具可返回。宿主已确认未派发任何外部效果，结算为 AH_TIMEOUT。 */
+               AH_TOOL_TIMEOUT_BEFORE_EFFECT=16,
+               /* 仅 step.prepare 在无输入时可返回。结算当前完整批次并交回宿主；
+                * 不生成助手答复，不表示上层任务完成，也不启动下一轮。 */
+               AH_STEP_END_TURN=17,
+               /* 仅限约定支持此状态的同步只读宿主。已执行的搜索正常返回无匹配。
+                * 原始退出码及 AH_EXEC_FAILED 仍进入投影和审计，不授予写入权限。 */
+               AH_TOOL_SEARCH_MISS=18,
+#endif
+             } ah_status;
 
 typedef struct {
     void *user;

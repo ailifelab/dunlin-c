@@ -1,0 +1,94 @@
+save chat
+press settings.open
+wait .5
+save general
+expect settings.text-size 1 用于聊天
+press 服务商
+save providers1
+expect provider.list.page 1 "第 1 / 2 页"
+press provider.list.next
+expect provider.list.page 1 "第 2 / 2 页"
+save providers2
+press provider.edit.p9
+wait .35
+save providerdetail
+expect provider.name 1 "服务商 09"
+fill provider.name 验收九号
+info provider.name
+expect provider.name 1 验收九号
+press provider.save
+wait 1
+check
+save updated
+press provider.add
+wait .35
+save addprovider
+expect provider.editor.title 1 添加服务商
+fill provider.name 验收新增
+fill provider.routeID fixture-new
+fill provider.endpoint http://127.0.0.1:LOOP/trial/v1
+fill provider.testModel wire
+expect provider.endpoint 1 /trial/v1
+press provider.save
+wait 1
+check
+save afterprovider
+expect settings.connection.result 1 目录已连接
+expect provider.editor.title 0
+requests 2 GET
+press 模型
+wait .6
+save models1
+expect model.list.page 1 "第 1 / 2 页"
+press model.list.next
+expect model.list.page 1 "第 2 / 2 页"
+save models2
+press model.list.edit.m9
+wait .3
+save modeldetail
+expect model.name 1 "模型 09"
+info model.id
+expect model.id 1 wire9
+expect model.provider 1 验收九号
+fill model.name 验收模型九
+expect model.name 1 验收模型九
+press model.save
+wait .9
+check
+save modelupdated
+expect settings.connection.result 1 未找到
+expect model.editor.title 0
+press configuration.manual-model
+wait .35
+save addmodel
+expect model.editor.title 1 添加模型
+expect model.provider 1 验收新增
+fill model.name 验收新模型
+fill model.id wire-new
+expect model.id 1 wire-new
+expect model.name 1 验收新模型
+press model.save
+wait 1.5
+check
+save modeladded
+expect settings.connection.result 1 已找到
+fill model.list.search 验收新模型
+wait .45
+save filtered
+expect model.list.page 0
+expect 验收新模型 2
+expect model.list.edit.m9 0
+press model.list.locate
+wait .4
+save located
+expect model.list.page 1 "第 1 / 2 页"
+closeSettings
+expect com_apple_SwiftUI_Settings_window 0
+expect chat.input 1 换行
+fill chat.input "第一行\n第二行"
+save multiline
+press chat.send
+expect 已收到 1
+save reply
+roundtrip
+end

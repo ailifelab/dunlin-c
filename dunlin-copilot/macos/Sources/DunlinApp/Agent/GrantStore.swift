@@ -36,27 +36,27 @@ extension WorkspaceStore {
     }
     readLocalView(["op":"grants.list","recordID":id,"chat":record.chat],as:[StoredGrant].self) { reply in
       guard let current = reply.data?.first, reply.ok else {
-        report(ToolGrantReceipt(grant:record, message:"这项授权暂不可读，请重新核对。")); return
+        report(ToolGrantReceipt(grant:record, message:appText("grant.authorization_readable_d14b6f423"))); return
       }
       self.requestGrantStop(current.record, owners: owners) { message in report(ToolGrantReceipt(grant:current.record,message:message)) }
     }
   }
   private func requestGrantStop(_ grant: GrantRecord, owners: [GrantCancellationOwner],
                                 report: @escaping (String) -> Void) {
-    if ["awaiting", "issued_once"].contains(grant.status) {
+    if grantIsActive(grant.status) {
       guard let id = grant.recordID, owners.contains(where: { $0.request(id) }) else {
         reloadGrants(chat: grant.chat)
-        report("这次调用已经结束或所属执行器已变化，未停止其他调用。请刷新授权记录后核对。")
+        report(appText("grant.call_terminated_39167cc19"))
         return
       }
-      report("正在停止这项授权所属的任务，等待执行结果结算。其他任务继续运行，已产生的效果保留。")
+      report(appText("grant.tasks_which_5e392250b"))
       return
     }
-    if busy {report("这次调用的授权已失效；当前执行中的任务不受影响。");return}
+    if busy {report(appText("grant.permission_call_no_longer_valid_83e603bc0"));return}
     guard let id=grant.recordID else{return}
     workspaceRequest(["op":"grants.revoke","id":id],as:[String:String].self) { result in
-      if result.ok, result.data?["state"] == "already_inactive" {report("这次调用的授权已失效。文件和命令的历史效果保留。")}
-      else if result.ok {report("这次调用仍在结算，请先停止当前任务，再核对授权状态。")}
+      if result.ok, result.data?["state"] == "already_inactive" {report(appText("grant.authorization_call_4b6cf7f7b"))}
+      else if result.ok {report(appText("grant.call_still_being_03a95e497"))}
       else {report(self.workspaceError(result.error))}
     }
   }
@@ -94,6 +94,7 @@ struct GrantSettings: View {
   @State private var packageInput = ""
   @State private var capabilityInput = ""
   @State private var applicationBatch: ApplicationGrantBatch?
+  @State private var platformSnapshot = UUID()
 
   private var filterKey: [String] {
     [history ? "history" : "active", filterChat, filterStatus, filterTool,
@@ -126,7 +127,7 @@ struct GrantSettings: View {
       loading = false
       guard reply.ok, let page = reply.data else {
         error = reply.error == "invalid_grant_filter"
-          ? "筛选条件无效，请缩短填写的名称或重新选择状态。" : store.workspaceError(reply.error)
+          ? appText("grant.filter_condition_invalid_ab729158e") : store.workspaceError(reply.error)
         return
       }
       error = ""
@@ -138,69 +139,69 @@ struct GrantSettings: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text("应用授权").font(.headline)
+        Text(appText("grant.app_permissions_5b285e79f")).font(.headline)
         Spacer()
-        Button("撤销全部应用授权…", role: .destructive) {
+        Button(appText("grant.unauthorise_all_applications_0be7b6e6d"), role: .destructive) {
           applicationBatch = store.makeApplicationGrantBatch()
         }.disabled(store.handle == nil || store.pendingIdentitySwitch != nil || store.terminating)
           .accessibilityIdentifier("grant.batch.all")
       }
-      Picker("授权状态", selection: $history) {
-        Text("生效中").tag(false)
-        Text("历史记录").tag(true)
+      Picker(appText("grant.authorized_status_3ca40a586"), selection: $history) {
+        Text(appText("grant.force_317c984c9")).tag(false)
+        Text(appText("grant.history_5467922dc")).tag(true)
       }.labelsHidden().pickerStyle(.segmented).fixedSize().accessibilityIdentifier("grant.state")
-      PlatformGrantList(history: history)
-      Text("工具调用授权").font(.headline)
+      PlatformGrantList(history: history).id(platformSnapshot)
+      Text(appText("grant.tool_call_authorization_da75074d1")).font(.headline)
       HStack(spacing: 16) {
-        Picker("来源聊天", selection: $filterChat) {
-          Text("全部聊天").tag("")
+        Picker(appText("agent_collaboration.source_chat_f03c42e84"), selection: $filterChat) {
+          Text(appText("grant.chat_all_a03e13b42")).tag("")
           ForEach(store.chats) { Text($0.title).tag($0.id) }
           if !filterChat.isEmpty && !store.chats.contains(where: { $0.id == filterChat }) {
-            Text("已移除或尚未加载的聊天").tag(filterChat)
+            Text(appText("grant.removed_loaded_chats_009ef0040")).tag(filterChat)
           }
         }.frame(maxWidth: .infinity).accessibilityIdentifier("grant.filter.chat")
-        Picker("调用状态", selection: $filterStatus) {
-          Text("全部状态").tag("")
-          Text("等待审批").tag("awaiting")
-          Text("仅限当前调用").tag("issued_once")
-          Text("已拒绝").tag("denied")
-          Text("单次 · 已失效").tag("expired")
-          Text("中断待核对").tag("interrupted")
+        Picker(appText("grant.call_status_62705e953"), selection: $filterStatus) {
+          Text(appText("grant.all_status_0a379c1e7")).tag("")
+          Text(appText("grant.pending_approval_150fec929")).tag("awaiting")
+          Text(appText("grant_cancellation.call_only_7195ff8b1")).tag("issued_once")
+          Text(appText("grant_cancellation.rejected_f098218a3")).tag("denied")
+          Text(appText("grant_cancellation.single_expired_1fd6373aa")).tag("expired")
+          Text(appText("grant.interrupted_pending_reconcilia_8eb113438")).tag("interrupted")
         }.frame(maxWidth: .infinity).accessibilityIdentifier("grant.filter.status")
       }.pickerStyle(.menu)
       observationFilters
       HStack {
-        TextField("工具名称（精确匹配）", text: $toolInput)
+        TextField(appText("grant.tool_name_exact_match_c9be5f3e4"), text: $toolInput)
           .accessibilityIdentifier("grant.filter.tool")
           .onSubmit(applyTextFilters)
-        TextField("能力名称（精确匹配）", text: $capabilityInput)
+        TextField(appText("grant.capability_name_exact_match_7fbdb0cf4"), text: $capabilityInput)
           .accessibilityIdentifier("grant.filter.capability").onSubmit(applyTextFilters)
-        Button("筛选", action: applyTextFilters)
+        Button(appText("grant.filter_b5f15473f"), action: applyTextFilters)
           .accessibilityIdentifier("grant.filter.apply")
-        Button("清除筛选", action: clearFilters)
+        Button(appText("grant.clear_filter_657d9cbf4"), action: clearFilters)
           .disabled(filterKey.dropFirst().allSatisfy(\.isEmpty) &&
                     [toolInput, sourceInput, packageInput, capabilityInput].allSatisfy(\.isEmpty))
           .accessibilityIdentifier("grant.filter.clear")
       }
-      Text("筛选仅影响下方工具调用记录；系统与账号授权在上方单独显示。")
+      Text(appText("grant.filter_only_affects_09fdffdab"))
         .font(.callout).foregroundStyle(.secondary)
       ForEach(rows, id: \.id) { row in
         let grant = row.record
         HStack(spacing: 16) {
           VStack(alignment: .leading, spacing: 5) {
             Text(row.tool).fontWeight(.semibold)
-            Text(store.chats.first { $0.id == row.chat }?.title ?? "所属对话")
+            Text(store.chats.first { $0.id == row.chat }?.title ?? appText("grant.dialogue_which_belongs_9c24e7f68"))
               .font(.callout).foregroundStyle(.secondary)
-            Button("仅看此聊天") { filterChat = row.chat }
+            Button(appText("grant.just_watch_chat_bbb7ca71f")) { filterChat = row.chat }
               .buttonStyle(.link).accessibilityIdentifier("grant.filter.source.\(row.id)")
             ToolGrantObservationView(grant: grant)
             if let origin = row.origin, origin.kind != "unrecorded" {
-              Button("仅看此来源") {
+              Button(appText("grant.look_source_only_437c4e4d4")) {
                 originKind = origin.kind; originSource = origin.source; originPackage = origin.package
                 sourceInput = origin.source; packageInput = origin.package
               }.buttonStyle(.link).accessibilityIdentifier("grant.filter.origin.\(row.id)")
             }
-            DisclosureGroup("调用参数") {
+            DisclosureGroup(appText("grant.call_parameters_93410c30c")) {
               Text(row.arguments).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
             }.font(.callout)
           }
@@ -208,28 +209,28 @@ struct GrantSettings: View {
           VStack(alignment: .trailing, spacing: 4) {
             Text(grantStatus(grant)).font(.callout)
             if row.allowed && row.decided > 0 {
-              if row.ended > 0 { Text("授权持续 \(max(0, row.ended-row.decided)) 秒") }
+              if row.ended > 0 { Text(appText("grant.authorized_duration_seconds_a06ac810a", "\(max(0, row.ended-row.decided))")) }
               else { Text(Date(timeIntervalSince1970: Double(row.decided)), style: .timer).monospacedDigit() }
             }
-            Text(grant.date, format: .dateTime).help("确认等待 " + String(format: "%.1f", Double(row.waitMs) / 1000) + " 秒")
+            Text(grant.date, format: .dateTime).help(appText("workspace.confirm_waiting_seconds_610370124", String(format: "%.1f", Double(row.waitMs) / 1000)))
           }.font(.caption).foregroundStyle(.secondary)
-          Button(history ? "核对撤销状态" : "撤销") {
+          Button(history ? appText("grant.check_undo_status_716f1ab2a") : appText("grant.undo_926a50b98")) {
             store.revokeGrant(grant) { result = $0; load() }
           }.accessibilityIdentifier("grant.inspect.\(row.id)")
         }.padding(.horizontal, 18).padding(.vertical, 12)
           .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 9))
       }
       if !error.isEmpty {
-        HStack { Text(error).foregroundStyle(.red); Button("重试") { load() } }
+        HStack { Text(error).foregroundStyle(.red); Button(appText("common.retry")) { load() } }
       } else if rows.isEmpty && !loading {
-        Text(history ? "没有符合当前筛选的历史工具授权。" : "没有符合当前筛选的生效中工具授权。")
+        Text(history ? appText("grant.no_historical_tool_permission_matching_4c3ae1b39") : appText("grant.valid_tool_authorization_217d50332"))
           .font(.callout).foregroundStyle(.secondary)
       }
       if more, let last = rows.last {
-        Button("加载更早的记录") { load(before: last.id) }.disabled(loading)
+        Button(appText("grant.loading_earlier_records_5164b0352")) { load(before: last.id) }.disabled(loading)
       }
       if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
-        Link("系统麦克风、摄像头与自动化权限：查看系统设置 ↗", destination: url).font(.callout)
+        Link(appText("grant.system_microphones_cameras_aut_7f84de74e"), destination: url).font(.callout)
       }
     }.onAppear { load() }
       .onChange(of: filterKey) { _, _ in rows = []; more = false; load() }
@@ -244,41 +245,45 @@ struct GrantSettings: View {
       .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
         if store.busy && !history && !loading && !more { load() }
       }.grantResult($result)
-      .sheet(item: $applicationBatch, onDismiss: { load() }) { batch in
+      .sheet(item: $applicationBatch, onDismiss: {
+        // 两份列表各自读取。批量撤销返回后不能继续用打开前的账号状态和重试版本。
+        platformSnapshot = UUID()
+        load()
+      }) { batch in
         ApplicationGrantBatchView(batch: batch)
       }
   }
   private var observationFilters: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 16) {
-        Picker("来源类型", selection: $originKind) {
-          Text("全部来源").tag("")
-          Text("宿主工具").tag("host")
-          Text("插件").tag("extension")
-          Text("MCP 服务").tag("mcp")
-          Text("未记录来源").tag("unrecorded")
+        Picker(appText("grant.source_type_38e1e77b3"), selection: $originKind) {
+          Text(appText("grant.all_sources_9f357adb6")).tag("")
+          Text(appText("grant.host_tool_8c0c2a0ef")).tag("host")
+          Text(appText("settings.plugins")).tag("extension")
+          Text(appText("grant.mcp_services_6b3549933")).tag("mcp")
+          Text(appText("grant.source_recorded_cd71343e5")).tag("unrecorded")
         }.accessibilityIdentifier("grant.filter.originKind")
-        Picker("执行情况", selection: $executionStatus) {
-          Text("全部执行情况").tag("")
-          Text("尚未开始").tag("not_started")
-          Text("正在执行").tag("running")
-          Text("等待结算").tag("settling")
-          Text("已完成").tag("completed")
-          Text("已取消").tag("cancelled")
-          Text("未获授权").tag("denied")
-          Text("执行失败").tag("execution_failed")
-          Text("工具失败").tag("failed")
-          Text("已超时").tag("timeout")
-          Text("结果未知").tag("unknown")
-          Text("中断待核对").tag("interrupted")
-          Text("结果尚未确认").tag("unconfirmed")
-          Text("执行未记录").tag("unrecorded")
+        Picker(appText("grant.implementation_800018518"), selection: $executionStatus) {
+          Text(appText("grant.status_implementation_e15ddc853")).tag("")
+          Text(appText("grant.started_541e65533")).tag("not_started")
+          Text(appText("agent_collaboration.under_implementation_8f38fd93b")).tag("running")
+          Text(appText("grant.waiting_settlement_48e294edd")).tag("settling")
+          Text(appText("agent_collaboration.completed_f28461bb4")).tag("completed")
+          Text(appText("agent_collaboration.canceled_a37778f17")).tag("cancelled")
+          Text(appText("grant.unauthorized_3558a48a5")).tag("denied")
+          Text(appText("grant.execution_failed_9344597ef")).tag("execution_failed")
+          Text(appText("grant.tool_failed_a6c975c05")).tag("failed")
+          Text(appText("grant.timeout_73ce15fee")).tag("timeout")
+          Text(appText("grant.result_unknown_fb7e71452")).tag("unknown")
+          Text(appText("grant.interrupted_pending_reconcilia_8eb113438")).tag("interrupted")
+          Text(appText("grant.results_yet_faca3713a")).tag("unconfirmed")
+          Text(appText("grant.implementation_recorded_62f0892a7")).tag("unrecorded")
         }.accessibilityIdentifier("grant.filter.execution")
       }.pickerStyle(.menu)
       HStack {
-        TextField("来源 ID（精确匹配）", text: $sourceInput)
+        TextField(appText("grant.source_id_exact_match_9b41576ba"), text: $sourceInput)
           .accessibilityIdentifier("grant.filter.originSource").onSubmit(applyTextFilters)
-        TextField("插件包名（可选）", text: $packageInput)
+        TextField(appText("grant.plugin_package_name_optional_22144daf5"), text: $packageInput)
           .accessibilityIdentifier("grant.filter.originPackage").onSubmit(applyTextFilters)
       }
     }
@@ -289,25 +294,25 @@ struct ToolGrantObservationView: View {
   let grant: GrantRecord
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text(grant.origin?.label ?? "来源未记录")
+      Text(grant.origin?.label ?? appText("grant.source_recorded_3b310b297"))
       if let capability = grant.origin?.capability, !capability.isEmpty {
-        Text("能力：\(capability)")
+        Text(appText("grant.capacity_4237fcaee", "\(capability)"))
       }
-      Text("执行：\(grant.execution?.label ?? "执行情况未记录或无法关联")")
+      Text(appText("grant.implementation_799aaa03d", "\(grant.execution?.label ?? appText("grant.status_implementation_recorded_b3cac1e25"))"))
       if let audit = grant.audit {
         switch audit.via {
-        case "host_policy": Text("授权方式：帮我批准 · 自动核验")
-        case "model_review": Text("授权方式：模型评审")
-        case "turn_class": Text("授权方式：本回合同类授权")
-        default: Text("授权方式：本次手动批准")
+        case "host_policy": Text(appText("grant.authorisation_help_me_approve_78763c2c7"))
+        case "model_review": Text(appText("grant.modifier_model_evaluation_0d5117265"))
+        case "turn_class": Text(appText("grant.method_authorization_similar_m_e62e23e09"))
+        default: Text(appText("grant.method_authorization_approval_2a3f72539"))
         }
         if audit.via == "host_policy" {
-          Text("Dunlin 已核验本次操作的目标和权限范围。")
+          Text(appText("grant.dunlin_objectives_terms_286392b99"))
         } else if let reason = audit.reason {
-          Text("评审原因：\(reason)")
+          Text(appText("grant.reason_evaluation_1363f7217", "\(reason)"))
         }
-        if let risk = audit.riskClass { Text("风险类别：\(risk)") }
-        Text((audit.via == "model_review" ? "评审时间：" : "首次批准：") + "\(Date(timeIntervalSince1970: Double(audit.firstApprovedAt) / 1000).formatted()) · \(audit.approvedBy)")
+        if let risk = audit.riskClass { Text(appText("grant.risk_category_71a5927ff", "\(risk)")) }
+        Text((audit.via == "model_review" ? appText("grant.review_period_c6705dadd") : appText("grant.first_time_627f0d702")) + "\(Date(timeIntervalSince1970: Double(audit.firstApprovedAt) / 1000).formatted()) · \(audit.approvedBy)")
       }
     }.font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
   }
@@ -345,41 +350,41 @@ private struct ToolGrantReceiptView: View {
   @State private var loading = false
   @State private var stopMessage = ""
   private var grant: GrantRecord { current?.record ?? receipt.grant }
-  private var active: Bool { ["awaiting","issued_once"].contains(grant.status) }
+  private var active: Bool { grantIsActive(grant.status) }
   private func refresh() {
     guard !loading else { return }; loading = true
     store.readLocalView(["op":"grants.list","recordID":receipt.id,"chat":receipt.grant.chat],as:[StoredGrant].self) { reply in
       loading = false
       if reply.ok, let saved = reply.data?.first { current = saved; issue = "" }
-      else { issue = "授权记录暂不可读，请重新核对。" }
+      else { issue = appText("grant.authorization_records_f5ff482fe") }
     }
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("授权处理结果").font(.title2.weight(.semibold))
+      Text(appText("grant.permissiond_outcome_0cc7e71c1")).font(.title2.weight(.semibold))
       Text(grant.tool).font(.headline)
       ToolGrantObservationView(grant: grant)
-      Text(active ? (stopMessage.isEmpty ? receipt.message : stopMessage) : "这次调用已经结束。已执行的文件和命令操作会保留。")
+      Text(active ? (stopMessage.isEmpty ? receipt.message : stopMessage) : appText("grant.call_over_documents_2d51a0eb3"))
         .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
       VStack(spacing: 0) {
-        ReceiptLine(label:"本次应用授权",value:grantStatus(grant)); Divider()
-        ReceiptLine(label:"授权范围",value:"限本次工具调用"); Divider()
-        ReceiptLine(label:"开始时间",value:grant.date.formatted())
+        ReceiptLine(label:appText("grant.application_authorized_376833c1c"),value:grantStatus(grant)); Divider()
+        ReceiptLine(label:appText("grant.scope_authorization_b8cd22094"),value:appText("grant.limit_tool_call_bb021516a")); Divider()
+        ReceiptLine(label:appText("grant.start_time_6a9906c79"),value:grant.date.formatted())
         if grant.decided > 0 {
           Divider()
-          if grant.ended > 0 { ReceiptLine(label:"授权持续",value:"\(max(0,grant.ended-grant.decided)) 秒") }
+          if grant.ended > 0 { ReceiptLine(label:appText("grant.grant_duration_dde249789"),value:appText("grant.seconds_523fb6184", "\(max(0,grant.ended-grant.decided))")) }
           else if active { TimelineView(.periodic(from:.now,by:1)){time in
-            ReceiptLine(label:"授权持续",value:"\(max(0,Int64(time.date.timeIntervalSince1970)-grant.decided)) 秒")
+            ReceiptLine(label:appText("grant.grant_duration_dde249789"),value:appText("grant.seconds_523fb6184", "\(max(0,Int64(time.date.timeIntervalSince1970)-grant.decided))"))
           }}
         }
       }.padding(.horizontal,16).background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
       if !issue.isEmpty {Text(issue).foregroundStyle(.orange)}
       HStack {
-        if !issue.isEmpty { Button("重新核对",action:refresh) }
-        else if active { Button("重新检查并停止") {
+        if !issue.isEmpty { Button(appText("grant.re_check_710b1958f"),action:refresh) }
+        else if active { Button(appText("grant.recheck_stop_33353fe9a")) {
           store.revokeGrant(grant){ next in stopMessage=next.message;refresh() }
         }.disabled(loading) }
-        Spacer();Button("返回授权记录"){dismiss()}.keyboardShortcut(.defaultAction)
+        Spacer();Button(appText("grant.return_authorization_record_33b5b0359")){dismiss()}.keyboardShortcut(.defaultAction)
       }
     }.padding(26).frame(width:540).onAppear(perform:refresh)
       .onReceive(Timer.publish(every:1,on:.main,in:.common).autoconnect()) { _ in
@@ -394,6 +399,13 @@ struct PlatformGrant:Decodable,Identifiable {
   let generation:Int64?
   let sequence:Int64?
   enum CodingKeys:String,CodingKey {case id,chat,scope,state,started,expires,revoked,generation,sequence;case protocolName="protocol"}
+
+  // Only an explicit action on the displayed revision may reach the broker.
+  var revokeGeneration: Int64? {
+    guard let generation, generation >= 0, generation < Int64.max,
+          ["active", "expired", "retry", "needs_user"].contains(state) else { return nil }
+    return generation
+  }
 
   static func listRequest(chat: String?) -> [String: String] {
     var request = ["op": "grants.platform.list"]
@@ -418,12 +430,12 @@ private struct RevocationHistory: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       if !attempts.isEmpty {
-        Text("撤销尝试").font(.headline)
+        Text(appText("grant.undo_attempts_3c92e39c7")).font(.headline)
         ScrollView {
           VStack(alignment: .leading, spacing: 6) {
             ForEach(attempts) { attempt in
               HStack {
-                Text("第 \(attempt.generation) 次 · \(outcome(attempt.state))")
+                Text(appText("grant.text_13b637356", "\(attempt.generation)", "\(outcome(attempt.state))"))
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(attempt.started)), format: .dateTime)
                   .font(.caption).foregroundStyle(.secondary)
@@ -437,17 +449,17 @@ private struct RevocationHistory: View {
       let selected=UUID();requestID=selected
       store.readLocalView(["op":"grants.platform.attempts","id":grant.id], as:[RevocationAttempt].self) { result in
         guard selected==requestID else { return }
-        attempts=result.data ?? [];error=result.ok ? "" : "暂时无法读取撤销尝试。"
+        attempts=result.data ?? [];error=result.ok ? "" : appText("grant.unable_read_attempt_03cf2a73f")
       }
     }
   }
   private func outcome(_ state: String) -> String {
     switch state {
-    case "revoked": return grant.protocolName == "oauth-revocation" ? "服务商已确认撤销" : "系统已确认撤销"
-    case "retry": return "未成功，可重试"
-    case "needs_user": return "需要手动处理"
-    case "revoking": return "撤销进行中"
-    default: return "撤销结果待核对"
+    case "revoked": return grant.protocolName == "oauth-revocation" ? appText("grant.service_provider_confirmed_db2a1e4a8") : appText("grant.system_confirmed_revocation_5e597a5d8")
+    case "retry": return appText("grant.unsuccessful_retryable_88fb0f215")
+    case "needs_user": return appText("grant.needs_manual_processing_8592bd61c")
+    case "revoking": return appText("grant.undoing_ongoing_e9e819e21")
+    default: return appText("grant.withdrawal_results_pending_b15fc9c1c")
     }
   }
 }
@@ -470,38 +482,55 @@ extension WorkspaceStore {
     queue.async {
       let saved = saveCredential(key, secret)
       let ok = saved && dc_remote_account_record(handle.raw,id,chat,name,endpoint,Int64(Date().timeIntervalSince1970)+86400) != 0
-      if saved && !ok { _ = saveCredential(key,"") }
+      if saved && !ok, let current = try? readCredential(key, allowInteraction:false).get(),
+         current.utf8.elementsEqual(secret.utf8) {
+        _ = saveCredential(key,"",allowInteraction:false)
+      }
       DispatchQueue.main.async { if self.identityEpoch == epoch { completion(ok) } }
     }
   }
-  func revokePlatformGrant(_ row: PlatformGrant, expectedGeneration: Int64? = nil,
+  func revokePlatformGrant(_ row: PlatformGrant,
                            completion: @escaping (WorkspaceReply<[PlatformGrant]>) -> Void) {
+    guard let generation = row.revokeGeneration else {
+      completion(WorkspaceReply(ok:false, error:"grant_requires_review", data:nil))
+      return
+    }
     guard row.protocolName == "oauth-revocation" else {
-      var query: [String: Any] = ["op":"grants.platform.revoke","id":row.id]
-      if let expectedGeneration { query["expectedGeneration"] = expectedGeneration }
+      let query: [String: Any] = ["op":"grants.platform.revoke", "id":row.id, "expectedGeneration":generation]
       workspaceRequest(query,as:[PlatformGrant].self,completion:completion)
       return
     }
     guard let handle else {completion(WorkspaceReply(ok:false,error:"permission_store_unavailable",data:nil));return}
     let key = accountKey(row.id), epoch = identityEpoch
     queue.async {
-      let saved = (try? readCredential(key, allowInteraction: true).get()).flatMap { $0.data(using:.utf8) }
+      let submitted = try? readCredential(key, allowInteraction: false).get()
+      let saved = submitted.flatMap { $0.data(using:.utf8) }
         .flatMap { try? JSONDecoder().decode(RemoteAccountSecret.self,from:$0) }
       let raw: UnsafeMutablePointer<CChar>?
-      if let expectedGeneration {
-        raw = dc_remote_account_revoke_generation(handle.raw,row.id,saved?.endpoint,saved?.token,expectedGeneration)
-      } else { raw = dc_remote_account_revoke(handle.raw,row.id,saved?.endpoint,saved?.token) }
+      if let saved {
+        raw = dc_remote_account_revoke_generation(handle.raw,row.id,saved.endpoint,saved.token,generation)
+      } else {
+        raw = dc_remote_account_stop_local_generation(handle.raw,row.id,generation)
+      }
       let result = self.decode(raw,as:[PlatformGrant].self)
-      if saved != nil, let result {
+      if saved != nil, let submitted, let result {
         var confirmed = result.first { $0.id == row.id }
-        // The global reply may omit an older grant exposed by the chat list.
+        // 全局列表可能没有当前聊天里较早的授权，需按这条授权单独核实。
         if confirmed == nil,
           let request = try? JSONSerialization.data(withJSONObject: ["op":"grants.platform.page","id":row.id,"limit":1]) {
           let raw = dc_workspace_request(handle.raw, String(decoding: request, as: UTF8.self))
           let scoped = self.decode(raw, as: WorkspaceReply<PlatformGrantPage>.self)
           if scoped?.ok == true { confirmed = scoped?.data?.items.first { $0.id == row.id } }
         }
-        if confirmed?.state == "revoked" { _ = saveCredential(key, "") }
+        // 远端应答只证明这一代撤销。沿用当前身份的单写者串行队列，静默复读，
+        // 遇到同键换值或钥匙串锁定时保留现值，既不再次弹窗，也不重发撤销。
+        if let confirmed, confirmed.state == "revoked", confirmed.generation == generation + 1,
+           confirmed.chat == row.chat, confirmed.protocolName == row.protocolName,
+           confirmed.started == row.started, confirmed.scope == row.scope,
+           let current = try? readCredential(key, allowInteraction:false).get(),
+           current.utf8.elementsEqual(submitted.utf8) {
+          _ = saveCredential(key, "", allowInteraction:false)
+        }
       }
       DispatchQueue.main.async {
         if self.identityEpoch==epoch { completion(WorkspaceReply(ok:result != nil,error:result == nil ? "remote_revoke_failed" : nil,data:result)) }
@@ -556,49 +585,49 @@ private struct PlatformGrantContent: View {
   private var batchSummary: String {
     let skipped = batchResults.count(where: \.skipped)
     let settled = batchResults.count - skipped
-    let progress = "已结算 \(settled) / \(batchSelection.count) 项"
-    return skipped == 0 ? progress : progress + " · 未执行 \(skipped) 项"
+    let progress = appText("grant.items_settled_fad8a8147", "\(settled)", "\(batchSelection.count)")
+    return skipped == 0 ? progress : progress + appText("grant.items_implemented_4228a210e", "\(skipped)")
   }
 
   var body:some View {
     VStack(alignment:.leading,spacing:12) {
       if let chat, !chat.isEmpty {
-        Button("关联远端账号…") { addingAccount=true }.disabled(revoking || store.busy)
+        Button(appText("grant.associated_remote_account_numb_08213dea6")) { addingAccount=true }.disabled(revoking || store.busy)
       }
       if !visibleRows.isEmpty {
         HStack {
-          Text("账号与系统权限").font(.headline);Spacer()
-          Button("批量撤销…") {
-            batchSelection=visibleRows.filter{$0.state != "revoked"};batchConfirmation=true
-          }.disabled(store.busy || revoking || !visibleRows.contains{$0.state != "revoked"})
+          Text(appText("grant.account_system_permissions_f53fb2280")).font(.headline);Spacer()
+          Button(appText("grant.batch_undo_59ecc07c0")) {
+            batchSelection=visibleRows.filter{$0.revokeGeneration != nil};batchConfirmation=true
+          }.disabled(store.busy || revoking || !visibleRows.contains{$0.revokeGeneration != nil})
         }
-        Text("撤销时先停止本地授权，再向对应服务提交请求。需要重试的项目会保留在历史记录中。").font(.caption).foregroundStyle(.secondary)
+        Text(appText("grant.try_9736d6b4e")).font(.caption).foregroundStyle(.secondary)
         ForEach(visibleRows) {row in
           let camera=row.id.hasSuffix("-camera"),speech=row.id.hasSuffix("-speech")
           GroupBox {
             HStack {
               VStack(alignment:.leading,spacing:6) {
-                Label(row.protocolName == "oauth-revocation" ? row.scope : speech ? "本地语音识别":camera ? "摄像头":"麦克风",systemImage:row.protocolName == "oauth-revocation" ? "person.crop.circle" : speech ? "text.bubble":camera ? "video":"mic")
+                Label(row.protocolName == "oauth-revocation" ? row.scope : speech ? appText("application_grant_batch.local_voice_recognition_6f46260ad"):camera ? appText("application_grant_batch.camera_fac308fba"):appText("application_grant_batch.microphone_714cac30e"),systemImage:row.protocolName == "oauth-revocation" ? "person.crop.circle" : speech ? "text.bubble":camera ? "video":"mic")
                 Text(Date(timeIntervalSince1970:Double(row.started)),format:.dateTime).font(.caption).foregroundStyle(.secondary)
                 Text(state(row)).font(.caption).foregroundStyle(.secondary)
                 TimelineView(.periodic(from:.now,by:1)) {timeline in
                   let now=Int64(timeline.date.timeIntervalSince1970)
                   if row.state == "active" && now<row.expires {
-                    Text("本次应用授权已持续 \(max(0,now-row.started)) 秒 · 上限 \(max(0,row.expires-row.started)) 秒")
+                    Text(appText("grant.application_authorized_6c448217f", "\(max(0,now-row.started))", "\(max(0,row.expires-row.started))"))
                       .font(.caption).foregroundStyle(.secondary)
                   } else if row.revoked>0 {
-                    Text("撤销确认于 \(Date(timeIntervalSince1970:Double(row.revoked)).formatted())")
+                    Text(appText("grant.revocation_confirmed_ac657b4b9", "\(Date(timeIntervalSince1970:Double(row.revoked)).formatted())"))
                       .font(.caption).foregroundStyle(.secondary)
                   } else {
-                    Text("本次应用授权已结束 · 原有效期至 \(Date(timeIntervalSince1970:Double(row.expires)).formatted())")
+                    Text(appText("grant.application_authorization_ee5d8def7", "\(Date(timeIntervalSince1970:Double(row.expires)).formatted())"))
                       .font(.caption).foregroundStyle(.secondary)
                   }
                 }
               }
               Spacer()
-              if row.state == "needs_user" && row.protocolName == "macos-tcc" {Button("打开系统设置") {openPrivacy(camera,speech:speech)}}
-              if row.state != "active" {Button("查看结果"){receiptError="";receipt=row}.accessibilityIdentifier("grant.receipt."+row.id)}
-              Button(row.state == "revoked" ? "已撤销":row.state == "retry" ? "重试撤销":"撤销权限") {pending=row}.disabled(store.busy || revoking || row.state == "revoked")
+              if row.state == "needs_user" && row.protocolName == "macos-tcc" {Button(appText("application_grant_batch.open_system_settings_0407dbdaf")) {openPrivacy(camera,speech:speech)}}
+              if row.state != "active" {Button(appText("grant.view_results_d06bc6efd")){receiptError="";receipt=row}.accessibilityIdentifier("grant.receipt."+row.id)}
+              Button(row.state == "revoked" ? appText("grant.undoed_fef96e34f"):row.state == "retry" ? appText("grant.retry_undo_be8e14be8"):appText("grant.revoke_permission_203a0c286")) {pending=row}.disabled(store.busy || revoking || row.revokeGeneration == nil)
             }.padding(10)
           }
         }
@@ -610,37 +639,37 @@ private struct PlatformGrantContent: View {
       .onChange(of: store.busy) { _, busy in if !busy && !revoking { reload() } }
       .sheet(isPresented:$addingAccount,onDismiss:{accountToken="";accountName="";accountEndpoint=""}) {
         VStack(alignment:.leading,spacing:16) {
-          Text("关联远端账号").font(.title2.bold())
-          Text("登记这段聊天所用的账号。令牌保存在本机钥匙串，撤销时发送到你确认的服务商 HTTPS 地址。")
-          TextField("账号名称",text:$accountName).accessibilityIdentifier("grant.account.name")
-          TextField("服务商令牌撤销地址",text:$accountEndpoint).accessibilityIdentifier("grant.account.endpoint")
-          SecureField("待撤销的 OAuth 令牌",text:$accountToken).accessibilityIdentifier("grant.account.token")
-          Text("本地授权期限为 24 小时。").font(.caption)
+          Text(appText("grant.association_remote_account_num_84583e4eb")).font(.title2.bold())
+          Text(appText("grant.registers_account_number_used_b2b940ddf"))
+          TextField(appText("grant.account_name_19779e668"),text:$accountName).accessibilityIdentifier("grant.account.name")
+          TextField(appText("grant.service_provider_token_revokes_22df82f53"),text:$accountEndpoint).accessibilityIdentifier("grant.account.endpoint")
+          SecureField(appText("grant.pending_revocation_oauth_token_202a45cb1"),text:$accountToken).accessibilityIdentifier("grant.account.token")
+          Text(appText("grant.local_authorization_period_4e358f5d8")).font(.caption)
           if !error.isEmpty {Text(error).foregroundStyle(.red)}
-          HStack {Button("取消"){addingAccount=false};Spacer();Button("保存授权"){
+          HStack {Button(appText("common.cancel")){addingAccount=false};Spacer();Button(appText("grant.save_authorization_5365dde53")){
             let epoch = store.identityEpoch
             guard let chat, isCurrentScope(epoch) else { return }
             revoking=true
             store.recordAccount(chat:chat,name:accountName,endpoint:accountEndpoint,token:accountToken){ok in
               guard isCurrentScope(epoch) else { return }
-              revoking=false;if ok {addingAccount=false;error="";reload()}else{error="请检查账号、HTTPS 地址及钥匙串访问权限。"}
+              revoking=false;if ok {addingAccount=false;error="";reload()}else{error=appText("grant.check_account_number_address_5866c3c91")}
             }
           }.disabled(accountToken.isEmpty || accountName.isEmpty || !accountEndpoint.hasPrefix("https://") || revoking)}
         }.textFieldStyle(.roundedBorder).padding(24).frame(width:520)
       }
-      .confirmationDialog("撤销这 \(batchSelection.count) 条权限记录？",isPresented:$batchConfirmation,titleVisibility:.visible) {
-        Button("逐项撤销",role:.destructive) {
+      .confirmationDialog(appText("grant.revoke_these_permissions_2c21a94a2", "\(batchSelection.count)"),isPresented:$batchConfirmation,titleVisibility:.visible) {
+        Button(appText("grant.undo_item_item_c8bda1857"),role:.destructive) {
           batchResults=[];batchStopped=false;revoking=true;batchPresented=true;revokeBatch(at:0)
         }
-      } message:{Text("处理当前列表中可撤销的账号与系统权限。将逐项调用对应撤销工具；需要系统操作或失败的项目会分别列出。已发生的工具效果保留。")}
+      } message:{Text(appText("grant.deals_accounts_system_9ff216587"))}
       .sheet(isPresented:$batchPresented) {
         VStack(alignment:.leading,spacing:18) {
-          HStack {Text("批量撤销结果").font(.title2.bold());Spacer()
-            if revoking {Button("停止后续项目"){batchStopped=true}.disabled(batchStopped)}
-            Button("完成"){batchPresented=false}.disabled(revoking)
+          HStack {Text(appText("application_grant_batch.batch_withdrawal_result_38491dc5d")).font(.title2.bold());Spacer()
+            if revoking {Button(appText("application_grant_batch.stop_follow_up_projects_1773a80de")){batchStopped=true}.disabled(batchStopped)}
+            Button(appText("common.done")){batchPresented=false}.disabled(revoking)
           }
           Text(batchSummary).foregroundStyle(.secondary)
-          if revoking {ProgressView(batchStopped ? "等待当前项目结算…":"正在逐项撤销…")}
+          if revoking {ProgressView(batchStopped ? appText("application_grant_batch.waiting_project_e67f69922"):appText("grant.undoing_425e0dda6"))}
           ScrollView {VStack(alignment:.leading,spacing:12) {
             ForEach(batchResults) {item in
               GroupBox {
@@ -648,49 +677,50 @@ private struct PlatformGrantContent: View {
                   Text(item.title)
                   Spacer()
                   Text(item.result).foregroundStyle(.secondary)
-                  if item.retryable, let grant=batchSelection.first(where:{$0.id==item.id}) {
-                    Button("重试撤销"){retryBatchItem(grant)}.disabled(revoking)
+                  if let grant = item.retryGrant, grant.state == "retry", grant.revokeGeneration != nil {
+                    Button(appText("grant.retry_undo_be8e14be8")){retryBatchItem(grant)}.disabled(revoking)
                   }
                 }.padding(8)
               }
             }
           }}
-          Text("本地不再允许使用与系统权限已撤销是不同状态。停止后续项目不会撤回已经完成的撤销。").font(.caption).foregroundStyle(.secondary)
+          Text(appText("grant.discontinuing_subsequent_proje_cb3fcb96e")).font(.caption).foregroundStyle(.secondary)
         }.padding(24).frame(width:620,height:420).interactiveDismissDisabled(revoking)
       }
-      .alert("撤销这项授权？",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),presenting:pending) { row in
-        Button("撤销",role:.destructive) {revoke(row);pending=nil}
-        Button("取消",role:.cancel) {pending=nil}
-      } message: { _ in Text("将停止本地授权并调用对应的撤销服务。已经发生的操作会保留。")}
+      .alert(appText("grant.withdraw_authorization_37a9799b7"),isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),presenting:pending) { row in
+        Button(appText("grant.undo_926a50b98"),role:.destructive) {revoke(row);pending=nil}
+        Button(appText("common.cancel"),role:.cancel) {pending=nil}
+      } message: { _ in Text(appText("grant.local_authorization_92965c95a"))}
       .sheet(item:$receipt) { row in
         let remote=row.protocolName=="oauth-revocation"
         let current=rows.first(where:{$0.id==row.id}) ?? row
         VStack(alignment:.leading,spacing:16) {
-          Text(remote ? "远端账号撤销结果" : "系统授权撤销结果").font(.title2.weight(.semibold))
+          Text(remote ? appText("grant.remote_account_cancellation_re_8ba4eef37") : appText("grant.system_authorization_revocation_result_97d43b688")).font(.title2.weight(.semibold))
           Text(permissionTitle(current)).foregroundStyle(.secondary)
           VStack(spacing:0) {
-            ReceiptLine(label:"本次应用授权",value:current.state=="active" && clockNow<current.expires ? "生效中" : "已停止");Divider()
-            ReceiptLine(label:remote ? "远端服务" : "系统权限",value:state(current));Divider()
-            ReceiptLine(label:"开始时间",value:Date(timeIntervalSince1970:Double(current.started)).formatted())
+            ReceiptLine(label:appText("grant.application_authorized_376833c1c"),value:current.state=="active" && clockNow<current.expires ? appText("grant.force_317c984c9") : appText("grant.stopped_f006455e3"));Divider()
+            ReceiptLine(label:remote ? appText("grant.remote_services_412112c1a") : appText("grant.system_permissions_fdecfb187"),value:state(current));Divider()
+            ReceiptLine(label:appText("grant.start_time_6a9906c79"),value:Date(timeIntervalSince1970:Double(current.started)).formatted())
             if current.revoked>0 {
-              Divider();ReceiptLine(label:"撤销确认",value:Date(timeIntervalSince1970:Double(current.revoked)).formatted())
+              Divider();ReceiptLine(label:appText("grant.undo_confirmation_c72dff419"),value:Date(timeIntervalSince1970:Double(current.revoked)).formatted())
             }
-            Divider();ReceiptLine(label:"原授权时限",value:"\(max(0,current.expires-current.started)) 秒")
+            Divider();ReceiptLine(label:appText("grant.time_frame_original_32d8fb55d"),value:appText("grant.seconds_523fb6184", "\(max(0,current.expires-current.started))"))
           }.padding(.horizontal,16).background(store.themeSurface,in:RoundedRectangle(cornerRadius:10))
           RevocationHistory(grant:current)
           if !receiptError.isEmpty {Text(receiptError).foregroundStyle(.orange)}
           if remote && current.state=="needs_user" {
-            Text("请在服务商账号的授权管理页面移除本应用。").foregroundStyle(.secondary)
+            Text(appText("grant.remove_application_501ea39aa")).foregroundStyle(.secondary)
           }
           HStack {
             if current.state=="needs_user" && !remote {
-              Button("打开系统设置") {openPrivacy(current.id.hasSuffix("-camera"),speech:current.id.hasSuffix("-speech"))}
+              Button(appText("application_grant_batch.open_system_settings_0407dbdaf")) {openPrivacy(current.id.hasSuffix("-camera"),speech:current.id.hasSuffix("-speech"))}
             }
-            if current.state != "revoked" && current.state != "revoking" {
-              Button("重试撤销"){revoke(current)}.disabled(store.busy || revoking).accessibilityIdentifier("grant.receipt.retry")
+            if receiptError.isEmpty && current.revokeGeneration != nil {
+              Button(appText("grant.retry_undo_be8e14be8")){revoke(current)}.disabled(store.busy || revoking).accessibilityIdentifier("grant.receipt.retry")
             }
             if revoking {ProgressView().controlSize(.small)}
-            Spacer();Button("返回授权记录"){receipt=nil}.disabled(revoking).keyboardShortcut(.defaultAction)
+            Spacer();Button(appText("grant.return_authorization_record_33b5b0359")){receipt=nil}.disabled(revoking).keyboardShortcut(.defaultAction)
+              .accessibilityIdentifier("grant.receipt.close")
           }
         }.padding(26).frame(width:560).interactiveDismissDisabled(revoking)
       }
@@ -700,7 +730,7 @@ private struct PlatformGrantContent: View {
     guard index<batchSelection.count else{revoking=false;reload();return}
     if batchStopped {
       batchResults += batchSelection.dropFirst(index).map {
-        PermissionRevokeItem(id: $0.id, title: permissionTitle($0), result: "未执行 · 已停止后续项目", skipped: true)
+        PermissionRevokeItem(id: $0.id, title: permissionTitle($0), result: appText("application_grant_batch.skipped_no_further_actions_taken_9faf02c1b"), skipped: true)
       }
       revoking=false;reload();return
     }
@@ -708,10 +738,10 @@ private struct PlatformGrantContent: View {
     revokeInScope(row) {r in
       let updated=r.data?.first{$0.id==row.id}
       let message:String
-      if !r.ok {message=r.error == "stop_media_before_revoking" ? "未执行 · 请先结束通话":"未确认撤销 · 请检查后重试"}
+      if !r.ok {message=r.error == "stop_media_before_revoking" ? appText("grant.unexecuted_finish_call_67ce601f9"):appText("grant.unreconfirmed_update_check_98339ced8")}
       else if let updated {message=state(updated)}
-      else {message="结果无法读取 · 请重新核对"}
-      batchResults.append(PermissionRevokeItem(id:row.id,title:permissionTitle(row),result:message,retryable:updated?.state == "retry" || !r.ok))
+      else {message=appText("grant.read_recheck_3ffab7e2b")}
+      batchResults.append(PermissionRevokeItem(id:row.id,title:permissionTitle(row),result:message,retryGrant:r.ok ? updated : nil))
       revokeBatch(at:index+1)
     }
   }
@@ -722,36 +752,36 @@ private struct PlatformGrantContent: View {
       if let index=batchResults.firstIndex(where:{$0.id==row.id}) {
         let updated=reply.data?.first(where:{$0.id==row.id})
         batchResults[index]=PermissionRevokeItem(id:row.id,title:permissionTitle(row),
-          result:updated.map(state) ?? "未确认撤销 · 请检查后重试",retryable:updated?.state == "retry" || !reply.ok)
+          result:updated.map(state) ?? appText("grant.unreconfirmed_update_check_98339ced8"),retryGrant:reply.ok ? updated : nil)
       }
       revoking=false
       reload()
     }
   }
   private func permissionTitle(_ row:PlatformGrant)->String {
-    let name=row.protocolName == "oauth-revocation" ? row.scope : row.id.hasSuffix("-speech") ? "本地语音识别":row.id.hasSuffix("-camera") ? "摄像头":"麦克风"
+    let name=row.protocolName == "oauth-revocation" ? row.scope : row.id.hasSuffix("-speech") ? appText("application_grant_batch.local_voice_recognition_6f46260ad"):row.id.hasSuffix("-camera") ? appText("application_grant_batch.camera_fac308fba"):appText("application_grant_batch.microphone_714cac30e")
     return "\(name) · \(Date(timeIntervalSince1970:Double(row.started)).formatted())"
   }
   private func state(_ row:PlatformGrant)->String {
     if row.protocolName == "oauth-revocation" {
       switch row.state {
-      case "revoked":return "服务商已确认撤销"
-      case "active":return clockNow<row.expires ? "本地授权生效中":"本地授权已过期"
-      case "needs_user":return "本地已停用 · 需在服务商处理"
-      case "retry":return "本地已停用 · 远端撤销待重试"
-      case "unknown","revoking":return "本地已停用 · 远端结果待确认"
-      default:return "本地授权已结束 · 可继续撤销远端令牌"
+      case "revoked":return appText("grant.service_provider_confirmed_db2a1e4a8")
+      case "active":return clockNow<row.expires ? appText("grant.local_authorization_effect_96992f4a1"):appText("grant.local_authorization_expired_da20c95f3")
+      case "needs_user":return appText("grant.locally_disabled_handled_e79744247")
+      case "retry":return appText("grant.locally_disabled_remotely_with_0d8f20857")
+      case "unknown","revoking":return appText("grant.locally_disabled_remote_result_a69e7dc7f")
+      default:return appText("grant.local_authorization_terminated_64f5b1ebb")
       }
     }
-    switch row.state {case "revoked":return "系统权限重置命令已成功返回"
-    case "needs_user":return "系统要求手动操作，请在隐私与安全中处理"
-    case "retry":return "撤销未成功，可重试"
-    case "unknown":return "撤销结果未知，请核对系统权限"
-    case "revoking":return "正在撤销"
+    switch row.state {case "revoked":return appText("grant.system_permission_reset_comman_4c436ac04")
+    case "needs_user":return appText("grant.system_requires_manual_operati_4b46f142f")
+    case "retry":return appText("grant.undo_failed_try_again_ca5809340")
+    case "unknown":return appText("grant.get_message_aa04dfd85")
+    case "revoking":return appText("grant.undoing_dea0bfe22")
     default:
-      if row.id.hasSuffix("-speech") {return SFSpeechRecognizer.authorizationStatus() == .authorized ? "系统语音识别权限已授权":"系统语音识别权限未授权"}
+      if row.id.hasSuffix("-speech") {return SFSpeechRecognizer.authorizationStatus() == .authorized ? appText("grant.system_voice_recognition_right_653a96c2a"):appText("grant.system_voice_recognition_privi_53efb5f5e")}
       let status=AVCaptureDevice.authorizationStatus(for:row.id.hasSuffix("-camera") ? .video:.audio)
-      return status == .authorized ? "系统权限仍已授权":"系统权限当前未授权"
+      return status == .authorized ? appText("grant.system_access_still_authorized_c7134fc4f"):appText("grant.system_permissions_currently_2272bace8")
     }
   }
   private func isCurrentScope(_ epoch: Int64) -> Bool {
@@ -776,7 +806,7 @@ private struct PlatformGrantContent: View {
         rows = current
         error = ""
       } else {
-        error = "系统权限记录暂不可读取。"
+        error = appText("grant.system_permission_records_d2de54bb6")
       }
     }
   }
@@ -802,7 +832,7 @@ private struct PlatformGrantContent: View {
         rows = current
         receipt = updated
       } else {
-        receiptError=reply.error=="stop_media_before_revoking" ? "请先结束正在进行的通话，再重试撤销。" : "撤销结果未确认，请检查系统或钥匙串后重试。"
+        receiptError=reply.error=="stop_media_before_revoking" ? appText("grant.close_ongoing_call_468ee116c") : appText("grant.withdrawal_confirmed_2295f625c")
         receipt=row
         reload()
       }
@@ -815,6 +845,6 @@ private struct PermissionRevokeItem: Identifiable {
   let id: String
   let title: String
   let result: String
-  var retryable = false
+  var retryGrant: PlatformGrant? = nil
   var skipped = false
 }

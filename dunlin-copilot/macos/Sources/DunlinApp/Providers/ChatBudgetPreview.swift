@@ -125,7 +125,7 @@ extension WorkspaceStore {
     guard key == chatBudgetPreviewKey(edited: key.edited, unsavedCredential: key.unsavedCredential),
       let h = handle, let chat = key.chat, key.unavailableReason == nil,
       let range = key.edited.contextEditorRange else {
-      completion(WorkspaceReply(ok: false, error: "聊天或模型已变化，请重新预览。", data: nil), nil)
+      completion(WorkspaceReply(ok: false, error: appText("chat_budget_preview.chats_models_changed_7914478cc"), data: nil), nil)
       return
     }
     let refs: [[String: String]] = chat.project.isEmpty ? [] : key.references.keys.sorted().map {
@@ -137,10 +137,13 @@ extension WorkspaceStore {
     }
     var payload: [String: Any] = [
       "op": "context.preview", "chat": chat.id, "model": key.edited.id,
+      // 草稿对应前台人机交互，供 C 层计量委派工具定义。
+      "interactiveHost": true,
       "revision": key.revision, "input": key.input,
       "context": context,
       "projectContext": refs,
-      "ptcOnly": !chat.project.isEmpty && key.general.projectPTCOnly,
+      // 实际发送时禁用工具的项目不会启用 run_code。预览也不能因全局偏好而拒绝文本预算。
+      "ptcOnly": !chat.project.isEmpty && key.project?.policy != "noTools" && key.general.projectPTCOnly,
       "inboxAutoTurn": !chat.project.isEmpty && key.general.projectInboxAutoTurn,
       "knowledge": ["memory": key.knowledge.memory, "rag": key.knowledge.rag],
     ]
@@ -150,13 +153,13 @@ extension WorkspaceStore {
     }
     guard let bytes = try? JSONSerialization.data(withJSONObject: payload, options: .sortedKeys),
       let raw = String(data: bytes, encoding: .utf8) else {
-      completion(WorkspaceReply(ok: false, error: "预算快照编码失败。", data: nil), nil)
+      completion(WorkspaceReply(ok: false, error: appText("chat_budget_preview.budget_snapshot_code_failed_8176e1a03"), data: nil), nil)
       return
     }
     let epoch = identityEpoch
     queue.async {
       let reply = self.decode(dc_workspace_request(h.raw, raw), as: WorkspaceReply<ChatBudgetPreview>.self)
-        ?? WorkspaceReply(ok: false, error: "本地服务返回了无效预算结果。", data: nil)
+        ?? WorkspaceReply(ok: false, error: appText("chat_budget_preview.local_services_returned_ineffe_34131f178"), data: nil)
       DispatchQueue.main.async {
         guard self.identityEpoch == epoch, self.handle === h else { return }
         completion(reply, raw)
@@ -174,22 +177,22 @@ extension ChatBudgetPreviewKey {
     return before == other
   }
   var unavailableReason: String? {
-    guard ready, !transitioning else { return "配置或聊天正在切换，请稍后刷新预览。" }
+    guard ready, !transitioning else { return appText("chat_budget_preview.configure_chat_switching_58023906b") }
     guard let chat, selected == chat.id, chat.model == edited.id, selectedModel == edited.id else {
-      return "请先选择使用此模型配置的聊天。以下仍可编辑全局模型能力预算。"
+      return appText("chat_budget_preview.select_chat_a720bee53")
     }
     guard let persisted, !unsavedCredential,
       ChatBudgetPreview.matchesPersistedConnection(edited, persisted) else {
-      return "连接、提示词、认证或模型请求选项尚未保存；请先保存模型连接，再预览当前聊天草稿。"
+      return appText("chat_budget_preview.connection_hint_authentication_3d04853ca")
     }
-    guard !active else { return "当前回合运行中或恢复状态未确定，暂不预测下一回合预算。" }
+    guard !active else { return appText("chat_budget_preview.round_2ac306820") }
     guard attachments.isEmpty, pendingAttachment == nil, !opaqueInputPending else {
-      return "附件或媒体仍待确认，或草稿含附件，暂不能准备完整快照；不会忽略这些输入计算下限。"
+      return appText("chat_budget_preview.annexes_media_7f105935a")
     }
     guard (edited.compactionStrategy ?? context.strategy) != "external" else {
-      return "当前使用外部压缩策略，其动态输入暂不可估算；不会执行外部服务来生成预览。"
+      return appText("chat_budget_preview.external_compression_strategy_911815b2f")
     }
-    guard edited.contextEditorRange != nil else { return "请先填写可用的窗口、输出和协议余量，再预览当前聊天草稿。" }
+    guard edited.contextEditorRange != nil else { return appText("chat_budget_preview.fill_available_20da09599") }
     return nil
   }
 }

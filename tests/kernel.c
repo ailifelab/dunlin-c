@@ -170,6 +170,40 @@ static void event_trace(ak_context *c) {
     assert(r.value.tag == AK_INT);
     printf("water:twice=%" PRId64 "\n", r.value.as.integer);
 }
+static int self_service_start(ak_scope *s, void *u) {
+    (void)u;
+    if (!ak_provide(s, "selfsvc", 1, s)) return 1;
+    printf("self:start=%s\n", ak_get(s, "selfsvc", 2) ? "visible" : "undefined");
+    return 0;
+}
+static void self_service_trace(ak_context *c) {
+    static const ak_key keys[] = {{"selfsvc", 1}, {0}};
+    static const ak_plugin provider = {.abi=AK_ABI, .name="self-provider", .provides=keys,
+        .start=self_service_start};
+    ak_scope *s = NULL;
+    assert(ak_install(c, &provider, NULL, &s) == AK_OK);
+    printf("self:after=%s\n", ak_get(ak_root(c), "selfsvc", 1) ? "visible" : "missing");
+    assert(ak_remove(s) == AK_OK);
+    printf("self:disposed=%s\n", ak_get(ak_root(c), "selfsvc", 1) ? "visible" : "missing");
+}
+static ak_value start_listener(void *u, const void *p, ak_next *n) {
+    (void)u; (void)p; (void)n; puts("start:listener"); return (ak_value){0};
+}
+static int start_emit_start(ak_scope *s, void *u) {
+    (void)u;
+    assert(ak_on(s, "start-em", start_listener, NULL, 0));
+    ak_dispatch(ak_context_of(s), AK_EMIT, "start-em", NULL, NULL, NULL);
+    puts("start:after-emit");
+    return 0;
+}
+static void start_emit_trace(ak_context *c) {
+    static const ak_plugin provider = {.abi=AK_ABI, .name="start-emitter", .start=start_emit_start};
+    ak_scope *s = NULL;
+    assert(ak_install(c, &provider, NULL, &s) == AK_OK);
+    ak_dispatch(c, AK_EMIT, "start-em", NULL, NULL, NULL);
+    assert(ak_remove(s) == AK_OK);
+    puts("start:disposed");
+}
 static void mark(void *u) { puts(u); }
 static int start_consumer(ak_scope *s, void *u) {
     assert(ak_get(s, "dep", 1) && !ak_get(s, "dep", 2));
@@ -214,6 +248,8 @@ static int start(ak_scope *s, void *u) {
     counts *n = u;
     n->start++;
     if (!ak_effect(s, disposed, u) || !ak_provide(s, "service", 1, u)) return 1;
+    /* Node Cordis strict get：提供者在 start 尚未激活时看不到自己的输出。 */
+    assert(!ak_get(s, "service", 1));
     return n->fail_start;
 }
 static void stop(ak_scope *s, void *u) { (void)s; ((counts *)u)->stop++; }
@@ -354,6 +390,8 @@ int main(int argc, char **argv) {
         ak_context *c = context(&m);
         event_trace(c);
         lifecycle_trace(c);
+        self_service_trace(c);
+        start_emit_trace(c);
         ak_destroy(c);
         assert(!m.live);
     } else {

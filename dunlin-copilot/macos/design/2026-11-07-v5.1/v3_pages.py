@@ -9,7 +9,7 @@ def diagram(slug,title,sub,rows):
  s.save()
 
 s=board('00-architecture','软件架构 / C 核心服务，原生界面与多语言扩展','V3 · 共享能力仅面向 macOS / Linux / Windows；本轮全部为设计，未开始应用开发。')
-for x,t,ls in [(76,'客户端与设备输入',['macOS：SwiftUI / AppKit / WKWebView','桌面身份切换；望仔人脸 / 声纹输入']), (504,'统一 C 服务入口',['版本化 ABI / IPC · IdentityContext','runID / epoch / scope / 能力检查']), (932,'平台端口',['文件 / 进程 / 凭据 / 提权 / 音视频','macOS / Linux / Windows 分别实现'])]:s.card(x,142,404,143,t,ls)
+for x,t,ls in [(76,'客户端与设备输入',['macOS：SwiftUI / AppKit / WKWebView','桌面身份切换；设备端人脸 / 声纹输入']), (504,'统一 C 服务入口',['版本化 ABI / IPC · IdentityContext','runID / epoch / scope / 能力检查']), (932,'平台端口',['文件 / 进程 / 凭据 / 提权 / 音视频','macOS / Linux / Windows 分别实现'])]:s.card(x,142,404,143,t,ls)
 s.route([(480,213),(502,213)]);s.route([(908,213),(930,213)]);s.route([(706,285),(706,323)])
 s.card(76,323,1260,117,'C Desktop Agent Services · 可嵌套插件，脱离 UI 运行',['Conversation / Context / Identity / GraphStore / Memory / RAG / SkillRegistry / CatalogRegistry','AgentSupervisor + ProjectCoordination + ToolBroker + GrantBroker + MediaSession；微内核保留 Scope / Service / Event'])
 for x,t,ls in [(76,'一致的事实与关系',['GraphStore：人物 / 项目 / 来源 / 版本','事务事实库 + 索引 + BlobStore','模型历史、执行凭据是可恢复真源']), (504,'Agent 与工具执行',['父子任务树 + 跨聊天消息与任务板','项目编辑 / 命令 / 冲突 / 授权租约','同一套持久准入与副作用屏障']), (932,'记忆与知识检索',['身份范围 → 全文 / 向量 → 图扩展','来源与版本校验 → 排序 → 引用','偏好、印象、文档和技能分工'])]:
@@ -35,7 +35,7 @@ diagram('03-components','目录与组件 / UI、C 服务、平台和语言宿主
  ('基础验收与可观测性',['协议契约 / 故障注入 / 崩溃恢复','三平台权限 / 进程 / 媒体集成测试','身份隔离 / 删除级联 / 并发冲突','诊断包默认脱敏；此轮仅检查设计稿'])])
 
 diagram('05-household-memory','身份路由 / 越用越懂你们','浏览器式身份切换可用于所有桌面平台；多人同空间是共享模式候选，不等于开放个人资料。',[
- ('1 · 身份输入',['桌面：显式选择个人 / 家庭身份','望仔：人脸 / 声纹 / 已绑定通道候选','传感器置信度、时间和空间窗口是证据','未知 / 冲突 / 访客不强行归属个人']),
+ ('1 · 身份输入',['桌面：显式选择个人 / 家庭身份','设备端：人脸 / 声纹 / 已绑定通道候选','传感器置信度、时间和空间窗口是证据','未知 / 冲突 / 访客不强行归属个人']),
  ('2 · C IdentityRouter',['显式选择优先；已确认绑定可路由','同空间多人 → 家庭共享候选会话','进入共享时换上下文 epoch / 停旧采集','共享会话只读取获准共享的信息']),
  ('3 · 关系图与证据',['Person → memberOf → Household','Evidence → saidBy / about → Person','Memory → derivedFrom → Evidence','speaker ≠ subject；推断不回流为事实']),
  ('4 · 授权与检索',['私有 / 家庭 / 项目范围明确分开','先可见集合，再全文 / 向量 / 图扩展','家庭会话不读取成员私人历史','未知身份只用访客或共享最小范围']),
@@ -105,7 +105,7 @@ def row(s,y,name,detail,tag='',enabled=True,update=False,scope='project'):
 s=SVG('50-identities','41 / 身份切换 · 个人与家庭','所有桌面平台可切换身份；演示人物和家庭为虚构。共享身份不汇总个人私密聊天。');s.settings('identity','身份与家庭','选择接下来使用的空间，每个身份有独立聊天、偏好与授权。')
 for x,name,sub,color in [(355,'陈舟','个人空间 · 当前','#DCEAFE'),(692,'林岚','个人空间','#E8E3FA'),(1029,'我们的家','家庭共享空间','#E0EEE8')]:
  s.rect(x,271,314,260,s.bg,13,s.line);s.circle(x+157,335,32,color);s.text(x+157,343,name[0],23,'#47658D',600,anchor='middle');s.text(x+157,406,name,23,weight=600,anchor='middle');s.text(x+157,440,sub,13,s.mute,anchor='middle');s.btn(x+72,466,170,'正在使用' if x==355 else '切换到此空间',x==355,'65-identity-transition')
-s.btn(355,558,190,'＋ 添加身份');s.card(355,637,988,179,'望仔的自动路由',['已登记的人脸或声纹可以识别候选成员；识别不确定时使用访客或家庭共享模式。','检测到同空间多人时提示切换共享空间，只使用允许家庭共享的内容。','可在设备上确认成员、取消识别或回到手动选择。']);s.save()
+s.btn(355,558,190,'＋ 添加身份');s.card(355,637,988,179,'设备端的自动路由',['已登记的人脸或声纹可以识别候选成员；识别不确定时使用访客或家庭共享模式。','检测到同空间多人时提示切换共享空间，只使用允许家庭共享的内容。','可在设备上确认成员、取消识别或回到手动选择。']);s.save()
 
 s=SVG('51-global-skills','42 / 全局 Skills · 已下载列表','全局属于当前身份。右侧快速开关；下载、启用与版本更新分开；点击版本可选已下载旧版。');s.settings('skills','Skills','为陈舟管理通用工作方法。项目和聊天可以单独调整。')
 listhead(s,'已下载  4','这些 Skills 已保存在本地；开启后用于新回合。','浏览 Skills 商店','55-marketplace')

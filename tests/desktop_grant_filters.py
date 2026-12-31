@@ -69,6 +69,11 @@ with tempfile.TemporaryDirectory(prefix='grant-filter-', dir=sys.argv[2]) as tmp
         # The strict JSON reader rejects embedded NUL before broker dispatch.
         expected = 'unsupported_read_view' if isinstance(value, str) and '\0' in value else 'invalid_grant_filter'
         assert not result['ok'] and result['error'] == expected, (key, value, result)
+    assert query(chat='') == query()
+    for bad_chat in ([], {}, False, 1, None):
+        result = request(chat=bad_chat)
+        assert not result['ok'] and result['error'] == 'invalid_grant_filter', (
+            bad_chat, result.get('ok'), len(result.get('data', [])))
     after = db.execute('SELECT * FROM grant_records ORDER BY id').fetchall()
     assert before == after
     db.close()

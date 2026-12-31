@@ -35,11 +35,11 @@ malformed_forms = {
 }
 def tool(name):return dict(name=name,description='Owned fixture',inputSchema={'type':'object','properties':{'value':{'type':'string'}},'required':['value']})
 class Peer:
- def __init__(self,mode='normal'):
+ def __init__(self,mode='normal',limits=None):
   self.mode=mode;self.sent=[];self.queue=[];self.closed=0;self.cancel=False;self.tick=int(time.monotonic()*1000);self.errors=[]
   self.now=Now(lambda _:self.tick);self.cancelled=Cancel(lambda _:int(self.cancel));self.control=Control(None,self.now,self.cancelled,self.tick+10000)
   self.send=Send(self._send);self.receive=Recv(self._receive);self.close=Close(lambda _:setattr(self,'closed',self.closed+1));self.io=IO(None,self.send,self.receive,self.close)
-  self.client=lib.dc_mcp_open(C.byref(self.io),None);assert self.client
+  self.client=lib.dc_mcp_open(C.byref(self.io),C.byref(limits) if limits else None);assert self.client
  def _send(self,_,raw,n,control):
   try:
    q=json.loads(C.string_at(raw,n));self.sent.append(q);method=q.get('method');rid=q.get('id')
@@ -63,6 +63,7 @@ class Peer:
     if self.mode=='send-fail':return 0
     if self.mode=='server-request':self.queue.extend([{'jsonrpc':'2.0','id':'peer-ping','method':'ping'},{'jsonrpc':'2.0','id':'peer-secret','method':'sampling/createMessage','params':{}}])
     result={'content':[{'type':'text','text':'actual fixture reply'}],'isError':self.mode=='tool-error'}
+    if self.mode=='large':result['content'][0]['text']=self.payload
     if self.mode=='bad-result':result={'content':'invalid'}
    elif method in ('resources/list','resources/templates/list'):
     template=method.endswith('templates/list')
@@ -79,6 +80,7 @@ class Peer:
     result={'contents':[{'uri':q['params']['uri'],'text':'原始文本'},
                         {'uri':'fixture://owned/binary','blob':'AAE=','mimeType':'application/octet-stream'}]}
     if self.mode=='resource-invalid':result['contents'][0]['blob']=None
+    if self.mode=='resource-large':result['contents'][0]['text']=self.payload
    else:return 1
    reply={'jsonrpc':'2.0','id':rid,'result':result}
    if method in ('tools/call','resources/read'):
@@ -142,6 +144,33 @@ for mode in ('resource','resource-cycle','resource-change','resource-invalid','r
   assert not any(q.get('method','').startswith('tools/') for q in p.sent)
  finally:p.finish()
 print('PASS resource-only negotiation, pagination, cursor cycles, invalidation, typed reads and cancellation')
+for resource in (False, True):
+ p=Peer('resource-large' if resource else 'large',limits=Limits(4096,6144,4,2))
+ def read(out):
+  if resource:
+   return lib.dc_mcp_read_resource(p.client,b'fixture://owned/first',C.byref(p.control),C.byref(out))
+  return lib.dc_mcp_call(p.client,b'first',b'{}',C.byref(p.control),C.byref(out))
+ def payload(out):
+  value=json.loads(C.string_at(out))
+  return (value if resource else value['content'])[0]['text']
+ first=P()
+ second=P()
+ try:
+  assert p.init()==OK and (resource or p.tools()[0]==OK)
+  p.payload='x'*3500
+  assert read(first)==OK and payload(first)==p.payload
+  # JSON-C escapes slashes. The returned serialization exceeds one incoming
+  # frame, but still fits the configured aggregate resource limit.
+  p.payload='/'*2750
+  assert read(second)==OK and len(C.string_at(second))>4096 and payload(second)==p.payload
+  if resource:
+   p.payload='/'*3300
+   assert p.resource('read_resource',b'fixture://owned/first')==(LIMIT,None)
+ finally:p.finish()
+ assert payload(first)=='x'*3500 and payload(second)=='/'*2750
+ allocator.free(first)
+ allocator.free(second)
+print('PASS independent large results after close, escaped growth and resource byte limit')
 bad_envelopes = []
 for case in ('remote-error', *malformed_errors, *malformed_forms):
  for resource in (False, True):
@@ -188,6 +217,21 @@ for mode,expected in [('duplicate',PROTOCOL),('cycle',PROTOCOL),('bad-schema',PR
  try:
   assert p.init()==OK;assert p.tools()[0]==expected;assert lib.dc_mcp_stale(p.client);assert p.call()[0]==STALE
  finally:p.finish()
+# Escaping and the envelope take an otherwise valid argument over the wire
+# limit. The transport must never see it, and no remote effect is pending.
+p=Peer(limits=Limits(512,1024,4,2))
+try:
+ assert p.init()==OK and p.tools()[0]==OK
+ args=b'{"value":"'+b'/'*232+b'"}'
+ assert len(args)<=256
+ result=p.call(args=args)
+ calls=[q for q in p.sent if q.get('method')=='tools/call']
+ cause=lib.dc_mcp_last_cause(p.client)
+ assert result==(LIMIT,None) and cause==LIMIT and not calls and not p.closed, (result,cause,len(calls),p.closed)
+ assert not lib.dc_mcp_stale(p.client) and p.call()[0]==OK
+ assert len([q for q in p.sent if q.get('method')=='tools/call'])==1
+finally:p.finish()
+print('PASS local wire limit, tool sends=0, connection reused, subsequent sends=1')
 for mode in ['disconnect','cancel-after','timeout-after','send-fail','bad-result']:
  p=Peer(mode)
  try:
@@ -210,3 +254,43 @@ try:
  assert not any(q.get('method')=='tools/call' for q in p.sent)
 finally:p.finish()
 print('PASS actual C MCP initialize/version, initialized ordering, discovery/pagination/duplicates/cursor cycles/schema gate/listChanged, tool mapping, peer ping and denied sampling, tool errors, pre-send cancellation/deadline, post-send unknown outcomes and no replay; controlled transport only')
+
+class LatePeer(Peer):
+ def _receive(self, user, buf, cap, n, control):
+  rc=super()._receive(user,buf,cap,n,control)
+  if rc==1 and self.sent[-1].get('method')==self.stop_at:
+   if self.reason==CANCELLED:self.cancel=True
+   else:self.tick=self.control.deadline
+  return rc
+
+failures=[]
+for method in ('initialize','tools/list','ping','tools/call','resources/read'):
+ for reason in (CANCELLED,TIMEOUT):
+  p=LatePeer('resource' if method=='resources/read' else 'normal')
+  p.stop_at,p.reason=method,reason
+  try:
+   if method=='initialize':
+    rc,value=p.init(),None
+   else:
+    assert p.init()==OK
+    if method=='resources/read':
+     rc,value=p.resource('read_resource',b'fixture://owned/first')
+    elif method=='tools/list':
+     rc,value=p.tools()
+    else:
+     assert p.tools()[0]==OK
+     rc,value=p.call()
+   sent=sum(q.get('method')=='tools/call' for q in p.sent)
+   effect=method=='tools/call'
+   observed=(rc,lib.dc_mcp_last_cause(p.client),value is None,p.closed,lib.dc_mcp_stale(p.client),sent)
+   expected=(UNKNOWN if effect else reason,reason,True,1,1,int(effect))
+   if observed!=expected:
+    failures.append((method,reason,observed,expected))
+   else:
+    assert p.call()==(INVALID,None)
+    assert sum(q.get('method')=='tools/call' for q in p.sent)==sent
+    if method=='initialize':
+     assert not any(q.get('method')=='notifications/initialized' for q in p.sent)
+  finally:p.finish()
+assert not failures,failures
+print('PASS late MCP frames rejected on cancellation and exact deadline, sent effects unknown, one close and no replay')

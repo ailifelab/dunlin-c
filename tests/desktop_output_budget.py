@@ -39,6 +39,10 @@ def decode(pointer):
 
 
 requests = []
+fragment = "UNFINISHED-FIXTURE-" * 900
+# Keep the original nonempty Chat input. A visible text prefix permits
+# automatic continuation, while an empty capped answer cannot be appended.
+visible_chat = protocol == "chat" and sys.platform == "darwin"
 
 
 class Peer(http.server.BaseHTTPRequestHandler):
@@ -50,7 +54,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append(request)
         partial = len(requests) == 2
-        answer = "UNFINISHED-FIXTURE-" * 900 if partial else (
+        answer = ("" if protocol == "chat" and not visible_chat and sys.platform == "darwin" else fragment) if partial else (
             "First complete response" if len(requests) == 1 else "Explicit follow-up complete")
         completion = 4096 if partial else 6
         if protocol == "anthropic":
@@ -101,6 +105,32 @@ try:
             record = decode(library.dc_read_view(directory, encode(dict(op=operation, chat="owned"))))
             assert record["ok"], record
             return record["data"]
+
+        if visible_chat:
+            assert turn("Establish original history.")["status"] == "completed"
+            prefix = view("chat.messages")
+            result = turn("Request a long answer.")
+            complete = fragment + "Explicit follow-up complete"
+            assert result["status"] == "completed" and result["text"] == complete
+            assert len(requests) == 3 and all(r[limit_field] == 4096 for r in requests)
+            suffix = requests[-1]
+            assert not suffix.get("tools") and not suffix.get("tool_choice")
+            assert suffix["messages"][-2] == {"role": "assistant", "content": fragment}
+            messages = view("chat.messages")
+            assert messages[:-2] == prefix and messages[-2]["role"] == "user"
+            assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == complete
+            assert view("chat.outcomes") == []
+            library.dc_close(store)
+            store = library.dc_open(directory)
+            assert store and view("chat.messages") == messages and not view("chat.outcomes")
+            library.dc_close(store)
+            print("PASS bounded Chat text suffix, no tools, one persisted answer")
+            visible_chat = False
+            requests.clear()
+            directory = str(root / "stopped").encode()
+            (root / "stopped").mkdir(mode=0o700)
+            store = library.dc_open(directory)
+            assert store and library.dc_add_chat(store, b"owned", b"Budget fixture", str(workspace).encode())
 
         assert turn("Establish original history.")["status"] == "completed"
         prefix = view("chat.messages")

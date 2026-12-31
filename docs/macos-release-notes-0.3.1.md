@@ -1,5 +1,7 @@
 # Dunlin Copilot 0.3.1 · macOS 候选说明
 
+> 本文保留历史构建记录。现行 macOS 项目命令只使用签名本机 helper 和 App Sandbox，旧命令隔离方案已退役。当前验收以[发布范围](release-scope.md)为准。
+
 候选在 `dev` 验收；`main` 只接收经确认的 squash 发布。本轮不向 `main` 提交、合并或推送，
 不代表已对外发布。安装包的提交、SHA-256、版本、已测系统与实际门禁结果以候选报告为准。
 按当前范围只声明 macOS arm64；同源 macOS 26 不单列真机验收，不把它写成已实测。
@@ -7,13 +9,10 @@
 ## 使用与配置前提
 
 项目文件工具与项目命令 helper 随应用提供，仍需绑定工作目录、有效的组件签名和各次所需授权。
-它们不要求用户先准备 Workspace Guest 模板。命令子进程保留 App Sandbox，批准一次命令不等于
+命令子进程保留 App Sandbox，批准一次命令不等于
 取得项目以外或系统管理员权限。不可用时先检查「设置 → 命令执行环境」中的实际状态。
 
-**任意 Shell 是需另行配置的能力**，不承诺一个刚安装的应用已具备通用终端或完整来宾环境。
-需要 Workspace Guest 的工作流必须另行准备并登记 VM 模板，再验证批准、拒绝、运行、取消和恢复。
-本候选不把容器、私有探针或本机项目 helper 的结果当作真实 Guest VM 隔离证明；
-`MACOS-SUPPORTED-SUBPROCESS-ISOLATION` 的未验证条件继续保留。
+0.3.1 当时未承诺通用终端能力，旧隔离专项 `MACOS-SUPPORTED-SUBPROCESS-ISOLATION` 保留当时的未验证记录。现行项目命令范围见[架构说明](architecture-vision.md)。
 
 本回合批准仅在当前回合内有效。本地未知命令只复用完整调用相同的批准；参数变化重新询问。
 删除、`docker run`、`pip`/`brew`、环境修改与不可安全检查的 Shell 仍逐次确认或被硬拒绝。

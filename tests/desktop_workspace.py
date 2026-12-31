@@ -6,6 +6,9 @@ import desktop_fixture_sqlite as fixture_sqlite
 import ctypes as C,json,pathlib,tempfile,sys,sqlite3,hashlib,threading,http.server
 from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 lib=C.CDLL(sys.argv[1]);P=C.c_void_p;S=C.c_char_p
+# 两个桌面端共用有回执的恢复路径。旧二进制仍可显式按历史终止契约验收。
+assert sys.argv[2:] in ([],['--legacy-workspace-stop'])
+recoverable=sys.argv[2:]!=['--legacy-workspace-stop'] and (sys.platform=='darwin' or sys.platform.startswith('linux'))
 try: api=lib.dc_workspace_request
 except AttributeError:
  print('FAIL: missing C project lifecycle API');sys.exit(1)
@@ -71,7 +74,19 @@ with tempfile.TemporaryDirectory(prefix='dunlin-projects-') as tmp:
  assert run('Use the pinned source')['status']=='completed';assert any('Project instructions:\nMaintain C layering.' in x.get('content','') for x in requests[-1]['messages']);assert any('original reference' in x.get('content','') for x in requests[-1]['messages']);assert value(lib.dc_messages(db,b'c1'))[0]['content']=='Use the pinned source'
  assert run('Switch to model B','B')['status']=='completed';assert any('Use the pinned source' in x.get('content','') for x in requests[-1]['messages'])
  assert tool('write_file',{'path':'src/main.c','text':'after\n','expected_sha256':doc['sha256']})['status']=='completed';assert (nested/'main.c').read_text()=='after\n';assert proposals[-1][0]=='write_file'
- conflict=tool('write_file',{'path':'src/main.c','text':'overwrite','expected_sha256':doc['sha256']});assert conflict['status']=='failed' and 'conflict' in conflict['text'];assert (nested/'main.c').read_text()=='after\n';assert any('conflict' in x['content'] for x in value(lib.dc_messages(db,b'c1')) if x['role']=='tool')
+ before=len(proposals)
+ conflict=tool('write_file',{'path':'src/main.c','text':'overwrite','expected_sha256':doc['sha256']})
+ if recoverable:
+  assert conflict['status']=='completed' and conflict['text']=='fixture-done',conflict
+  receipt=json.loads(requests[-1]['messages'][-1]['content'])
+  assert receipt['error']=='file_version_conflict' and receipt['effectApplied'] is False,receipt
+  assert receipt['reason']=='digest_mismatch' and len(proposals)==before+1
+  assert receipt['path']=='src/main.c'
+  assert sum(m.get('role')=='tool' and 'file_version_conflict' in m['content'] for m in requests[-1]['messages'])==1
+  print('PASS one conflict receipt, no overwrite, assistant continued with the original request')
+ else:
+  assert conflict['status']=='failed' and 'conflict' in conflict['text']
+ assert (nested/'main.c').read_text()=='after\n';assert any('conflict' in x['content'] for x in value(lib.dc_messages(db,b'c1')) if x['role']=='tool')
  current=ok('files.read',project='p1',path='src/main.c')
  assert tool('patch_file',{'path':'src/main.c','old_text':'after','new_text':'patched','expected_sha256':current['sha256']})['status']=='completed';assert (nested/'main.c').read_text()=='patched\n'
  allow=False;r=tool('write_file',{'path':'src/denied.txt','text':'no','expected_sha256':'new'});assert not (nested/'denied.txt').exists();allow=True
@@ -87,7 +102,14 @@ with tempfile.TemporaryDirectory(prefix='dunlin-projects-') as tmp:
  bad('projects.update',**p);bad('projects.remove',id='p1',revision=p['revision'],mode='keep');bad('chats.update',id='c1',field='project',value='')
  state['active']=False;sql.execute("UPDATE chats SET state=? WHERE id='c1'",(json.dumps(state),));sql.commit();sql.close()
  print('PASS active-checkpoint barriers prevent workspace/instruction reassignment')
- moved=base/'work-renamed';work.rename(moved);assert not ok('projects.list')[0]['available'];before_requests=len(requests);assert run('must not call model')['status']=='failed';assert len(requests)==before_requests
+ moved=base/'work-renamed';work.rename(moved);assert not ok('projects.list')[0]['available'];before_requests=len(requests)
+ disconnected=run('workspace offline')
+ if recoverable:
+  assert disconnected['status']=='completed' and len(requests)==before_requests+1
+  assert not requests[-1].get('tools'),requests[-1].get('tools')
+  assert any('continue with text only' in m.get('content','') for m in requests[-1]['messages'] if m['role']=='system')
+ else:
+  assert disconnected['status']=='failed' and len(requests)==before_requests
  p=ok('projects.list')[0];p['path']=str(moved);p=ok('projects.update',**p,relink=True);assert p['available'];assert next(x for x in value(lib.dc_chats(db)) if x['id']=='c1')['workspace']==str(moved.resolve())
  print('PASS disconnected directory retains project; explicit relink atomically updates chat workspace')
  lib.dc_close(db);db=lib.dc_open(str(store).encode());assert db;assert ok('projects.list')[0]['name']=='已改名';assert ok('chats.metadata',id='c1')['draft']=='unsent local draft';assert not ok('projects.list')[0]['expanded']

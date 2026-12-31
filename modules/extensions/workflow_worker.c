@@ -51,8 +51,7 @@ int dc_script_worker_matches(dc_worker *worker, int ptc)
 }
 #endif
 
-#if defined(__linux__) && defined(WORKFLOW_PROTOCOL)
-#define WORKFLOW_PLATFORM
+#ifdef WORKFLOW_PROTOCOL
 static int resolve_path(const char *path, char resolved[PATH_MAX], int directory)
 {
     struct stat info;
@@ -66,6 +65,10 @@ static int within(const char *path, const char *root)
     return !strncmp(path, root, length) && (path[length] == '/' || !path[length]);
 }
 
+#endif
+
+#if defined(__linux__) && defined(WORKFLOW_PROTOCOL)
+#define WORKFLOW_PLATFORM
 static struct json_object *worker_config(const char *executable, const char *home,
     unsigned timeout, const char *const argv[])
 {
@@ -111,8 +114,9 @@ static dc_worker *script_worker_open(const char *node, const char *assets,
     char **failure, int ptc, int executable_fd)
 {
     if (failure) *failure = NULL;
-#ifdef WORKFLOW_PLATFORM
-    char program[PATH_MAX], package[PATH_MAX], home[PATH_MAX], entry[PATH_MAX], script[PATH_MAX];
+    /* macOS 同样先核验输入边界。通过校验不代表允许在宿主直接启动脚本。 */
+#ifdef WORKFLOW_PROTOCOL
+    char program[PATH_MAX], package[PATH_MAX], home[PATH_MAX];
     char runtime_dir[PATH_MAX];
     if (!timeout_ms || timeout_ms > 120000 || !resolve_path(node, program, 0) ||
         !resolve_path(assets, package, 1) || !resolve_path(private_home, home, 1) ||
@@ -127,6 +131,9 @@ static dc_worker *script_worker_open(const char *node, const char *assets,
         if (failure) *failure = strdup("invalid_workflow_runtime_root");
         return NULL;
     }
+#endif
+#ifdef WORKFLOW_PLATFORM
+    char entry[PATH_MAX], script[PATH_MAX];
     int length = snprintf(entry, sizeof entry, "%s/hosts/node-dsh/%s-worker.mjs", package,
         ptc ? "ptc" : "workflow");
     if (length < 0 || (size_t)length >= sizeof entry || !resolve_path(entry, script, 0) ||

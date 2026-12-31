@@ -2,14 +2,14 @@ import Foundation
 
 enum ChatTextSize: String, Codable, CaseIterable {
   case small, standard, large
-  var title: String { switch self { case .small: return "较小"; case .standard: return "标准"; case .large: return "较大" } }
+  var title: String { switch self { case .small: return appText("general_preferences.smaller_b58fafc10"); case .standard: return appText("general_preferences.standard_6bea77ace"); case .large: return appText("general_preferences.bigger_ff3e02138") } }
   var points: Double { switch self { case .small: return 14; case .standard: return 16; case .large: return 20 } }
 }
 enum ChatSendKey: String, Codable, CaseIterable {
   case returnKey = "return"
   case commandReturn
-  var title: String { self == .returnKey ? "Return 发送" : "⌘ Return 发送" }
-  var hint: String { self == .returnKey ? "Shift + Return 换行" : "Return 换行 · ⌘ Return 发送" }
+  var title: String { self == .returnKey ? appText("general_preferences.return_send_edd9af2f3") : appText("general_preferences.unk_return_send_c924e6bbd") }
+  var hint: String { self == .returnKey ? appText("general_preferences.shift_return_line_break_e6f6ca2d9") : appText("general_preferences.return_line_break_return_send_427a1d72b") }
 }
 enum ChatTurnTimeout: Int, Codable, CaseIterable {
   case standard = 120
@@ -17,9 +17,10 @@ enum ChatTurnTimeout: Int, Codable, CaseIterable {
   case tenMinutes = 600
   case twentyMinutes = 1200
 
-  var title: String { self == .standard ? "不限制整轮时长（默认）" : "\(rawValue / 60) 分钟" }
+  var title: String { self == .standard ? appText("general_preferences.unlimited_round_duration_defau_590a3150d") : appText("quota_recovery.minutes_c65627ead", "\(rawValue / 60)") }
 }
 struct GeneralPreferences: Codable, Equatable {
+  var language = "system"
   var defaultPermissionMode = "request"
   var textSize: ChatTextSize = .standard
   var sendKey: ChatSendKey = .returnKey
@@ -31,10 +32,11 @@ struct GeneralPreferences: Codable, Equatable {
   var turnTimeoutSeconds: Int? { turnTimeout == .standard ? nil : turnTimeout.rawValue }
   init() {}
   enum CodingKeys: String, CodingKey {
-    case defaultPermissionMode, textSize, sendKey, notifyOnCompletion, projectPTCOnly, projectInboxAutoTurn, suggestSkillDrafts, turnTimeout
+    case language, defaultPermissionMode, textSize, sendKey, notifyOnCompletion, projectPTCOnly, projectInboxAutoTurn, suggestSkillDrafts, turnTimeout
   }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    language = AppLanguage.preference(try? c.decode(String.self, forKey: .language))
     let mode = (try? c.decode(String.self, forKey: .defaultPermissionMode)) ?? "request"
     defaultPermissionMode = ["request", "agent", "full-access"].contains(mode) ? mode : "request"
     textSize = (try? c.decode(ChatTextSize.self, forKey: .textSize)) ?? .standard

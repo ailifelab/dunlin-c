@@ -109,30 +109,36 @@ struct AppearanceSettingsView: View {
   @EnvironmentObject var store: WorkspaceStore
   @State private var selection = "system"
   @State private var browsing = false
+  private var hasPendingTheme: Bool { selection != store.theme }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 18)], spacing: 18) {
-        tile("科技白", id: "light", dark: false)
-        tile("科技黑", id: "dark", dark: true)
+        tile(appText("appearance.science_technology_84cc442dd"), id: "light", dark: false)
+        tile(appText("appearance.technology_black_5f4eaeb0b"), id: "dark", dark: true)
         ForEach(store.installedThemes) { theme in
           tile(theme.name, id: theme.id, dark: theme.scheme == "dark", palette: theme.tokens)
         }
       }
-      Toggle("跟随系统", isOn: Binding(get: { selection == "system" }, set: {
+      Toggle(appText("settings.system"), isOn: Binding(get: { selection == "system" }, set: {
         selection = $0 ? "system" : (store.themeScheme == .dark ? "dark" : "light")
       })).toggleStyle(.switch)
+        .help(appText("appearance.switching_latter_point_applica_765481f58"))
       VStack(alignment: .leading, spacing: 10) {
-        Text("网页区域专用皮肤").font(.headline)
-        Text("仅提供网页样式的插件作用于插件界面。原生侧栏和授权窗口继续使用当前外观。")
+        Text(appText("appearance.special_skin_web_site_239ea6e50")).font(.headline)
+        Text(appText("appearance.plugin_provides_web_fb12dcbd6"))
           .font(.callout).foregroundStyle(.secondary)
-        Text("提供原生颜色的主题可同时用于侧栏和聊天。需要替换整个窗口的扩展将在兼容详情中标注。").font(.callout).foregroundStyle(.secondary)
+        Text(appText("appearance.theme_provides_6aca6118a")).font(.callout).foregroundStyle(.secondary)
       }.padding(20).frame(maxWidth: .infinity, alignment: .leading).background(store.themeSurface, in: RoundedRectangle(cornerRadius: 12))
       HStack {
-        Button("浏览皮肤商店") { browsing = true }
+        Button(appText("appearance.browse_skin_stores_edc0ecbc4")) { browsing = true }
         Spacer()
-        Button("应用所选皮肤") { store.theme = selection }.buttonStyle(.borderedProminent)
-          .disabled(selection == store.theme).accessibilityIdentifier("appearance.apply")
+        Text(hasPendingTheme ? appText("appearance.selected_applied_162d9eaa3") : appText("appearance.used_b7ed9f068"))
+          .font(.callout).foregroundStyle(.secondary)
+          .accessibilityIdentifier("appearance.selection-status")
+        Button(appText("appearance.apply_selected_skin_0e9d09e00")) { store.theme = selection }.buttonStyle(.borderedProminent)
+          .disabled(!hasPendingTheme).accessibilityIdentifier("appearance.apply")
+          .help(appText("appearance.click_other_skin_9940b1536"))
       }
       PluginThemeSettings()
     }
@@ -143,7 +149,7 @@ struct AppearanceSettingsView: View {
     }
     .sheet(isPresented: $browsing, onDismiss: store.refreshThemes) {
       VStack {
-        HStack { Text("皮肤商店").font(.title2); Spacer(); Button("完成") { browsing = false } }
+        HStack { Text(appText("appearance.skin_shop_c8b57edb8")).font(.title2); Spacer(); Button(appText("common.done")) { browsing = false } }
         ScrollView { CatalogView(initialKind: "theme", closeMarketplace: { browsing = false }) }
       }.padding(26).frame(width: 950, height: 680).settingsSheetSurface(store)
     }
@@ -169,11 +175,12 @@ struct AppearanceSettingsView: View {
           .background(color("background", dark ? Color(white: 0.10) : .white), in: RoundedRectangle(cornerRadius: 7))
           .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.secondary.opacity(0.3)))
         Text(title).font(.headline)
-        Text(id == "dark" || id == "light" ? "内置 · 全部界面" : "第三方 · 已适配原生颜色").font(.caption).foregroundStyle(.secondary)
+        Text(id == "dark" || id == "light" ? appText("appearance.internal_all_user_interfaces_51a1bfa87") : appText("appearance.third_party_accomplishment_nat_74fa57d64")).font(.caption).foregroundStyle(.secondary)
       }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(store.themeSurface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selection == id ? store.themeTint : .secondary.opacity(0.15), lineWidth: selection == id ? 2 : 1))
     }.buttonStyle(.plain).accessibilityIdentifier("appearance.preview." + id)
+      .help(appText("appearance.after_selecting_dot_apply_9c1b8fbb8", "\(title)"))
       .accessibilityAddTraits(selection == id ? .isSelected : [])
   }
 }

@@ -72,6 +72,22 @@ int main(int argc,char **argv) {
     assert(ah_linux_tools(&direct,root)==0);
     assert(dc_project_tools_open(&project,root,"ask"));
     assert(dc_project_tools_open(&read_only,root,"readOnly"));
+#ifdef __APPLE__
+    assert(dc_project_tools_bound_reads(&project,root));
+    dc_project_tools_require_isolated_commands(&project,0);
+    struct json_object *base64=json_object_new_object(),*operands=json_object_new_array();
+    char input[4096],output[4096];
+    assert(snprintf(input,sizeof input,"%s/input",root)<(int)sizeof input);
+    assert(snprintf(output,sizeof output,"%s/output",root)<(int)sizeof output);
+    json_object_object_add(base64,"executable",json_object_new_string("/usr/bin/base64"));
+    json_object_object_add(base64,"argv",operands);
+    const char *absolute[]={"-i",input,"-o",output,NULL};
+    for(size_t i=0;absolute[i];i++)json_object_array_add(operands,json_object_new_string(absolute[i]));
+    const char *mapped[]={"/usr/bin/base64","-i","./input","-o","./output",NULL};
+    state.arguments=mapped;
+    route(&project,1,operation,"exec",json_object_to_json_string(base64),&state,AH_EXEC_FAILED);
+    json_object_put(base64);
+#endif
     assert(rename(root,moved)==0 && mkdir(root,0700)==0);
 
     const char *literal[]={ "/usr/bin/awk", "%s", "literal; $(false)", "", NULL };
@@ -102,12 +118,12 @@ int main(int argc,char **argv) {
         struct json_object *args=json_tokener_parse(requests[i]);
         char *out=NULL;
         assert(args && direct.call(direct.ctx,names[i],args,&hooks,8192,732,&out)==AH_DENIED);
-        assert(out && strstr(out,"configured Dunlin guest"));
+        assert(out && strstr(out,"authenticated local executor"));
         free(out);
         json_object_put(args);
     }
     assert(unlink(manifest)==0); /* Final rmdir also checks that nothing was written. */
-    puts("PASS: macOS direct workspace and Xcode commands require guest isolation");
+    puts("PASS: macOS direct workspace and Xcode commands require authenticated isolation");
 #endif
     assert(ah_linux_tool_enable(&direct,"exec",0)==0);
     route(&direct,0,operation,"exec",exec,&state,AH_FAILED);

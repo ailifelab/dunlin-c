@@ -19,6 +19,20 @@ struct json_object *ah_session_list(const ah_session_service *); /* owned array 
  * On AH_DONE caller owns *state; NULL
  * means no committed snapshot. Same private-file/size checks as open(). */
 ah_status ah_session_read_snapshot(const ah_session_service *,const char *id,struct json_object **state);
+#if defined(__APPLE__) || defined(__linux__)
+/* Trusted host only, after draining workers and revoking old snapshots.
+ * On a private ah_linux_sessions store, check committed Compact envelopes
+ * one at a time and invoke publish(user) once under the exclusive store lock.
+ * AH_DONE means the callback ran; the host records its own publication result.
+ * AH_UNKNOWN indicates a pending marker, AH_BUSY a lease, purge or active turn,
+ * AH_FAILED invalid input, unreadable or unsupported envelope. Any non-DONE
+ * result means no callback. Never settles an effect or validates external logs.
+ * Borrow service and user until return. Serialize close. The synchronous
+ * callback must be short, must not fork or reenter this store, and must
+ * invalidate the old selection before allowing new work. */
+ah_status ah_session_publish_if_idle_v1(const ah_session_service *,
+    void (*publish)(void *user),void *user);
+#endif
 uint64_t ah_linux_now_ms(void *);
 #ifdef __cplusplus
 }

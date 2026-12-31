@@ -1,5 +1,8 @@
 #include "deepseek.h"
 #include "activity.h"
+#include "../../desktop/model_helpers.h"
+#include "approval.h"
+#include "../../modules/native_task_service/owner.h"
 #include "chat.h"
 #include "settings.h"
 #include "ui.h"
@@ -21,7 +24,7 @@ struct Activity {
     GtkWidget *task_input, *mail_input, *mail_target;
     GHashTable *workers;
     gboolean drain, rendering, rendered_busy;
-    guint timer;
+    guint timer, helper_timer;
     gint64 trace_limit, file_limit;
     char *filter_id;
 };
@@ -103,6 +106,10 @@ static void project_changed(GtkComboBox *b, Activity *a) {
     if (!a->rendering)
         copilot_activity_refresh(a->c);
 }
+static void stop_agent_grant(void *context) {
+    Worker *w=context;
+    g_atomic_int_set(&w->stopped,1);
+}
 static int is_cancelled(void *context) {
     return g_atomic_int_get(&((Worker *)context)->stopped);
 }
@@ -121,6 +128,11 @@ static void agent_event(void *ptr, const char *name, const char *text) {
         json_object_put(origin);
     }
 }
+/* 审批等待期间同时监听本任务撤销和原有身份切换、退出信号。 */
+static int approval_stopped(void *ptr) {
+    Worker *w=ptr;
+    return is_cancelled(w)||g_atomic_int_get(&w->page->c->service_cancel);
+}
 static int agent_approve(void *ptr, const char *tool, const char *arguments) {
     Worker *w = ptr;
     if (is_cancelled(w))
@@ -128,7 +140,7 @@ static int agent_approve(void *ptr, const char *tool, const char *arguments) {
     g_mutex_lock(&w->origin_lock);
     gchar *origin = g_strdup_printf("%s · %s", tool, w->origin ? w->origin : w->chat);
     g_mutex_unlock(&w->origin_lock);
-    int answer = copilot_chat_approval(w->page->c, origin, arguments);
+    int answer = copilot_tool_approval(w->page->c, origin, arguments, approval_stopped, w);
     g_free(origin);
     return !is_cancelled(w) && answer;
 }
@@ -166,17 +178,31 @@ static gboolean settled(gpointer ptr) {
 static gpointer execute(gpointer ptr) {
     Worker *w = ptr;
     dc_hooks hooks = {w, agent_event, agent_approve, is_cancelled};
-    char *raw;
-    if (w->helper_revision > 0) {
+    dc_owner_root *root=dc_owner_execution_begin(w->worker,stop_agent_grant,w);
+    char *raw=NULL;
+    if (!root) {
+        w->status=g_strdup("failed");
+        w->detail=g_strdup("无法建立协作任务的授权取消控制，尚未执行。");
+    } else if (w->helper_revision > 0) {
         hooks.event = NULL;
         hooks.approve = NULL;
         raw = dc_helper_execute(w->worker, w->id, w->helper_revision, w->secret, &hooks);
     } else {
         raw = copilot_execute_agent(w->page->c, w->worker, w->id, w->config, w->secret, &hooks);
     }
+    dc_owner_execution_end(w->worker,root);
     J *res = raw ? json_tokener_parse(raw) : NULL;
-    w->status = g_strdup(w->helper_revision > 0 ? (json_object_get_boolean(ui_get(res, "ok")) ? "completed" : "failed") : ui_text(res, "status"));
-    w->detail = g_strdup(ui_text(res, "text"));
+    if(!w->status&&w->helper_revision>0){
+        /* 执行接口的成功只说明终态已落盘，可能是凭据失败或取消。 */
+        J *query=ui_op("helpers.status");
+        ui_string(query,"id",w->id);
+        J *receipt=dc_helpers_status(w->worker,query);
+        w->status=g_strdup(!strcmp(ui_text(ui_get(receipt,"data"),"state"),"reported")?"completed":"failed");
+        json_object_put(receipt);
+        json_object_put(query);
+    }
+    if (!w->status) w->status = g_strdup(ui_text(res, "status"));
+    if (!w->detail) w->detail = g_strdup(ui_text(res, "text"));
     if (w->secret && !strcmp(ui_text(res,"error"),"account_token_expired"))
         copilot_deepseek_reject(w->page->c,w->secret);
     dc_free(raw);
@@ -922,7 +948,25 @@ void copilot_activity_refresh(LinuxClient *c) {
     a->rendered_busy = c->busy;
     a->rendering = FALSE;
 }
-static void launch_helpers(Activity *a) {
+/* 手动唤醒沿用原任务配置，只读已经解锁的当前凭据。不能由命令传入密钥或触发登录。 */
+static gchar *helper_credential(LinuxClient *c,const char *model,gint64 revision){
+    J *query=ui_op("config.model");
+    ui_string(query,"id",model);
+    json_object_object_add(query,"revision",json_object_new_int64(revision));
+    J *cfg=ui_call(c,UI_READ,query);
+    if(!cfg)return NULL;
+    J *provider=json_object_new_object();
+    ui_string(provider,"id",model);
+    ui_string(provider,"authentication",ui_text(cfg,"desktop_auth"));
+    ui_string(provider,"credentialID",ui_text(cfg,"desktop_credential_id"));
+    json_object_object_add(provider,"credentialRevision",json_object_get(ui_get(cfg,"desktop_credential_revision")));
+    gchar *secret=copilot_provider_credential(c,provider);
+    json_object_put(provider);
+    json_object_put(cfg);
+    return secret;
+}
+
+static void launch_helpers(Activity *a,const char *requested,gint64 expected) {
     LinuxClient *c=a->c;
     J *rows=ui_call(c,UI_READ,ui_op("helpers.pending"));
     if(!count(rows)){json_object_put(rows);return;}
@@ -931,9 +975,12 @@ static void launch_helpers(Activity *a) {
     for(size_t i=0;i<count(rows)&&g_hash_table_size(a->workers)<2;i++){
         J *job=json_object_array_get_idx(rows,i);const char *id=ui_text(job,"id");
         if(revision<=0||json_object_get_int64(ui_get(job,"revision"))!=revision||g_hash_table_contains(a->workers,id))continue;
-        gchar *secret=NULL,*cfg=copilot_model_config_for_id(c,ui_text(job,"model"),&secret);
+        if(requested&&(strcmp(requested,id)||expected!=revision))continue;
+        gchar *secret=NULL,*cfg=NULL;
+        if(requested)secret=helper_credential(c,ui_text(job,"model"),revision);
+        else cfg=copilot_model_config_for_id(c,ui_text(job,"model"),&secret);
         g_mutex_lock(&c->lock);
-        dc_store *worker=cfg?dc_open_agent_worker(c->store):NULL;
+        dc_store *worker=(requested?secret:cfg)?dc_open_agent_worker(c->store):NULL;
         if(!worker)dc_helper_cancel(c->store,id,revision);
         g_mutex_unlock(&c->lock);g_free(cfg);
         if(!worker){if(secret){volatile char *p=secret;for(gsize n=strlen(secret);n>0;n--)*p++=0;g_free(secret);}continue;}
@@ -946,13 +993,55 @@ static void launch_helpers(Activity *a) {
 void copilot_activity_dispatch_plugins(LinuxClient *c) {
     Activity *a=g_object_get_data(G_OBJECT(c->window),key);
     if(!a||c->closing||c->pending_identity||a->drain||(c->busy&&!g_hash_table_size(a->workers)))return;
-    launch_helpers(a);
+    launch_helpers(a,NULL,0);
     if(g_hash_table_size(a->workers)>=2)return;
     J *rows=c->busy?ui_call(c,UI_READ,ui_op("agents.nativePending")):
         ui_call(c,UI_WORKSPACE,ui_op("agents.dispatchPending"));
     for(size_t i=0;i<count(rows)&&g_hash_table_size(a->workers)<2;i++)start_job(a,json_object_array_get_idx(rows,i));
     json_object_put(rows);
 }
+/* 仅主线程消费本机一次性控制。取消不排队等待空位，繁忙或切换期间也不转交其他身份。 */
+static gboolean helper_tick(gpointer ptr){
+    Activity *a=ptr;
+    LinuxClient *c=a->c;
+    if(!c->native_service||!c->identity_id||!c->store||!c->root_dir||c->closing||
+       c->pending_identity||c->transition||c->native_dispatching||g_atomic_int_get(&c->native_finishing))
+        return G_SOURCE_CONTINUE;
+    char *raw=dc_owner_take_helper(c->native_service);
+    if(!raw)return G_SOURCE_CONTINUE;
+    J *request=json_tokener_parse(raw);
+    dc_free(raw);
+    const char *id=ui_text(request,"id");
+    gint64 revision=json_object_get_int64(ui_get(request,"revision"));
+    if(!request||strcmp(c->identity_id,ui_text(request,"identity")))goto done;
+    raw=dc_identity_snapshot(c->root_dir);
+    J *reply=raw?json_tokener_parse(raw):NULL,*rows=ui_get(reply,"data");
+    dc_free(raw);
+    gboolean current=FALSE;
+    for(size_t i=0;i<count(rows);i++){
+        J *row=json_object_array_get_idx(rows,i);
+        if(json_object_get_boolean(ui_get(row,"selected"))&&!json_object_get_boolean(ui_get(row,"hidden"))&&
+           !strcmp(ui_text(row,"id"),c->identity_id)&&!strcmp(ui_text(row,"directory"),c->data_dir)&&
+           json_object_get_int64(ui_get(row,"epoch"))==json_object_get_int64(ui_get(request,"epoch")))current=TRUE;
+    }
+    json_object_put(reply);
+    if(!current||!g_mutex_trylock(&c->lock))goto done;
+    gboolean bound=!dc_identity_access_error(c->store,c->identity_id);
+    if(bound&&!strcmp(ui_text(request,"action"),"cancel"))dc_helper_cancel(c->store,id,revision);
+    g_mutex_unlock(&c->lock);
+    if(bound&&!strcmp(ui_text(request,"action"),"run")&&!a->drain&&!c->approval&&
+       (!c->busy||g_hash_table_size(a->workers))&&g_hash_table_size(a->workers)<2){
+        GHashTableIter iter;
+        gpointer worker;
+        g_hash_table_iter_init(&iter,a->workers);
+        while(g_hash_table_iter_next(&iter,NULL,&worker))if(g_atomic_int_get(&((Worker *)worker)->stopped))goto done;
+        launch_helpers(a,id,revision);
+    }
+done:
+    json_object_put(request);
+    return G_SOURCE_CONTINUE;
+}
+
 static gboolean tick(gpointer ptr) {
     Activity *a = ptr;
     copilot_activity_dispatch_plugins(a->c);
@@ -964,6 +1053,7 @@ static void release(gpointer ptr) {
     Activity *a = ptr;
     if (a->timer)
         g_source_remove(a->timer);
+    if(a->helper_timer)g_source_remove(a->helper_timer);
     g_hash_table_destroy(a->workers);
     g_free(a->filter_id);
     g_free(a);
@@ -1023,5 +1113,6 @@ GtkWidget *copilot_activity_new(LinuxClient *c) {
     p = ui_page("中断恢复", &a->recovery);
     gtk_notebook_append_page(GTK_NOTEBOOK(a->widget), p, gtk_label_new("中断恢复"));
     a->timer = g_timeout_add_seconds(2, tick, a);
+    a->helper_timer = g_timeout_add(150, helper_tick, a);
     return a->widget;
 }

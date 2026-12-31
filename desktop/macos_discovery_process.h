@@ -14,5 +14,8 @@ ah_status dc_discovery_process(const char *const argv[],const char *const env[],
  * or exit_code; a spawned child can finish with either still unavailable. */
 ah_status dc_discovery_process_observed(const char *const argv[],const char *const env[],int cwd,int own_group,
  const char *input,const ah_hooks *,const dl_job_worker *,size_t,unsigned,char **,int *,int *,int *spawned);
+/* 同步借用二进制数据，在内部 JSON 后写入零分隔符和原始字节。 */
+ah_status dc_discovery_process_payload(const char *const argv[],const char *const env[],int cwd,int own_group,
+ const char *input,const void *payload,size_t length,const ah_hooks *h,const dl_job_worker *worker,size_t cap,unsigned timeout,char **out,int *code,int *truncated,int *spawned);
 #endif
 #endif

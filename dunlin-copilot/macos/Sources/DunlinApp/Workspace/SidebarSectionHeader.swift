@@ -5,9 +5,11 @@ import SwiftUI
 // tracking area and keyboard focus on the actual native header/buttons.
 struct SidebarSectionHeader: NSViewRepresentable {
   @Environment(\.isEnabled) private var enabled
+  @Environment(\.locale) private var locale
   let title: String
   let manage: () -> Void
   let add: () -> Void
+  var canAdd = true
   func makeCoordinator() -> Coordinator { Coordinator(self) }
   func makeNSView(context:Context) -> HoverHeader {
     let view=HoverHeader();view.orientation = .horizontal;view.distribution = .fill;view.alignment = .centerY;view.spacing=4
@@ -15,7 +17,7 @@ struct SidebarSectionHeader: NSViewRepresentable {
     view.edgeInsets=NSEdgeInsets(top:0,left:0,bottom:0,right:12)
     let label=NSTextField(labelWithString:title);label.font = .preferredFont(forTextStyle: .headline);label.textColor = .secondaryLabelColor;label.setContentHuggingPriority(.defaultLow,for:.horizontal);label.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
     view.addArrangedSubview(label)
-    for (caption,symbol,id,action) in [("管理项目","ellipsis","project.manage",#selector(Coordinator.manageProjects)),("新建项目","plus","project.add",#selector(Coordinator.addProject))] {
+    for (caption,symbol,id,action) in [(appText("sidebar_section_header.management_projects_302f96cfa"),"ellipsis","project.manage",#selector(Coordinator.manageProjects)),(appText("project_views.new_item_0e1a70403"),"plus","project.add",#selector(Coordinator.addProject))] {
       let button=HeaderButton();button.header=view;button.image=NSImage(systemSymbolName:symbol,accessibilityDescription:caption);button.symbolConfiguration = .init(pointSize:12,weight:.regular);button.toolTip=caption;button.isBordered=false;button.setButtonType(.momentaryPushIn);button.target=context.coordinator;button.action=action;button.setAccessibilityElement(true);button.setAccessibilityRole(.button);button.setAccessibilityLabel(caption);button.setAccessibilityIdentifier(id);button.widthAnchor.constraint(equalToConstant:24).isActive=true;button.heightAnchor.constraint(equalToConstant:26).isActive=true;view.addArrangedSubview(button)
     }
     view.setAccessibilityChildren(view.arrangedSubviews)
@@ -25,7 +27,15 @@ struct SidebarSectionHeader: NSViewRepresentable {
   func updateNSView(_ view:HoverHeader,context:Context) {
     context.coordinator.parent=self
     (view.arrangedSubviews.first as? NSTextField)?.stringValue=title
-    for button in view.arrangedSubviews.compactMap({$0 as? NSButton}) {button.isEnabled=enabled}
+    // 标题与图标是 AppKit 对象，切换语言时需要同步给辅助功能和悬停提示。
+    view.setAccessibilityLabel(title)
+    for button in view.arrangedSubviews.compactMap({$0 as? NSButton}) {
+      let caption = button.accessibilityIdentifier() == "project.manage"
+        ? appText("sidebar_section_header.management_projects_302f96cfa") : appText("project_views.new_item_0e1a70403")
+      button.setAccessibilityLabel(caption)
+      button.toolTip = caption
+      button.isEnabled = enabled && (button.accessibilityIdentifier() != "project.add" || canAdd)
+    }
     view.refresh()
   }
   final class Coordinator:NSObject {

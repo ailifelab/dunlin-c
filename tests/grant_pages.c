@@ -118,10 +118,22 @@ static int deny_reads(void *unused,int action,const char *a,const char *b,const 
  (void)unused;(void)a;(void)b;(void)c;(void)d;return action==SQLITE_READ?SQLITE_DENY:SQLITE_OK;
 }
 #ifdef DL_GRANT_PAGE_READER_TEST
+#include "../desktop/extensions.h"
+#include "../desktop/media_records.h"
 /* Link real reader + grant dispatcher + platform RPC. Unrelated read views and
  * attachment setup are inert seams, never substitutes for grant logic. */
 #define UNUSED_VIEW(name) J *name(dc_store *s,J *r){(void)s;(void)r;assert(0);return NULL;}
 UNUSED_VIEW(dc_agents_request) UNUSED_VIEW(dc_attachments_request)
+UNUSED_VIEW(dc_chat_followups_request)
+UNUSED_VIEW(dc_compaction_request)
+#ifdef __APPLE__
+UNUSED_VIEW(dc_context_usage_request)
+#endif
+UNUSED_VIEW(dc_recovery_request)
+UNUSED_VIEW(dc_workspace_preview)
+dl_index *dl_index_open_readonly(const char *path){(void)path;assert(0);return NULL;}
+void dl_index_close(dl_index *index){(void)index;assert(0);}
+UNUSED_VIEW(dc_extensions_read)
 UNUSED_VIEW(dc_chat_metadata) UNUSED_VIEW(dc_chat_workspace_request)
 UNUSED_VIEW(dc_config_request) UNUSED_VIEW(dc_file_history_request)
 UNUSED_VIEW(dc_media_request) UNUSED_VIEW(dc_model_switch_request)
@@ -130,6 +142,9 @@ UNUSED_VIEW(dc_schedule_request) UNUSED_VIEW(dc_task_progress_request)
 UNUSED_VIEW(dc_tool_records_request) UNUSED_VIEW(dc_trajectory_request)
 UNUSED_VIEW(dc_turn_feedback_request)
 #undef UNUSED_VIEW
+/* 分页只读入口不应访问其他域的草稿占用状态。若误入此路径，立即让测试失败。 */
+int dc_extensions_chat_busy(dc_store *s,const char *chat){(void)s;(void)chat;assert(0);return 1;}
+int dc_media_chat_busy(dc_store *s,const char *chat){(void)s;(void)chat;assert(0);return 1;}
 J *dc_goal_request(dc_store *s,J *r,int snapshot){(void)s;(void)r;(void)snapshot;assert(0);return NULL;}
 J *dc_helpers_pending(dc_store *s){(void)s;assert(0);return NULL;}
 J *dc_workspace_projects(dc_store *s){(void)s;assert(0);return NULL;}
@@ -271,13 +286,24 @@ static void conditional_export_rpc_checks(void){
  assert(!dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,-1));
  assert(!dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,INT64_MAX));assert(sqlite3_total_changes(db)==changes);
  sql(db,"UPDATE knowledge_meta SET value='bob' WHERE key='owner'");assert(!dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,0));
+ assert(!dc_remote_account_stop_local_generation(&store,"remote-test",0));
  sql(db,"UPDATE knowledge_meta SET value='alice' WHERE key='owner'");
  char *rows=dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,0);assert(rows&&!strstr(rows,endpoint));dl_grant_free(rows);
  assert_generation(b,"remote-test",1,"needs_user");assert(!dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,0));
  sql(db,"UPDATE capability_leases SET state='unknown' WHERE id='remote-test'");changes=sqlite3_total_changes(db);
  assert(!dc_remote_account_revoke_generation(&store,"remote-test",endpoint,NULL,1)&&sqlite3_total_changes(db)==changes);
+ assert(!dc_remote_account_stop_local_generation(&store,"remote-test",1)&&sqlite3_total_changes(db)==changes);
  rows=dc_remote_account_revoke(&store,"remote-test",endpoint,NULL);assert(rows);dl_grant_free(rows);assert_generation(b,"remote-test",2,"needs_user");
  assert(scalar(db,"SELECT count(*) FROM capability_revoke_attempts WHERE lease='remote-test'")==2);
+ changes=sqlite3_total_changes(db);
+ assert(!dc_remote_account_stop_local_generation(&store,"remote-test",-1));
+ assert(!dc_remote_account_stop_local_generation(&store,"remote-test",1));
+ assert(sqlite3_total_changes(db)==changes);
+ rows=dc_remote_account_stop_local_generation(&store,"remote-test",2);
+ assert(rows&&!strstr(rows,endpoint));dl_grant_free(rows);
+ assert_generation(b,"remote-test",3,"needs_user");
+ assert(!dc_remote_account_stop_local_generation(&store,"remote-test",2));
+ assert(scalar(db,"SELECT count(*) FROM capability_revoke_attempts WHERE lease='remote-test'")==3);
  assert(adapter_calls==0);dl_grant_close(b);assert(sqlite3_close(db)==SQLITE_OK);
  puts("PASS actual desktop conditional export + expectedGeneration RPC: matching/stale/unknown/principal/endpoint/NULL/negative/int64/uint64 overflow; legacy unknown remains explicit; speech/token-null paths only, no OS/network effects");
 }

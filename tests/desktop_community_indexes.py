@@ -25,6 +25,18 @@ with tempfile.TemporaryDirectory(prefix='dunlin-community-') as tmp:
  canonical=path.read_bytes();path.write_text('{');assert not req('list')['ok'];assert path.read_text()=='{';path.write_bytes(canonical)
  external=home/'external';external.write_bytes(canonical);path.unlink();path.symlink_to(external);assert not req('list')['ok'];assert external.read_bytes()==canonical;path.unlink();path.write_bytes(canonical)
  cfg=json.loads(canonical);cfg['sources'][0]['title']='Edited';path.write_text(json.dumps(cfg));assert ok('list')[0]['title']=='Edited'
+ # 旧索引标识与 npm 包名不一致。只映射精确仓库和旧名，冷启动后也保持一致。
+ legacy='Catppuccin-dsh-theme'
+ repo='https://github.com/zhijun-dai/'+legacy
+ aliases=[dict(name=n,repository=dict(url=u)) for n,u in [
+  (legacy,repo),(legacy,repo+'-other'),('other-theme',repo),('dsh-catppuccin',repo)]]
+ def check_names(results):
+  rows=next(r for r in results if r['id']=='fixture')['entries']
+  assert [e['name'] for e in rows]==['dsh-catppuccin',legacy,'other-theme','dsh-catppuccin'],rows
+  assert [e['url'] for e in rows]==[i['repository']['url'] for i in aliases]
+ check_names(ok('import',id='fixture',index=json.dumps(dict(format=1,plugins=aliases))))
+ lib.dc_close(db);db=lib.dc_open(str(home).encode());assert db
+ check_names(ok('list'))
  ok('remove',id='fixture');assert len(ok('list'))==2
  with sqlite3.connect(home/'conversations.sqlite') as sql:assert sql.execute('SELECT count(*) FROM catalog_packages').fetchone()[0]==0
  if '--live' in sys.argv:

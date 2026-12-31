@@ -1,6 +1,9 @@
 #ifndef DUNLIN_DEEPSEEK_ACCOUNT_H
 #define DUNLIN_DEEPSEEK_ACCOUNT_H
-#define DUNLIN_DEEPSEEK_USER_AGENT "dunlin-copilot/0.3.1-dev (+https://github.com/ailifelab/dunlin-c)"
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define DUNLIN_DEEPSEEK_USER_AGENT "dunlin-copilot/0.4.1 (+https://github.com/ailifelab/dunlin-c)"
 /* Native desktop account flow adapted from the fixed DSH Platform protocol.
  * A handle belongs to one canonical private data directory and one serial host
  * queue. Only cancel() is thread-safe during a blocking request. Close after the
@@ -25,7 +28,11 @@ dc_deepseek_account *dc_deepseek_account_open(const char *directory,
  * Local completion returns a static HTTP success page after durable vault save,
  * without redirecting to the official desktop-app launcher. Neither choice
  * weakens callback/state/PKCE validation or accepts a caller-provided URL. */
+/* models 可带 credentialID 限定已选登录。读取到不同代次时返回
+ * account_selection_changed，不发目录请求，不修改当前登录。 */
 char *dc_deepseek_account_request(dc_deepseek_account *,const char *json);
+/* 可在另一线程中取消正在读取的目录，返回 account_models_cancelled，保留已登录身份。
+ * 注入的同步传输由宿主负责中止，返回后丢弃过期结果。关闭前须等请求和取消均结束。 */
 void dc_deepseek_account_cancel(dc_deepseek_account *);
 void dc_deepseek_account_close(dc_deepseek_account *);
 /* Compare the rejected request's token with the current vault entry before
@@ -38,4 +45,7 @@ char *dc_deepseek_account_resolve(dc_deepseek_account *,const char *credential_i
 /* Production account credentials may reach only the exact official inference
  * origin, with no userinfo, query, fragment or non-default port. */
 int dc_deepseek_account_target(const char *url);
+#ifdef __cplusplus
+}
+#endif
 #endif

@@ -1,24 +1,28 @@
 #!/bin/sh
-# Seal signed Workspace or Worker helpers during the normal Xcode resource phase.
+# 只为独立的扩展隔离组件封存资源。
 set -eu
-if [ "${1:-}" = --worker ]; then
-    shift
-    test "$#" -eq 3
-else
-    test "$#" -eq 1
-fi
 scripts=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)
 platform="$scripts/../dunlin-compact/platform/macos"
-# Keep the physical app path even if the caller passed an aliased build root.
-app=$(CDPATH='' cd -P -- "$1" && printf '%s.' "$PWD")
-app=${app%.}
-contents="${app%/}/Contents"
-resources="$contents/Resources"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/dunlin-workspace-seal.XXXXXXXX")
 trap 'rm -f "$scratch/check" "$scratch/entitlements.plist" "$scratch/signature"; rmdir "$scratch"' EXIT
 xcrun clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -framework CoreFoundation \
     "$scripts/macos-workspace-helper-seal.c" -o "$scratch/check"
+
+# 旧的 Python 封存入口也使用同一个 C 安装器。这里只写临时资源，不生成签名清单。
+if [ "$1" = --install-ramdisk ]; then
+    test "$#" -eq 3
+    "$scratch/check" install-worker-ramdisk "$2" "$3"
+    exit 0
+fi
+test "$1" = --worker
+shift
+test "$#" -eq 3
+# 即使调用方通过别名访问构建目录，仍保留实际路径。
+app=$(CDPATH='' cd -P -- "$1" && printf '%s.' "$PWD")
+app=${app%.}
+contents="${app%/}/Contents"
+resources="$contents/Resources"
 
 verify_helper() {
     helper=$1
@@ -53,28 +57,15 @@ prepare_resources() {
     mkdir -p "$resources"
 }
 
-seal_workspace() {
-    name=$1
-    helper="$contents/Helpers/$name"
-    verify_helper "$helper" "$2" "$3"
-    prepare_resources "$name"
-    /bin/sh "$scripts/macos-helper-digest.sh" seal "$resources/$name.sha256" "$helper"
-}
-
-if [ "$#" -eq 3 ]; then
-    name=dunlin-worker-guest-helper
-    helper="$contents/Helpers/$name"
-    verify_helper "$helper" com.ailifelab.dunlin.worker-guest-helper workspace_guest_job.entitlements
-    prepare_resources "$name"
-    kernel="$resources/worker-guest-kernel"
-    base="$resources/worker-guest-base.gz"
-    "$scratch/check" install-worker-image "$2" "$kernel"
-    "$scratch/check" install-worker-image "$3" "$base"
-    # Reverify the signed helper after both independent image replacements.
-    verify_helper "$helper" com.ailifelab.dunlin.worker-guest-helper workspace_guest_job.entitlements
-    prepare_resources "$name"
-    /bin/sh "$scripts/macos-helper-digest.sh" seal "$resources/worker-guest.sha256" "$helper" "$kernel" "$base"
-else
-    seal_workspace dunlin-workspace-runner com.ailifelab.dunlin.workspace-runner workspace_runner.entitlements
-    seal_workspace dunlin-workspace-guest-job com.ailifelab.dunlin.workspace-guest-job workspace_guest_job.entitlements
-fi
+name=dunlin-worker-guest-helper
+helper="$contents/Helpers/$name"
+verify_helper "$helper" com.ailifelab.dunlin.worker-guest-helper workspace_guest_job.entitlements
+prepare_resources "$name"
+kernel="$resources/worker-guest-kernel"
+base="$resources/worker-guest-base.gz"
+"$scratch/check" install-worker-image "$2" "$kernel"
+"$scratch/check" install-worker-ramdisk "$3" "$base"
+# 只在两份资源都已就位、助手再次验签通过后，封存最终落盘字节。
+verify_helper "$helper" com.ailifelab.dunlin.worker-guest-helper workspace_guest_job.entitlements
+prepare_resources "$name"
+/bin/sh "$scripts/macos-helper-digest.sh" seal "$resources/worker-guest.sha256" "$helper" "$kernel" "$base"

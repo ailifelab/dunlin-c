@@ -1,11 +1,12 @@
 # 聊天工具权限
 
-聊天输入区的权限菜单按聊天保存，由共享 C 数据域持久化。新聊天无单聊覆盖时，读取当前身份
-通用设置中的 `defaultPermissionMode`；用户最后一次在聊天权限菜单选择的模式成为新聊天默认。
-旧数据没有该字段或字段无效时回落“请求批准”。单聊显式保存的模式（包括 `request`）优先，
-不会被之后的默认选择覆盖。默认值随当前身份的 `settings.json` 保存，重启保留、身份之间隔离。
-通用设置显示该默认值，并可“恢复为请求批准”；恢复默认不会覆盖单聊记录。
-运行中或下一回合权限菜单的有效选择也更新新聊天默认，但当前等待审批仍须单独决定。
+聊天空闲时，在输入区选择权限会保存到当前聊天，同时更新当前身份的默认权限。通用设置可以查看默认值，或将它恢复为“请求批准”。恢复默认不会覆盖单聊已保存的模式。切换身份时分别读取各自的设置，重启后保留。
+
+- macOS 将身份默认权限保存在当前身份的 `settings.json` 的 `defaultPermissionMode`。新聊天和未单独设置权限的已有聊天在发送时读取该默认值。默认值缺失、无效或恢复默认后，这些聊天下次发送时使用“请求批准”。单聊显式保存的模式（包括 `request`）优先。排队期间改变身份默认权限不会改变已发出的本轮请求。
+- macOS 运行中切换权限会更新当前身份的默认值，并从本回合下一次权限判断起生效，保留本聊天原来单独保存的模式。为下一回合选择权限时，也会立即更新身份默认值，但要等到下次发送新消息时才保存到本聊天。此时当前回合和恢复审批沿用原规则。
+- Ubuntu 的 GTK 客户端把空闲聊天的权限选择和该身份的新聊天默认值一起写入数据库。点击“新聊天”创建普通或项目聊天时，复制当前默认值。已有聊天保留各自的权限。Command 创建会话和外部任务不继承这项 GTK 偏好。
+
+等待审批的动作仍需单独决定。macOS 可以点击侧栏里标有待审批的聊天，返回该聊天查看已经提出的审批请求。
 模型、提示词和工具返回内容不能改变权限。macOS 输入区可切换当前运行的权限，
 适用于新发起的本地聊天回合，以及在当前聊天页面启动的 Goal 轮次。
 每轮从聊天已保存的默认值开始，空闲时可通过菜单保存默认值。新模式从下一次
@@ -28,13 +29,15 @@ macOS 分支保存父聊天的有效权限。恢复时，已中断的待审批�
 | 绑定工作区普通文件修改 | 询问 | 宿主核验后直接执行 | 执行 |
 | 已核验的 Node 工作区脚本（签名输入快照）及已核验的项目范围 Compose 启动 | 询问 | 宿主直接批准 | 执行 |
 | 旧 Shell／exec 通道的已核验 SSH 固定连接探针 | 询问 | 宿主核验后自动批准 | 执行 |
-| 登记主机的 `ssh_exec` | 每次人工确认 | 已登记目标的受限查询逐段核验后自动批准 | 宿主核验后执行 |
+| 登记主机的 `ssh_exec` | 每次人工确认 | 默认逐次自动批准普通远端命令和写入 | 宿主核验后执行 |
 | 后台作业启动与取消（`job_start` / `job_cancel`） | 每次人工确认 | 核验隔离命令及取消目标后自动批准 | 每次人工确认 |
 | 已核验的隔离项目命令、项目 Compose 停止、受限宿主查询 | 询问 | 宿主逐次自动批准 | 执行 |
 | 搜索、内建协作、持久会话受限查询与关闭 | 按工具规则 | 自动批准，后续效果独立核验 | 按工具规则 |
 | 后台作业查询（`job_list` / `job_status` / `job_output`） | 直接查询 | 直接查询 | 直接查询 |
-| 宿主效果、安装、系统路径或不可判定动作 | 询问 | 询问，模型不能放行 | 执行 |
-| MCP、插件等审批对象 | 沿用对象规则 | 沿用对象规则并受宿主包络约束 | 跳过普通审批，保留对象准入 |
+| 普通宿主效果及新命令写法 | 询问 | 自动批准，敏感目标先交模型评审 | 执行 |
+| MCP、插件等审批对象 | 沿用对象规则 | 通过工具准入后逐次自动批准 | 跳过普通审批，保留对象准入 |
+
+上表只适用于宿主实际开放的工具。macOS 在任何权限模式下都不开放工作区 `job_start`。`host_exec`、`ssh_exec` 和 Docker broker 经各自的授权流程提交作业，不通过 `job_start`。
 
 这三档决定普通工具审批；项目 `ask/readOnly/noTools`、参数校验、文件版本冲突、工作区身份、
 App Sandbox、系统授权和未知效果不重放分别约束执行。“完全访问”不会获得管理员身份或
@@ -48,13 +51,21 @@ macOS 只读规则也支持单个文件或管道中的 `sed -n '3p'`、`sed -n '
 
 ### macOS 帮我批准
 
-普通操作由宿主按本次调用自动批准。禁止仅凭工具名放行通用执行器。系统级高危操作需要人工确认，硬拒绝项始终禁止。无法证明作用范围、申请新的外部路径权限、强制交互、恢复未结算效果时保留人工确认。每项效果单独记录授权、规则、原参数和结果。
+工具通过准入检查后，宿主默认按本次调用自动批准普通效果。新程序、长参数、控制流、管道、重定向和命令替换均可使用普通授权（`ordinary-action`）。匹配专用执行计划时，宿主另行绑定计划，执行前复核。每项效果单独记录授权、规则、原参数和结果。带引号分隔符的数据 heredoc（如 `cat >> 工作区文件 <<'PY'`）由宿主按工作区普通写入处理，正文中的 `/proc`、`/etc` 等字面文本不触发敏感目标复核；解释器 stdin、未引号分隔符、管道、命令替换和敏感重定向目标仍保留原检查。
+
+硬拒绝优先。凭据、Git 控制文件、系统敏感目标、未经核验的文件路径、申请额外路径、强制交互和未结算效果保留专属检查。Shell 检查依据可见的命令和操作数，无法推断任意程序内部行为。
+
+本机无写入重定向的 `ls`／`stat`／`du`／`test` 对 HOME 下凭据目录只观察元数据，不读取文件内容；`cat`／`head`／`tail`／单条数字范围 `sed -n` 读取 `~/.ssh/config`、`known_hosts`、`known_hosts.old` 或 `*.pub` 时按普通只读观察处理。`find` 的 `-path`／`-name` 等过滤模式本身不等于访问目标，仅在不存在 `-delete`／`-exec`／`-ok`／写入谓词时豁免。私钥文件内容、`.env`、`.docker/config.json`、项目内相对凭据、写入或重定向目标、系统敏感路径及 `sh -c` 包装仍保留人工复核或拒绝。这些本机例外不适用于远端，远端按下一段单独判定。
+
+登记主机的 `ssh_exec` 在“帮我批准”档按通用只读观测分类：命令段由只读观测程序（`cat`、`head`、`tail`、`grep`、`ls`、`stat`、`du`、`df`、`test`、`ps`、`pgrep`、`wc` 等，以及单条数字范围 `sed -n`）执行且路径不是重定向目标时，访问 `/etc`、`/proc` 等非秘密系统路径按普通只读观察处理，不为单个路径或具体诊断命令建立白名单。`/root`、`/proc/*/environ`／`mem`／`fd`／`cmdline`、`/etc/shadow`／`gshadow`／`sudoers`、SSH 主机私钥等秘密路径、凭据与 Git 控制路径、目录切换或写入命令、重定向目标、路径穿越、`sh -c` 包装、硬拒绝以及“请求批准”档仍保持人工复核或拒绝。
 
 - 隔离命令核验每个程序、参数和路径。支持换行、分号、条件连接、基本管道、参数间续行、目录通配和丢弃标准错误。按引号和转义识别边界，保留空行和注释占用的原始行号。
-- 所有段都通过时自动批准。混合命令默认只显示待确认段、物理行号、原因和已核验数量，远程目标始终可见。管道按关联组展示，支持展开脱敏原文。主聊天与协作任务使用相同的宿主判定。模型参数不能指定哪些行可隐藏。
-- 先核验完整请求，再逐段判定。原始调用只签发一次精确授权，混合请求不复用本回合同类授权。确认后保留原本的顺序、短路、工作目录与管道语义。拒绝则整组不启动，不承诺运行后的回滚。硬拒绝优先。无法可靠拆分的 here-document、命令替换、未闭合引号或控制流保留完整审核。强制交互和请求批准模式仍展示完整调用。
+- 需要人工复核时，混合命令默认只显示待确认段、物理行号、原因和已核验数量，远程目标始终可见。管道按关联组展示，支持展开脱敏原文。主聊天与协作任务使用相同的宿主判定。模型参数不能指定哪些行可隐藏。
+- 先核验完整请求，再逐段判定。原始调用只签发一次精确授权，混合请求不复用本回合同类授权。确认后保留原本的顺序、短路、工作目录与管道语义。拒绝则整组不启动，不承诺运行后的回滚。硬拒绝优先。人工复核时，无法可靠拆分的调用展示全文。强制交互和请求批准模式仍展示完整调用。
 - 模型在回答、排错说明和工具参数中使用已核实的绝对路径。区分本机、远端和容器。项目文件和 Compose 在绑定根内逐组件解析。沙箱内只映射已识别的路径参数，保留审批原文。历史相对调用继续受相同边界限制。
-- `host_exec` 核验实际程序、参数、端点与规范化 Compose 配置。项目启停与受限系统查询可以自动授权。远程端点覆盖、全局清理和删除卷不适用该规则。`ssh_exec` 仅自动授权登记目标上的受限查询，执行前复核主机身份。
+- `host_exec` 核验实际程序、参数、端点与规范化 Compose 配置。项目启停与受限系统查询可以自动授权。远程端点覆盖、全局清理和删除卷不适用该规则。`ssh_exec` 默认自动授权登记目标上的普通操作，执行前复核主机身份。
+- 宿主逐段核验登记主机上的命令和数据路径。文本管道逐段检查过滤器参数，Docker 查询与本机共用子命令规则。支持在数据目录中切换路径和创建子目录。每次调用独立授权，每个分块核验偏移与写入目标。命中硬拒绝时三档均直接阻止。涉及凭据等敏感目标时先评审，确有高危或范围不明再询问用户。
+- 直接 `exec` 调用 `/usr/bin/base64 -i INPUT -o OUTPUT` 时，两条路径都必须在绑定项目内并通过凭据和 Git 控制路径检查。绝对项目路径映射到签名命令沙箱的私有副本，输出沿用工作区命令的发布校验。
 
 ### 宿主包络与模型评审
 
@@ -62,25 +73,26 @@ macOS 宿主先按已规范化的工具名、argv、工作区、路径和远程�
 `readonly`、`workspace-write`、`workspace-command`、`workspace-container`、`remote-connect`、`host-effect`、`system-effect`、`blocked`。
 `agent` 档由宿主直接允许已绑定工作区内的普通文件创建、更新和目录创建。执行前仍校验文件版本、路径、权限和工作区身份；凭据、Git 控制文件、其它工作区和未经验证的路径不进入自动放行规则。该决定无需调用模型。
 
-同一模式也直接批准两类已限定的执行。工作区内的单个 `node file.js`、`.mjs` 或 `.cjs` 在签名命令沙箱的私有输入快照执行。快照包含脚本和必要的上下级包声明，执行只返回输出及退出码，任何快照改动均不写回。Node 内联代码、包装命令与越界路径沿用原授权流程。固定 `docker_compose_up` 可自动启动本机 Docker Desktop 已有镜像的项目，签名 broker 按同一摘要核对规范化 Compose，继续使用隔离的项目名。默认驱动的项目命名卷和容器重启策略也纳入自动批准。若同名卷已存在，broker 会从当前用户的本机 Docker Desktop socket 核验驱动、挂载选项及 Compose 项目和卷归属；核验失败时拒绝启动。帮我审批也直接批准经过同一 broker 核验的项目内 Dockerfile 和构建上下文（使用项目派生的镜像名）、现有项目普通文件或目录的只读及可写挂载，以及明确绑定 IPv4 / IPv6 回环地址的单端口 TCP/UDP 映射。可写挂载的修改会反映到项目中。未指定监听地址、公开端口、为构建覆盖自定义镜像标签、未经核验的挂载及其他宿主影响仍走人工审批或原有硬拒绝。请求批准模式仍逐次按原规则询问。
+同一模式也直接批准两类已限定的执行。工作区内的单个 `node file.js`、`.mjs` 或 `.cjs` 在签名命令沙箱的私有输入快照执行。无参数脚本只复制脚本和必要的上下级包声明。通过项目 `exec` 或单条字面 `shell` 调用时，脚本可带简单参数（如 `2`、`--meta`），也可单独调用 `node --test`。这两类调用使用过滤后的绑定项目副本，排除凭据、Git 控制文件、链接及其他登记工作区。脚本参数限 ASCII 字母、数字、下划线、点和短横线，拒绝路径穿越。签名助手返回输出和退出码，快照改动不写回。Node 内联代码、包装命令、越界路径及直接宿主 `host_exec` 调用沿用原授权流程。
 
-以下为兼容评审协议，已通过宿主核验的动作不发起模型请求。
+固定 `docker_compose_up` 可自动启动本机 Docker Desktop 已有镜像的项目，签名 broker 按同一摘要核对规范化 Compose，继续使用隔离的项目名。默认驱动的项目命名卷和容器重启策略也纳入自动批准。若同名卷已存在，broker 会从当前用户的本机 Docker Desktop socket 核验驱动、挂载选项及 Compose 项目和卷归属；核验失败时拒绝启动。帮我审批也直接批准经过同一 broker 核验的项目内 Dockerfile 和构建上下文（使用项目派生的镜像名）、现有项目普通文件或目录的只读及可写挂载，以及明确绑定 IPv4 / IPv6 回环地址的单端口 TCP/UDP 映射。可写挂载的修改会反映到项目中。未指定监听地址、公开端口、为构建覆盖自定义镜像标签、未经核验的挂载及其他宿主影响仍走人工审批或原有硬拒绝。请求批准模式仍逐次按原规则询问。
+
+以下为逐次模型评审协议，已通过宿主直批的动作不发起评审请求。
 宿主直接核验的旧 SSH 连接探针仅限显式身份/known_hosts、严格主机校验及固定连接探针（true/pwd/hostname/id/whoami/uname/uptime）。
-任意远端命令正文、安装、写入或 accept-new 回到 host-effect 人工询问，不送入辅助评审，
+登记目标的普通命令和写入使用逐次自动批准，不送入辅助评审，
 也不会复用此前连接探针的模型批准。工作区修改复用
-逐组件 `O_NOFOLLOW` 路径校验。无法证明路径或连接条件时回到宿主效果和人工询问。
+逐组件 `O_NOFOLLOW` 路径校验。未核验路径不能直接放行。对于通过工具准入的具体文件及系统动作，模型根据用户目标与当前动作判断：必要且非高危则放行，高危或范围不明则询问，冲突则拒绝。不能用模型放行申请新的访问范围。
 文件正文、网页正文和工具输出原文不参与分级，也不发送给授权评审。
 
-`agent` 对包络内、尚无本回合结论的目标发起一次无工具的辅助模型请求，复用当前模型传输和
-取消通道。单次最多 5 秒，普通请求最多 256 输出 token。Kimi Code 套餐评审最多 4096 输出 token，为与最终回答共享预算的推理留出空间。输入只有规范化动作、风险类和相关的一条用户原文
+`agent` 对包络内需评审的每个动作发起一次无工具的辅助模型请求，复用当前模型传输和
+取消通道。单次最多 5 秒，普通请求最多 256 输出 token。Kimi Code 套餐评审最多 4096 输出 token，为与最终回答共享预算的推理留出空间。输入只有规范化动作（路径或参数，混合命令保留操作符，不传 heredoc 正文）、风险类和相关的一条用户原文
 （最多1024 UTF-8字节，保留字符边界）。不发送聊天历史、资料投影、文件内容或工具回执。
 回答严格为 `{"decision":"allow|ask|deny","reason":"40字以内非空原因"}`，只接受这两个字段。
-超时、空回答、无效 JSON、额外字段或 schema 不符均为 `ask`。宿主在回答或缓存命中后重新
+超时、空回答、无效 JSON、额外字段或 schema 不符均为 `ask`。宿主在回答后按原计划重新
 校验当前动作；包络外的 allow 降级为 ask，并记录 `downgraded`。`request` 和 `full-access`
 均不发起评审；缺少原始用户输入或辅助通道时不能模型放行。
 
-只有通过响应格式校验的结论才在本次运行内按 `(riskClass, 目标)` 复用；工作区身份属于缓存键。传输失败、超时或无效回复本次转人工，同一目标再次出现时可以重新评审。结算、取消、Stop、
-身份切换或重启后失效，不写成数据库规则或检查点。持久化的是审计事实，不能恢复授权。
+同一程序、路径或 SSH 目标不复用模型结论。只持久化审计事实，不恢复模型授权。前台重试只取当前回合的用户原文，不能把工具回执或自动续接文字作为目标。模型批准与实际执行分开记录，执行器不可用、路径越界或版本冲突仍可能阻止执行。
 
 ### 本回合内允许同类与审计
 
@@ -151,14 +163,15 @@ info 与 socket 元数据探针复用现有签名宿主 broker。L1b 的 argv �
 未新增 helper、沙箱 API 或 entitlements。旧原生 Docker 审批失败、Qwen ask-only 和
 SSH 未配置的记录保留原状态，不由新入口的验收替代。
 
-普通聊天和项目聊天在允许执行的模式下均可使用 `host_exec(program, argv)`。先通过 `capabilities` 在当前身份和聊天内发现程序，
-再传入返回的绝对路径和逐项参数。普通聊天使用当前聊天的默认工作目录，按需创建并核对目录身份。
+macOS 宿主在新提案进入审批和执行记录前选择代理。单条字面 `shell` 或 `exec` 可投递到安装程序代理。项目只读计划、解释器、脚本和依赖 shell 状态的命令沿用项目执行边界。登记主机的 SSH 可从上述入口或 `host_exec` 进入，按别名或主机及显式连接字段唯一匹配。单文件 scp 上传沿用绑定工作区和新建临时文件约束。原始提案与执行记录共用调用 ID，重试按已记录的工具和参数核对。代理返回的 job_id 用于读取状态和输出。
+
+普通聊天和项目聊天在允许执行的模式下均可使用 `host_exec(program, argv)`，可选 `timeout_ms` 只缩短执行窗口。program 可直接传安装目录下的命令名或绝对路径，argv 逐项传参。宿主在一次请求内完成发现、审计与身份固定，显式 `capabilities` 也可提前查询。程序身份变化时须重新发现。普通聊天使用当前聊天的默认工作目录，按需创建并核对目录身份。
 可通过 `job_status`、`job_output` 查询结果。普通聊天不开放 shell、job_start、项目 Compose 或工作区探针。
 本机程序不走远程 ssh_exec。只读模式仅提供发现及允许的只读接口，禁用工具时不开放本机执行。
 宿主保存解析路径与文件身份，派发时再次校验。
-本机命令授权展示程序绝对路径和逐个转义的字面参数，敏感值遮蔽。远程命令同时列出登记目标及命令。
+本机命令授权展示程序绝对路径和逐个转义的字面参数，敏感值遮蔽。远程调用同时列出登记目标及命令或文件写入参数。
 显示文本只用于复核，执行仍使用原始受校验参数。
-不重新搜索 PATH，不接受相对路径、shell/env 包装器、内联脚本参数或 shell 文本。已核验的固定 Docker 查询（例如 `network ls`、`ps`、`images`、不跟随的 Compose 日志和状态）走同一签名 broker，可直接执行。额外参数无法通过只读核验时沿用宿主效果审批。
+仅在固定安装目录按名称发现，不搜索用户 PATH，不接受含目录的相对路径、shell/env 包装器、内联脚本参数或 shell 文本。已核验的固定 Docker 查询（例如 `network ls`、`ps`、`images`、不跟随的 Compose 日志和状态）走同一签名 broker，可直接执行。额外参数无法通过只读核验时沿用宿主效果审批。
 发现只确定程序身份，不授予执行权。默认风险类为 `host-effect`，复用现有分类、授权和审计：
 `request` 询问，`agent` 对核验通过的普通操作自动批准，模型不能自批；`full-access` 执行，但硬拒绝在审批前生效。
 
@@ -170,7 +183,7 @@ SSH 未配置的记录保留原状态，不由新入口的验收替代。
 工作区 `.env` 改变执行环境。审批后文件或程序身份变化会拒绝，不能静默更换计划。
 
 环境白名单为 HOME、固定 PATH、LANG、LC_ALL。不会继承进程中的 DOCKER_HOST/CONTEXT/CONFIG。
-仅宿主身份目录 `settings.json` 的显式 `hostExecDockerHost` 设置可传递合法 unix/tcp 端点；
+仅 Docker 命令读取宿主身份目录 `settings.json`，其中的显式 `hostExecDockerHost` 设置可传递合法 unix/tcp 端点；
 工具不能提供该设置，无配置时使用已安装 Docker 的本地配置。无效设置拒绝，不自动换引擎。
 这不是把 socket 或网络能力赋给命令沙箱。
 
@@ -228,7 +241,7 @@ Shell 不开放 Docker。项目聊天保留 `docker_compose_up/down/ps/logs` 和
 macOS 普通聊天无需绑定工作区即可通过 `docker_ps` 查询本机 Docker Desktop 的全部容器（含已退出项）。
 只返回完整 ID、名称、镜像、状态、状态说明和创建时间，不返回命令、环境变量或标签。禁用工具时不可查询。
 普通聊天和项目聊天都可用 `docker_images` 列出本机镜像完整 ID、仓库、标签、大小和创建时间。镜像列表不代表镜像未使用。
-删除项目外镜像时先发现 `program:docker`，用 `host_exec` 传入 `["image","rm","sha256:完整十六进制ID"]`。
+删除项目外镜像时用 `host_exec` 传入 `["image","rm","sha256:完整十六进制ID"]`。
 仅限本机 Docker Desktop。前台聊天在首个镜像请求时通过签名 broker 只读查询本机清单。
 默认仅选中模型本次请求的镜像。用户可按名称或 ID 搜索、调整勾选，或输入其他要求交回当前对话。
 填写修改意见不批准本次操作。核对清单后，独立的授权窗口逐项列出标签、大小及带完整 ID 的命令。
@@ -258,7 +271,7 @@ macOS 的 `agent` 还可自动批准 `docker_compose_down`。以当前绑定目�
 
 直接在命令沙箱运行 Docker 仍会被拒绝。清理整个运行中的部署优先使用
 `docker_compose_down`。若只需移除某个资源，或原 Compose 文件已不在，
-先通过 `capabilities(query: "docker.version")` 发现 `/usr/local/bin/docker`，再调用 `host_exec`。
+可直接调用 `host_exec`，程序为 `/usr/local/bin/docker`。需要检查版本时可调用 `capabilities(query: "docker.version")`。
 
 只停止并保留容器时，使用 `["compose","-f","<配置绝对路径>","stop","<服务名>"]`。
 本地限定项目允许省略服务名以停止整个项目，也可指定配置中已声明的服务。
@@ -301,7 +314,7 @@ Compose 项目和服务标签，容器还核验工作目录。使用当前用户
 
 现有签名本地 helper 的历史真实验收覆盖了绑定项目内的 Shell、Node、npm、相邻目录
 越权拒绝及受管进程组内取消。这些结果各有对应的候选与环境，不能推导为所有后代进程
-都会随命令结算而退出；Workspace Guest 的验收也须单独记录，不能由本地 helper 结果代替。
+都会随命令结算而退出。
 
 2026-12-05 的 Release helper 真实测试中，正常结算与取消两种路径均观察到
 Node `detached:true` / `unref()` 子进程在 supervisor 结算后仍存活，随后向项目写入
@@ -384,10 +397,12 @@ Data Protection Keychain。Copilot 可使用签名中的精确应用标识作为
   认领代数。控制作用于该执行器上对应代数的任务。委派、协作消息发送、定向中断
   和工作流仍需单独同意。
 - 通用模式解析和授权仍使用 `dunlin_permission_mode_parse`、`dunlin_permission_authorize`；
-  Command 的 `--permissions` 和 `/permissions mode` 使用同一三档定义。
+  Command 的独立 Compact 模式通过 `--permissions` 和 `/permissions mode` 使用同一三档定义。
+- 共享桌面命令使用 `--desktop-data DIR`。混用 `--permissions`、`--approval-default` 或 `--config` 会在提交前返回用法错误（退出码 64），即使传入的是默认值。查看单聊权限用 `permissions CHAT_ID`。修改时先关闭桌面写入宿主，再在交互终端使用 `--desktop-data DIR --identity ID permissions CHAT_ID MODE`。未绑定或工作区不可用时仅能设为 `request`。
+- 在线任务需要逐次终端审批时，在指定项目的 `start` 或 `followup … ask` 前加 `--terminal-approval`，再用同一身份的 `review TASK_ID` 处理待审批调用。该选项保留单聊已保存的权限。
 - POSIX 命令分类在 `dunlin-compact/platform/readonly_command.c`，公开头文件为
   `include/dunlin/compact/readonly_command.h`。它只依赖 json-c 和 POSIX，不依赖桌面窗口、
-  应用目录、账户、凭据或 libedit；望仔宿主可直接使用此接口。
+  应用目录、账户、凭据或 libedit；宿主可直接使用此接口。
 
 三档审批模式与项目的 `ask/readOnly/noTools` 工具可用范围是两个独立约束，审批模式不会
 重新启用已关闭的工具。桌面自动批准仍记录授权及工具效果；只读免审批不会产生虚假的
@@ -429,6 +444,16 @@ and receives no network entitlement. Both bound and ordinary tool-enabled chats
 can use SSH. An ordinary chat gets existing job list/status/output/cancel only;
 it does not acquire local job_start or access to the identity data directory.
 
+macOS 绑定项目的聊天可以直接要求上传文件。宿主仅在当前用户原文中确认完整点名的已登记别名，不提供其他登记信息。模型提出单文件上传后，宿主可以为缺少目标的请求补入唯一匹配的别名，多个匹配或未匹配时不补入。主机提示不代表授权。模型可用 ssh_exec 的 target、source 和 timeout_ms 提交单个已有文件，source 是项目相对路径。未指定目的地时宿主用运行标识和源路径生成稳定的临时文件名，在 /tmp 独占新建。重试时按规范化参数查找本轮已提交的任务。
+
+macOS 项目聊天可一次调用 ssh_exec，传入 target、timeout_ms 和 `upload: {source: "dist/app.tar.gz", path: "/tmp/unique.tar.gz"}`。也可把 source 换成 files 相对路径数组，由宿主生成 tar.gz（普通文件，权限 0644，最多 256 项，成员名最多 100 UTF-8 字节）。单文件、含填充的归档及传输各限 64 MiB。签名代理经标准输入发送原始字节，远端 /usr/bin/python3 独占创建新文件，写入前后校验 SHA-256。整包上传在工具预算允许时等待至多 3 秒。completed 时核对 exit_code 和 output 中的字节数、摘要与路径。submitted 时用原 job_id 查询 job_status 和 job_output，禁止直接重新提交。结果未明时先查回执。帮我批准模式按整次上传授权。
+
+分块上传使用 `ssh_exec(target, write: {path, offset, text}, timeout_ms)`。目标需有 `/usr/bin/python3`。在 `/tmp/` 或 `/var/tmp/` 下选唯一普通文件名，避开隐藏文件、凭据和控制文件。首块以偏移 0 独占创建，后续等待作业成功后取输出首个整数作为下一块字节偏移。每块建议最多 4000 个 UTF-8 字节或 12000 个 Base64 字符，总量最多 64 MiB。连续相同内容须显式指定偏移。
+
+“帮我批准”也会将单条字面重定向和形如 `cat > 路径 <<'标记'`、`cat >> 路径 <<'标记'` 的多行文本转换成同一写入计划。临时根下的各级子目录须已存在、属于 SSH 用户、禁止组和其他用户写入且不含符号链接。首块独占创建，遇到已有文件会停止。结束行后可附同一文件的 `wc -c`、`sha256sum` 或依次执行这两项校验。宿主在锁定的文件描述符上计算结果，回执首行为续写版本，随后是所请求的校验结果。
+
+每块独立授权，自动批准时宿主生成固定写入程序。续写绑定聊天、登记版本、路径、文件身份、变更时间、长度和上一块摘要。回执未决、失败或文件发生变化时停止，先核对现场。已有文件覆盖、混合命令及部署操作另行判定。
+
 The transport reuses remote_ssh.c validation and fixed `/usr/bin/ssh` setup. The
 new channel uses `... -i identity -o IdentitiesOnly=yes -o BatchMode=yes
 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=known -p port user@host --
@@ -439,11 +464,21 @@ Dunlin parser rejected the after-host marker, and now recognizes that exact
 separator without permitting arbitrary local SSH options. Existing transport
 argument/UTF-8/byte bounds remain in force.
 
-Request mode requires a fresh manual per-call decision. Agent mode automatically approves checked inspection commands on registered targets. No model
+Request mode requires a fresh manual per-call decision. Agent mode automatically approves ordinary operations on registered targets, including new command forms and remote writes. Specialized upload plans retain their offset and receipt checks. No model
 review or turn-class reuse substitutes for it. Full-access uses existing host
 policy, while target/path/signature/exact-grant and project-policy checks remain
 mandatory. SSH approval UI identifies remote-shell semantics and cancellation
 limits. Every effect needs the exact persisted issued-once grant.
+
+For a registered alias, use `ssh_exec` and read `job_status` and `job_output`.
+For literal SSH through project `exec`, supply both explicit SSH file references
+before the destination and pass the entire remote command as one argv item.
+Missing references are rejected before the approval prompt or process dispatch.
+
+For local Node syntax checking, first discover Node with `inspect_environment`.
+Pass the observed absolute executable and `["--check", "/absolute/project/file.js"]`
+to project `exec`. The host checks the path against the bound workspace and runs
+the check on the sandboxed input snapshot without an approval prompt.
 
 Admission is FULL-sync before helper spawn; the helper durably claims an
 operation once before SSH execution. Audit includes alias, host/port, user,
@@ -463,7 +498,7 @@ replays SSH, and does not turn a locally known pre-spawn failure into unknown.
 Actual local Docker sshd login, signed broker, three modes, repeated calls,
 registration isolation, raw output hashes, cancellation/deadline and controlled
 audit failures are recorded under `reports/ssh-compose-boundary-20261209/`.
-Actual192.168.8.150:22622 hostname/docker ps acceptance remains unverified: the
+The remote host and Docker checks remain unverified because the
 recorded TCP probe timed out, and the real account/path references must be
 registered before authenticated testing. Docker is a real local test peer, not
 a substitute for that separate required remote check.

@@ -44,7 +44,10 @@ class Hooks(C.Structure):
 ROLE = dict(zip(('OK', 'FAILED', 'EXPIRED', 'ABORTED'), range(4)))
 requests, approvals, loads, posts, settled = {}, [], [], [], []
 proposals = {}
-owner = threading.get_ident()
+caller = threading.get_ident()
+owner = caller
+cancel_threads = set()
+dispatch_threads = set()
 libc = C.CDLL(None)
 libc.strdup.argtypes, libc.strdup.restype = [S], P
 allow, cancellation_armed, key_available = True, False, True
@@ -71,10 +74,16 @@ class Desktop:
             self.configure.argtypes, self.configure.restype = [P, C.POINTER(Host)], C.c_int
 
     def run(self, store, chat, model_config, prompt):
+        global owner
+        owner = caller
+        cancel_threads.clear()
+        dispatch_threads.clear()
         result = self.lib.dc_run(store, chat.encode(), json.dumps(model_config).encode(),
                                  prompt.encode() if prompt else None, C.byref(hooks))
         assert result
         try:
+            assert cancel_threads <= {caller, owner}, (cancel_threads, caller, owner)
+            assert dispatch_threads <= {owner}
             raw = C.string_at(result)
             assert token not in raw
             return json.loads(raw)
@@ -101,7 +110,7 @@ def approve(_, tool, raw):
 
 @Cancel
 def cancelled(_):
-    assert threading.get_ident() == owner
+    cancel_threads.add(threading.get_ident())
     if cancellation_armed:
         with mutex:
             return int(any(query == 'user-stop' for query in posts))
@@ -182,7 +191,16 @@ def post(_, pointer, http_status):
     return ROLE['OK']
 
 
-hooks = Hooks(None, Event(), approve, cancelled)
+@Event
+def observe(_, name, text):
+    global owner
+    # 异步协调线程负责本轮提交、授权与加载，查询线程只能调用注入的传输。
+    if name in (b'chat.commit', b'tool.pre_execute', b'model.start'):
+        owner = threading.get_ident()
+        dispatch_threads.add(owner)
+
+
+hooks = Hooks(None, observe, approve, cancelled)
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -197,10 +215,13 @@ class Model(http.server.BaseHTTPRequestHandler):
         index = max(i for i, message in enumerate(messages) if message['role'] == 'user')
         prompt = messages[index]['content']
         requests.setdefault(prompt, []).append(request)
-        if len(messages) == index + 1 and prompt in proposals:
+        if prompt in proposals and (len(messages) == index + 1 or prompt.startswith('invalid-')):
+            if prompt.startswith('invalid-') and len(messages) > index + 1:
+                assert messages[-1]['role'] == 'tool' and 'Invalid arguments' in messages[-1]['content']
+                assert len(requests[prompt]) <= 3
             name, args = proposals[prompt]
             message = dict(role='assistant', content=None, tool_calls=[dict(
-                id=f'tool-{prompt}', type='function',
+                id=f'tool-{prompt}' if not prompt.startswith('invalid-') else f'tool-{prompt}-{len(requests[prompt])}', type='function',
                 function=dict(name=name, arguments=json.dumps(args)))])
             finish = 'tool_calls'
         else:
@@ -376,7 +397,11 @@ def main():
             assert result['status'] == 'failed' and len(requests['failure']) == 1, result
             assert set(settled) == {'provider-fail', 'slow-peer'} and loads == [19]
             result = execute('timeout', {'queries': ['timed']}, tool_timeout_ms=200)
-            assert result['status'] == 'timeout' and settled == ['timed'], result
+            if sys.platform == 'darwin':
+                assert result['status'] == 'unknown' and 'tool_timeout' in result['text'], result
+                assert settled == ['timed'] and len(posts) == len(requests['timeout']) == 1
+            else:
+                assert result['status'] == 'timeout' and settled == ['timed'], result
             load_delay = .25
             result = execute('slow-vault', {'queries': ['never-send']}, tool_timeout_ms=100)
             assert result['status'] == 'timeout' and loads == [19] and not posts, result

@@ -1,4 +1,5 @@
 #include "workspace_changes.h"
+#include "exact_entry.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -11,7 +12,6 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
-#include <sys/attr.h>
 #define CHANGE_MTIME(st) ((st)->st_mtimespec)
 #define CHANGE_CTIME(st) ((st)->st_ctimespec)
 #else
@@ -36,6 +36,7 @@ typedef struct {
     size_t entries;
     uint64_t bytes;
     int overlay;
+    int partial;
 } planner;
 
 static int problem(int error) {
@@ -48,27 +49,7 @@ static int inspect(int root, const char *name, entry *value) {
     if (root < 0) return 0;
     if (fstatat(root, name, &value->info, AT_SYMLINK_NOFOLLOW))
         return errno == ENOENT ? 0 : -1;
-#ifdef __APPLE__
-    /* A case or normalization alias can resolve to an existing entry. Do
-     * not silently drop a rename or plan an edit against a different name. */
-    struct attrlist attributes = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_NAME};
-    struct {
-        uint32_t length;
-        attrreference_t name;
-        char storage[NAME_MAX + 4];
-    } data;
-    if (getattrlistat(root, name, &attributes, &data, sizeof data, FSOPT_NOFOLLOW)) return -1;
-    if (data.name.attr_dataoffset < (int32_t)sizeof data.name ||
-        (size_t)data.name.attr_dataoffset > sizeof data - sizeof data.length ||
-        data.length > sizeof data)
-        return problem(EIO);
-    size_t offset = sizeof data.length + (size_t)data.name.attr_dataoffset;
-    size_t length = strlen(name) + 1;
-    if (offset > data.length || data.name.attr_length > data.length - offset)
-        return problem(EIO);
-    if (data.name.attr_length != length || memcmp((char *)&data + offset, name, length))
-        return problem(ESTALE);
-#endif
+    if (exact_entry(root, name, 0)) return -1;
     value->present = 1;
     return 0;
 }
@@ -297,6 +278,13 @@ static int plan_entry(planner *scan, entry baseline, entry staged, entry live,
         if (fstatat(staged.parent, name, &target, 0)) return -1;
     }
 
+    /* workspace_inputs 快照只复制选中的输入；live 中已存在但未进入 baseline 的目录
+     * 不能被当作新建目录覆盖或删除。允许将 staged 中新建的子项合并进现有目录，
+     * 只发布 live 中确实不存在的新文件/新子目录；覆盖同名 live 文件仍返回 ESTALE。 */
+    if (!scan->overlay && scan->partial && before == MISSING &&
+        after == DIRECTORY && kind(live) == DIRECTORY)
+        return descend(scan, missing, staged, live, name, depth);
+
     if (before == DIRECTORY && after == DIRECTORY) {
         if (kind(live) != DIRECTORY) return problem(ESTALE);
         if (descend(scan, baseline, staged, live, name, depth)) return -1;
@@ -309,7 +297,14 @@ static int plan_entry(planner *scan, entry baseline, entry staged, entry live,
     if (unchanged < 0) return -1;
     if (unchanged && !scan->overlay) return 0;
     int current = same_entry(scan, baseline, live, name);
-    if (current <= 0) return current < 0 ? -1 : problem(ESTALE);
+    /* 选区快照不含 .tmp；设计固定的 scratch 目录允许覆盖 live 中已有文件，
+     * 仍以 live 当前 stat 作为发布前 expected，并发修改继续 ESTALE。 */
+    int scratch_replace = scan->partial && before == MISSING && after == REGULAR &&
+        kind(live) == REGULAR && !strncmp(scan->path, ".tmp/", 5) && scan->path[5];
+    if (current <= 0) {
+        if (current < 0) return -1;
+        if (!scratch_replace) return problem(ESTALE);
+    }
     if (unchanged) return 0;
     if ((before == REGULAR && live.info.st_nlink != 1) ||
         (after == REGULAR && staged.info.st_nlink != 1))
@@ -417,7 +412,7 @@ void workspace_change_plan_free(workspace_change_plan *plan) {
 static int plan_changes(int baseline, int staged, int live,
                         const int *peers, size_t peer_count,
                         const workspace_snapshot_limits *limits,
-                        workspace_change_plan *plan, int overlay) {
+                        workspace_change_plan *plan, int overlay, int partial) {
     if (!plan) return problem(EINVAL);
     *plan = (workspace_change_plan){0};
     if (!limits || baseline < 0 || staged < 0 || live < 0 || (peer_count && !peers))
@@ -433,7 +428,8 @@ static int plan_changes(int baseline, int staged, int live,
     }
     planner scan = {.limits = limits, .plan = plan, .peers = peers, .peer_count = peer_count,
                     .created_parent = SIZE_MAX,
-                    .entries = limits->entries, .bytes = limits->bytes, .overlay = overlay};
+                    .entries = limits->entries, .bytes = limits->bytes, .overlay = overlay,
+                    .partial = partial};
     int result = plan_directory(&scan, baseline, staged, live, 0);
     for (size_t i = 0; !result && i < 3; ++i)
         result = verify_fd(roots[i], initial[i]);
@@ -447,11 +443,17 @@ int workspace_plan_changes(int baseline, int staged, int live,
                            const int *peers, size_t peer_count,
                            const workspace_snapshot_limits *limits,
                            workspace_change_plan *plan) {
-    return plan_changes(baseline, staged, live, peers, peer_count, limits, plan, 0);
+    return plan_changes(baseline, staged, live, peers, peer_count, limits, plan, 0, 0);
+}
+int workspace_plan_changes_partial(int baseline, int staged, int live,
+                           const int *peers, size_t peer_count,
+                           const workspace_snapshot_limits *limits,
+                           workspace_change_plan *plan) {
+    return plan_changes(baseline, staged, live, peers, peer_count, limits, plan, 0, 1);
 }
 
 int workspace_plan_overlay(int baseline, int staged, int live,
                            const workspace_snapshot_limits *limits,
                            workspace_change_plan *plan) {
-    return plan_changes(baseline, staged, live, NULL, 0, limits, plan, 1);
+    return plan_changes(baseline, staged, live, NULL, 0, limits, plan, 1, 0);
 }

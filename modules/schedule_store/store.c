@@ -45,7 +45,9 @@ static sqlite3_stmt *prepare(sqlite3 *db, const char *sql)
 
 static int text(sqlite3_stmt *q, int column, const char *value)
 {
-    return sqlite3_bind_text(q,column,value,-1,SQLITE_TRANSIENT)==SQLITE_OK;
+    /* All callers borrow immutable input until the statement is finalized
+     * inside this call. Avoid duplicating large prompts in SQLite bindings. */
+    return sqlite3_bind_text(q,column,value,-1,SQLITE_STATIC)==SQLITE_OK;
 }
 
 static int integer(sqlite3_stmt *q, int column, int64_t value)
@@ -116,7 +118,8 @@ dl_schedule_store_status dl_schedule_store_replace(sqlite3 *db, dl_schedule_scop
     if (!db || !scoped(scope) || !name(id) || revision<1 || revision>=INT64_MAX ||
         !definition(value) || !instant(now) || !instant(offered_target)) return DL_SCHEDULE_STORE_INVALID;
     sqlite3_stmt *q=prepare(db,"UPDATE session_schedules SET title=?5,prompt=?6,"
-        "rule=?7,target_ms=?8,recurring=?9,revision=revision+1 WHERE " EXPECTED
+        "rule=?7,target_ms=?8,recurring=?9,revision=revision+1 WHERE " RECORD
+        " AND revision=?4 AND state IN(1,4)"
         " AND target_ms=?11 AND (?8>?10 OR (rule=?7 AND target_ms=?8 AND recurring=?9))");
     return write_result(db,q,bind_scope(q,scope)&&text(q,3,id)&&integer(q,4,revision)&&
         bind_definition(q,value)&&integer(q,10,now)&&integer(q,11,offered_target));
@@ -128,7 +131,7 @@ dl_schedule_store_status dl_schedule_store_cancel(sqlite3 *db, dl_schedule_scope
     if (!db || !scoped(scope) || !name(id) || revision<1 || revision>=INT64_MAX)
         return DL_SCHEDULE_STORE_INVALID;
     sqlite3_stmt *q=prepare(db,"UPDATE session_schedules SET state=3,revision=revision+1 WHERE "
-        RECORD " AND revision=?4 AND state IN(1,2)");
+        RECORD " AND revision=?4 AND state IN(1,2,4)");
     return write_result(db,q,bind_scope(q,scope)&&text(q,3,id)&&integer(q,4,revision));
 }
 
@@ -165,7 +168,7 @@ static int read_record(sqlite3_stmt *q,dl_schedule_record *out)
         sqlite3_column_int64(q,6),recurring==0?0:1};
     for (int i=5;i<=8;++i) if (sqlite3_column_type(q,i)!=SQLITE_INTEGER) return 0;
     if (!name(id)||!name(session)||!definition(&value)||revision<1||(recurring!=0&&recurring!=1)||
-        state<DL_SCHEDULE_ACTIVE||state>DL_SCHEDULE_CANCELLED) return 0;
+        state<DL_SCHEDULE_ACTIVE||state>DL_SCHEDULE_PAUSED) return 0;
     dl_schedule_record record={.revision=revision,.target_ms=value.target_ms,
         .recurring=value.recurring,.state=(dl_schedule_record_state)state};
     memcpy(record.id,id,strlen(id)+1);
@@ -201,11 +204,13 @@ dl_schedule_store_status dl_schedule_store_due(sqlite3 *db, dl_schedule_scope sc
     *count=0;
     if (!db||!name(scope.identity)||(scope.session&&!name(scope.session))||!instant(decision)||
         !rows||!capacity||capacity>DL_SCHEDULE_SCAN_MAX) return DL_SCHEDULE_STORE_INVALID;
-    sqlite3_stmt *q=prepare(db,"SELECT " TEXT_COLUMNS " FROM session_schedules WHERE"
-        " identity=?1 AND (?2 IS NULL OR session=?2) AND state=1 AND target_ms<=?3"
-        " ORDER BY target_ms,id LIMIT ?4");
-    int valid=q&&text(q,1,scope.identity)&&text(q,2,scope.session)&&integer(q,3,decision)&&
-        integer(q,4,(int64_t)capacity);
+    /* Keep session equality visible to the host's per-session due index. */
+#define DUE_QUERY(filter) "SELECT " TEXT_COLUMNS " FROM session_schedules WHERE" \
+    " identity=?1 AND state=1 AND target_ms<=?2" filter " ORDER BY target_ms,id LIMIT ?3"
+    sqlite3_stmt *q=prepare(db,scope.session ? DUE_QUERY(" AND session=?4") : DUE_QUERY(""));
+#undef DUE_QUERY
+    int valid=q&&text(q,1,scope.identity)&&integer(q,2,decision)&&integer(q,3,(int64_t)capacity)&&
+        (!scope.session||text(q,4,scope.session));
     int rc=SQLITE_ERROR;
     size_t n=0;
     while (valid && (rc=sqlite3_step(q))==SQLITE_ROW) {

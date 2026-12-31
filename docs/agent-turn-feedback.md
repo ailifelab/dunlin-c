@@ -26,7 +26,7 @@ name in PATH is not proof that a package is uninstalled. Versions are not querie
 Dunlin supplies it through the existing desktop project tool service, including
 readOnly policy, and omits it in noTools policy. Generic hosts use unchanged module
 sources with their own injected settings. Windows/embedded implementations and
-Wangzai product lifecycle integration have not been established by the POSIX test.
+external application lifecycle integration have not been established by the POSIX test.
 
 Native curl observations are caller-owned, numeric and contain no request data.
 Connection recovery permits at most one fresh connection within the original

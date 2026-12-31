@@ -21,17 +21,6 @@ static int purge_hash(const char *value) {
     return value && strlen(value)==64 && strspn(value,"0123456789abcdef")==64;
 }
 
-static int purge_file(const char *file,char id[65]) {
-    size_t length=strlen(file);
-    int temporary=*file=='.';
-    const char *suffix=temporary?".tmp":".json";
-    size_t extra=strlen(suffix)+(size_t)temporary;
-    if(length<=extra || length-extra>64 || strcmp(file+length-strlen(suffix),suffix))return 0;
-    memcpy(id,file+temporary,length-extra);
-    id[length-extra]=0;
-    return valid_id(id)?(temporary?2:1):0;
-}
-
 static const char *purge_owner(purge_json *state,const char *id) {
     const char *owner=purge_text(purge_field(state,DUNLIN_SESSION_OWNER));
     const char *conversation=purge_text(purge_field(state,DUNLIN_SESSION_PUBLIC));
@@ -84,7 +73,7 @@ static purge_json *purge_plan(int dir,const char *owner) {
         struct dirent *entry=readdir(directory);
         if(!entry) {ok=!errno;break;}
         char id[65];
-        if(!purge_file(entry->d_name,id))continue;
+        if(!checkpoint_file(entry->d_name,id))continue;
         purge_json *state=NULL;
         read_state(dir,entry->d_name,&state,0);
         const char *person=state?purge_owner(state,id):NULL;
@@ -120,7 +109,7 @@ static int purge_summary(purge_json *plan,dunlin_session_purge_preview *out) {
         purge_json *entry=json_object_array_get_idx(files,i);
         const char *file=purge_text(purge_field(entry,"file"));
         char id[65];
-        int kind=file?purge_file(file,id):0;
+        int kind=file?checkpoint_file(file,id):0;
         if(!kind || strcmp(prior,file)>=0 || !purge_hash(purge_text(purge_field(entry,"digest"))))return 0;
         prior=file;
         if(kind==1)++result.checkpoints;
@@ -171,7 +160,7 @@ static int purge_verified_files(int dir,purge_json *plan,const char *owner) {
         purge_json *row=json_object_array_get_idx(files,i),*state=NULL;
         const char *file=purge_text(purge_field(row,"file"));
         char id[65],digest[65];
-        purge_file(file,id);
+        checkpoint_file(file,id);
         if(read_state(dir,file,&state,0)!=AH_DONE)return 0;
         if(!state)continue;
         purge_digest(state,digest);

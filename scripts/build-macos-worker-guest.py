@@ -15,6 +15,7 @@ BUILDER = "sha256:4f2e90e4942579dac349e98d3c7ab6fed49d94320d49a7ead0671e33dbde58
 SOURCES = (
     "include/dunlin/desktop.h",
     "include/dunlin/plugin_port.h",
+    "include/dunlin/hooks.h",
     "include/dunlin/worker_resources.h",
     "include/dunlin/deepseek_account.h",
     "include/dunlin/plan_account.h",

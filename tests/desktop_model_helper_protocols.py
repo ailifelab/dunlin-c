@@ -4,10 +4,21 @@
 This constructs private admission rows; original SDK/native bridge authority is
 tested separately. No Node/model tools, user keys or external providers.
 """
-import ctypes as C,hashlib,http.server,importlib.util,json,pathlib,sqlite3,sys,tempfile,threading,platform,datetime
+import ctypes as C,hashlib,http.server,importlib.util,json,pathlib,plistlib,sqlite3,subprocess,sys,tempfile,threading,platform,datetime
 from desktop_fixture_sqlite import isolated_sqlite as sqlite3
 library=pathlib.Path(sys.argv[1]).resolve();report=pathlib.Path(sys.argv[2]);report.mkdir(parents=True)
-inputs=[pathlib.Path(__file__),pathlib.Path('tests/protocol_e2e.py'),library,library.parent/'inputs.json'];(report/'test-inputs.json').write_text(json.dumps({'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'environment':platform.platform(),'command':sys.argv,'inputs':[{'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]},indent=2)+'\n')
+inputs=[pathlib.Path(__file__),pathlib.Path('tests/protocol_e2e.py'),library]
+app=library.parents[2] if len(library.parents)>2 else None
+if sys.platform=='darwin' and app and library==app/'Contents/MacOS/Dunlin Copilot.debug.dylib':
+ # Xcode 的签名产品不包含独立测试库的 inputs.json。验原包、主程序和资源封印，禁止改包补文件。
+ assert app.name=='Dunlin Copilot.app' and app.parent.name=='Debug'
+ info=app/'Contents/Info.plist'
+ assert plistlib.loads(info.read_bytes())['CFBundleIdentifier']=='org.dunlin.desktop'
+ subprocess.run(['/usr/bin/codesign','--verify','--strict','--deep',str(app)],check=True)
+ inputs.extend([info,library.parent/'Dunlin Copilot',app/'Contents/_CodeSignature/CodeResources'])
+else:
+ inputs.append(library.parent/'inputs.json')
+(report/'test-inputs.json').write_text(json.dumps({'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'environment':platform.platform(),'command':sys.argv,'inputs':[{'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]},indent=2)+'\n')
 spec=importlib.util.spec_from_file_location('protocol_fixtures',pathlib.Path('tests/protocol_e2e.py'));fixtures=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixtures)
 lib=C.CDLL(str(library));P=C.c_void_p;S=C.c_char_p
 for name,args,result in [('dc_open',[S],P),('dc_open_agent_worker',[P],P),('dc_close',[P],None),('dc_free',[P],None),('dc_add_chat',[P,S,S,S],C.c_int),('dc_workspace_request',[P,S],P),('dc_helper_execute',[P,S,C.c_longlong,S,P],P),('dc_helpers_plan',[P,S,P],P),('dc_helpers_native',[P,S,P,S],P),('dc_helpers_handoff',[P,S],C.c_int),('dunlin_json_parse',[S,C.c_size_t],P),('json_object_to_json_string_ext',[P,C.c_int],S),('json_object_put',[P],C.c_int)]:

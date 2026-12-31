@@ -42,6 +42,64 @@ static J *client_context(dc_store *s,const char *chat){
 static int client_session_owner(dc_store *s,const char *chat,const char *source,const char *package,const char *root){
  sqlite3_stmt *q=prep(s,"INSERT INTO extension_client_sessions(chat,source,package,root) VALUES(?,?,?,?)");if(q){bind(q,1,chat);bind(q,2,source);bind(q,3,package);bind(q,4,root);}return step(q);
 }
+/* 工作台只提供项目名称和目录，不拥有模型、策略、固定引用和关联授权。
+ * 更新时保留原始字段并让项目服务核对修订和目录身份，换目录走项目重新关联。 */
+static J *client_project_save(dc_store *s,J *args,int create){
+ const char *name=str(args,"name"),*path=str(args,"cwd"),*pid=str(args,"workspaceId");
+ if((json_object_object_get_ex(args,"workspaceId",NULL)&&!id(pid))||
+    (json_object_object_get_ex(args,"cwd",NULL)&&!path)||
+    (json_object_object_get_ex(args,"name",NULL)&&!name)||
+    (path&&json_object_object_get_ex(args,"path",NULL)&&!eq(path,str(args,"path"))))
+  return fail("invalid_project");
+ if(!name)name=str(args,"title");
+ if(!path)path=str(args,"path");
+ if(!name||!*name||(create&&(!path||!*path))||(!create&&!pid))
+  return fail("native_workspace_directory_required");
+ char generated[65]="";
+ J *projects=NULL,*original=NULL;
+ if(create&&!pid){
+  sqlite3_stmt *q=prep(s,"SELECT lower(hex(randomblob(16)))");
+  if(q&&sqlite3_step(q)==SQLITE_ROW)snprintf(generated,sizeof generated,"%s",sqlite3_column_text(q,0));
+  sqlite3_finalize(q);
+  pid=generated;
+ }
+ if(!id(pid))return fail("invalid_project");
+ if(!create){
+  projects=dc_workspace_projects(s);
+  J *rows=get(projects,"data");
+  if(!json_object_get_boolean(get(projects,"ok")))return projects;
+  if(!json_object_is_type(rows,json_type_array)){json_object_put(projects);return fail("storage_error");}
+  for(size_t i=0;i<json_object_array_length(rows);i++){
+   J *p=json_object_array_get_idx(rows,i);
+   if(eq(str(p,"id"),pid)){original=p;break;}
+  }
+  if(!original||!str(original,"path")||!json_object_get_boolean(get(original,"available"))||
+     (path&&!eq(path,str(original,"path")))){
+   json_object_put(projects);
+   return fail("native_workspace_unavailable");
+  }
+  path=str(original,"path");
+ }
+ J *request=json_object_new_object();
+ json_object_object_add(request,"op",json_object_new_string(create?"projects.create":"projects.update"));
+ json_object_object_add(request,"id",json_object_new_string(pid));
+ json_object_object_add(request,"name",json_object_new_string(name));
+ json_object_object_add(request,"path",json_object_new_string(path));
+ if(create){
+  json_object_object_add(request,"model",json_object_new_string(""));
+  json_object_object_add(request,"instructions",json_object_new_string(""));
+  json_object_object_add(request,"policy",json_object_new_string("ask"));
+  json_object_object_add(request,"context",json_object_new_array());
+ }else{
+  const char *keys[]={"model","instructions","policy","context"};
+  for(size_t i=0;i<sizeof keys/sizeof keys[0];i++)
+   json_object_object_add(request,keys[i],json_object_get(get(original,keys[i])));
+  json_object_object_add(request,"revision",json_object_get(get(args,"revision")));
+ }
+ J *result=ui_workspace_call(s,request);
+ json_object_put(request);json_object_put(projects);
+ return result;
+}
 static J *client_native(dc_store *s,J *r,const dc_hooks *hooks){
  const char *source=str(r,"source"),*package=str(r,"package"),*version=str(r,"version");if(!id(source)||!id(package)||!id(version))return fail("invalid_extension_reference");
  char identity[65];package_identity(source,package,identity);extension_state *e=state(s);J *active=get(e->active,identity);if(!active||!eq(str(active,"version"),version)||!dc_worker_alive(e->dsh))return fail("extension_version_changed");if(get(r,"instance")&&!eq(str(r,"instance"),str(active,"instance")))return fail("extension_instance_changed");
@@ -78,11 +136,51 @@ static J *client_native(dc_store *s,J *r,const dc_hooks *hooks){
   J *out=json_object_new_object();json_object_object_add(out,"value",json_object_get(accepted));json_object_put(response);return reply(1,NULL,out);
  }else if(eq(method,"session.create")){
   const char *project=str(args,"workspaceId");char root[PATH_MAX]="",cid[65]="";
-  if(project&&*project){sqlite3_stmt *q=prep(s,"SELECT path FROM projects WHERE id=?");if(q)bind(q,1,project);if(q&&sqlite3_step(q)==SQLITE_ROW)snprintf(root,sizeof root,"%s",sqlite3_column_text(q,0));sqlite3_finalize(q);}
-  if(!*root&&project&&*project){J *args=json_object_new_object();json_object_object_add(args,"id",json_object_new_string(project));J *response=ui_host_call(s,source,package,version,chat,"ui.workspace",args,hooks);json_object_put(args);J *workspace=get(get(response,"data"),"data");const char *path=str(workspace,"path");if(path)snprintf(root,sizeof root,"%s",path);json_object_put(response);}
-  if(!*root&&chat){J *w=dc_chat_workspace_view(s,chat);if(json_object_get_boolean(get(w,"available")))snprintf(root,sizeof root,"%s",str(w,"path"));json_object_put(w);}
+  if(json_object_object_get_ex(args,"workspaceId",NULL)&&!id(project))return fail("native_workspace_unavailable");
+  int pinned=json_object_object_get_ex(args,"projectRevision",NULL);
+  if(pinned&&(!project||!json_object_is_type(get(args,"projectRevision"),json_type_int)))
+   return fail("native_workspace_unavailable");
+  if(project){
+   J *projects=dc_workspace_projects(s),*rows=get(projects,"data");
+   if(!json_object_get_boolean(get(projects,"ok")))return projects;
+   if(!json_object_is_type(rows,json_type_array)){json_object_put(projects);return fail("storage_error");}
+   for(size_t i=0;i<json_object_array_length(rows);i++){
+    J *item=json_object_array_get_idx(rows,i);
+    if(!eq(str(item,"id"),project))continue;
+    if(!json_object_get_boolean(get(item,"available"))||!str(item,"path")||strlen(str(item,"path"))>=sizeof root||
+       (pinned&&(!eq(str(item,"policy"),"ask")||
+                 !json_object_equal(get(item,"revision"),get(args,"projectRevision"))))){
+     json_object_put(projects);return fail("native_workspace_unavailable");
+    }
+    snprintf(root,sizeof root,"%s",str(item,"path"));break;
+   }
+   json_object_put(projects);
+   /* 明确指定项目修订时，不能回落到名字相同的 SDK 工作区。 */
+   if(pinned&&!*root)return fail("native_workspace_unavailable");
+  }
+  if(!*root&&project&&strncmp(project,"native-path:",12)){
+   J *lookup=json_object_new_object();
+   json_object_object_add(lookup,"id",json_object_new_string(project));
+   J *response=ui_host_call(s,source,package,version,chat,"ui.workspace",lookup,hooks);
+   json_object_put(lookup);
+   J *workspace=get(get(response,"data"),"data");
+   const char *path=str(workspace,"path");
+   if(json_object_get_boolean(get(response,"ok"))&&eq(str(workspace,"workspaceId"),project)&&
+      path&&path[0]=='/'&&strlen(path)<sizeof root)snprintf(root,sizeof root,"%s",path);
+   json_object_put(response);
+  }
+  /* 只有省略工作区或精确引用当前聊天的目录投影时，才使用聊天目录。 */
+  if(!*root&&chat&&(!project||!strncmp(project,"native-path:",12))){
+   J *w=dc_chat_workspace_view(s,chat);
+   if(json_object_get_boolean(get(w,"available"))&&str(w,"path")){
+    const char *path=str(w,"path");char hash[65];dc_sha256(path,strlen(path),hash);
+    if(!project||eq(project+12,hash))snprintf(root,sizeof root,"%s",path);
+   }
+   json_object_put(w);
+  }
   sqlite3_stmt *q=prep(s,"SELECT lower(hex(randomblob(16)))");if(q&&sqlite3_step(q)==SQLITE_ROW)snprintf(cid,sizeof cid,"%s",sqlite3_column_text(q,0));sqlite3_finalize(q);
-  if(!*root||!*cid||!dc_add_chat(s,cid,"新聊天",root))return fail("native_session_create_failed");
+  /* 工作台新会话从逐次询问开始，不沿用身份下可能较宽的默认授权。 */
+  if(!*root||!*cid||!dc_add_chat_with_request_mode(s,cid,"新聊天",root))return fail("native_session_create_failed");
   if(!client_session_owner(s,cid,source,package,chat)){dc_delete_chat(s,cid);return fail("native_session_owner_unavailable");}
   if(chat){J *req=json_object_new_object();json_object_object_add(req,"op",json_object_new_string("chats.metadata"));json_object_object_add(req,"id",json_object_new_string(chat));J *parent=ui_workspace_call(s,req);const char *model=str(get(parent,"data"),"model");if(model&&*model){json_object_object_add(req,"op",json_object_new_string("chats.update"));json_object_object_add(req,"id",json_object_new_string(cid));json_object_object_add(req,"field",json_object_new_string("model"));json_object_object_add(req,"value",json_object_new_string(model));J *saved=ui_workspace_call(s,req);json_object_put(saved);}json_object_put(parent);json_object_put(req);}
   J *adopted=ui_host_call(s,source,package,version,cid,"ui.adoptSession",NULL,hooks);int present=json_object_get_boolean(get(adopted,"ok"));json_object_put(adopted);if(!present)return fail("native_session_projection_failed");
@@ -101,11 +199,29 @@ static J *client_native(dc_store *s,J *r,const dc_hooks *hooks){
   if(eq(method,"session.rename")){if(!dc_rename_chat(s,cid,text))return fail("native_session_rename_failed");value=json_object_new_boolean(1);}
   else {J *req=json_object_new_object();json_object_object_add(req,"op",json_object_new_string("chats.update"));json_object_object_add(req,"id",json_object_new_string(cid));json_object_object_add(req,"field",json_object_new_string("draft"));json_object_object_add(req,"value",json_object_new_string(text));J *result=ui_workspace_call(s,req);json_object_put(req);if(!json_object_get_boolean(get(result,"ok")))return result;json_object_put(result);value=json_object_new_boolean(1);}
  }else if(eq(method,"workspace.create")||eq(method,"workspace.update")){
-  const char *title=str(args,"name");if(!title)title=str(args,"title");const char *path=str(args,"cwd");if(!path)path=str(args,"path");if(!title||!path)return fail("native_workspace_directory_required");
-  J *req=json_object_new_object();json_object_object_add(req,"op",json_object_new_string(eq(method,"workspace.create")?"projects.create":"projects.update"));
-  const char *pid=str(args,"workspaceId");char generated[65]="";if(!pid){sqlite3_stmt *q=prep(s,"SELECT lower(hex(randomblob(16)))");if(q&&sqlite3_step(q)==SQLITE_ROW)snprintf(generated,sizeof generated,"%s",sqlite3_column_text(q,0));sqlite3_finalize(q);pid=generated;}
-  json_object_object_add(req,"id",json_object_new_string(pid));json_object_object_add(req,"name",json_object_new_string(title));json_object_object_add(req,"path",json_object_new_string(path));json_object_object_add(req,"instructions",json_object_new_string(""));json_object_object_add(req,"policy",json_object_new_string("ask"));json_object_object_add(req,"context",json_object_new_array());if(get(args,"revision"))json_object_object_add(req,"revision",json_object_get(get(args,"revision")));
-  J *result=ui_workspace_call(s,req);json_object_put(req);if(!json_object_get_boolean(get(result,"ok")))return result;value=json_object_get(get(result,"data"));json_object_put(result);
+  /* 工程写入只授予声明了工作台的活动页面，不允许由其他槽位借用。 */
+  if(!eq(str(active,"host"),"node-dsh")||!eq(str(active,"instance"),str(r,"instance")))
+   return fail("extension_instance_changed");
+  sqlite3_stmt *q=prep(s,"SELECT v.manifest FROM extension_versions v JOIN extension_bindings b "
+    "USING(source,package,version) WHERE v.source=? AND v.package=? AND v.version=? AND b.enabled=1 "
+    "AND v.quarantined=0 AND NOT " FAULT_VERSION_BLOCKED("v"));
+  if(q){bind(q,1,source);bind(q,2,package);bind(q,3,version);}
+  J *manifest=q&&sqlite3_step(q)==SQLITE_ROW?
+   dunlin_json_parse((const char*)sqlite3_column_text(q,0),(size_t)sqlite3_column_bytes(q,0)):NULL;
+  sqlite3_finalize(q);
+  int allowed=client_manifest_valid(manifest)&&dc_public_slot(get(manifest,"client"),"dunlin.workbench");
+  json_object_put(manifest);
+  if(!allowed)return fail("extension_client_unavailable");
+  J *result=client_project_save(s,args,eq(method,"workspace.create"));
+  if(!json_object_get_boolean(get(result,"ok")))return result;
+  /* 返回与工作台快照相同的公开字段，不能把原项目的指令、模型和书签交给页面。 */
+  J *saved=get(result,"data");
+  value=json_object_new_object();
+  const char *keys[]={"id","name","path","revision"};
+  for(size_t i=0;i<sizeof keys/sizeof keys[0];i++)
+   json_object_object_add(value,keys[i],json_object_get(get(saved,keys[i])));
+  json_object_object_add(value,"workspaceId",json_object_get(get(saved,"id")));
+  json_object_put(result);
  }else return fail("native_action_unsupported");
- J *refresh=json_object_new_object();json_object_object_add(refresh,"op",json_object_new_string("extensions.clientContext"));const char *keys[]={"source","package","version","chat"};for(size_t i=0;i<4;i++)if(get(r,keys[i]))json_object_object_add(refresh,keys[i],json_object_get(get(r,keys[i])));J *snapshot=client_native(s,refresh,hooks);json_object_put(refresh);if(!json_object_get_boolean(get(snapshot,"ok"))){json_object_put(value);return snapshot;}J *out=json_object_new_object();json_object_object_add(out,"value",value);json_object_object_add(out,"snapshot",json_object_get(get(snapshot,"data")));json_object_put(snapshot);return reply(1,NULL,out);
+ J *refresh=json_object_new_object();json_object_object_add(refresh,"op",json_object_new_string("extensions.clientContext"));const char *keys[]={"source","package","version","chat","instance"};for(size_t i=0;i<sizeof keys/sizeof keys[0];i++)if(get(r,keys[i]))json_object_object_add(refresh,keys[i],json_object_get(get(r,keys[i])));J *snapshot=client_native(s,refresh,hooks);json_object_put(refresh);if(!json_object_get_boolean(get(snapshot,"ok"))){json_object_put(value);return snapshot;}J *out=json_object_new_object();json_object_object_add(out,"value",value);json_object_object_add(out,"snapshot",json_object_get(get(snapshot,"data")));json_object_put(snapshot);return reply(1,NULL,out);
 }

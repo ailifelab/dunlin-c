@@ -55,13 +55,59 @@ static int capability_same_route(J *a,J *b){
 static int capability_equal_field(J *a,J *b,const char *key){
  J *x=get(a,key),*y=get(b,key);return (!x&&!y)||(x&&y&&json_object_equal(x,y));
 }
-static const char *capability_normalize_models(J *old_models,J *models){
+/* 保留本地约束的前提是同一条路线只换到下一代凭据。来源必须与旧快照一致。 */
+static int capability_next_credential(J *old,J *model,J *old_providers,J *providers){
+ const char *provider=text(old,"providerID"),*auth=text(old,"authentication");
+ if(!ident(provider)||!auth||eq(auth,"none")||get(old,"deploymentCapabilitiesRecord")||
+    !ident(text(old,"credentialID"))||!ident(text(model,"credentialID"))||
+    eq(text(old,"credentialID"),text(model,"credentialID")))return 0;
+ J *before=get(old,"credentialRevision"),*after=get(model,"credentialRevision");
+ if(!integer(before,1,INT64_MAX-1)||!integer(after,1,INT64_MAX)||
+    json_object_get_int64(after)!=json_object_get_int64(before)+1)return 0;
+ const char *same[]={"providerID","endpoint","model","protocolName","authentication","keyEnvironment",
+                     "contextSource","deploymentLimit","contextLimit","inputLimit"};
+ for(size_t i=0;i<sizeof same/sizeof *same;i++)if(!capability_equal_field(old,model,same[i]))return 0;
+ /* 校验新数组结构后才能查找。提供方与关联模型的认证一致性由随后整体验证保证。 */
+ if(!json_object_is_type(providers,json_type_array))return 0;
+ J *a=find(old_providers,provider),*b=find(providers,provider);
+ return a&&b&&capability_equal_field(a,b,"routeID")&&capability_equal_field(a,b,"keyEnvironment");
+}
+/* 旧版只存一个窗口数值时，无法断定它来自服务还是用户。账号保存可显式
+ * 回传原数值作为本地预算上界，不产生来源、部署确认、建议或能力记录。
+ * 不接受同时编辑其他参数，也不能靠删掉旧来源或旧限制获得保留资格。 */
+static int capability_local_limit(J *old,J *model,J *old_providers,J *providers,J *limit){
+ if(!old||!integer(limit,1,4194304)||!json_object_equal(limit,get(old,"contextLimit")))return 0;
+ const char *auth=text(old,"authentication");
+ if((!dc_plan_account_mode(auth)&&!eq(auth,"deepseek-account"))||!eq(auth,text(old,"providerID"))||
+    !capability_next_credential(old,model,old_providers,providers)||get(find(old_providers,auth),"keyEnvironment"))return 0;
+ const char *bound[]={"contextSource","inputLimit","advertisedOutputLimit","deploymentLimit","outputLimit",
+                      "inputModalities","contextBudget","contextAdviceReceipt","capabilitiesRecord",
+                      "capabilityIssue","deploymentCapabilityIssue","keyEnvironment"};
+ for(size_t i=0;i<sizeof bound/sizeof *bound;i++)if(json_object_object_get_ex(old,bound[i],NULL))return 0;
+ /* 除一次性保留请求外不允许增减字段。 */
+ if(json_object_object_length(model)!=json_object_object_length(old)+1)return 0;
+ json_object_object_foreach(old,key,value){
+  if(eq(key,"credentialID")||eq(key,"credentialRevision"))continue;
+  J *next=NULL;
+  if(!json_object_object_get_ex(model,key,&next)||!json_object_equal(value,next))return 0;
+ }
+ return 1;
+}
+static const char *capability_normalize_models(J *old_registry,J *models,J *providers){
+ J *old_models=get(old_registry,"models");
  if(!json_object_is_type(models,json_type_array))return "configuration_invalid";
  for(size_t i=0;i<json_object_array_length(models);i++){
   J *model=json_object_array_get_idx(models,i);
   if(!json_object_is_type(model,json_type_object))return "configuration_invalid";
   const char *id=text(model,"id");J *old=id?find(old_models,id):NULL;
   capability_strip_view(model);
+  J *limit=NULL;
+  if(json_object_object_get_ex(model,"retainLocalContextLimit",&limit)){
+   /* 只在这次保存时消费意图。旧写者不认识此字段，会拒绝整次更新。 */
+   if(!capability_local_limit(old,model,get(old_registry,"providers"),providers,limit))return "configuration_invalid";
+   json_object_object_del(model,"retainLocalContextLimit");
+   continue;
+  }
   if(!old)continue;
   if(capability_same_route(old,model)){
    if(get(old,"capabilitiesRecord")){
@@ -73,9 +119,15 @@ static const char *capability_normalize_models(J *old_models,J *models){
   }
   /* Preserve deliberately NEW manual values as unverified declarations, but
    * never attach unchanged old service/deployment facts to a different route. */
+  /* 只有旧快照已有的明确手填部署上限才能连同手填预算保留。 */
+  int manual=eq(text(old,"contextSource"),"explicit-deployment")&&get(old,"deploymentLimit")&&
+             capability_next_credential(old,model,get(old_registry,"providers"),providers);
   const char *bound[]={"contextLimit","inputLimit","advertisedOutputLimit","deploymentLimit","outputLimit","inputModalities","contextBudget"};
-  for(size_t k=0;k<sizeof bound/sizeof *bound;k++)
+  for(size_t k=0;k<sizeof bound/sizeof *bound;k++){
+   if(manual&&(eq(bound[k],"deploymentLimit")||(eq(bound[k],"contextBudget")&&!get(old,"contextAdviceReceipt"))))continue;
    if(capability_equal_field(old,model,bound[k]))json_object_object_del(model,bound[k]);
+  }
+  if(manual)continue;
   json_object_object_del(model,"contextSource");
   if((get(model,"contextLimit")||get(model,"inputLimit")||get(model,"deploymentLimit"))&&
      !capability_text(model,"contextSource","手动部署声明（未经服务核验）"))return "configuration_storage_error";

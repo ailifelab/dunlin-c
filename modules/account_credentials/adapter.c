@@ -2,10 +2,25 @@
 #include "dunlin/plan_account.h"
 #include "dunlin/deepseek_account.h"
 #include <string.h>
-static int reject_save(void *user,const char *reference,const char *value)
+/* 账号模块以空结果同时表示未登录和密钥库故障。只在本次同步解析中记录宿主
+ * 回调的失败，避免把解锁或重试的情况提示成重新登录。 */
+typedef struct {
+    const dc_model_vault *vault;
+    int current,failed;
+} account_vault;
+static int account_load(void *user,const char *reference,char **value)
 {
-    (void)user; (void)reference; (void)value;
-    return 0;
+    account_vault *access=user;
+    int ok=access->vault->load(access->vault->user,reference,value);
+    if(!ok)access->failed=1;
+    return ok;
+}
+static int account_save(void *user,const char *reference,const char *value)
+{
+    account_vault *access=user;
+    int ok=!access->current&&access->vault->save(access->vault->user,reference,value);
+    if(!ok)access->failed=1;
+    return ok;
 }
 
 static int resolve_account(dc_account_credential_context *context,const char *auth,
@@ -14,17 +29,17 @@ static int resolve_account(dc_account_credential_context *context,const char *au
     if (!auth || (!dc_plan_account_mode(auth) && strcmp(auth, "deepseek-account"))) return 0;
     *out = NULL;
     const dc_model_vault *vault = context ? context->vault : NULL;
+    account_vault access={vault,current,0};
     if (vault && context->directory && vault->load && (current || vault->save)) {
-        int (*save)(void *,const char *,const char *) = current ? reject_save : vault->save;
         if (!strcmp(auth, "deepseek-account")) {
-            dc_deepseek_vault callbacks = {vault->user, vault->load, save};
+            dc_deepseek_vault callbacks = {&access, account_load, account_save};
             dc_deepseek_account *account = dc_deepseek_account_open(context->directory, &callbacks, NULL);
             if (account) {
                 *out = dc_deepseek_account_resolve(account, reference);
                 dc_deepseek_account_close(account);
             }
         } else {
-            dc_plan_vault callbacks = {vault->user, vault->load, save};
+            dc_plan_vault callbacks = {&access, account_load, account_save};
             const char *kind = !strcmp(auth, "kimi-account") ? "kimi" : "chatgpt";
             dc_plan_account *account = dc_plan_account_open(context->directory, kind, &callbacks, NULL);
             if (account) {
@@ -35,7 +50,7 @@ static int resolve_account(dc_account_credential_context *context,const char *au
         }
     }
     if (*out) return 1;
-    if (error) *error = DC_CREDENTIAL_SIGN_IN;
+    if (error) *error = access.failed ? DC_CREDENTIAL_VAULT : DC_CREDENTIAL_SIGN_IN;
     return -1;
 }
 

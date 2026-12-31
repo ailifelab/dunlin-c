@@ -22,7 +22,7 @@ struct TurnToolClass: Hashable {
   static func classify(_ tool: String, _ arguments: String, workspace: String) -> TurnToolClass? {
     if ["docker_compose_up", "docker_compose_down"].contains(tool), workspace.hasPrefix("/") {
       return TurnToolClass(tool: tool, executable: "dunlin-docker-broker", target: workspace,
-        explanation: "本回合内对绑定工作区派生的 Docker 项目执行 \(tool) 不再询问。每次仍校验 compose、挂载与容器权限；停止或回合结束后失效。")
+        explanation: appText("tool_approval_panel.docker_projects_bind_workspace_d26e7ad84", "\(tool)"))
     }
     if let raw = dc_ssh_class_target(tool, arguments) {
       defer { dc_free(raw) }
@@ -30,7 +30,7 @@ struct TurnToolClass: Hashable {
       guard let ssh = try? JSONDecoder().decode(SSH.self, from: Data(target.utf8)) else { return nil }
       let host = (ssh.user.isEmpty ? "" : ssh.user + "@") + ssh.host + ":" + String(ssh.port)
       return TurnToolClass(tool: tool, executable: "/usr/bin/ssh", target: target,
-        explanation: "本回合内对 \(host) 的 ssh 操作不再询问；仅限同一身份文件和 known_hosts 引用。停止或本回合结束后失效。")
+        explanation: appText("tool_approval_panel.do_ask_any_more_4ce27a8ad", "\(host)"))
     }
     if ["shell", "exec"].contains(tool) {
       guard let raw = dc_local_command_class_target(tool, arguments, workspace, NSHomeDirectory()) else { return nil }
@@ -39,18 +39,31 @@ struct TurnToolClass: Hashable {
         from: Data(String(cString: raw).utf8)) else { return nil }
       return TurnToolClass(tool: tool, executable: command.executable, target: command.target,
         explanation: command.readonly
-          ? "本回合内对同一目标的 \(command.executable) 只读操作不再询问。停止或本回合结束后失效。"
-          : "本回合内仅完全相同的命令不再询问；参数变化仍需批准。停止或本回合结束后失效。")
+          ? appText("tool_approval_panel.do_ask_any_more_49bbde751", "\(command.executable)")
+          : appText("tool_approval_panel.only_identical_commands_d4d081d62"))
     }
-    guard ["write_file", "patch_file", "mkdir_workspace"].contains(tool), workspace.hasPrefix("/"),
+    let fileKey: String
+    switch tool {
+    case "write_file", "patch_file", "mkdir_workspace": fileKey = "path"
+    case "write", "edit": fileKey = "file_path"
+    default: return nil
+    }
+    guard workspace.hasPrefix("/"), workspace.rangeOfCharacter(from: .controlCharacters) == nil,
       let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
-      let path = args["path"] as? String, !path.isEmpty, !path.hasPrefix("/"),
-      !path.utf8.contains(0), !path.split(separator: "/").contains("..") else { return nil }
-    let root = URL(fileURLWithPath: workspace, isDirectory: true).standardizedFileURL
-    let parent = root.appendingPathComponent(path).standardizedFileURL.deletingLastPathComponent()
-    guard parent.path == root.path || parent.path.hasPrefix(root.path + "/") else { return nil }
-    return TurnToolClass(tool: tool, executable: "workspace-file", target: parent.path,
-      explanation: "本回合内对 \(parent.path) 的 \(tool) 操作不再询问；其他工具和目录仍需批准。停止或本回合结束后失效。")
+      let path = args[fileKey] as? String, path.rangeOfCharacter(from: .controlCharacters) == nil,
+      !path.contains("\\") else { return nil }
+    // 只为宿主已核验的 workspace-write 生成范围键。按 C 端绑定根逐字节匹配，避免 URL 归一化吞掉越界分量。
+    let root = workspace.hasSuffix("/") ? String(workspace.dropLast()) : workspace
+    let prefix = root + "/"
+    let slash = UInt8(ascii: "/")
+    let absolute = path.utf8.first == slash
+    guard !root.isEmpty, !absolute || path.utf8.starts(with: prefix.utf8) else { return nil }
+    let relative = path.utf8.dropFirst(absolute ? prefix.utf8.count : 0)
+    let parts = relative.split(separator: slash, omittingEmptySubsequences: false)
+    guard parts.allSatisfy({ !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8) }) else { return nil }
+    let parent = relative.lastIndex(of: slash).map { prefix + String(decoding: relative[..<$0], as: UTF8.self) } ?? root
+    return TurnToolClass(tool: tool, executable: "workspace-file", target: parent,
+      explanation: appText("tool_approval_panel.do_ask_any_more_d4a2cd3fc", "\(parent)", "\(tool)"))
   }
 }
 
@@ -167,6 +180,8 @@ final class TurnClassAuthorizations: @unchecked Sendable {
 
 // A native per-call approval window. Closing or aborting never grants permission.
 @MainActor final class ToolApprovalPanel: NSObject, NSWindowDelegate {
+  // 每次请求单独标识，旧的查看按钮不能唤起同一回合的下一次审批。
+  let presentationID = UUID()
   let window:NSPanel = ApprovalWindow(contentRect:NSRect(x:0,y:0,width:700,height:640),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
   var messageText = ""
   var informativeText = ""
@@ -175,9 +190,8 @@ final class TurnClassAuthorizations: @unchecked Sendable {
   var closeResponse:NSApplication.ModalResponse = .alertSecondButtonReturn
   private(set) var buttons:[NSButton] = []
   private var completion:((NSApplication.ModalResponse)->Void)?
-  private var foregroundObservers:[NSObjectProtocol] = []
   override init() {
-    super.init();window.delegate=self;window.isReleasedWhenClosed=false;window.title="操作授权"
+    super.init();window.delegate=self;window.isReleasedWhenClosed=false;window.title=appText("tool_approval_panel.operation_authorization_f64991913")
     window.minSize=NSSize(width:640,height:420)
     window.level = .modalPanel
     window.hidesOnDeactivate=true
@@ -197,11 +211,17 @@ final class TurnClassAuthorizations: @unchecked Sendable {
     finish(closeResponse);return false
   }
   func cancel() { finish(.abort) }
+  func showPendingRequest() {
+    guard completion != nil else { return }
+    // 面板在应用退到后台时隐藏。用户主动找回请求时先激活应用，再把对应窗口带到前面，
+    // 不对其他应用强制前置，也不在焦点变化时自行重试。
+    NSApplication.shared.activate()
+    if let parent = window.sheetParent { parent.makeKeyAndOrderFront(nil) }
+    window.makeKeyAndOrderFront(nil)
+  }
   private func finish(_ result:NSApplication.ModalResponse) {
     guard let callback=completion else {return}
     completion=nil
-    for observer in foregroundObservers {NotificationCenter.default.removeObserver(observer)}
-    foregroundObservers.removeAll()
     if let parent=window.sheetParent {parent.endSheet(window,returnCode:result)}
     window.orderOut(nil)
     callback(result)
@@ -210,20 +230,7 @@ final class TurnClassAuthorizations: @unchecked Sendable {
     precondition(self.completion == nil)
     self.completion=completion
     prepareContent()
-    for name in [NSApplication.didBecomeActiveNotification,NSWindow.didBecomeKeyNotification] {
-      let observer=NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main) { [weak self] notification in
-        MainActor.assumeIsolated {
-          guard let self,self.completion != nil,NSApplication.shared.isActive,
-                !(notification.object is ApprovalWindow) else {return}
-          // Defer until SwiftUI has finished opening/raising its other window.
-          DispatchQueue.main.async { [weak self] in
-            guard let self,self.completion != nil,NSApplication.shared.isActive else {return}
-            self.window.makeKeyAndOrderFront(nil)
-          }
-        }
-      }
-      foregroundObservers.append(observer)
-    }
+    // 仅首次展示和用户主动查看时前置，避免多个待审批窗口在切换应用或窗口时争抢焦点。
     if let parent {parent.beginSheet(window) { [weak self] result in self?.finish(result) }}
     else {window.center();window.makeKeyAndOrderFront(nil)}
     window.orderFrontRegardless()

@@ -8,14 +8,16 @@
 #include "model_credentials.h"
 #include "compact/http.h"
 #include "grant_cancellation.h"
-typedef struct dc_store dc_store;
-/* Callbacks are synchronous, borrowed for a run; do not reenter its writer.
- * chat.commit notifies only a durable append: {chat,run,through,settlesModel}.
- * through is the last canonical sequence (including hidden messages), usable
- * with a separate dc_read_view chat.messages prefix read. Never replay effects. */
-typedef struct {void *user;void (*event)(void *,const char *,const char *);int (*approve)(void *,const char *,const char *);int (*cancelled)(void *);} dc_hooks;
+#include "hooks.h"
 #ifdef __cplusplus
 extern "C" {
+#endif
+typedef struct dc_store dc_store;
+#ifdef __APPLE__
+/* 宿主为当前身份选择新回合的默认回复语言。code 是调用期间借用的规范语言标签。
+ * 成功返回 1，未知标签返回 0 并保留原值。连接存活时允许并发设置。
+ * 工作连接创建时取快照，已有请求、回执和待恢复的模型上下文不改写。 */
+int dc_set_reply_language(dc_store *store,const char *code);
 #endif
 /* Classification only, never authorization or execution. Returns malloc-owned
  * JSON for an admitted SSH connection (host/user/port and explicit identity /
@@ -23,6 +25,12 @@ extern "C" {
  * Borrow inputs for this synchronous call; thread-safe, no IO or credentials. */
 char *dc_ssh_class_target(const char *tool,const char *arguments_json);
 #ifdef __APPLE__
+struct dc_guest_session;
+/* 桌面宿主在同一串行队列上代发，模型配置与密钥仅由宿主提供。
+ * request 只接受 history 或 send 加 text。返回可展示的消息数组，由 free 释放，
+ * 拒绝、过期或执行失败返回 NULL。会话和字符串仅在调用中借用。 */
+char *dc_guest_chat(const struct dc_guest_session *, const char *request,
+                    const char *host_settings, const char *host_secret);
 /* Host-only ephemeral command class. Borrowed strings; malloc result released
  * with dc_free. NULL requires individual consent. No execution/persistence. */
 char *dc_local_command_class_target(const char *tool,const char *arguments_json,
@@ -55,12 +63,19 @@ typedef struct {
     int (*take)(void *,const char *tool,const char *arguments,char **json);
 } dc_approval_audit_provider;
 int dc_set_approval_audit_provider(dc_store *,const dc_approval_audit_provider *);
-#ifdef __cplusplus
-}
-#endif
 /* One serialized host queue per store. The store holds an exclusive process lock.
  * All returned strings are owned; dc_free releases them. No secret in inventory. */
 dc_store *dc_open(const char *directory);
+#ifdef __APPLE__
+/* 借用以 NUL 结尾的协议与档位名，能力位由 dunlin_reasoning_capability 合并。
+ * 仅查询协议允许且已声明的档位，未知名称返回 0。无持久状态，可并发调用。 */
+int dc_model_effort_available(const char *wire,const char *effort,unsigned capabilities);
+/* 仅供 macOS 宿主读取本身份的设置。目录借用至同步返回，不依赖全局状态。
+ * require_private 非零时仅返回已保存的私有文件，否则缺文件时返回默认配置。
+ * 读取或格式检查失败返回 NULL，结果用 dc_free 释放。
+ * 调用者串行化同一身份的写入。返回的偏好不能代替逐项审批。 */
+char *dc_read_macos_preferences(const char *directory,int require_private);
+#endif
 /* Before dispatch on the store's serialized owner queue, attach one fresh
  * execution-root control. Retained by the store and synchronous child workers;
  * NULL restores the legacy host path. Never replace it during an invocation.
@@ -116,9 +131,6 @@ typedef enum {
     DC_WEB_SEARCH_SAVED,
     DC_WEB_SEARCH_STALE
 } dc_web_search_save_status;
-#ifdef __cplusplus
-extern "C" {
-#endif
 int dc_web_search_set_host(dc_store *,const dc_web_search_host *);
 /* Attach on the owner queue before creating workers. Save or revoke on that
  * same queue, with the revision shown by get_settings. NULL secret disables
@@ -126,11 +138,12 @@ int dc_web_search_set_host(dc_store *,const dc_web_search_host *);
  * update and cannot authorize execution. No credential bytes enter SQLite. */
 void dc_web_search_set_vault(dc_store *,const dc_web_search_vault *);
 int dc_web_search_get_settings(dc_store *,dc_web_search_settings *);
+/* 在宿主串行队列上显式调用，借用 store 直到返回。只通过当前身份的静默
+ * 凭据回调检查已启用的指定版本，不联网、不返回密钥。读取及格式检查均
+ * 成功且版本仍有效时返回 1，否则返回 0。宿主须确保 load 不触发交互。 */
+int dc_web_search_check_credential(dc_store *,int64_t expected_revision);
 dc_web_search_save_status dc_web_search_save_settings(dc_store *,int64_t expected_revision,
                                                       const char *secret);
-#ifdef __cplusplus
-}
-#endif
 /* Writes only an existing HTTPS bearer binding, with an exact name and
  * endpoint match. Call from the native settings surface, never via JSON RPC. */
 int dc_mcp_save_bearer(dc_store *,const char *server,const char *endpoint,const char *secret);
@@ -163,13 +176,6 @@ int dc_helper_cancel(dc_store *,const char *job,long long revision);
 void dc_close(dc_store *);
 /* Trusted native host binds its own bundle for OS permission reset adapters. */
 int dc_configure_platform_grants(dc_store *,const char *bundle_id);
-#ifdef __APPLE__
-/* Configure an installed private guest template for approved project commands.
- * Call once on the native owner's queue before opening workers. Paths are
- * borrowed. The store pins the template and persistent per-identity storage
- * until close. Returns 0 if unavailable; configuration is then unchanged. */
-int dc_configure_workspace_guest(dc_store *,const char *template_directory);
-#endif
 /* Native account connection only. Endpoint, account label and opaque lease id
  * are persisted. The bearer token is borrowed only during explicit revocation. */
 int dc_remote_account_record(dc_store *,const char *id,const char *chat,const char *label,
@@ -185,11 +191,41 @@ char *dc_remote_account_revoke(dc_store *,const char *id,const char *expected_en
  * replay; re-read the exact record. Legacy dc_remote_account_revoke is unchanged. */
 char *dc_remote_account_revoke_generation(dc_store *,const char *id,
     const char *expected_endpoint,const char *token,int64_t expected_generation);
+/* Missing credential only. Stop this principal's local OAuth lease with
+ * the same generation guard and ownership rules as above. No network IO.
+ * A new attempt records needs_user, never remote success. */
+char *dc_remote_account_stop_local_generation(dc_store *,const char *id,int64_t expected_generation);
 void dc_free(void *);
 int dc_add_chat(dc_store *,const char *id,const char *title,const char *workspace);
+/* 原子创建空会话和显式 request 模式，不改变身份默认权限。调用者持有单写者并串行调用。
+ * 存储与字符串只借用至返回；工作目录可为空串。成功返回 1，失败返回 0，不覆盖同名 ID。 */
+int dc_add_chat_with_request_mode(dc_store *,const char *id,const char *title,const char *workspace);
+#ifdef __linux__
+/* 仅限本机用户在 GTK 中新建聊天。原子保存该身份的菜单选择，未选择时为 request。
+ * 外部任务不得走此入口。调用者独占写连接，输入借用至返回。成功 1，失败 0。 */
+int dc_add_chat_with_local_default(dc_store *,const char *id,const char *title,const char *workspace);
+#endif
 int dc_delete_chat(dc_store *,const char *id);
 /* Keep eligible project/global memories in their existing scope when explicitly chosen. */
 int dc_delete_chat_preserving_memories(dc_store *,const char *id,int preserve);
+#ifdef __APPLE__
+/* 当前身份的独占写连接串行调用，参数仅借用至返回。普通清理传 stopped_schedule=0，
+ * review 可为 NULL（仅复核空闲状态）或 chats.cleanup.preview 的核对值。
+ * 用户明确确认单聊删除时，已停止调度传 1，已停止普通回合传 2，均须传本次预览核对值。
+ * 成功删除返回 1，运行中、未结算、预览过期或存储异常均返回 0。 */
+int dc_delete_reviewed_chat(dc_store *,const char *id,int preserve,const char *review,int stopped_schedule);
+/* 两个客户端共用的逐项确认结果。只有 REMOVED 和 CACHE_PENDING 能计入已删除；
+ * UNKNOWN 表示提交后无法证实结果，不可自动重试。 */
+typedef enum {
+    DC_CHAT_RETAINED, DC_CHAT_REMOVED, DC_CHAT_CACHE_PENDING, DC_CHAT_REMOVAL_UNKNOWN
+} dc_chat_removal;
+/* 以下两项仅在所属身份的写队列调用。输入借用至返回，调用者持有 store。
+ * 第一项要求用户核对的最新预览，stopped 取值同上；第二项仅供项目删除后清理
+ * 已证实不存在的会话缓存，不删除聊天。身份、回执或目录异常时保留缓存。 */
+dc_chat_removal dc_commit_reviewed_chat(dc_store *,const char *principal,const char *id,
+                                        int preserve,const char *review,int stopped);
+dc_chat_removal dc_clear_removed_chat_cache(dc_store *,const char *principal,const char *id);
+#endif
 int dc_rename_chat(dc_store *,const char *id,const char *title);
 char *dc_chats(dc_store *);
 char *dc_messages(dc_store *,const char *id);
@@ -252,14 +288,15 @@ char *dc_retry_chat_turn(dc_store *,const char *chat,const char *settings,const 
  * this owner-queue call, for account renewal on the original provider route. */
 char *dc_retry_chat_turn_with_vault(dc_store *,const char *chat,const char *settings,const char *prior_run,
                                     const dc_hooks *,const char *secret,const dc_model_vault *);
+/* 以下消息入口启用 desktop_native_round_budget 时，失败可附带 turnDiagnostic 字符串，
+ * 生命周期同调用者持有的结果。普通聊天和子 Agent 不增加返回字段。
+ * 只描述该回合观察到的传输、审批判定与窗口估算，不能据此重放或批准操作。 */
 char *dc_run_message_with_secret(dc_store *,const char *,const char *,const char *,
     const dc_hooks *,const char *secret,const char *expected_draft,int *input_committed);
-/* Run a durably admitted GUI service turn on the serialized owner queue.
- * Settings require the native round budget and the bound model and chat.
- * A new prompt may use the borrowed embedding vault under host RAG policy.
- * NULL input resumes the stored turn and its frozen references. No draft
- * attachment is submitted. Arguments are borrowed, and callbacks must not
- * reenter the store. Free the returned result with dc_free. */
+/* 已持久接纳的桌面任务，在串行宿主或聊天工作连接上运行。需要轮数预算和绑定的模型与会话。
+ * 新输入按宿主策略借用嵌入凭据。仅带 desktop_delivery 选择摘要和续聊绑定的首次请求
+ * 可消费指定附件或队首。普通续聊保留草稿，NULL 输入只恢复冻结引用。参数借用到返回，
+ * 回调不能重入连接。返回自有结果或 NULL，用 dc_free 释放，不能据返回值重放输入。 */
 char *dc_run_native_message_with_knowledge(dc_store *,const char *chat,const char *settings,
     const char *input,const dc_hooks *,const char *secret,int *input_committed,const dc_model_vault *embedding_vault);
 /* Interactive desktop variant. With a borrowed host vault and ask policy,
@@ -286,6 +323,11 @@ char *dc_run_message_with_knowledge(dc_store *,const char *,const char *,const c
  * Updates affect the next eligible approval decision and never answer a review. */
 typedef struct dc_live_permissions dc_live_permissions;
 dc_live_permissions *dc_live_permissions_open(void);
+#ifdef __APPLE__
+/* 前台发送时同步读取当前身份的默认权限，不持有存储连接。借用绝对目录和聊天 ID 至返回。
+ * 新控制器只能交给同一目录和聊天，单聊设置优先。失败返回 NULL，所有权及并发规则同上。 */
+dc_live_permissions *dc_live_permissions_open_for_chat(const char *directory,const char *chat);
+#endif
 void dc_live_permissions_close(dc_live_permissions *);
 const char *dc_live_permissions_get(const dc_live_permissions *);
 int dc_live_permissions_set(dc_live_permissions *,const char *mode);
@@ -324,6 +366,12 @@ char *dc_agent_execute_manual_with_live_permissions(dc_store *,const char *job,
  * A permissions.live event signals availability. NULL uses the normal
  * Goal continuation path. Free the result with dc_free. */
 char *dc_goal_continue_with_live_permissions(dc_store *,const char *chat,const char *settings_json,
+    const char *goal_id,int64_t revision,const dc_hooks *,const char *secret,
+    const dc_model_vault *embedding_vault,dc_live_permissions *);
+/* 仅用于 dc_open_chat_worker 为此聊天创建的串行工作连接，主连接必须存活。
+ * 所有输入借用至返回，控制器可空且单次使用。调用者以 dc_free 释放结果。
+ * 连接或控制器不匹配返回 NULL。目标修订过期等错误沿用普通目标续跑的 JSON 结果。 */
+char *dc_chat_worker_continue_goal_with_live_permissions(dc_store *,const char *chat,const char *settings_json,
     const char *goal_id,int64_t revision,const dc_hooks *,const char *secret,
     const dc_model_vault *embedding_vault,dc_live_permissions *);
 #endif
@@ -378,6 +426,13 @@ char *dc_workspace_request(dc_store *,const char *request_json);
  * only. May run concurrently with a task. Keep the borrowed store and chat ID
  * alive through the call. Returns 1 on success or 0 for invalid input. */
 int dc_revoke_temporary_paths(dc_store *,const char *chat);
+#ifdef __APPLE__
+/* 可信宿主查询当前会话的临时授权，只返回即时计数，不授予访问权。
+ * 可与任务并发。调用期间借用存储、会话 ID 和输出，输出不得相互重叠。
+ * 成功返回 1，参数错误或无登记表返回 0 且不改输出。 */
+int dc_temporary_path_counts(dc_store *,const char *chat,int64_t *grants,
+    int64_t *runs,int64_t *revoked_runs);
+#endif
 /* Mailbox send/edit/cancel, agents.interruptRun and agents.forkActive on a
  * separate SQLite connection. The latter accepts the ordinary agents.create
  * fields during a live model request and queues a branch from closed history.
@@ -395,21 +450,20 @@ char *dc_plan_feedback_request(dc_store *owner,const char *request_json);
  * text is limited to 65536 bytes. The request and owner are borrowed during the
  * call; retain the owner and its process lease until return. Returns an owned
  * JSON reply (dc_free), or NULL if the request or database cannot be opened. */
-#ifdef __cplusplus
-extern "C"
-#endif
 char *dc_chat_draft_request(dc_store *owner,const char *request_json);
+/* 本机服务的受限收件箱回调。所有参数仅借用到返回，须保留对应写宿主。
+ * 服务队列可与运行线程并发。用独立 WAL 连接，不返回待发正文或其他身份内容。
+ * 自有结果用 dc_free 释放，拒绝或出错时返回 ok=false 或 NULL。 */
+char *dc_desktop_command_inbox(dc_store *owner,int root_fd,const char *request_json);
 /* Read-only source/trajectory WAL snapshot, safe alongside a synchronous run.
  * Uses no store pointer and never marks active runs interrupted. */
 char *dc_read_trajectory(const char *private_directory,const char *request_json);
-/* Read-only live local DTOs: trace status/segments/events/export, receipts,
- * grants, tool records, configuration inventory/mapping and chat.messages.
- * chat.messages accepts an optional nonnegative integer through cursor.
- * All effects/configuration mutations rejected. */
+/* 只读访问轨迹、回执、授权、工具、配置、会话和消息，可与写入线程并行。
+ * chats.list 按侧栏顺序返回当次快照的摘要，offset 默认 0，limit 默认 25、范围 1 到 100。
+ * 翻页期间如会话有更新应从头刷新。chat.messages 可传非负整数 through。
+ * 参数只借用到返回。失败返回错误 JSON 或 NULL，非空结果用 dc_free 释放。
+ * 不接受写入请求，带身份约束的宿主应调用 dc_read_identity_view。 */
 char *dc_read_view(const char *private_directory,const char *request_json);
-#ifdef __cplusplus
-extern "C" {
-#endif
 /* Trusted host identity boundary, separate from model/request JSON. The caller
  * supplies its authenticated current principal, never a model-selected value.
  * On the store's serial queue, access_error returns NULL on match or a borrowed
@@ -425,11 +479,12 @@ extern "C" {
  * inspect another identity's directory to classify arbitrary unknown IDs. */
 const char *dc_identity_access_error(dc_store *,const char *principal);
 char *dc_identity_knowledge_call(dc_store *,const char *principal,const char *request_json);
+/* 完整桌面宿主的本地知识库查询。只读独立连接，可与写者并发。宿主传入已核验的身份，
+ * 参数借用到返回，请求上限 65536 字节。返回自有 JSON，用 dc_free 释放。
+ * 拒绝写入和嵌入调用。失败返回 ok=false 或 NULL，不得改以其他身份重试。 */
+char *dc_read_identity_knowledge(const char *private_directory,const char *principal,const char *request_json);
 char *dc_read_identity_view(const char *private_directory,const char *principal,const char *request_json);
 char *dc_identity_credential_check(const char *private_directory,const char *reference);
-#ifdef __cplusplus
-}
-#endif
 /* Bounded project-relative UTF-8 preview; traverses no symlinks. No database
  * or runtime dependency. Owned JSON {path,sha256,text}, NULL on unsafe input. */
 char *dc_preview_file(const char *root,const char *relative_path);
@@ -470,6 +525,11 @@ char *dc_probe_model_capabilities(dc_store *,const char *id,int64_t registry_rev
  * or resource guarantee. Existing declaration arithmetic remains authoritative. */
 char *dc_confirm_model_deployment(dc_store *,const char *id,int64_t registry_revision,
     const char *declaration_json);
+struct json_object;
+/* 宿主在写凭据前校验完整的服务商公开配置。只读借用至返回，不联网，
+ * 对互不共享的对象可并发调用。1 为合法，0 为校验或分配失败。
+ * 不代替 config.save 对整体注册表、活动路由、修订号的提交校验。 */
+int dc_config_provider_valid(struct json_object *);
 /* Explicit minimal text generation, separate from inventory, chat and tools.
  * Public provider DTO includes testModel and versioned credential reference;
  * borrowed key is never persisted. Same serialized-store rule as dc_run.
@@ -490,4 +550,7 @@ char *dc_observe_model_reference_price(dc_store *,const char *id,int64_t registr
  * revision. Uses the store's serialized queue and performs no observation or
  * writes. Result uses the configuration reply format and is freed by dc_free. */
 char *dc_read_model_reference_price(dc_store *,const char *id,int64_t registry_revision);
+#ifdef __cplusplus
+}
+#endif
 #endif

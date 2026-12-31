@@ -7,7 +7,7 @@
 
 Dunlin C 是参考 DeepSeek Harness（DSH）组件结构与「一切皆组件」设计思想、用 C11 实现的多平台 Agent。
 兼容验证固定在 [基线](baseline.md) 记录的版本，后续版本单独验收。选择 C 而不是直接使用 DSH 的原因：
-望仔宿主是 Jetson Nano（内存受限），必须有一个可裁剪、低开销的核心；
+资源有限的嵌入式宿主需要控制内存，因此核心需要支持裁剪；
 后续还要与 ROS2 机器人系统对接，需要原生 C ABI 的插件通路。
 
 设计目标（不代表以下完整能力已验收）：
@@ -40,6 +40,8 @@ Dunlin C 是参考 DeepSeek Harness（DSH）组件结构与「一切皆组件」
 字段仅为机器人平台保留，注释为 `reserved: robot platform routing`。除机器人平台外，任何平台都不开放家庭路由入口。
 本阶段只做多用户身份切换。
 
+macOS 开发版的 [访客身份 v1](multi-user.md) 是仅限文字对话的用户角色，按请求绑定独立数据域。访客没有命令权限。宿主候选仅供推荐，不随桌面全局选择切换。
+
 当前 `modules/identity` 提供的是本地身份目录、单写租约与 epoch 切换，
 本阶段要把它补完整：
 
@@ -71,7 +73,6 @@ Dunlin C 是参考 DeepSeek Harness（DSH）组件结构与「一切皆组件」
    - 蓝牙 Mesh 插件：对接天猫精灵、HomeKit、米家/小爱同学等基于
      相关家庭中枢；实际协议、网关与平台授权逐项确认后接入三方设备。
    - ROS2 数据链路插件：打通机器人系统数据链路。
-   - 望仔人偶插件：把 HomeView 中制作的人偶能力移植到各平台 Agent。
 
 ## 五、执行边界与沙箱策略
 
@@ -81,9 +82,12 @@ Dunlin C 是参考 DeepSeek Harness（DSH）组件结构与「一切皆组件」
 | --- | --- | --- |
 | macOS 主 App | 否 | 仅 `network.client` 与 keychain 访问组 |
 | 命令子进程 `ProjectCommandRunner` | **是** | App Sandbox + user-selected 读写 + 工具链只读例外 |
-| Workspace Guest | 独立来宾边界 | 可选的封存执行环境，验收与本机 helper 分列 |
 
-这是主动决策，不是待补齐的缺口。命令无法执行时，先查 helper 签名与
+macOS 项目命令只走本机签名 helper。宿主核对聊天权限、工作区绑定及组件签名，
+在私有工作树中执行，校验后写回。旧命令配置不再加载，操作日志沿用原位置，
+避免历史任务重放。独立 Command 缺少执行器时拒绝进程请求。
+
+命令无法执行时，先查 helper 签名与
 helper 是否随包分发，**不得以"去掉沙箱"作为解法**。
 
 实际配置以 `ProjectCommandRunner.entitlements` 和 `DunlinCopilot.entitlements`
@@ -109,8 +113,7 @@ Agent（主 App 中的共享 C 核心） → 插件工具接口 → 桥接进程
 
 - macOS Copilot：当前主战场，先于其他平台完成核心体验闭环
   （运行中排队、live 权限、Data Protection 凭据、沙箱纠错、自动续跑）。
-- Ubuntu 18.04 / 24.04：望仔宿主与 GTK 客户端；18.04 是望仔魔改基线，
-  必须与 24.04 分列验收；Jetson Nano 实机为准。
+- Ubuntu 18.04 / 24.04：GTK 客户端。两版分列验收。
 - ESP32：同一份 kernel.c，串口外壳 + 设备 Agent（HTTP 远程模型，
   不在 MCU 跑大模型）；蓝牙 Mesh 插件落板后成为家庭设备接入端。
 - Windows：已有部分平台底座，完整桌面仍未交付，当前 macOS 收口不扩展该范围。
@@ -126,7 +129,7 @@ Agent（主 App 中的共享 C 核心） → 插件工具接口 → 桥接进程
 4. 凭据存储策略：Data Protection Keychain + 请求路径禁交互
    （permissions.md「macOS 模型凭据」）。
 5. 插件三类边界成文（reusable-components.md + 本页）。
-6. 平台优先级与望仔宿主地位成文（本页第六节、dsh-gap-roadmap.md）。
+6. 平台优先级与宿主边界成文（本页第六节、dsh-gap-roadmap.md）。
 
 ### 2026-12-06 修订
 

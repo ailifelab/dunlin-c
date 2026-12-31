@@ -36,6 +36,13 @@ class Peer(http.server.BaseHTTPRequestHandler):
    data=json.dumps(reply).encode()
    if mode in ('sse','sse-field-padding'):
     data=b': keepalive\n\nevent: message\nid: own\ndata: '+data+b'\n\n'
+   if method=='tools/call':
+    if mode in ('json-limit','json-over'):
+     data=data.ljust(1048576 + (mode=='json-over'), b' ')
+    if mode=='json-nul':data+=b'\x00'
+    if mode=='sse-pair':
+     data=(b'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+           b'data: '+data+b'\n\n')
    if mode=='bad-content':data=b'not JSON'
    if mode=='early-hints':
     self.wfile.write(b'HTTP/1.1 103 Early Hints\r\nMcp-Session-Id: interim\r\n'
@@ -43,6 +50,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
    if mode=='trailers':self.protocol_version='HTTP/1.1'
    content_type={
     'sse':'text/event-stream',
+    'sse-pair':'text/event-stream' if method=='tools/call' else 'application/json',
     'sse-field-padding':'\tTeXt/EvEnT-StReAm \t; charset=utf-8\t',
     'json-field-padding':'\tapplication/json \t',
     'json-padded-suffix':'application/json \t extra',
@@ -69,6 +77,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
                      b'Mcp-Session-Id: trailing\r\nContent-Type: text/event-stream\r\n\r\n')
     return
    self.send_header('Content-Length',str(len(data)));self.end_headers()
+   if len(data)>=1048576 or mode=='sse-pair':
+    self.wfile.write(data)
+    return
    # Split the SSE field and UTF-8 JSON across arbitrary network chunks.
    for i in range(0,len(data),7):self.wfile.write(data[i:i+7]);self.wfile.flush()
   except (BrokenPipeError,ConnectionResetError):pass
@@ -78,10 +89,10 @@ class Server(socketserver.ThreadingMixIn,http.server.HTTPServer):
 server=Server(('127.0.0.1',0),Peer);threading.Thread(target=server.serve_forever,daemon=True).start()
 url=f'http://127.0.0.1:{server.server_port}/mcp'.encode();headers=(S*2)(b'Authorization: Bearer PUBLIC_FIXTURE',None)
 success=['json','sse','early-hints','trailers','json-field-padding','sse-field-padding','session-field-padding',
-         'json-quoted-comma']
+         'json-quoted-comma','json-limit','sse-pair']
 initialization_failures=['redirect','bad-content','json-padded-suffix','session-interior-tab',
                          'duplicate-content-type','combined-content-type']
-modes=[*success,'disconnect','timeout','changed-session','malformed-error','null-method-response','effect-duplicate-content-type',
+modes=[*success,'json-over','json-nul','disconnect','timeout','changed-session','malformed-error','null-method-response','effect-duplicate-content-type',
        *initialization_failures]
 selected=sys.argv[2:] or modes
 assert all(case in modes for case in selected),selected
@@ -101,6 +112,11 @@ for mode in selected:
   rc=lib.dc_mcp_call(client,b'owned_effect',b'{}',C.byref(control),C.byref(result));assert rc==(0 if mode in success else 7),(mode,rc)
   if result:assert json.loads(C.string_at(result))['content'][0]['text']=='owned HTTP result';allocator.free(result)
   assert effects==before+1
+  if mode=='sse-pair':
+   lib.dc_mcp_stale.argtypes=[P]
+   assert lib.dc_mcp_stale(client)==1
+   assert lib.dc_mcp_call(client,b'owned_effect',b'{}',C.byref(control),C.byref(P()))!=0
+   assert effects==before+1
   if rc:assert lib.dc_mcp_call(client,b'owned_effect',b'{}',C.byref(control),C.byref(P()))!=0 and effects==before+1
   print('PASS',mode,flush=True)
  finally:lib.dc_mcp_close(client)

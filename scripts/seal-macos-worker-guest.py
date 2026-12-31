@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
 from macos_workspace_runner import WORKER, helper_file, seal_helper, verify_helper
@@ -31,7 +32,10 @@ def stage(app, kernel, base):
             temporary.unlink(missing_ok=True)
 
     install(WORKER.image_names[0], kernel)
-    install(WORKER.image_names[1], base)
+    # 与 Xcode 共用基础镜像转换和原子替换，助手及清单仍由本入口独立核验。
+    tool = Path(__file__).resolve().with_name("macos-workspace-helper-seal.sh")
+    subprocess.run(["/bin/sh", tool, "--install-ramdisk", base, resources / WORKER.image_names[1]],
+                   check=True)
     seal_helper(app, WORKER)
 
 

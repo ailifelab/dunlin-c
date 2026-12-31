@@ -10,6 +10,7 @@ typedef struct {
     const char *identity;
 } dc_web_search_context;
 int dc_web_search_schema(dc_store *);
+int dc_web_search_valid_key(const char *key);
 int dc_web_search_resolve_host(dc_store *,dc_web_search_host *);
 
 /* The project dispatcher performs admission and grants before calling. */

@@ -100,6 +100,12 @@ typedef struct {
         struct json_object *,struct json_object *,const dunlin_model_events *,
         struct json_object **,char *,size_t);
 } dunlin_context_projector_v1;
+#ifdef __APPLE__
+/* 仅空闲时注册，失败返回 0。宿主上下文借用至撤销或关闭。
+ * 模型线程仅可改写新提案，工具目录只读，两者借用至回调返回，禁止派发。 */
+typedef void (*dunlin_proposal_router)(void *,struct json_object *,struct json_object *,unsigned);
+int dunlin_set_proposal_router(dunlin_runtime *,dunlin_proposal_router,void *);
+#endif
 int dunlin_set_context_projector(dunlin_runtime *,const dunlin_context_projector_v1 *);
 /* Optional idle-only host recovery, borrowed through close. After a provider
  * rejects the input context, receive the exact attempted view (borrowed) and
@@ -107,6 +113,7 @@ int dunlin_set_context_projector(dunlin_runtime *,const dunlin_context_projector
  * model step. The callback must preserve tool pairing and must not modify the
  * canonical history or execute tools. NULL disables the callback. */
 int dunlin_set_context_recovery(dunlin_runtime *,const dunlin_context_projector_v1 *);
+int dunlin_set_image_offload(dunlin_runtime *, int (*offload)(void *, unsigned), void *user);
 /* Optional idle-only, default off; table/user borrowed until reset or close.
  * Called synchronously on the turn's thread, never concurrently on this runtime.
  * eligible returns 1 for the host's text-only continuation domain, 0 to retain
@@ -147,6 +154,7 @@ int dunlin_set_step_input(dunlin_runtime *,const ah_step_input_v1 *);
 int dunlin_set_approved_effects(dunlin_runtime *,const ah_approved_effects_v1 *);
 /* Idle-only, borrowed until replaced or runtime close; NULL disables. Requires a valid
  * service and builtin or explicit compatible loop.reservation@1 capability.
+ * The v2 effect-window service requires the builtin reservation handlers.
  * Failure leaves the old binding unchanged; callers must check the result.
  * Never falls back to an unreserved run when configured. */
 int dunlin_set_tool_reservation(dunlin_runtime *,const ah_tool_reservation_v1 *);

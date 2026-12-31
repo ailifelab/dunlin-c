@@ -90,7 +90,7 @@ def basics(c):
     assert c.execute(['doctor'])['model_configured']
     assert c.execute(['plugins'])
     assert {t['function']['name'] for t in c.execute(['tools'])} == {
-        'echo', 'calc', 'read_file', 'write_file', 'exec', 'http_get'}
+        'echo', 'calc', 'read_file', 'write_file', 'exec', 'http_get', 'shell'}
     for stream in [False, True]:
         c.configure(stream=stream)
         for prompt, reply in [('single', 'results=你好'), ('multiple', 'results=你好|42'),
@@ -115,7 +115,12 @@ def turn_boundary(c):
     assert c.run('single', session=session)['text'] == 'results=你好'
     completed = json.loads(checkpoint.read_text())['messages']
     assert [m['role'] for m in completed] == ['user', 'assistant', 'tool', 'assistant']
+    start = len(c.server.prompts)
     assert c.run('output-length', 4, session=session)['status'] == 'budget'
+    requests = c.server.prompts[start:]
+    assert len(requests) == 3 and requests[0] == 'output-length', requests
+    assert all(p.startswith('Continue the preceding assistant answer') for p in requests[1:])
+    assert 'Continue the preceding assistant answer' not in checkpoint.read_text()
     assert c.run('write', 3, session=session)['status'] == 'denied'
     c.configure(max_rounds=1)
     partial = c.run('multiple', 4, session=session, events=True)
@@ -604,7 +609,7 @@ def argument_repair(c):
     print('PASS ordinary paired argument recovery, third identical failure stop, full prior history, tool changes, prose, fresh IDs, denial, budgets and legacy sent recovery')
 
 
-def local_tasks(c):
+def required_tools(c):
     for stream in [True, False]:
         c.configure(stream=stream,system_prompt="Use tools for local tasks.",max_tokens=96)
         args=['--require-tool','echo','run']
@@ -677,6 +682,10 @@ def local_tasks(c):
         if proc.poll() is None: proc.kill(); proc.wait()
         os.close(master)
     print('PASS required tool omission, single same-turn retry, repeated omission, wrong tool, exact approval, crash and round limit; /tool ends at next greeting')
+
+
+def local_tasks(c):
+    required_tools(c)
     c.configure(enabled_tools=['shell'])
     assert c.run('shell-error',3)['status']=='denied'
     assert pty_turn(c,'shell-error','shell-nonzero') == 'results=exit_code=201\nobserved-error'
@@ -689,21 +698,45 @@ def local_tasks(c):
     print('PASS named first tool, wire tool_choice, blocked fabricated text/wrong tool with no streamed or stored answer, per-turn scope, shell denial, approved nonzero exit and stderr feedback')
 
 
-def errors(c):
+def rejected_arguments(c, prompt, detail):
+    # A legitimate explanation may complete the turn. The tool never ran.
+    for retry in (False, True):
+        request = ('retry-id ' if retry else '') + prompt
+        count = c.server.prompts.count(request)
+        rows = c.run(request, 1 if retry else 0, events=True)
+        assert c.server.prompts.count(request) == count + 2, rows
+        assert [r['data'] for r in rows if r.get('event') == 'tool.invalid_arguments'] == ['id-0']
+        assert not any(r.get('event') == 'tool.start' for r in rows), rows
+        state = json.loads((c.root/'sessions'/(rows[-1]['session']+'.json')).read_text())
+        tool, = [m for m in state['messages'] if m['role'] == 'tool']
+        assert tool['tool_call_id'] == 'id-0' and detail in tool['content']
+        assert 'This tool did not run' in tool['content']
+        if retry:
+            assert rows[-1]['status'] == 'failed', rows
+        else:
+            assert rows[-1]['text'] == 'results=' + tool['content'], rows
+
+
+def execute_literal(c):
+    assert c.run('exec')['text']=='results=literal;$(not-run)\n'
+
+
+def errors(c, check_exec=execute_literal):
     for stream in [True, False]:
         c.configure(stream=stream)
-        for prompt, code in [('unknown',1), ('invalid_args',1), ('bad_args_json',1), ('duplicate',1),
+        rejected_arguments(c, 'invalid_args', 'calc.a must be a finite JSON number')
+        rejected_arguments(c, 'bad_args_json', 'valid JSON with unique keys')
+        for prompt, code in [('unknown',1), ('duplicate',1),
                              ('malformed',1), ('rate',1), ('unsupported',1), ('redirect',1), ('disconnect',1),
                              ('exec-effect',3), ('write',3)]:
             old = c.server.prompts.count(prompt)
             r = c.run(prompt, code)
-            expected = 2 if prompt in ('invalid_args','bad_args_json') else 1
-            assert c.server.prompts.count(prompt) == old + expected
+            assert c.server.prompts.count(prompt) == old + 1
             if prompt == 'rate': assert '429' in r['text'], r
             if prompt == 'redirect': assert '307' in r['text'], r
         assert not (c.work / 'created').exists()
         assert not (c.work / 'denied-exec-effect').exists()
-        assert c.run('exec')['text']=='results=literal;$(not-run)\n'
+        check_exec(c)
     c.configure(stream=True)
     assert 'SSE' in c.run('truncated', 1)['text']
     c.configure(timeout_ms=120)
@@ -732,7 +765,9 @@ def errors(c):
     (c.work / 'safe').write_text('inside')
     (c.work / 'escape').symlink_to(c.cfg)
     assert c.run('file safe')['text'] == 'results=inside'
-    for target in ['../config.json','escape','/etc/passwd']: c.run('file ' + target, 1)
+    for target in ['../config.json', '/etc/passwd']:
+        rejected_arguments(c, 'file ' + target, 'authorized basename')
+    assert 'regular file' in c.run('file escape', 1)['text']
     c.configure()
     del c.env['DUNLIN_TEST_BEARER']
     assert 'credential' in c.run('single', 1)['text']
@@ -747,6 +782,9 @@ def tls_failure(c):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     srv = MockServer()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # 一次性证书无需会话票据，避免旧版服务端把客户端拒绝证书后的断开误报为请求错误。
+    if hasattr(ctx, 'num_tickets'):
+        ctx.num_tickets = 0
     ctx.load_cert_chain(cert,key)
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -959,7 +997,7 @@ def compact_parallel(c, crash=False):
     print('PASS Compact Command normal path: persisted read attempts, ordered receipts, exact one-shot approval and denial without a file write')
 
 
-def recovery(c):
+def model_recovery(c):
     c.configure()
     signal_model(c, 'cancel', signal.SIGINT)
     signal_model(c, 'kill_model', signal.SIGKILL)
@@ -967,6 +1005,10 @@ def recovery(c):
     assert c.execute(['resume'],session='kill_model')['text'] == 'reply:kill_model'
     assert pty_turn(c, 'write', 'writeok') == 'results=written'
     assert (c.work / 'created').read_text() == 'approved'
+
+
+def recovery(c):
+    model_recovery(c)
     assert 'literal;$(not-run)' in pty_turn(c,'exec','execok',requires_approval=False)
     pty_turn(c, 'crash_tool','unknown-effect', crash=True)
     n = len(c.server.prompts)

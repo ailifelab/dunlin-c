@@ -44,7 +44,7 @@ import UniformTypeIdentifiers
       let height = Double(rect.height) * scale
       guard width.isFinite, height.isFinite, width > 0, height > 0 else {
         self.finish(.failure(NSError(domain: "DunlinCapture", code: 1,
-          userInfo: [NSLocalizedDescriptionKey: "所选窗口或屏幕暂不可捕获。请重新选择。"])))
+          userInfo: [NSLocalizedDescriptionKey: appText("screenshot_capture.selected_window_screen_1bcc638f6")])))
         return
       }
       let ratio = min(1, 1024 / max(width, height))
@@ -59,7 +59,7 @@ import UniformTypeIdentifiers
         if let error { Task { @MainActor in self.finish(.failure(error)) }; return }
         guard let image = output?.sdrImage else {
           Task { @MainActor in self.finish(.failure(NSError(domain: "DunlinCapture", code: 2,
-            userInfo: [NSLocalizedDescriptionKey: "系统没有返回截图。原聊天保持不变。"]))) }
+            userInfo: [NSLocalizedDescriptionKey: appText("screenshot_capture.system_does_return_5949748b8")]))) }
           return
         }
         let data = NSMutableData()

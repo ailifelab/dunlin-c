@@ -24,11 +24,13 @@ static void scope(CFDictionaryRef query, int data_protection) {
     assert(CFEqual(CFDictionaryGetValue(query,kSecAttrService),
         data_protection ? CFSTR("fixture.modern") : CFSTR("fixture.legacy")));
     if (data_protection) {
+        assert(!CFDictionaryContainsKey(query,kSecMatchSearchList));
         assert(CFDictionaryGetValue(query,kSecUseDataProtectionKeychain) == kCFBooleanTrue);
         assert(CFDictionaryGetValue(query,kSecAttrSynchronizable) == kCFBooleanFalse);
         assert(CFEqual(CFDictionaryGetValue(query,kSecAttrAccessGroup),CFSTR("fixture.group")));
         assert(CFEqual(CFDictionaryGetValue(query,kSecUseAuthenticationContext),CFSTR("fixture.context")));
     } else {
+        assert(CFDictionaryContainsKey(query,kSecMatchSearchList));
         assert(!CFDictionaryContainsKey(query,kSecAttrAccessGroup));
     }
 }

@@ -1,7 +1,43 @@
 // Owner-bound fetch/WebSocket bridge, shared by native WebKit and DOM tests.
 import {sha256} from '@noble/hashes/sha2.js'
+declare const __DUNLIN_MACOS__:boolean
+const mac=typeof __DUNLIN_MACOS__!=='undefined'&&__DUNLIN_MACOS__
 export type NativeRequest=(method:string,args:Record<string,unknown>)=>Promise<any>
-export function installTransport(request:NativeRequest){
+// 仅对已核对的市场 1.73.15 目录预读生效。原版会在离开发现页后继续
+// 逐批检查整个目录。让尚未提交的批次等到卡片重新可见，保留原顺序和回执。
+function marketDiscovery(){
+ const waiting=new Set<()=>void>()
+ let disposed=false
+ const visible=()=>Boolean(document.querySelector(
+  '[data-dunlin-workbench="dshmarket"] .nUhMVa_tabs > button.nUhMVa_tab:first-child.nUhMVa_on,'+
+  '[data-dunlin-workbench="dshmarket"] .nUhMVa_card'))
+ const flush=()=>{if(disposed||visible())for(const resume of [...waiting])resume()}
+ const observer=new MutationObserver(flush)
+ const close=()=>{disposed=true;observer.disconnect();flush();window.removeEventListener('pagehide',close)}
+ window.addEventListener('pagehide',close,{once:true})
+ return {
+  close,
+  async ready(signal?:AbortSignal){
+   const aborted=()=>new DOMException('Aborted','AbortError')
+   if(disposed||signal?.aborted)throw aborted()
+   if(visible())return
+   await new Promise<void>((resolve,reject)=>{
+    const resume=()=>{
+     waiting.delete(resume)
+     if(!waiting.size)observer.disconnect()
+     signal?.removeEventListener('abort',resume)
+     if(disposed||signal?.aborted)reject(aborted())
+     else resolve()
+    }
+    waiting.add(resume)
+    signal?.addEventListener('abort',resume,{once:true})
+    if(waiting.size===1)observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['class']})
+   })
+  }
+ }
+}
+export function installTransport(request:NativeRequest,packageDigest?:string){
+ const discovery=mac&&packageDigest==='5582eb368c2145f21471e50d18a0f3d6da9b7c9572c19b5c98cd977bee02627e'?marketDiscovery():undefined
  const originalFetch=globalThis.fetch,OriginalSocket=globalThis.WebSocket,OriginalSource=globalThis.EventSource,originalSubmit=HTMLFormElement.prototype.submit,originalAnchorClick=HTMLAnchorElement.prototype.click
  const channels=new Set<any>(),pending=new Set<string>(),blobs=new Map<string,Blob>();let blobBytes=0;const originalCreate=URL.createObjectURL,originalRevoke=URL.revokeObjectURL;let closed=false
  const clipboardDescriptor=Object.getOwnPropertyDescriptor(navigator,'clipboard')
@@ -28,10 +64,41 @@ export function installTransport(request:NativeRequest){
  const base64=(bytes:Uint8Array)=>{const chunks=[];for(let i=0;i<bytes.length;i+=32768)chunks.push(String.fromCharCode(...bytes.subarray(i,i+32768)));return btoa(chunks.join(''))}
  function sameOwner(input:string|URL){const url=new URL(String(input),location.href);if(url.protocol!==location.protocol||url.host!==location.host||url.username||url.password)throw Error('External plugin URL refused');return url.pathname+url.search}
  async function responseBytes(value:any){
-  if(value.bodyHandle){const parts:Uint8Array[]=[];try{if(value.bytes>16777216)throw Error('Response too large');for(let offset=0;offset<value.bytes;offset+=98304){const part=await request('http.body',{id:value.bodyHandle,offset});parts.push(Uint8Array.from(atob(part.base64),x=>x.charCodeAt(0)))}}finally{await request('http.body',{id:value.bodyHandle,release:true})}return new Blob(parts)}
+  if(value.bodyHandle){
+   const parts:Uint8Array[]=[]
+   try{
+    if(mac&&(!Number.isSafeInteger(value.bytes)||value.bytes<1||value.bytes>16777216))throw Error('Invalid response size')
+    for(let offset=0;offset<value.bytes;offset+=98304){
+     const part=await request('http.body',{id:value.bodyHandle,offset})
+     const bytes=Uint8Array.from(atob(part.base64),x=>x.charCodeAt(0))
+     if(mac&&bytes.length!==Math.min(98304,value.bytes-offset))throw Error('Incomplete response')
+     parts.push(bytes)
+    }
+   }finally{await request('http.body',{id:value.bodyHandle,release:true})}
+   const blob=new Blob(parts)
+   if(!mac||value.gzipBytesDecoded===undefined)return blob
+   // 只还原宿主显式标记的传输数据，按块核对解压后长度。
+   const size=value.gzipBytesDecoded
+   if(!Number.isSafeInteger(size)||size<=16777216||size>67108864)throw Error('Invalid decoded size')
+   const reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader()
+   const result=new Uint8Array(size)
+   let offset=0
+   try{
+    for(;;){
+     const chunk=await reader.read()
+     if(chunk.done)break
+     result.set(chunk.value,offset)
+     offset+=chunk.value.length
+    }
+   }finally{await reader.cancel()}
+   if(offset!==size)throw Error('Incomplete compressed response')
+   return result
+  }
   return value.bodyBase64?Uint8Array.from(atob(value.bodyBase64),x=>x.charCodeAt(0)):JSON.stringify(value.body)
  }
  globalThis.fetch=async(input:any,init:any={})=>{
+  const source=mac&&input instanceof Request?new Request(input,init):undefined
+  if(source)init={method:source.method,signal:source.signal,headers:source.headers}
   if(closed)throw Error('Plugin surface closed');if(init.signal?.aborted)throw new DOMException('Aborted','AbortError')
   const address=typeof input==='string'||input instanceof URL?String(input):input.url,parsed=new URL(address,location.href),method=init.method??(input instanceof Request?input.method:'GET')
   if(['data:','blob:'].includes(parsed.protocol)){
@@ -48,15 +115,32 @@ export function installTransport(request:NativeRequest){
   const url=sameOwner(address);if(url.startsWith('/dunlin-assets/tldraw/5.3.0/')){if(method!=='GET')throw Error('Static asset method refused');const value=await request('native.asset.read',{path:parsed.pathname});return new Response(Uint8Array.from(atob(value.base64),c=>c.charCodeAt(0)),{headers:{'content-type':value.type}})}
   let body:any={};let bodyBase64:string|undefined,contentType:string|undefined;
   const headers=new Headers(init.headers??{});const profile=headers.get('x-dsh-vault-profile');const safeHeaders=profile&&/^[A-Za-z0-9_-]{8,128}$/.test(profile)?{'x-dsh-vault-profile':profile}:{};const raw=init.body
-  if(raw instanceof URLSearchParams){const bytes=new TextEncoder().encode(raw.toString());if(bytes.length>16777216)throw Error('Upload exceeds 16 MiB');bodyBase64=base64(bytes);contentType='application/x-www-form-urlencoded'}
+  if(mac&&raw==null&&!source?.body&&method!=='GET'&&method!=='HEAD'){
+   // 空正文与包含空对象的 JSON 在插件签名和解析时语义不同。
+   bodyBase64=''
+  }
+  else if(source?.body){
+   // Request 的正文只读取一次，保留字节而不重新序列化 JSON。
+   const bytes=new Uint8Array(await source.arrayBuffer())
+   if(bytes.length>16777216)throw Error('Request exceeds 16 MiB')
+   if(init.signal.aborted)throw new DOMException('Aborted','AbortError')
+   bodyBase64=base64(bytes)
+   contentType=headers.get('content-type')?.split('; charset=')[0]??'application/octet-stream'
+  }
+  else if(raw instanceof URLSearchParams){const bytes=new TextEncoder().encode(raw.toString());if(bytes.length>16777216)throw Error('Upload exceeds 16 MiB');bodyBase64=base64(bytes);contentType='application/x-www-form-urlencoded'}
   else if(raw instanceof FormData){const encoded=new Response(raw);contentType=encoded.headers.get('content-type')??undefined;const bytes=new Uint8Array(await encoded.arrayBuffer());if(bytes.length>16777216)throw Error('Upload exceeds 16 MiB');bodyBase64=base64(bytes)}
   else if(raw!=null){if(typeof raw==='string'){try{body=JSON.parse(raw)}catch{bodyBase64=btoa(unescape(encodeURIComponent(raw)));contentType='application/octet-stream'}}else if(raw instanceof Blob||raw instanceof ArrayBuffer||ArrayBuffer.isView(raw)){const bytes=raw instanceof Blob?new Uint8Array(await raw.arrayBuffer()):ArrayBuffer.isView(raw)?new Uint8Array(raw.buffer,raw.byteOffset,raw.byteLength):new Uint8Array(raw);if(bytes.length>16777216)throw Error('Upload exceeds 16 MiB');bodyBase64=base64(bytes);const type=headers.get('content-type')??(raw instanceof Blob?raw.type:'');contentType=/^image\/(?:png|jpeg|webp|gif)$/.test(type)?type:'application/octet-stream'}else throw Error('Unsupported request body')}
   if(raw!=null&&!bodyBase64){const bytes=new TextEncoder().encode(JSON.stringify(body));if(bytes.length>73728){if(bytes.length>16777216)throw Error('Request exceeds 16 MiB');bodyBase64=base64(bytes);contentType='application/json'}}
   let value;
+  const responseOptions=mac&&typeof DecompressionStream!=='undefined'?{acceptGzip:true}:{}
+  if(discovery&&url==='/dsh-market/discovery-compatibility'&&method==='POST'&&bodyBase64===undefined&&Array.isArray(body?.packages)){
+   await discovery.ready(init.signal)
+   if(closed||init.signal?.aborted)throw new DOMException('Aborted','AbortError')
+  }
   if(bodyBase64&&bodyBase64.length>98304){
-   const bytes=Uint8Array.from(atob(bodyBase64),x=>x.charCodeAt(0));const digest=Array.from(sha256(bytes),b=>b.toString(16).padStart(2,'0')).join('');const upload=await request('http.upload.begin',{url,method:init.method??'POST',contentType,bytes:bytes.length,sha256:digest,headers:safeHeaders});
+   const bytes=Uint8Array.from(atob(bodyBase64),x=>x.charCodeAt(0));const digest=Array.from(sha256(bytes),b=>b.toString(16).padStart(2,'0')).join('');const upload=await request('http.upload.begin',{url,method:init.method??'POST',contentType,bytes:bytes.length,sha256:digest,headers:safeHeaders,...responseOptions});
    try{for(let offset=0;offset<bytes.length;offset+=49152){if(init.signal?.aborted)throw new DOMException('Aborted','AbortError');await request('http.upload.append',{id:upload.id,offset,base64:base64(bytes.subarray(offset,offset+49152))})}value=await request('http.upload.commit',{id:upload.id})}finally{await request('http.upload.release',{id:upload.id}).catch(()=>{})}
-  }else value=await request('http',{method:init.method??'GET',url,body,headers:safeHeaders,...(bodyBase64?{bodyBase64,contentType}:{})});value=await terminal(value,init.signal);if(init.signal?.aborted)throw new DOMException('Aborted','AbortError');
+  }else value=await request('http',{method:init.method??'GET',url,body,headers:safeHeaders,...responseOptions,...(bodyBase64!==undefined?{bodyBase64,contentType}:{})});value=await terminal(value,init.signal);if(init.signal?.aborted)throw new DOMException('Aborted','AbortError');
   return new Response([204,205,304].includes(value.status)?null:await responseBytes(value),{status:value.status,headers:value.headers})
  }
  async function save(blob:Blob,name:string){
@@ -101,5 +185,5 @@ export function installTransport(request:NativeRequest){
  globalThis.EventSource=Source as any
  globalThis.WebSocket=Socket as any
  ;(globalThis as any).__DSH_TRANSPORT__={streamBaseUrl:'http://surface/'}
- return ()=>{if(closed)return;closed=true;if(clipboardDescriptor)Object.defineProperty(navigator,'clipboard',clipboardDescriptor);else delete (navigator as any).clipboard;for(const url of blobs.keys())originalRevoke.call(URL,url);blobs.clear();blobBytes=0;URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;document.removeEventListener('click',downloadClick,true);HTMLFormElement.prototype.submit=originalSubmit;HTMLAnchorElement.prototype.click=originalAnchorClick;for(const id of pending)void request('http.pending',{id,release:true}).catch(()=>{});pending.clear();for(const channel of [...channels])channel.close();globalThis.fetch=originalFetch;globalThis.WebSocket=OriginalSocket;globalThis.EventSource=OriginalSource}
+ return ()=>{if(closed)return;closed=true;discovery?.close();if(clipboardDescriptor)Object.defineProperty(navigator,'clipboard',clipboardDescriptor);else delete (navigator as any).clipboard;for(const url of blobs.keys())originalRevoke.call(URL,url);blobs.clear();blobBytes=0;URL.createObjectURL=originalCreate;URL.revokeObjectURL=originalRevoke;document.removeEventListener('click',downloadClick,true);HTMLFormElement.prototype.submit=originalSubmit;HTMLAnchorElement.prototype.click=originalAnchorClick;for(const id of pending)void request('http.pending',{id,release:true}).catch(()=>{});pending.clear();for(const channel of [...channels])channel.close();globalThis.fetch=originalFetch;globalThis.WebSocket=OriginalSocket;globalThis.EventSource=OriginalSource}
 }

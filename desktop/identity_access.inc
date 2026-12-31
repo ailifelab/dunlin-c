@@ -37,12 +37,14 @@ static struct json_object *identity_credential_check(dc_store *s,struct json_obj
   "UNION ALL SELECT 1 FROM knowledge_meta k,configuration_registry c,json_each(c.models) m "
   "WHERE k.key='owner' AND length(k.value)>0 AND COALESCE(json_extract(m.value,'$.credentialID'),json_extract(m.value,'$.providerID'),json_extract(m.value,'$.id'))=?1 LIMIT 1";
  if(valid&&sqlite3_prepare_v2(s->db,query,-1,&q,NULL)==SQLITE_OK){
-  sqlite3_bind_text(q,1,reference,-1,SQLITE_TRANSIENT);rc=sqlite3_step(q);
+  rc=sqlite3_bind_text(q,1,reference,-1,SQLITE_TRANSIENT);
+  if(rc==SQLITE_OK)rc=sqlite3_step(q);
  }
  sqlite3_finalize(q);
  struct json_object *reply=json_object_new_object();if(!reply)return NULL;
  json_object_object_add(reply,"ok",json_object_new_boolean(rc==SQLITE_ROW));
+ /* 绑定或查询中断时继续拒绝读取，但不能把存储故障报成身份不匹配。 */
  if(rc!=SQLITE_ROW)json_object_object_add(reply,"error",json_object_new_string(
-  rc==SQLITE_ERROR&&valid?"identity_storage_error":"identity_credential_denied"));
+  valid&&rc!=SQLITE_DONE?"identity_storage_error":"identity_credential_denied"));
  return reply;
 }

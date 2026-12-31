@@ -52,17 +52,27 @@ static const char *source_config_apply(dc_store *s,J *root){
  }
  if(!error&&!sql(s,"COMMIT"))error="storage_error";if(error)sql(s,"ROLLBACK");return error;
 }
-static const char *source_config_sync(dc_store *s){
+/* 缺文件与文件损坏必须分开。只有写者可把缺失的配置从数据库导出。 */
+static const char *source_config_read(dc_store *s,J **out){
+ *out=NULL;
  char path[PATH_MAX];if(!source_path(s,path))return "source_config_path_invalid";
  int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
- if(fd<0){if(errno!=ENOENT)return "source_config_unreadable";J *root=source_config_snapshot(s);const char *error=root?source_config_write(s,root):"source_config_invalid";json_object_put(root);return error;}
+ if(fd<0)return errno==ENOENT?NULL:"source_config_unreadable";
  struct stat info;int valid=fstat(fd,&info)==0&&S_ISREG(info.st_mode)&&info.st_uid==geteuid()&&info.st_size>0&&(uint64_t)info.st_size<=SOURCE_CONFIG_LIMIT;
  if(!valid){close(fd);return "source_config_invalid";}
  size_t length=(size_t)info.st_size,used=0;char *raw=malloc(length+1);if(!raw){close(fd);return "out_of_memory";}
  while(used<length){ssize_t n=read(fd,raw+used,length-used);if(n<0&&errno==EINTR)continue;if(n<=0)break;used+=(size_t)n;}
  char extra;ssize_t tail=read(fd,&extra,1);close(fd);raw[used]=0;
  J *root=used==length&&tail==0?dunlin_json_parse(raw,length):NULL;free(raw);
- const char *error=source_config_valid(root)?source_config_apply(s,root):"source_config_invalid";json_object_put(root);return error;
+ if(!source_config_valid(root)){json_object_put(root);return "source_config_invalid";}
+ *out=root;return NULL;
+}
+static const char *source_config_sync(dc_store *s){
+ J *root=NULL;const char *error=source_config_read(s,&root);
+ if(error)return error;
+ if(root)error=source_config_apply(s,root);
+ else{root=source_config_snapshot(s);error=root?source_config_write(s,root):"source_config_invalid";}
+ json_object_put(root);return error;
 }
 static const char *source_config_finish(dc_store *s){
  J *root=source_config_snapshot(s);const char *error=root?source_config_write(s,root):"source_config_invalid";json_object_put(root);

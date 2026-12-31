@@ -26,6 +26,10 @@ dc_worker *dc_extensions_ptc_open(dc_store *,int64_t,unsigned,uint64_t,const dc_
 /* The exclusive desktop owner calls this once after taking its process lease. */
 void dc_extensions_workflow_recover_homes(dc_store *);
 struct json_object *dc_extensions_request(dc_store *,struct json_object *,const dc_hooks *);
+/* 仅供独立只读连接同步查询，不能借用写宿主的运行状态或已有事务。
+ * 参数借用至返回，成功与拒绝均返回调用方负责释放的响应，分配失败可能为 NULL。
+ * 配置只给摘要，故障不返回诊断正文。离线状态不代表其他进程中的活动实例。 */
+struct json_object *dc_extensions_read(dc_store *,struct json_object *);
 /* Internal approved Tool path. Workspace RPC cannot request attachment transport. */
 /* Bind every approved tool request, including resumed turns without media export. */
 struct json_object *dc_extensions_tool_invoke(dc_store *,struct json_object *,const dc_hooks *,int attachments);

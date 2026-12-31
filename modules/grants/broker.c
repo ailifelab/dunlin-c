@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#include "../../desktop/store_sql.h"
 #include "../../desktop/grants.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "../../desktop/authorization_v2.h"
 #endif
 #include "../../desktop/platform_grants.h"
@@ -10,11 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 typedef struct json_object J;
-static J *get(J *o,const char *k){J *v=NULL;if(o)json_object_object_get_ex(o,k,&v);return v;}
-static const char *str(J *o,const char *k){J *v=get(o,k);return json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;}
-static sqlite3_stmt *prep(dc_store *s,const char *sql){sqlite3_stmt *q=NULL;return sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)==SQLITE_OK?q:NULL;}
-static void bind(sqlite3_stmt *q,int i,const char *v){sqlite3_bind_text(q,i,v?v:"",-1,SQLITE_TRANSIENT);}
-static int step(sqlite3_stmt *q){int ok=q&&sqlite3_step(q)==SQLITE_DONE;sqlite3_finalize(q);return ok;}
+#include "../json_fields.h"
 static J *reply(int ok,const char *error,J *data){J *o=json_object_new_object();json_object_object_add(o,"ok",json_object_new_boolean(ok));if(error)json_object_object_add(o,"error",json_object_new_string(error));if(data)json_object_object_add(o,"data",data);return o;}
 /* A reader must preserve legacy data without attempting a schema upgrade. */
 static int table_exists(dc_store *s,const char *name){
@@ -57,8 +54,6 @@ int dc_grant_decide(dc_store *s,long long id,int allow,unsigned long long elapse
  const char *via=str(audit,"via"),*actor=str(audit,"approvedBy");J *first=get(audit,"firstApprovedAt");
  int valid=json_object_is_type(audit,json_type_object)&&json_object_object_length(audit)==3&&
   via&&(!strcmp(via,"manual")||!strcmp(via,"turn_class"))&&actor&&*actor&&strlen(actor)<=512&&
-  strlen(via)==(size_t)json_object_get_string_len(get(audit,"via"))&&
-  strlen(actor)==(size_t)json_object_get_string_len(get(audit,"approvedBy"))&&
   json_object_is_type(first,json_type_int)&&json_object_get_int64(first)>0;
  if(!valid||sqlite3_exec(s->db,"SAVEPOINT grant_decision_source",NULL,NULL,NULL)!=SQLITE_OK){json_object_put(audit);return 0;}
  q=prep(s,"INSERT INTO grant_decision_audit(grant_id,via,first_approved_at,approved_by) VALUES(?,?,?,?)");
@@ -80,15 +75,16 @@ J *dc_grants_request(dc_store *s,J *r){
  if(!strncmp(op,"grants.platform.",16))return dc_platform_grants_request(s,r);
  if(!strcmp(op,"grants.list")){
   const char *chat=str(r,"chat");long long cursor=json_object_get_int64(get(r,"before"));int limit=json_object_get_int(get(r,"limit"));if(limit<=0||limit>200)limit=200;
+  /* NULL is bound as the all-chats wildcard. Only an absent key or an
+   * explicit empty string may select that view. */
+  if(!chat&&json_object_object_get_ex(r,"chat",NULL))return reply(0,"invalid_grant_filter",NULL);
   const char *scope=str(r,"scope");
   const char *filters[]={"tool","status","originKind","originSource","originPackage","capability","executionStatus"};
-  const char *values[7];
+  const char *values[sizeof filters/sizeof *filters];
   for(size_t i=0;i<sizeof filters/sizeof *filters;i++){
-   J *v=NULL;int present=json_object_object_get_ex(r,filters[i],&v);
-   if(present&&(!json_object_is_type(v,json_type_string)||json_object_get_string_len(v)>256||
-      (size_t)json_object_get_string_len(v)!=strlen(json_object_get_string(v))))
-    return reply(0,"invalid_grant_filter",NULL);
    values[i]=str(r,filters[i]);
+   if(values[i]?strlen(values[i])>256:json_object_object_get_ex(r,filters[i],NULL))
+    return reply(0,"invalid_grant_filter",NULL);
   }
   if(values[1]&&*values[1]&&strcmp(values[1],"awaiting")&&strcmp(values[1],"issued_once")&&
      strcmp(values[1],"denied")&&strcmp(values[1],"expired")&&strcmp(values[1],"interrupted"))
@@ -146,7 +142,7 @@ J *dc_grants_request(dc_store *s,J *r){
     json_object_object_add(audit,"approvedBy",json_object_new_string((const char*)sqlite3_column_text(q,22)));
     json_object_object_add(v,"audit",audit);
    }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
    dc_authorization_audit_read(s,sqlite3_column_int64(q,0),v);
 #endif
    json_object_array_add(a,v);
@@ -155,7 +151,7 @@ J *dc_grants_request(dc_store *s,J *r){
  }
  if(!strcmp(op,"grants.revoke")){
   long long id=json_object_get_int64(get(r,"id"));sqlite3_stmt *q=prep(s,"SELECT status FROM grant_records WHERE id=?");if(!q)return reply(0,"storage_error",NULL);sqlite3_bind_int64(q,1,id);int rc=sqlite3_step(q);const char *status=rc==SQLITE_ROW?(const char*)sqlite3_column_text(q,0):NULL;
-  int active=status&&(!strcmp(status,"issued_once")||!strcmp(status,"awaiting"));int found=status!=NULL;sqlite3_finalize(q);J *data=json_object_new_object();json_object_object_add(data,"state",json_object_new_string(active?"cancel_running_call_first":"already_inactive"));json_object_object_add(data,"externalEffects",json_object_new_string("not_reverted"));return reply(found,found?NULL:"grant_not_found",data);
+  int active=dl_grant_is_active(status,status?(size_t)sqlite3_column_bytes(q,0):0);int found=status!=NULL;sqlite3_finalize(q);J *data=json_object_new_object();json_object_object_add(data,"state",json_object_new_string(active?"cancel_running_call_first":"already_inactive"));json_object_object_add(data,"externalEffects",json_object_new_string("not_reverted"));return reply(found,found?NULL:"grant_not_found",data);
  }
  return reply(0,"unsupported_operation",NULL);
 }

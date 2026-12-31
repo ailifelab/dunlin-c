@@ -12,6 +12,45 @@ static J *get(J *o,const char *key){J *v=NULL;if(json_object_is_type(o,json_type
 static const char *str(J *o,const char *key){J *v=get(o,key);const char *s=json_object_is_type(v,json_type_string)?json_object_get_string(v):NULL;return s&&strlen(s)==(size_t)json_object_get_string_len(v)?s:NULL;}
 static int same(const char *a,const char *b){return a&&!strcmp(a,b);}
 #ifdef __APPLE__
+char *dc_turn_feedback_transport(dc_store *s,const char *chat,J *state,const char *run,long http){
+ const char *detail=str(state,"detail");
+ if(!run||!*run||!same(str(state,"_dunlin_run"),run)||!detail||
+    json_object_get_int(get(state,"status"))!=AH_FAILED||json_object_get_boolean(get(state,"active"))||
+    get(state,"pending")||get(state,"sealed")||get(state,AH_PENDING_OPERATION_KEY))return NULL;
+ /* HTTP 码来自本轮传输观察。只有终态也是同一次请求失败，才显示数字码。
+  * 不转发服务响应、清单标题、工具参数、输出或历史运行的文字。 */
+ char reason[96];
+ if(http>=400&&http<=599){
+  snprintf(reason,sizeof reason,"model HTTP %ld (",http);
+  if(strncmp(detail,reason,strlen(reason)))return NULL;
+ }else if(same(detail,"model connection or TLS transfer failed"))
+  snprintf(reason,sizeof reason,"%s",detail);
+ else return NULL;
+ if(!dc_chat_settled_receipts(s,chat,state))return NULL;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"SELECT stage,outcome,name FROM tool_records WHERE chat=?1 AND run=?2",
+      -1,&q,NULL)!=SQLITE_OK)return NULL;
+ int bound=sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT)==SQLITE_OK&&
+           sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT)==SQLITE_OK;
+ int action=0,rc=SQLITE_ERROR;
+ dc_agent_run_observations observed={0};
+ while(bound&&(rc=sqlite3_step(q))==SQLITE_ROW){
+  const char *stage=(const char *)sqlite3_column_text(q,0),*outcome=(const char *)sqlite3_column_text(q,1);
+  const char *name=(const char *)sqlite3_column_text(q,2);
+  if(same(stage,"committed")){
+   if(!name||!outcome||same(outcome,"unknown")||same(outcome,"abandoned_unknown"))break;
+   observed.executed++;
+   if(!same(outcome,"completed"))observed.failed++;
+   if(!same(name,"todo_write"))action=1;
+  }else if(same(stage,"denied"))observed.denied++;
+  else if(same(stage,"not_executed"))observed.not_executed++;
+  else break;
+ }
+ sqlite3_finalize(q);
+ if(rc!=SQLITE_DONE||!action)return NULL;
+ observed.records_complete=1;
+ return dc_agent_run_summary(AH_FAILED,reason,&observed);
+}
 /* Projection only: never grants a retry or changes the canonical checkpoint. */
 static int timeout_text(const char *s){return s&&(strstr(s,"timeout")||strstr(s,"timed out")||strstr(s,"deadline")||strstr(s,"Timeout"));}
 static const char *timeout_reason(int status,const char *detail,const char *tool,const char *result){
@@ -27,23 +66,58 @@ static const char *timeout_reason(int status,const char *detail,const char *tool
  }
  return NULL;
 }
-static char *timeout_summary(const char *body,const char *reason,int uncertain){
+/* 只投影固定文案和正整数。缺失、零值或旧记录不能推断为没有耗时。 */
+static void progress_ms(char *hint,size_t size,sqlite3_stmt *q,int column,const char *label){
+ size_t used=strlen(hint);
+ if(used<size&&sqlite3_column_type(q,column)==SQLITE_INTEGER&&sqlite3_column_int64(q,column)>0)
+  snprintf(hint+used,size-used,"%s %lld ms。",label,(long long)sqlite3_column_int64(q,column));
+}
+/* 同一聊天可有多次续接，只使用本轮记录。历史缺失时沿用原通用文案。 */
+static void last_progress(dc_store *s,const char *chat,const char *run,int skipped,char *hint,size_t size){
+ sqlite3_stmt *q=NULL;
+ if(!run||sqlite3_prepare_v2(s->db,"SELECT json_extract(body,'$.stage'),json_extract(body,'$.taskMs'),"
+    "json_extract(body,'$.elapsedMs'),json_extract(body,'$.requestMs'),json_extract(body,'$.beginMaxMs'),"
+    "json_extract(body,'$.commitMaxMs'),json_extract(body,'$.callbackMaxMs') FROM conversation_events "
+    "WHERE chat=? AND run=? AND type='turn.timeout.progress' ORDER BY id DESC LIMIT 1",-1,&q,NULL)!=SQLITE_OK)return;
+ sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,run,-1,SQLITE_TRANSIENT);
+ if(sqlite3_step(q)==SQLITE_ROW){
+  const char *stage=(const char *)sqlite3_column_text(q,0);
+  const char *step="";
+  if(same(stage,"summary"))step="最近一步是请求压缩上下文。";
+  else if(same(stage,"model"))step="最近一步是向主模型发送请求。";
+  else if(same(stage,"response"))step="已收到主模型响应。";
+  else if(same(stage,"receipt"))step="最近一步是收到工具结果。";
+  else if(same(stage,"tool"))step="最近一步是启动工具，请先核对执行结果。";
+  snprintf(hint,size,"%s%s",step,skipped?"本轮有已保存但未执行的工具提案。":"");
+  if(sqlite3_column_type(q,1)==SQLITE_INTEGER&&sqlite3_column_int64(q,1)>0){
+   progress_ms(hint,size,q,1,"整轮限时");
+   progress_ms(hint,size,q,2,"返回时已用");
+   progress_ms(hint,size,q,3,same(stage,"response")?"最近一次主请求到响应":"最近一次请求阶段");
+   progress_ms(hint,size,q,4,"开启事务最长耗时");
+   progress_ms(hint,size,q,5,"提交事务最长耗时");
+   progress_ms(hint,size,q,6,"模型统计或工具返回回调最长耗时");
+  }
+ }
+ sqlite3_finalize(q);
+}
+static char *timeout_summary(const char *body,const char *reason,int uncertain,const char *hint){
  const char *text=same(reason,"model_first_byte_timeout")?
   "模型尚未开始回应，已达到首字节等待时限。可稍候继续、缩小输入或检查模型服务。":
   same(reason,"model_idle_timeout")?
   "模型响应中途停止，已达到空闲时限。检查模型服务与网络后再继续。":
   same(reason,"model_request_timeout")?
-  "模型请求达到显式总时限。可在模型配置放宽请求上限，并检查服务与网络。":
+  "模型请求超时。请检查网络连接和模型服务。若设置了显式总时限，也请核对请求上限。":
   same(reason,"turn_budget_reserved")?
-  "整轮剩余时间不足，工具未派发。请把回合时限调到不小于工具时限，或改用 job_start。":
+  "整轮剩余时间不足，工具未派发。请把回合时限调到不小于工具时限，并为模型响应和审批预留时间。":
   same(reason,"turn_timeout")?
   "已达到用户设置的整轮时限。可在通用设置放宽时限，保留已完成结果。":
   same(reason,"mcp_timeout")?
   "MCP 工具响应超时。先核对实际效果，再检查 MCP 服务和响应时限设置。":
-  "工具执行达到自身时限。先核对工具记录；长命令应在开始前使用 job_start 或显式放宽工具时限。";
+  "工具执行达到自身时限。先核对工具记录；确认结果后，再按需放宽工具时限。";
  const char *tail=uncertain?body:strchr(body,'\n');if(!tail)tail="";
- size_t n=strlen(text)+strlen(tail)+2;char *out=malloc(n);
- if(out)snprintf(out,n,"%s%s%s",text,uncertain?"\n":"",tail);
+ size_t n=strlen(text)+strlen(hint)+strlen(tail)+2;char *out=malloc(n);
+ if(out)snprintf(out,n,"%s%s%s%s",text,hint,uncertain?"\n":"",tail);
  return out;
 }
 #endif
@@ -66,6 +140,86 @@ static int checkpoint_digest(J *state,char hash[65]){
  dc_sha256(raw,strlen(raw),hash);
  return 1;
 }
+/* 单次验参失败后，模型仍可返回普通答复。文字不证明工具已经执行。
+ * 只投影完整的用户、提案、拒收回执和最终回答四条记录，不覆盖后续成功纠错或真实失败。 */
+static const char *validation_notice(dc_store *s,const char *chat,J *state,int64_t through,char run[65]){
+ J *messages=get(state,"messages");
+ int64_t n=json_object_is_type(messages,json_type_array)?(int64_t)json_object_array_length(messages):0;
+ if(through<3||through>=n)return NULL;
+ J *answer=json_object_array_get_idx(messages,(size_t)through);
+ if(!same(str(answer,"role"),"assistant")||get(answer,"tool_calls")||!str(answer,"content"))return NULL;
+ J *receipt=json_object_array_get_idx(messages,(size_t)through-1);
+ const char *result=str(receipt,"content"),*id=str(receipt,"tool_call_id");
+ if(!same(str(receipt,"role"),"tool")||!id||!result||strncmp(result,"Invalid arguments. ",19)||
+    !strstr(result,". This tool did not run.")||same(str(receipt,"_dunlin_observation"),"skipped"))return NULL;
+ J *proposal=json_object_array_get_idx(messages,(size_t)through-2),*calls=get(proposal,"tool_calls");
+ J *user=json_object_array_get_idx(messages,(size_t)through-3);
+ if(!same(str(user,"role"),"user")||get(user,AH_STEP_INPUT_MESSAGE_KEY)||
+    !same(str(proposal,"role"),"assistant")||!json_object_is_type(calls,json_type_array)||
+    json_object_array_length(calls)!=1)return NULL;
+ J *call=json_object_array_get_idx(calls,0),*fn=get(call,"function");
+ const char *name=str(fn,"name"),*args=str(fn,"arguments");
+ if(!name||!args||!same(str(call,"type"),"function")||!same(str(call,"id"),id))return NULL;
+ if(through==n-1){
+  if(!json_object_is_type(get(state,"status"),json_type_int)||json_object_get_int(get(state,"status"))!=AH_DONE||
+     json_object_get_boolean(get(state,"active"))||get(state,"pending")||get(state,"sealed"))return NULL;
+ }else{
+  J *next=json_object_array_get_idx(messages,(size_t)through+1);
+  if(!same(str(next,"role"),"user")||get(next,AH_STEP_INPUT_MESSAGE_KEY))return NULL;
+ }
+ /* 必须与当前聊天的完成运行逐字配对。旧映射、冲突授权、执行事实和未决派发都不能证明未执行。 */
+ sqlite3_stmt *q=NULL;
+ const char *sql="SELECT t.run FROM tool_records t JOIN run_records r ON r.id=t.run AND r.chat=t.chat "
+    "WHERE t.chat=?1 AND t.proposal=?2 AND t.result_sequence=?3 AND t.call_id=?4 "
+    "AND t.name=?5 AND t.arguments=?6 AND t.result=?7 AND t.stage='not_executed' "
+    "AND r.status='completed' AND r.finished IS NOT NULL AND t.historical=0 AND t.outcome IS NULL "
+    "AND t.grant_id IS NULL AND t.started IS NULL AND t.execution_ms IS NULL "
+    "AND NOT EXISTS(SELECT 1 FROM tool_execution_facts WHERE record=t.id) "
+    "AND NOT EXISTS(SELECT 1 FROM macos_dispatch_admissions WHERE chat=t.chat AND run=t.run) "
+    "AND NOT EXISTS(SELECT 1 FROM abandoned_effects WHERE run=t.run) "
+    "AND NOT EXISTS(SELECT 1 FROM tool_records u WHERE u.chat=t.chat AND u.run=t.run AND u.id<>t.id)";
+ if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
+ sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_int64(q,2,through-2);
+ sqlite3_bind_int64(q,3,through-1);
+ sqlite3_bind_text(q,4,id,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,5,name,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,6,args,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,7,result,-1,SQLITE_TRANSIENT);
+ const char *owner=sqlite3_step(q)==SQLITE_ROW?(const char *)sqlite3_column_text(q,0):NULL;
+ int ok=owner&&sqlite3_column_bytes(q,0)==64&&strspn(owner,"0123456789abcdef")==64&&
+     (through!=n-1||same(str(state,"_dunlin_run"),owner));
+ if(ok){memcpy(run,owner,65);ok=sqlite3_step(q)==SQLITE_DONE;}
+ sqlite3_finalize(q);
+ return ok?"参数校验未通过，工具未执行。模型答复中的操作结果未经验证，请核对工具记录。":NULL;
+}
+const char *dc_turn_feedback_unexecuted(dc_store *s,const char *chat,J *state,const char *run,const char *answer){
+ J *messages=get(state,"messages");
+ if(!run||!answer||!json_object_is_type(messages,json_type_array)||!json_object_array_length(messages))return NULL;
+ size_t last=json_object_array_length(messages)-1;
+ if(!same(str(json_object_array_get_idx(messages,last),"content"),answer))return NULL;
+ char owner[65];
+ const char *notice=validation_notice(s,chat,state,(int64_t)last,owner);
+ return notice&&same(run,owner)?notice:NULL;
+}
+/* 在相邻终态之间按真实消息序号插入只读提示，既不改变 SDK 原文也不生成恢复资格。 */
+static int append_validation_notices(dc_store *s,const char *chat,J *state,J *data,int64_t begin,int64_t end){
+ for(int64_t through=begin+3;through<=end;through++){
+  char owner[65];
+  const char *notice=validation_notice(s,chat,state,through,owner);
+  if(!notice)continue;
+  J *view=json_object_new_object();if(!view)return 0;
+  char id[144];snprintf(id,sizeof id,"%s:%lld:%lld",owner,(long long)through-3,(long long)through);
+  json_object_object_add(view,"id",json_object_new_string(id));
+  json_object_object_add(view,"message",json_object_new_int64(through-3));
+  json_object_object_add(view,"through",json_object_new_int64(through));
+  json_object_object_add(view,"status",json_object_new_int(AH_INVALID_ARGUMENTS));
+  json_object_object_add(view,"text",json_object_new_string(notice));
+  json_object_object_add(view,"canContinue",json_object_new_boolean(0));
+  if(json_object_array_add(data,view)){json_object_put(view);return 0;}
+ }
+ return 1;
+}
 int dc_turn_feedback_recover_interruptions(dc_store *s){
  int ok=sqlite3_exec(s->db,
      "BEGIN IMMEDIATE;"
@@ -76,6 +230,11 @@ int dc_turn_feedback_recover_interruptions(dc_store *s){
      "BEGIN DELETE FROM desktop_model_requests WHERE run=OLD.id; END;"
      "UPDATE desktop_model_requests SET interrupted=1 WHERE interrupted=0;"
      "CREATE TABLE IF NOT EXISTS desktop_interrupted_tool_runs(run TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);"
+     "CREATE TABLE IF NOT EXISTS desktop_validation_faults(run TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);"
+     "CREATE TRIGGER IF NOT EXISTS desktop_validation_removed AFTER DELETE ON run_records "
+     "BEGIN DELETE FROM desktop_validation_faults WHERE run=OLD.id; END;"
+     "CREATE TRIGGER IF NOT EXISTS desktop_validation_claimed AFTER UPDATE OF status ON run_records "
+     "WHEN NEW.status='running' BEGIN DELETE FROM desktop_validation_faults WHERE run=NEW.id; END;"
      "CREATE TRIGGER IF NOT EXISTS desktop_interrupted_tool_run_deleted AFTER DELETE ON run_records "
      "BEGIN DELETE FROM desktop_interrupted_tool_runs WHERE run=OLD.id; END;"
      "DELETE FROM desktop_interrupted_tool_runs;"
@@ -134,13 +293,74 @@ int dc_turn_feedback_clear_output_cap(dc_store *s,const char *chat,const char *r
  sqlite3_finalize(q);
  return ok;
 }
-int dc_turn_feedback_claim_tool_batch(dc_store *s,const char *run){
+void dc_turn_feedback_note_validation_failure(dc_store *s,const char *chat,const char *run,
+ J *state,const char *call,size_t length){
+ /* 保存失败的结果不进入聊天。只锚定仍在库中的原始提案，未知结果和中途审批不走此入口。 */
+ if(!length||length>256||!same(str(state,"_dunlin_run"),run)||!ordinary_model_request(s,chat,state))return;
+ J *messages=get(state,"messages");
+ if(!json_object_is_type(messages,json_type_array)||!json_object_array_length(messages))return;
+ J *proposal=json_object_array_get_idx(messages,json_object_array_length(messages)-1);
+ J *calls=get(proposal,"tool_calls");
+ if(!same(str(proposal,"role"),"assistant")||!json_object_is_type(calls,json_type_array)||
+    !json_object_array_length(calls))return;
+ const char *first=str(json_object_array_get_idx(calls,0),"id");
+ char digest[65];
+ if(!first||strlen(first)!=length||memcmp(first,call,length)||!checkpoint_digest(state,digest))return;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"INSERT INTO desktop_validation_faults(run,checkpoint) "
+    "SELECT id,?3 FROM run_records WHERE id=?1 AND chat=?2 AND status='running' AND finished IS NULL",
+    -1,&q,NULL)!=SQLITE_OK)return;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,3,digest,-1,SQLITE_TRANSIENT);
+ sqlite3_step(q);
+ sqlite3_finalize(q);
+}
+int dc_turn_feedback_validation_failure(dc_store *s,const char *chat,J *state){
+ const char *run=str(state,"_dunlin_run");
+ char digest[65];
+ if(!run||!ordinary_model_request(s,chat,state)||!checkpoint_digest(state,digest))return 0;
+ sqlite3_stmt *q=NULL;
+ if(sqlite3_prepare_v2(s->db,"SELECT 1 FROM desktop_validation_faults f JOIN run_records r ON r.id=f.run "
+    "WHERE f.run=?1 AND r.chat=?2 AND f.checkpoint=?3 AND r.status='failed' AND r.finished IS NOT NULL",
+    -1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,3,digest,-1,SQLITE_TRANSIENT);
+ int matched=sqlite3_step(q)==SQLITE_ROW;
+ sqlite3_finalize(q);
+ return matched;
+}
+static int claim_verified_batch(dc_store *s,const char *chat,const char *run,J *state){
  sqlite3_stmt *q=NULL;
  if(sqlite3_prepare_v2(s->db,"DELETE FROM desktop_interrupted_tool_runs WHERE run=?",-1,&q,NULL)!=SQLITE_OK)return 0;
  sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
  int ok=sqlite3_step(q)==SQLITE_DONE;
  sqlite3_finalize(q);
+ if(!ok||sqlite3_prepare_v2(s->db,"SELECT 1 FROM desktop_validation_faults WHERE run=?1",
+    -1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ int marked=sqlite3_step(q);
+ sqlite3_finalize(q);
+ if(marked==SQLITE_DONE)return 1;
+ /* 取得写锁后再次逐项复核。并发到达的授权决定、派发或结果均使原凭据失效。 */
+ if(marked!=SQLITE_ROW||!same(str(state,"_dunlin_run"),run)||
+    !dc_turn_feedback_validation_failure(s,chat,state)||!dc_chat_open_batch_receipts(s,chat,state))return 0;
+ if(sqlite3_prepare_v2(s->db,"UPDATE run_records SET status='running',finished=NULL "
+    "WHERE id=?1 AND chat=?2 AND status='failed' AND finished IS NOT NULL",
+    -1,&q,NULL)!=SQLITE_OK)return 0;
+ sqlite3_bind_text(q,1,run,-1,SQLITE_TRANSIENT);
+ sqlite3_bind_text(q,2,chat,-1,SQLITE_TRANSIENT);
+ ok=sqlite3_step(q)==SQLITE_DONE&&sqlite3_changes(s->db)==1;
+ sqlite3_finalize(q);
  return ok;
+}
+int dc_turn_feedback_claim_tool_batch(dc_store *s,const char *chat,const char *run,J *state){
+ if(sqlite3_exec(s->db,"SAVEPOINT mac_validation_claim",NULL,NULL,NULL)!=SQLITE_OK)return 0;
+ if(claim_verified_batch(s,chat,run,state)&&
+    sqlite3_exec(s->db,"RELEASE mac_validation_claim",NULL,NULL,NULL)==SQLITE_OK)return 1;
+ sqlite3_exec(s->db,"ROLLBACK TO mac_validation_claim; RELEASE mac_validation_claim",NULL,NULL,NULL);
+ return 0;
 }
 static int cold_tool_checkpoint(dc_store *s,const char *run,J *state){
  sqlite3_stmt *q=NULL;
@@ -191,8 +411,13 @@ static int cold_model_request(dc_store *s,const char *chat,const char *run,J *st
 }
 int dc_turn_feedback_cold_model_receipts_missing(dc_store *s,const char *chat,J *state){
  int budget=0;
- return cold_model_request(s,chat,str(state,"_dunlin_run"),state,&budget)&&
-     !dc_chat_settled_receipts(s,chat,state);
+ const char *run=str(state,"_dunlin_run");
+ if(!active_resume_candidate(s,chat,state)||dc_chat_settled_receipts(s,chat,state))return 0;
+ /* 直接从 SDK 续接也须重新查验。模型请求不能夹带未配对的调用，
+  * 只有已确认中断且有未派发证据的原批次才可交回逐项审阅。 */
+ return !run||!ordinary_model_request(s,chat,state)||cold_model_request(s,chat,run,state,&budget)||
+     (!cold_tool_checkpoint(s,run,state)&&!dc_turn_feedback_validation_failure(s,chat,state))||
+     !dc_chat_open_batch_receipts(s,chat,state);
 }
 #endif
 static int stream_interruption(int status,const char *detail){
@@ -238,7 +463,7 @@ static void failure_fix(const char *result,char out[513]){
  if(same(code,"executor_unavailable")){
   J *applied=get(receipt,"effectApplied");
   fix=json_object_is_type(applied,json_type_boolean)&&!json_object_get_boolean(applied)?
-      "可通过 设置 → 命令执行环境 启用本机执行器。启用操作不会自动重跑命令；保留已有结果。":
+      "请在设置中检查本机命令组件。若应用刚更新或重建，请重新打开应用并保留已有结果。":
       "先查看工具记录，核对命令是否执行及已有结果；不要重复执行。";
  }
  if(!fix||!*fix){
@@ -373,13 +598,14 @@ static char *failure_card(const char *body,const char *failure,const char *fix,J
  if(out)snprintf(out,(size_t)n+1,format,body,help,failure,label,bounded,advice);
  return out;
 }
-static J *project(dc_store *s,const char *chat,J *state,J *row){
+static J *project(dc_store *s,const char *chat,J *state,J *row,int active_evidence){
  int64_t first=json_object_get_int64(get(row,"message")),through=json_object_get_int64(get(row,"through"));
  int status=json_object_get_int(get(row,"status"));
+ int output_cap=dc_agent_output_token_limit(status,str(row,"detail"));
  int repeated=three_identical_failures(status,str(row,"detail"));
  const char *run=str(row,"run");sqlite3_stmt *q=NULL;
  /* A retry gets a new run ID but continues the same canonical question. */
- const char *sql="SELECT name,arguments,result,stage,outcome,call_id,result_sequence,proposal FROM tool_records "
+ const char *sql="SELECT name,arguments,result,stage,outcome,call_id,result_sequence,proposal,run FROM tool_records "
      "WHERE chat=?1 AND proposal>=?2 AND proposal<=?3 AND (result_sequence IS NULL OR result_sequence<=?3) ORDER BY id";
  if(sqlite3_prepare_v2(s->db,sql,-1,&q,NULL)!=SQLITE_OK)return NULL;
  sqlite3_bind_text(q,1,chat,-1,SQLITE_TRANSIENT);
@@ -387,8 +613,14 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  sqlite3_bind_int64(q,3,through);
  J *messages=get(state,"messages");
  dc_agent_run_observations observed={0};char *last=NULL,*failure=NULL,*admission=NULL,fix[513]="";
+ int tool_batch=active_evidence&&json_object_get_boolean(get(row,"coldToolBatch"));
+ int interrupted=active_evidence&&json_object_get_boolean(get(row,"interrupted"));
+#ifdef __APPLE__
+ int waiting_review=0;
+#endif
 #ifdef __APPLE__
  const char *timeout=timeout_reason(status,str(row,"detail"),NULL,NULL);
+ int skipped_this_run=0;
 #endif
  unsigned admissions=0;admission_key keys[3]={{0,NULL}};int64_t admission_after=-1;int failure_repeated=0;
  int rc,last_file_conflict=0,command_permission=0;int64_t failed_after=-1;
@@ -397,6 +629,8 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
 #ifdef __APPLE__
   if((!timeout||same(timeout,"tool_timeout"))&&(same(stage,"unknown")||same(outcome,"timeout")))
    timeout=timeout_reason(status,str(row,"detail"),name,result);
+  if(run&&same(stage,"not_executed")&&same((const char *)sqlite3_column_text(q,8),run))
+   skipped_this_run=1;
 #endif
   if(same(stage,"committed")){
    observed.executed++;if(!same(outcome,"completed"))observed.failed++;
@@ -407,6 +641,11 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   }
   else if(same(stage,"denied"))observed.denied++;
   else if(same(stage,"not_executed"))observed.not_executed++;
+#ifdef __APPLE__
+  /* 仅当前快照内通过完整批次校验的首个未决定提案不是未知效果。 */
+  else if(tool_batch&&!waiting_review&&same(stage,"interrupted")&&sqlite3_column_type(q,6)==SQLITE_NULL&&
+      run&&same((const char*)sqlite3_column_text(q,8),run))waiting_review=1;
+#endif
   else if(same(stage,"unknown")||same(stage,"pending")||same(stage,"interrupted")||same(stage,"running")||same(stage,"returned"))observed.unknown++;
   if(repeated&&same(stage,"not_executed")&&!outcome&&
      sqlite3_column_type(q,6)==SQLITE_INTEGER&&sqlite3_column_type(q,7)==SQLITE_INTEGER){
@@ -422,7 +661,12 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   const char *action_status=same(stage,"denied")||same(stage,"not_executed")||same(stage,"unknown")?stage:
       same(stage,"committed")&&same(outcome,"denied")?"blocked":outcome;
   char *summary=dc_agent_action_summary(name,args,result,action_status);
-  if(same(stage,"committed")&&(same(outcome,"failed")||same(outcome,"execution_failed"))){
+  int explain_failure=same(stage,"committed")&&(same(outcome,"failed")||same(outcome,"execution_failed"));
+#ifdef __APPLE__
+  /* 重试沿用整道问题的回执计数，但输出耗尽时只解释本次运行中的工具错误。 */
+  if(output_cap&&run&&!same(run,(const char*)sqlite3_column_text(q,8)))explain_failure=0;
+#endif
+  if(explain_failure){
    free(failure);failure=NULL;failed_after=-1;failure_repeated=0;
    if(summary){
     char tool[97];feedback_text(tool,sizeof tool,name?name:"未记录工具名");
@@ -446,15 +690,16 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  unsigned paired=0;
  for(int64_t i=first;i<=through;i++)if(same(str(json_object_array_get_idx(messages,(size_t)i),"role"),"tool"))paired++;
  observed.records_complete=paired==observed.executed+observed.denied+observed.not_executed+observed.unknown;observed.last_action=last;
- int output_cap=dc_agent_output_token_limit(status,str(row,"detail"));
  int terminal_foreground=through==(int64_t)json_object_array_length(messages)-1&&
      !json_object_get_boolean(get(state,"active"))&&!get(state,"pending")&&!get(state,"sealed")&&
      status!=AH_UNKNOWN&&dc_chat_foreground_turn(s,chat,state);
  int receipts_blocked=terminal_foreground&&run&&same(run,str(state,"_dunlin_run"))&&
      dc_chat_recovery_receipts_blocked(s,chat,state);
- int cold=json_object_get_boolean(get(row,"coldModel"));
- int tool_batch=json_object_get_boolean(get(row,"coldToolBatch"));
- if(cold&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
+ int cold=active_evidence&&json_object_get_boolean(get(row,"coldModel")),check_receipts=cold;
+#ifdef __APPLE__
+ if(!tool_batch&&interrupted)check_receipts=1;
+#endif
+ if(check_receipts&&!dc_chat_settled_receipts(s,chat,state))receipts_blocked=1;
  if(admissions>=3&&observed.records_complete&&!observed.unknown&&!receipts_blocked&&
     !get(state,"pending")&&!get(state,AH_PENDING_OPERATION_KEY)&&!get(state,"sealed")&&
     admission_suffix(messages,first,through,keys)){
@@ -464,7 +709,14 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
   feedback_text(fix,sizeof fix,"将 read_file 的 offset 改为 0，重新读取该文件；若 truncated=true，再原样使用返回的 nextOffset 继续。保留已完成的结果。");
  }
  free(admission);
- char *body=tool_batch?strdup("工具批次中断。已保存的结果会保留，继续本轮可处理剩余操作。"):
+ char *body=
+#ifdef __APPLE__
+     status==AH_FAILED&&observed.records_complete&&!observed.unknown&&!receipts_blocked&&
+       json_object_get_boolean(get(row,"taskReport"))&&str(row,"detail")?
+       strdup(str(row,"detail")):
+     waiting_review?strdup("等待审批时应用中断。原审批已失效，继续后须重新审阅尚未派发的操作。已保存的结果会保留。"):
+#endif
+     tool_batch?strdup("工具批次中断。已保存的结果会保留，继续本轮可处理剩余操作。"):
      cold?
      strdup(receipts_blocked?"模型请求中断。工具回执需要先核对，已保存的操作保留。":
        status==AH_BUDGET?"模型请求中断，且本轮额度已用完。已保存的工具结果保留。":
@@ -483,7 +735,9 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  free(failure);if(!body)return NULL;
 #ifdef __APPLE__
  if(timeout){
-  char *specific=timeout_summary(body,timeout,status==AH_UNKNOWN||observed.unknown);
+  char hint[640]="";
+  if(same(timeout,"turn_timeout"))last_progress(s,chat,run,skipped_this_run,hint,sizeof hint);
+  char *specific=timeout_summary(body,timeout,status==AH_UNKNOWN||observed.unknown,hint);
   free(body);body=specific;if(!body)return NULL;
  }
 #endif
@@ -496,12 +750,15 @@ static J *project(dc_store *s,const char *chat,J *state,J *row){
  json_object_object_add(out,"status",json_object_new_int(status));json_object_object_add(out,"text",json_object_new_string(body));free(body);
  json_object_object_add(out,"detail",json_object_get(get(row,"detail")));
  if(tool_batch)json_object_object_add(out,"interruptionKind",json_object_new_string("tool_batch"));
+#ifdef __APPLE__
+ if(waiting_review)json_object_object_add(out,"waitingReview",json_object_new_boolean(1));
+#endif
  if(receipts_blocked)json_object_object_add(out,"retryBlocked",json_object_new_string("tool_receipts"));
  const char *detail=str(row,"detail");
  if(status==AH_UNKNOWN&&run&&same(str(state,"_dunlin_run"),run)&&
     json_object_get_boolean(get(state,"active"))&&through==(int64_t)json_object_array_length(messages)-1)
   json_object_object_add(out,"requiresRecovery",json_object_new_boolean(1));
- if(json_object_get_boolean(get(row,"interrupted"))&&status!=AH_BUDGET&&!receipts_blocked&&run&&observed.records_complete&&
+ if(interrupted&&status!=AH_BUDGET&&!receipts_blocked&&run&&observed.records_complete&&
     !observed.unknown&&active_resume_candidate(s,chat,state)&&same(str(state,"_dunlin_run"),run))
   json_object_object_add(out,"resumeRun",json_object_new_string(run));
  if(status==AH_FAILED&&(last_file_conflict||file_version_conflict(detail)||
@@ -576,6 +833,7 @@ static J *request_in_snapshot(dc_store *s,J *request){
  if(!data){json_object_put(rows);json_object_put(state);return NULL;}
  /* Active-checkpoint feedback is host evidence and never rewrites the journal. */
  const char *run=str(state,"_dunlin_run");
+ J *evidence=NULL;
  if(rows&&run&&json_object_array_length(messages)){
   if(sqlite3_prepare_v2(s->db,"SELECT status,(SELECT json_extract(body,'$.detail') FROM conversation_events WHERE "
       "chat=?2 AND run=?1 AND type='model.stream.interrupted' AND json_extract(body,'$.rounds')=?3 "
@@ -599,7 +857,8 @@ static J *request_in_snapshot(dc_store *s,J *request){
       same(str(get(state,"model_retry"),"phase"),"scheduled")&&!get(state,"repair")&&
       !get(state,"proposal_retry")&&!get(state,"required_retry")&&cold_tool_checkpoint(s,run,state))
     cold=1;
-   if(!cold&&same(run_status,"running")&&cold_tool_checkpoint(s,run,state)){
+   if(!cold&&((same(run_status,"running")&&cold_tool_checkpoint(s,run,state))||
+              (same(run_status,"failed")&&dc_turn_feedback_validation_failure(s,chat,state)))){
     unknown=json_object_get_boolean(get(state,"active"))&&get(state,"pending");
     tool_batch=!unknown&&ordinary_model_request(s,chat,state)&&dc_chat_open_batch_receipts(s,chat,state);
    }
@@ -622,27 +881,62 @@ static J *request_in_snapshot(dc_store *s,J *request){
     if(same(str(m,"role"),"user")&&(unknown||!get(m,AH_STEP_INPUT_MESSAGE_KEY)))break;
    }
    size_t n=json_object_array_length(rows);J *last=n?json_object_array_get_idx(rows,n-1):NULL;
+#ifdef __APPLE__
+   /* 重试沿用原问题的消息序号。旧失败不可遮蔽新运行的中断提示，
+    * 只替换本次可见投影，不改历史日志或较早游标下看到的结果。 */
+   if(last&&json_object_get_int64(get(last,"message"))==(int64_t)first&&
+      str(last,"run")&&!same(str(last,"run"),run)&&
+      (!has_cursor||json_object_get_int64(cursor)>=(int64_t)json_object_array_length(messages)-1)&&
+      same(str(json_object_array_get_idx(messages,first),"role"),"user")&&
+      !json_object_array_del_idx(rows,n-1,1))last=NULL;
+#endif
    if(same(str(json_object_array_get_idx(messages,first),"role"),"user")&&
       (!last||json_object_get_int64(get(last,"message"))<(int64_t)first)){
     J *row=json_object_new_object();
     json_object_object_add(row,"message",json_object_new_int64(first));
     json_object_object_add(row,"through",json_object_new_int64((int64_t)json_object_array_length(messages)-1));
     json_object_object_add(row,"status",json_object_new_int(unknown?AH_UNKNOWN:status));
+#ifdef __APPLE__
+    /* 未决检查点没有新的错误详情，不再把合成的英文占位符当成第二条诊断。 */
+    json_object_object_add(row,"detail",json_object_new_string(unknown?"":detail));
+#else
     json_object_object_add(row,"detail",json_object_new_string(unknown?
         "Tool effect outcome is unknown; checkpoint retained for recovery":detail));
+#endif
     json_object_object_add(row,"run",json_object_new_string(run));
     if(interrupted)json_object_object_add(row,"interrupted",json_object_new_boolean(1));
     if(cold)json_object_object_add(row,"coldModel",json_object_new_boolean(1));
     if(tool_batch)json_object_object_add(row,"coldToolBatch",json_object_new_boolean(1));
-    json_object_array_add(rows,row);
+    if(json_object_array_add(rows,row))json_object_put(row);
+    else evidence=row;
    }
   }
   sqlite3_finalize(q);
  }
+#ifdef __APPLE__
+ int64_t begin=0,limit=messages?(int64_t)json_object_array_length(messages)-1:-1;
+ if(has_cursor&&json_object_get_int64(cursor)<limit)limit=json_object_get_int64(cursor);
+#endif
  for(size_t i=0;rows&&i<json_object_array_length(rows);i++){
-  J *row=json_object_array_get_idx(rows,i);if(has_cursor&&json_object_get_int64(get(row,"through"))>json_object_get_int64(cursor))continue;
-  J *view=project(s,chat,state,row);if(!view){json_object_put(data);data=NULL;break;}json_object_array_add(data,view);
+  J *row=json_object_array_get_idx(rows,i);
+#ifdef __APPLE__
+  int64_t end=json_object_get_int64(get(row,"message"))-1;
+  if(!append_validation_notices(s,chat,state,data,begin,end<limit?end:limit)){
+   json_object_put(data);data=NULL;break;
+  }
+  begin=json_object_get_int64(get(row,"through"))+1;
+#endif
+  if(has_cursor&&json_object_get_int64(get(row,"through"))>json_object_get_int64(cursor))continue;
+  /* 只承认本次读取追加的证据，历史日志中的同名字段不能签发续接资格。 */
+  int active_evidence=row==evidence;
+#ifndef __APPLE__
+  active_evidence=1;
+#endif
+  J *view=project(s,chat,state,row,active_evidence);if(!view){json_object_put(data);data=NULL;break;}json_object_array_add(data,view);
  }
+#ifdef __APPLE__
+ if(data&&!append_validation_notices(s,chat,state,data,begin,limit)){json_object_put(data);data=NULL;}
+#endif
  json_object_put(rows);json_object_put(state);if(!data)return NULL;J *out=json_object_new_object();if(!out){json_object_put(data);return NULL;}json_object_object_add(out,"ok",json_object_new_boolean(1));json_object_object_add(out,"data",data);return out;
 }
 

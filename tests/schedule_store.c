@@ -117,6 +117,16 @@ int main(int argc,char **argv)
     assert(n==2&&!strcmp(rows[0].id,"recurring")&&!strcmp(rows[1].id,"cancelled"));
     for(size_t i=0;i<n;++i)dl_schedule_record_clear(&rows[i]);
     assert(dl_schedule_store_due(db,owner,59000,rows,4,&n)==DL_SCHEDULE_STORE_OK&&!n);
+    assert(dl_schedule_store_due(db,owner,75000,rows,4,&n)==DL_SCHEDULE_STORE_OK&&n==3);
+    assert(!strcmp(rows[0].id,"recurring")&&!strcmp(rows[1].id,"cancelled")&&!strcmp(rows[2].id,"once"));
+    for(size_t i=0;i<n;++i){
+        assert(!strcmp(rows[i].session,owner.session));
+        dl_schedule_record_clear(&rows[i]);
+    }
+    assert(dl_schedule_store_due(db,other_chat,75000,rows,4,&n)==DL_SCHEDULE_STORE_OK&&n==1);
+    assert(!strcmp(rows[0].id,"cross-chat")&&!strcmp(rows[0].prompt,once.prompt));
+    dl_schedule_record_clear(rows);
+    puts("PASS due scan isolates chat, retains target and ID order across equal instants");
     assert(dl_schedule_store_due(db,other_owner,75000,rows,4,&n)==DL_SCHEDULE_STORE_OK&&n==1);
     assert(!strcmp(rows[0].id,"recurring")&&!rows[0].recurring);
     dl_schedule_record_clear(rows);

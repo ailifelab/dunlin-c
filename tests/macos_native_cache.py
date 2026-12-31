@@ -52,9 +52,13 @@ def verify(root, source):
         assert hashlib.sha256((prefix / item["path"]).read_bytes()).hexdigest() == item["sha256"]
     print(f"PASS old and C hot paths selected the same prefix and {len(artifacts)} pinned artifact hashes")
 
-    def reject(description, raw):
+    def reject(description, raw, diagnostic=None):
         manifest.write_bytes(raw)
-        assert "invalid" in run(hot, code=2).stderr
+        error = run(hot, code=2).stderr
+        assert "invalid" in error
+        if diagnostic:
+            assert diagnostic in error, error
+            assert diagnostic in run(hot + ["--cache-only"], code=2).stderr
         assert not spy.exists() and manifest.read_bytes() == raw
         manifest.write_bytes(original)
         print(f"PASS {description} was rejected without a cold fallback")
@@ -69,7 +73,10 @@ def verify(root, source):
 
     document = json.loads(original)
     document["key"]["compiler"] = "foreign clang"
-    reject("foreign toolchain", json.dumps(document).encode())
+    reject("foreign toolchain", json.dumps(document).encode(), "compiler mismatch")
+    document = json.loads(original)
+    document["key"]["sdk"] = "older SDK"
+    reject("SDK upgrade", json.dumps(document).encode(), "sdk mismatch")
     document = json.loads(original)
     document["artifacts"].append(artifacts[0])
     reject("duplicate artifact", json.dumps(document).encode())

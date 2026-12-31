@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ptc.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "authorization_v2.h"
 #endif
 #include "attachments.h"
@@ -407,8 +407,32 @@ static int record_result(dispatch *d,const char *id,ah_status status,const char 
     finish_record(d,id,AH_UNKNOWN,"Nested attachment commit failed",grant,NULL,NULL);
     return 0;
 }
-static ah_status authorize(dispatch *d,const char *name,const char *raw,long long *grant,
-        dl_grant_registration **registration){
+#ifdef __APPLE__
+/* 只认当前宿主目录与冻结定义中完全相同的插件工具。前缀、描述和外层授权都不能证明来源。 */
+static int admitted_extension(dc_ptc_run *run,J *definition,J *args){
+    if(!definition||!run->extensions||!json_object_is_type(args,json_type_object))return 0;
+    /* 插件准入只验证参数对象和体积。不能把无效目标当作缺省值，也不猜测复合参数的作用范围。 */
+    static const char *const selectors[]={"path","file_path","uri","url","target","command","executable","argv"};
+    for(size_t i=0;i<sizeof selectors/sizeof *selectors;i++)
+        if(json_object_object_get_ex(args,selectors[i],NULL))return 0;
+    json_object_object_foreach(args,key,value){
+        (void)key;
+        if(json_object_is_type(value,json_type_object)||json_object_is_type(value,json_type_array))return 0;
+    }
+    J *schemas=dc_extension_tools_owned_schemas(run->extensions);
+    size_t n=json_object_is_type(schemas,json_type_array)?json_object_array_length(schemas):0;
+    int found=0;
+    for(size_t i=0;i<n&&!found;i++)
+        found=json_object_equal(definition,get(json_object_array_get_idx(schemas,i),"function"));
+    json_object_put(schemas);
+    return found;
+}
+#endif
+static ah_status authorize_checked(dispatch *d,const char *name,const char *raw,long long *grant,
+        dl_grant_registration **registration,J *catalog_definition){
+#ifndef __APPLE__
+    (void)catalog_definition;
+#endif
     dc_store *store=d->outer.store;
     *grant=dc_grant_begin(store,d->outer.chat,name,raw);
     if(!*grant)return AH_FAILED;
@@ -419,23 +443,47 @@ static ah_status authorize(dispatch *d,const char *name,const char *raw,long lon
     const dc_hooks *host=d->run->host;
     uint64_t started=clock_ms();
     int allowed=0;
+#if defined(__APPLE__) || defined(__linux__)
+    /* 逐项核验最终改写参数。外层调用的权限不能替代子调用的授权和审计。 */
+    dunlin_permission_mode mode=d->run->assisted?
+        d->run->assisted(d->run->approval_context):DUNLIN_PERMISSION_REQUEST;
+    int project=project_tool(name);
+    int scoped=project;
 #ifdef __APPLE__
-    /* Recheck the final rewritten arguments. The outer run_code grant never
-     * authorizes an effect, and a child still needs its own durable receipt. */
-    if(d->run->assisted&&d->run->assisted(d->run->approval_context)){
+    scoped|=catalog_definition!=NULL;
+#endif
+    if(mode==DUNLIN_PERMISSION_AGENT||(mode==DUNLIN_PERMISSION_FULL_ACCESS&&scoped)){
         J *args=dunlin_json_parse(raw,strlen(raw)),*risk=NULL;
-        if(project_tool(name)){
-            risk=dc_project_authorization_risk(d->run->project,name,args);
-            const char *kind=risk?str(risk,"riskClass"):NULL;
-            allowed=kind&&!strcmp(kind,"workspace-write");
-        }else{
+        if(project)risk=dc_project_authorization_risk(d->run->project,name,args);
+#ifdef __APPLE__
+        else{
             risk=dc_mcp_metadata_risk(d->run->mcp,name,args);
-            allowed=risk!=NULL;
+            /* 目录查询只接受宿主生成的空参路由。任意 URI 和自定义 MCP 工具保留原复审边界。 */
+            if(risk&&mode==DUNLIN_PERMISSION_FULL_ACCESS){
+                const char *rule=str(risk,"rule");
+                if(!rule||strcmp(rule,"mcp-resource-catalog")){json_object_put(risk);risk=NULL;}
+            }else if(!risk&&admitted_extension(d->run,catalog_definition,args)){
+                /* 与直接调用共用分类，插件声明的文件目标不得借用工作区文件授权。 */
+                risk=dc_project_authorization_risk(d->run->project,name,args);
+            }
         }
+#endif
+        const char *kind=str(risk,"riskClass");
+        int blocked=kind&&!strcmp(kind,"blocked");
+        /* Linux 只接入通过同一检查的工作区文件写入，其他子调用保留原复审。 */
+        int eligible=kind&&!strcmp(kind,"workspace-write");
+#ifdef __APPLE__
+        eligible|=mode==DUNLIN_PERMISSION_AGENT||catalog_definition!=NULL;
+#endif
+        allowed=eligible&&dc_authorization_assisted(risk);
         json_object_put(args);
         if(stopped(d)){
             json_object_put(risk);
             return dc_grant_interrupt(store,*grant,clock_ms()-started)?AH_CANCELLED:AH_FAILED;
+        }
+        if(blocked){
+            json_object_put(risk);
+            return dc_grant_decide(store,*grant,0,clock_ms()-started)?AH_DENIED:AH_FAILED;
         }
         if(allowed&&!dc_authorization_audit(store,*grant,risk,NULL,NULL,1)){
             json_object_put(risk);dc_grant_interrupt(store,*grant,clock_ms()-started);return AH_FAILED;
@@ -448,6 +496,10 @@ static ah_status authorize(dispatch *d,const char *name,const char *raw,long lon
     if(stopped(d))return dc_grant_interrupt(store,*grant,elapsed)?AH_CANCELLED:AH_FAILED;
     if(!dc_grant_decide(store,*grant,allowed,elapsed))return AH_FAILED;
     return allowed?AH_DONE:AH_DENIED;
+}
+static ah_status authorize(dispatch *d,const char *name,const char *raw,long long *grant,
+        dl_grant_registration **registration){
+    return authorize_checked(d,name,raw,grant,registration,NULL);
 }
 static J *nested_response(ah_status status,const char *content){
     J *data=json_object_new_object();
@@ -530,7 +582,14 @@ static void call_nested(dispatch *d,nested_call *call){
     dc_ptc_run *run=d->run;
     const char *raw=json_object_to_json_string_ext(call->args,JSON_C_TO_STRING_PLAIN);
     if(call->approval||call->effect){
-        call->status=authorize(d,call->name,raw,&call->grant,&call->registration);
+#ifdef __APPLE__
+        /* 只有经过 prepare_nested 最终参数准入、记录成功的目录调用才能携带冻结定义。 */
+        if(call->recorded&&!project_tool(call->name)&&!dc_background_tool_known(call->name)){
+            J *definition=find(run->definitions,call->name);
+            call->status=authorize_checked(d,call->name,raw,&call->grant,&call->registration,definition);
+        }else
+#endif
+            call->status=authorize(d,call->name,raw,&call->grant,&call->registration);
         if(call->status!=AH_DONE){
             const char *message=call->status==AH_CANCELLED?"Nested approval interrupted":
                 call->status==AH_DENIED?"Nested tool permission denied":"Nested approval could not be recorded";
@@ -778,7 +837,12 @@ static ah_status call(void *user,const char *name,J *args,const ah_hooks *hooks,
         status=AH_UNKNOWN;
     }else if(clean&&!valid&&d.deadline_expired){
         *output=strdup("Program tool deadline exceeded");
+#ifdef __APPLE__
+        /* 已派发嵌套效果或未知结果已在上方拦截。 */
+        status=AH_TOOL_TIMEOUT_BEFORE_EFFECT;
+#else
         status=AH_TIMEOUT;
+#endif
     }else if(valid){
         *output=strdup(encoded);status=*output?AH_DONE:d.effect_started?AH_UNKNOWN:AH_FAILED;
         const char *reason=str(data,"stopReason");

@@ -3,6 +3,9 @@
 #include "internal.h"
 int dc_catalog_schema(dc_store *);
 struct json_object *dc_catalog_request(dc_store *,struct json_object *,const dc_hooks *);
+/* 只供已核对身份的独立读连接同步调用。借用连接和请求，返回自有 JSON 回执。
+ * 只列本地缓存，不建配置、不刷新来源、不加载宿主。 */
+struct json_object *dc_catalog_read(dc_store *,struct json_object *);
 /* Resolve exact dependency pins from a published Skill receipt. Caller owns
  * the returned JSON array. NULL means missing/invalid receipt or read error.
  * Use the current Desktop owner or its existing scope connection. */

@@ -8,6 +8,9 @@ extern "C" {
 /* Optional C11 MCP client module. JSON-C is an implementation dependency, not
  * part of the compact kernel. One owner serializes calls; cancel is polled via
  * the supplied control. No runtime, process, network or credential globals. */
+/* Per-tool result limits in bytes. The host may impose a smaller budget. */
+#define DC_MCP_DEFAULT_RESULT_BYTES 16384
+#define DC_MCP_MAX_RESULT_BYTES 262144
 typedef struct dc_mcp dc_mcp;
 typedef enum {DC_MCP_OK,DC_MCP_INVALID,DC_MCP_PROTOCOL,DC_MCP_REMOTE,
  DC_MCP_DISCONNECTED,DC_MCP_TIMEOUT,DC_MCP_CANCELLED,DC_MCP_UNKNOWN,
@@ -25,7 +28,9 @@ typedef struct {
  int (*send)(void *,const char *,size_t,const dc_mcp_control *);
  /* 1 message, 0 disconnect, -1 timeout, -2 cancellation, -3 invalid/limit,
   * -4 remote authorization required, -5 TLS peer verification failed.
-  * Write <=capacity bytes, excluding an optional NUL. Never block past control. */
+  * Write <=capacity bytes, excluding an optional NUL. Never block past control.
+  * Cancellation or deadline expiry at return discards the frame and closes
+  * the connection. An already dispatched tool then has UNKNOWN outcome. */
  int (*receive)(void *,char *,size_t,size_t *,const dc_mcp_control *);
  void (*close)(void *);
 } dc_mcp_io;
@@ -48,6 +53,9 @@ int dc_mcp_has_resources(const dc_mcp *);
 dc_mcp_status dc_mcp_resources(dc_mcp *,const dc_mcp_control *,char **);
 dc_mcp_status dc_mcp_resource_templates(dc_mcp *,const dc_mcp_control *,char **);
 dc_mcp_status dc_mcp_read_resource(dc_mcp *,const char *uri,const dc_mcp_control *,char **);
+/* An oversized encoded request returns LIMIT without sending tools/call.
+ * Once the transport accepts or attempts that send, a missing outcome is
+ * UNKNOWN. Reconcile with the owner before considering another operation. */
 dc_mcp_status dc_mcp_call(dc_mcp *,const char *name,const char *arguments,
  const dc_mcp_control *,char **result);
 /* Underlying reason for the most recent RPC failure; UNKNOWN remains the

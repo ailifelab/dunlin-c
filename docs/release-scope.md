@@ -1,14 +1,78 @@
 # 当前桌面发布范围
 
-2026-11-14 用户确认：macOS、Ubuntu 18.04、Ubuntu 24.04 的桌面功能应能正常使用，
-AI 语音和视频通话暂不要求完成。开发与验收使用当前 Git 工作树，
-公开 Git 历史从首个安装候选的源码快照重新起算。历史验收记录保存在维护者工作区。
+## macOS 开发验收边界
+
+当前只验收 macOS。以下两条只说明范围，不进入检查项总数，也不计作通过、失败、未验证或不适用。
+
+- **签名身份**。本机公证配置名为 `dunlin-copilot`，无需同名独立证书。Debug 使用 Apple Development，Release 使用 Developer ID Application。保留整包直签、嵌套组件、描述文件与沙箱检查。
+- **平台**。Linux、Windows 和 ESP32 冻结。Ubuntu 18.04 和 24.04 仍属单独的桌面发布目标，本轮没有新增跨平台验收。
+
+[当前验收](macos-open-items.md)区分了本机实测和九项按约定使用模拟环境的检查。实际设备、外部服务和公证等操作只按各自证据声明。AI 语音和视频通话不在发布范围。
+
+## macOS 正式发布检查
+
+应用 ZIP 和签名 DMG 分别提交公证，分别检查[Apple 原始日志](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。两次都要求 `Accepted`、状态码 0、可分发结论，以及明确的 `issues: null` 或空数组。任何警告、错误、未知问题、日志缺失或身份不符都应立即停止。Guest 解包失败没有例外。保留失败日志，修复后用新提交和新目录复验。
+
+**应用阶段**。Release 构建进程使用 `umask 022`，保留凭据和验收目录原权限。按[工程说明](../dunlin-copilot/macos/README.md)核对原位 Release 签名、描述文件和授权，再用 `python3 -B tests/macos_release_distribution.py --before-notarization "$APP"` 检查权限和深度签名。这一步只做提交前检查。
+
+在仓库根目录执行下列步骤。每次提交保留原上传文件和提交编号，等待 Apple 完成处理。`APP` 是实际签名应用，`ZIP` 是对应上传原件，`APP_JOB` 是这次 ZIP 的提交编号，`PROFILE` 是已配置的公证配置名。`APP_RECORD` 和 `DMG_RECORD` 指向应用外两个尚不存在的独立目录，父目录必须已创建。
+
+```sh
+set -eu
+python3 -B scripts/macos_notary.py "$ZIP" "$APP_JOB" "$APP_RECORD" \
+  --keychain-profile "$PROFILE" --app "$APP" --staple
+python3 -B tests/macos_release_distribution.py "$APP" --app-notary "$APP_RECORD"
+```
+
+**DMG 阶段**。应用阶段全部通过后，用同一应用制作并签名 DMG。提交后保持上传原件 `SIGNED_DMG` 的名称和字节不变，使用这次镜像自己的 `DMG_JOB`。在独立的发布脚本中顺序执行，任何非零退出都停止后续步骤。
+
+```sh
+set -eu
+python3 -B scripts/macos_notary.py "$SIGNED_DMG" "$DMG_JOB" "$DMG_RECORD" \
+  --keychain-profile "$PROFILE" --app-notary "$APP_RECORD" --staple
+```
+
+**分发前和下载后**。装订后将镜像放到正式文件名 `Dunlin-Copilot-<版本>-arm64.dmg`，重新计算并独立保存最终摘要 `FINAL_SHA256`，生成同名 `.dmg.sha256`。发布前对正式产物执行下列命令，公开下载后对下载件和校验文件重复执行。最后保留实际安装、覆盖升级和首次启动检查。
+
+```sh
+python3 -B tests/macos_release_dmg.py "$DMG" --expected-sha256 "$FINAL_SHA256" \
+  --app-notary "$APP_RECORD" --dmg-notary "$DMG_RECORD"
+```
+
+[回执工具](../scripts/macos_notary.py)只查询指定提交的 `notarytool log`，不上传或重签。指定 `--staple` 后，检查通过才会原位装订。每个目录保留原始 `apple-log.json` 和 `submission.json`，后者记录提交编号、上传名称、装订前文件 SHA-256 和日志 SHA-256。保留两组记录用于复验，不随分发包上传。取回中断时使用原编号和新目录重新查询。
+
+当前发行布局包含 15 个签名程序和 3 个应用目录，对应 18 条唯一路径、28 条应用票据记录。DMG 另有 1 条外层签名记录。内层记录允许顺序不同，路径、架构、CDHash 和出现次数必须一致。两次提交编号必须不同。验收使用装订后的实际文件、票据和 Gatekeeper。重建或重签后重新公证对应产物。
+
+提交编号和摘要中的十六进制字母允许大小写不同。上传时间须包含有效日期、时分秒和时区，小数秒可有不同精度。上传文件名和票据路径仍区分大小写。日志摘要按原始字节计算，正式校验文件仍使用小写 SHA-256、两个空格、完整文件名和换行。
+
+离线回归运行 `python3 -B tests/macos_notary_receipts.py`。保留本地验收资料的维护者可加 `--replay reports`，同时回放真实警告，并用历史签名清单在临时目录生成完整零警告测试样本，覆盖两份回执中 `null` 和空数组的四种组合。离线样本不能作为发布凭证。每次正式发布仍须取得本次应用和 DMG 各自的 Apple 原始日志。
+
+## macOS 0.4.1（163）正式版
+
+[GitHub Release](https://github.com/ailifelab/dunlin-c/releases/tag/macos-v0.4.1) · [覆盖升级、插件恢复与 SHA-256](macos-release-notes-0.4.1.md)
+
+直接分发版面向 Apple 芯片和 macOS 26 及以上系统。安装、覆盖升级和重启在 macOS 27.2.1 上验证，未在 macOS 26 真机复测。
+
+本次 0.4.1 以连续的 gzip 成员封装 Worker Guest，修复了 Apple 公证服务无法完整解包的问题。应用和 DMG 均已签名、公证及装订。两份回执均为 Accepted、状态码 0、零警告，分别核对了 28 和 29 条票据，并通过两层 Gatekeeper 检查。实测范围见[安装与升级验收](macos-open-items.md)。
+
+升级前请正常退出旧版，再整包替换同路径应用。保留原数据目录。如提示兼容环境等待恢复，请按[修复与资料范围](desktop.md)核对清单，确认后逐个启用需要的插件。旧审核不能用于新资源。
+
+最终镜像位于 `dist/macos/release-0.4.1/Dunlin-Copilot-0.4.1-arm64.dmg`，装订后 SHA-256 为 `5e385b93efd6b3eb227e13c3ddcb131ca572d91b6ff72e0bb9fa8d18719ca120`。此前的 0.4.1 与本次使用相同的版本和构建号。下载校验及[离线恢复 Guest](../scripts/worker-guest/README.md)均以实际文件摘要为准。
+
+## macOS 0.4.0 正式版
+
+[macos-v0.4.0](https://github.com/ailifelab/dunlin-c/releases/tag/macos-v0.4.0) 对应构建 162，
+公开提交 `e08dd17be1235211de163a25d5b13a10f57ff6b4`。直接分发包面向 Apple Silicon、macOS 26 及以上版本。
+应用和 DMG 均已签名、公证和附票。在 macOS 27.2.1 完成 Gatekeeper、挂载内容、隔离启动与退出验证，
+发布后核对了匿名下载文件。macOS 26 真机及跨平台行为未在本次发布中复测。
+
+[桌面设计](desktop.md)列出当前交互。下文早期候选和旧台账编号只标记当时的范围。
 
 ## 系统和功能边界
 
 | 目标 | 当前实现及已存在的证据 | 发布仍需确认 |
 | --- | --- | --- |
-| macOS | SwiftUI/AppKit 客户端；当前配置为 macOS 26+、arm64；已有 macOS 27.2 开发构建与原生操作记录 | 当前 Xcode 构建的完整依赖与实际启动；macOS 26 实机运行；分发时另做签名验证。未实现 Intel 构建不应宣传支持 Intel Mac。 |
+| macOS | SwiftUI/AppKit 客户端；当前配置为 macOS 26+、arm64；已有 macOS 27.2 开发构建与原生操作记录 | 本次正式包已完成签名、公证与启动验证。macOS 26 实机仍待验证，不支持 Intel Mac。 |
 | Ubuntu 18.04 | GTK 3/WebKitGTK 客户端；ARM64/AMD64 Debian 包及 Xorg/Wayland 九页导航记录；固定 DSH 引擎有私有 loader 适配 | 现有容器/虚拟显示及 AMD64 仿真不代替目标用户桌面完整使用验收；核验模型、凭据、文件操作、恢复及最终安装包。 |
 | Ubuntu 24.04 | 同一 GTK 客户端；ARM64/AMD64 Debian 包及 Xorg/Wayland 导航记录；Node 使用系统 loader | 同上，另按目标机器真实桌面/密钥环环境验收。 |
 
@@ -37,7 +101,7 @@ Ubuntu 验证顺序为 ARM64、AMD64，均在 macOS 功能收口后继续。
 
 **目前不能依据现有证据宣布三个系统的桌面版正式可发布。**
 主要缺口是当前产物和端到端验收收口，而不是已经证实所有待验功能没有实现。
-维护者可通过本地台账的 `DESKTOP-RELEASE-SCOPE-20261114` 查阅逐项结果。
+本次只发布 macOS，其他目标的门槛独立保留。
 
 1. 按目标系统和架构记录实际 Git 源、构建输入和运行结果。需要外部分发时记录包和应用哈希。
    旧应用、较早公共源码候选和后续 CLI 测试不能拼接成当前整包验收。
@@ -45,135 +109,11 @@ Ubuntu 验证顺序为 ARM64、AMD64，均在 macOS 功能收口后继续。
    另验证文件效果、执行结果和上下文，不自动批准模型命令，不读取用户凭据到证据中。
 3. 核验首次安装、正常退出/重启、更新和可恢复性，以及系统密钥环不可用/拒绝访问、
    网络中断、工具拒绝/超时、插件故障等负面流程。数据与授权边界不能只靠截图证明。
-4. macOS 完成所选直接分发方式的签名、公证和从分发包实际启动；App Store 路线另立要求。
+4. macOS 直接分发须通过[应用和 DMG 的正式发布检查](#macos-正式发布检查)，并从分发包实际启动。App Store 路线另立要求。
    系统级全进程保护目前只有模拟与未完成部署，不得当作已部署能力。
 5. 对当前必要回归和证据引用完成闭包核对。缺失证据恢复原字节/哈希或重新验收；保留历史
    失败与新结果，不能通过重写旧记录或缩小产品声明来伪造通过。
 
 ## GitHub macOS 首发
 
-2026-12-01 确定 GitHub 预发布范围为 macOS 26+、Apple Silicon 的 Dunlin Copilot 直接分发。
-标签 `macos-v0.3.1-rc.1` 标识版本 `0.3.1 (157)` 的公开源码快照。
-它的运行时代码来自 2026-12-01 的冻结构建，公开快照另整理了发布文档和本地文件排除规则。
-同一签名应用在 macOS 27.2.1 用真实模型验证了流式聊天、停止后续问、工作区文件读取、逐次批准与拒绝、
-文件回退和待审批时异常退出后的恢复。macOS 26 的下载件实机验收、首次配置与升级仍待验。
-安装包、适用系统与校验值以对应 GitHub 预发布页为准。
-
-| 优先级 | 事项 | 完成条件 |
-| --- | --- | --- |
-| P0 | 冻结候选与发布来源 | 发行仓库为 `ailifelab/dunlin-c`。保留候选与源码的对应关系，并核对待分发的源码、二进制和第三方组件。项目许可证状态见 `THIRD_PARTY.md`。 |
-| P0 | 一个真实服务商的普通 Agent 主路径 | 在干净数据根配置模型或登录，验证流式回复、连续追问、停止后续问、错误凭据、断网/限流、正常退出及重启。各声明支持的 API 密钥、OAuth 和本地路线分别留证；至少用一个真实可获得的路线跑通以下工具流程。 |
-| P0 | 工作区与真实效果 | 从原生聊天绑定项目，分页读取和搜索，逐次批准或拒绝确定的写入，检查真实磁盘效果和文件回退。验证取消与进程异常后未知效果不重放，以及授权跨聊天隔离和撤销。 |
-| P0 | 任意 Shell 的首次使用 | 选择在首发中提供可复现的 macOS 来宾准备和登记流程，或把任意 Shell 明确列为需另行配置的能力。若承诺可执行终端命令，从干净环境完成虚拟机模板准备、应用内登记、批准/拒绝、运行、取消与恢复验证。普通文件工具独立验收。 |
-| P0 | 安装包与系统兼容 | 构建同一 commit 的 Release，签名嵌套程序与宿主，公证、装订并验证 Gatekeeper。同源 arm64 候选包以本机 macOS 27 的实际分发门禁与指定主路径验收为准；macOS 26 不要求单独真机验证（2026-12-06 用户确认）。记录包 SHA-256、版本、已测系统和安装说明。 |
-| P1 | 非核心入口与扩展 | 附件和图片、模型切换、会话迁移、身份/凭据隔离、导入导出、知识/记忆、Skills、协作和扩展按原生入口补验。准备 Worker 资产和失败反馈。按通过的流程写发布说明；暴露的入口应提供明确的可用范围与前置条件。 |
-| 待后续 | 其他平台和实验功能 | Ubuntu 保留两版本的物理桌面验收；ESP32 保留真机检查；蓝牙 Mesh 插件、ROS2 插件、望仔人偶接入插件各自单独立项；Windows、完整 DSH 等价、音视频实验及 Mac App Store 独立跟踪。 |
-
-2026-12-06 用户调整：macOS 26 与本机 macOS 27 使用同一源码、同一 arm64 候选包，首发验收只要求本机通过；不再以 macOS 26 下载件单独验机作为门槛。这是验收范围调整，不是 macOS 26 已实机测试或与 macOS 27 行为完全等价的结论。
-
-隔离 oMLX 使用独立端口。该端口上的 Qwen 原始模板对没有顶层 `type` 的 `oneOf` 参数返回 HTTP 500。
-当前客户端仅为固定的 `127.0.0.1:1234` 路线提供此模型的参数投影。此次验收在隔离实例内使用兼容模板。同回合成功文字
-仍须核对工具回执和真实磁盘结果，实测观察到模型在未调用工具时宣称已写入。首发应明确
-支持的模型和配置，逐项检查真实效果。Kimi 长回合此前受 429 限流影响，OAuth 续期和签名
-钥匙串访问组仍需该候选的证据。安装、使用说明和 SHA-256 与对应二进制一同放在 GitHub Release。
-
-每项功能按当前候选的实际用户流程验收。台账应记录用户入口、可观察结果、持久化或
-实际效果，以及相关的失败、取消和恢复路径。涉及界面的功能从原生客户端发起。
-工具功能同时核对批准决定、执行结果和磁盘或外部副作用。模型功能分别标明回环协议
-验收与真实服务商验收。首次安装、更新与重启使用对应的实际安装包与独立数据根。
-历史证据继续保留其原候选和运行环境。
-
-## 首发范围与已知限制（2026-12-06 定）
-
-`validation/requirements.json` 是维护者的逐项记录，不是首发门槛。首发只按上表
-5 条 P0 加本清单判定；其余条目无论 pass 与否都不阻塞首发。
-
-**首发必须达成**
-
-1. 上表 5 条 P0 全部有真实运行证据。
-2. 输出上限自动续写在真实服务商上可用（当前为调用内两次续写）。
-3. 身份切换后聊天、项目、草稿、附件、知识、凭据分域隔离，跨域访问被明确拒绝。
-4. 命令子进程沙箱保留且工作正常；helper 随包分发并通过签名校验。
-
-**明确列为已知限制，不阻塞首发**
-
-| 限制 | 用户可见影响 |
-| --- | --- |
-| 超长回答在两次续写后截断 | 界面提示截断并提供手动继续；不会无限续写 |
-| 命令子进程脱离进程组的后代可能存活 | 见 `docs/permissions.md` 生命周期边界；不得宣称完整回收 |
-| 家庭路由未实现 | UI 标注"路由功能未启用"，`members` 不得用于授权 |
-| ROS2 / 蓝牙插件未实现 | 仅边界文档，无运行时能力 |
-| AI 语音 / 视频通话入口为 TODO、暂未开发完成 | 设置、发起通话和通话窗口均显示 TODO；当前首发不提供可用的音视频通话能力，不宣传可用，实际设备与实时模型联调仍待完成 |
-| 聊天检索的本地语义检索禁用 | 开关固定关闭且不可操作；当前只按原文词语与短语匹配，改用同义词或语义相近的问法可能找不到聊天。知识库另有需配置本机嵌入服务的语义索引入口，不属于这里的聊天检索能力 |
-| Qwen 辅助摘要事实保真缺陷（`known_limitation`） | 摘要可能丢失或改标事实标签、数值，或输出形似工具调用的文本，影响后续回答的依据；这种文本不代表实际执行。现有编号原文保护只覆盖有界 ASCII 标签/整数行，应核对原始回执，不能宣称一般摘要保真已修复 |
-| 原多文件数值任务仍有模型能力失败 | 可读结论、正常结束或工具读取成功不保证表格、统计数值正确或文件全部读完；原八文件区间计算及 Qwen/Kimi 长任务的 fail 保留，不能用新的界面走查替代 |
-| Linux / Windows / ESP32 未验 | 不纳入首发声明 |
-| 非空 live 插件投影切换、全 App sanitizer / LSan 未覆盖 | 不宣称 |
-
-上述入口限制对照当前 Swift 源码：[音视频 TODO](../dunlin-copilot/macos/Sources/DunlinApp/Platform/Media/MediaViews.swift)、
-[聊天检索设置](../dunlin-copilot/macos/Sources/DunlinApp/Knowledge/IndexSettingsView.swift)及
-[聊天检索界面](../dunlin-copilot/macos/Sources/DunlinApp/Workspace/WorkspaceView.swift)。
-知识库的独立配置见 [LocalIndexControls.swift](../dunlin-copilot/macos/Sources/DunlinApp/Knowledge/LocalIndexControls.swift)。
-这是 2026-12-08 的源码与历史证据核对，没有新增设备、模型或原生运行验收。
-
-### 2026-12-08 历史聚合检查与当前证据的处置
-
-旧检查的 status、输入与证据 SHA-256 保留。新增 `disposition-*` 只说明处置；
-新增当前范围或 supersession 检查须记录其候选和实际覆盖，不能把旧 fail 改成 pass。
-`known_limitation` 不改变台账 readiness；模型能力失败继续保留为真实失败。
-
-| 原检查 | 新证据可说明的范围与保留的缺口 |
-| --- | --- |
-| `TIMEOUT-20261207 / existing-regressions` | 将 agent/contracts/alloc/protocol/http-poll、ASan/UBSan 和历史引用哈希核对分开记录。旧聚合 fail 保留；新的专项通过仅覆盖其记录的输入、环境和测试，不证明整 App sanitizer 或自然首传输字节至少 20 秒的真实服务条件。 |
-| `DEV-03-MACOS-PROJECT-LOCAL-EXECUTOR-20261203 / macos-normal-client-no-template-required` | 同源 Release `aef7bca3c5f6` 的项目读取、人工批准/拒绝、Shell/Node/npm、权限不足、取消及异常恢复有分层证据；原生界面、签名 helper 与真实模型的范围分别记录。旧聚合 fail 保留，脱离进程组后代完整回收仍失败；这些结果也不证明 Guest VM。 |
-| `MACOS-DEFAULT-READABLE-TASK-RESULT / native-original-interval-fixture-local-provider` | 同源 Release 的可读结果、默认折叠与工具跳转只说明呈现。原八文件区间计算的数值失败、原 Kimi 路线及完整工作负载仍按各自证据判断；不把显示正确当作答案正确。 |
-| `MACOS-CONTEXT-RECEIPT-SUMMARY-FIDELITY / local-model-label-and-value-fidelity` | 保留 fail 与 `known_limitation`；三事实编号原文保护的有限通过不消除原始辅助摘要漏事实、跑题及一般保真缺口，用户可见后果见上表。 |
-
-核对与新增 checks 映射保存在维护者目录 `reports/macos-feature-closeout-20261208/p4-p5/`。
-同源 Release 的既有证据见 `reports/macos-release-native-20261207/`；本次仅引用其原候选，
-不把它升级为当前 Debug 候选已复验。
-
-历史 fail 条目（`MACOS-BUILD103-*`、`MACOS-BUILD93-*`、`DESKTOP-BUILD25-*`、
-`MACOS-TRUSTED-PYTHON-*`）对应旧候选与失效环境，修复价值低，
-列为不再投入项，不因它们阻塞首发。
-
-| 功能 | 功能闭环 |
-| --- | --- |
-| 配置和模型 | 首次启动、添加并验证配置、正常回复和流式输出、错误凭据、切换模型、重启保留配置。 |
-| 聊天、附件和工作区 | 发送和追问、附件选择与取消、项目和普通聊天、普通聊天设置或清除目录、保留草稿和历史、重启重读、越界拒绝。 |
-| 工具和恢复 | 真实批准、拒绝和取消、核对读取/写入效果、命令后端不可用、异常退出恢复、未知结果禁止重放、记录和文件回退。 |
-| 身份和数据 | 创建切换身份并隔离会话/凭据、备份导出、取消和确认恢复、持久化与删除。 |
-| 知识、上下文和协作 | 启停与实际召回、查看引用/证据、整理与重启恢复、创建续办任务、停止和归属隔离。 |
-| 插件、Skills、主题和商店 | 安装到实际使用、启停、升级、卸载、权限撤销、失败和崩溃后的恢复。每种插件按独立声明验收。 |
-
-现有 18.04/24.04 包与导航证据可以保留为明确子集，不要求无差别重跑不相关硬件和历史
-DSH 功能。每次执行完按 `AGENTS.md` 的缓存保留规则清理任务目录；最终证据放在
-`reports/` 或可核验的紧凑档案，避免只存于随后会删除的 build 临时树。
-
-## 2026-12-07 调整：超时策略与本地容器验证
-
-1. **超时不再以「总墙钟」为唯一标准**。用户报告执行命令时常被「等待模型或工具超时，本轮未完成」
-   打断。真实原因与目标策略见[超时与长命令](timeouts.md)：模型请求当前受 30 秒总墙钟约束，
-   工具超时被本轮剩余预算夹取，整轮默认值在界面、C 层与文档三处不一致。修复按该页验收条件执行，
-   未通过前不得宣称已支持长任务。
-2. **SSH 暂停**。`192.168.8.150:22622` 不可达判定为远端环境问题，由用户自行修复；
-   `MACOS-SSH-OPTIONS-AND-REMOTE-LITERALS-20261207` 的真实端点检查保持 `unverified`，
-   理由为「需要可达端点」。本轮不改 SSH 准入、重试与诊断。
-3. **执行器验证改走本地容器**。命令路径、取消与超时用例在本地容器中验证；
-   容器结果不替代 Workspace Guest 的真实 VM 结论，也不替代原生客户端走查。
-4. 本轮不改动：命令子进程 App Sandbox（`D1`）、审批与审计、输出字节上限、
-   未知效果不重放，以及 `.agents/AI-MEMORY.md` 列出的冻结符号。
-
-## W6 外部条件与后置范围（2026-12-09）
-
-以下是可执行的条件清单，不把“用户有配置”推断为当前真实服务验收已通过，也不把本地容器替代实机。
-
-| 条目 | 当前状态与缺什么 | 谁提供 | 条件齐备后跑哪条验收 |
-| --- | --- | --- | --- |
-| 真实云服务商账号 | 用户已声明配置Kimi Code K2.7、DeepSeek Flash；本包未发送云请求，尚缺本候选上经授权的可用凭据路由、配额/窗口/effort、续期与401/429观察。凭据保留在原生vault，不能导出到fixture或证据。 | 用户确认可用配置和服务商配额；维护者准备隔离聊天与只读输入 | 从签名原生客户端选择该配置，验收连接/流式/工具/错误凭据/429/重启续期。按原路线复验`MACOS-DEFAULT-READABLE-TASK-RESULT`八文件、`AGENT-PORTABLE-LIMIT-CONFIG`及`AGENT-QWEN-LIVE-52-FILES`各自原输入；其它模型的新增通过不改原检查。 |
-| Workspace Guest VM实机 | 当前普通macOS fixture不提供Guest job_start。缺获准的真实VM模板/内核/ramdisk、可启动的硬件虚拟化环境、绑定并初始化的隔离fixture；模拟或Docker不是该条件。 | 用户/环境负责人提供模板与使用授权，运行时维护者接入既有Guest配置API | `MACOS-W2-OWNED-GUEST-JOB-INTEGRATION-20261209/full-owned-guest-execution`：在批准的fixture中登记真实Guest后运行`tests/desktop_process_jobs.py`完整执行/效果/前台提升/取消/崩溃恢复，满足后才移除`tests/quarantine.json`到期项。原`MACOS-SUPPORTED-SUBPROCESS-ISOLATION`不因本轮本机helper通过而变绿。 |
-| SSH远端 | 旧端点不可达记录仍保留；缺可达host/port/user、允许的identity/known_hosts绑定、指定的只读目录与命令授权。未探测或改变旧远端。 | 用户和远端管理员提供可达端点与最小授权 | 按`MACOS-SSH-OPTIONS-AND-REMOTE-LITERALS-20261207`真实端点检查，先验`tests/macos_remote_ssh.py`/`tests/mac_desktop_remote_ssh_route.py`对应实机路由，再验证允许命令、拒绝、断联/取消与字面参数；mock/fault测试单列，不能替代远端效果。 |
-
-**本轮后置项**：App Store发行、Ubuntu（18.04/24.04）、Windows、ESP32均不在本轮；不做代码改动或新验证。Ubuntu旧发行目标作为后续阶段要求保留，不删除其要求，也不把本机macOS或容器结果外推为这些平台的通过。音视频/机器人硬件/家庭路由仍按各自现行范围和D1–D3约束处理。
-
-本轮12项限制的复核日期与具体触发见[macOS候选说明](macos-release-notes-0.3.1.md)。W4的抽取式摘要及原文引文已有当前限定范围的新通过，旧失败仍保留其原候选；本轮分发证据以`reports/W6-20261208/`中的实际候选提交、DMG哈希、公证票号和Gatekeeper结果为准，不因旧公证通过推断新候选通过。
+[首发操作、已知限制和历次候选结论](../reports/mac-scope-20261229/before/docs/release-scope.md)保留原文，供追溯当时的测试边界。

@@ -8,16 +8,19 @@ root = Path(__file__).resolve().parents[1]
 out = Path(sys.argv[1]).resolve()
 source = Path(sys.argv[2]) if len(sys.argv) > 2 else root / "dunlin-copilot/macos/Sources/DunlinApp"
 view = (source / "Providers/ProviderSettingsView.swift").read_text()
+registry = (source / "Settings/ConfigRegistryStore.swift").read_text()
+availability = registry[registry.index("  var managingConfigurationAvailable:"):
+                        registry.index("  func providerInUse(")]
 handler = view[view.index("  private var credentialMaintenancePending:"):
                view.index("  private var hasActiveCredentialDependents:")]
-section = view[view.index('              if original.authentication == "bearer"'):
-               view.index("              if commandCredentialAuthorized {")]
+section = view[view.index('    if original.authentication == "bearer"'):
+               view.index("      if commandCredentialAuthorized {")] + "    }\n"
 
 fixture = r'''
 import Foundation
 import Security
 
-struct Provider {
+struct Provider: Equatable {
   let id: String
   let name: String
   let keychainID: String
@@ -26,9 +29,12 @@ struct Provider {
 }
 
 final class Store {
-  var identityEpoch = 1
+  var identityEpoch = 1, configRevision = 1
   var busy = false, configSaving = false, checkingConnection = false
+  var configurationReady = true, hasChatRuns = false, creatingChat = false
+  var switchingModel = false, workspaceTransitioning = false, terminating = false
   var providers: [Provider] = []
+''' + availability + r'''
 }
 
 final class AlertButton { var keyEquivalent = "" }
@@ -92,6 +98,17 @@ final class Editor {
     store.providers = [original]
   }
 
+  let control = "provider.key."
+  var hasActiveCredentialDependents = false
+  func ready() -> Bool {
+    credentialRead == nil && credentialSave == nil && !testing && store.providers.contains(original)
+  }
+  func onMigrated() {}
+  // 不访问真实凭据，只模拟配置队列的异步回执。
+  func performCredentialMaintenance(_ action: @escaping (String) -> OSStatus, completion: @escaping (OSStatus?) -> Void) {
+    let key = original.keychainID
+    DispatchQueue.main.async { completion(action(key)) }
+  }
   func invoke(shared: Bool) { authorizeCredentialMigration(shared: shared) }
   func settleMigration() {
     let deadline = Date().addingTimeInterval(5)
@@ -159,6 +176,11 @@ for shared in [false, true] {
       : privateReferences == expected && sharedReferences.isEmpty
   }
 
+  editor.store.workspaceTransitioning = true
+  action()
+  require(NSAlert.presented == 0 && attemptedOnlyBoundReference(0),
+          "\(label) workspace transition blocks credential migration")
+  editor.store.workspaceTransitioning = false
   editor.store.identityEpoch += 1
   action()
   require(NSAlert.presented == 0 && attemptedOnlyBoundReference(0),

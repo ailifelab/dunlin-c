@@ -1,5 +1,4 @@
-/* Only declared per-package data is copied. Interpreter caches and other
- * DSH_HOME entries never form part of a reviewed profile transfer. */
+/* 只复制已声明或经内置适配器识别的资料。解释器缓存不参加环境迁移。 */
 enum { COMPAT_PROFILE_MAX_FILE=1048576, COMPAT_PROFILE_MAX_TOTAL=8388608 };
 
 static int compat_private_directory(int parent,const char *name){
@@ -93,7 +92,7 @@ static J *compat_profile_owners(dc_store *s){
  return NULL;
 }
 
-static int compat_profile_listed(int fd,J *owners,const char *single){
+static int compat_profile_listed(int fd,J *owners,const char *single,int repair){
  int scan=openat(fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
  if(scan<0)return 0;
  DIR *dir=fdopendir(scan);
@@ -105,7 +104,11 @@ static int compat_profile_listed(int fd,J *owners,const char *single){
   if(!entry){ok=errno==0;break;}
   const char *name=entry->d_name;
   if(eq(name,".")||eq(name,".."))continue;
-  ok=single?eq(name,single):get(owners,name)!=NULL||eq(name,"sessions");
+  ok=single?eq(name,single):get(owners,name)!=NULL||eq(name,"sessions")||
+      (repair&&(eq(name,"dsh-project-manager")||eq(name,"profiles")));
+#ifdef __APPLE__
+  if(!single&&repair&&eq(name,"catppuccin-state.json"))ok=1;
+#endif
  }
  closedir(dir);
  return ok;
@@ -136,13 +139,13 @@ static int compat_profile_projection(int data){
  return ok;
 }
 
-static char *compat_profile_read(int folder,const char *file,size_t *length){
+static char *compat_profile_bytes(int folder,const char *file,size_t *length,int allow_empty){
  int fd=openat(folder,file,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
  if(fd<0)return NULL;
  struct stat a,b;
  int ok=!fstat(fd,&a)&&S_ISREG(a.st_mode)&&a.st_uid==geteuid()&&a.st_nlink==1&&
-    !(a.st_mode&077)&&a.st_size>0&&a.st_size<=COMPAT_PROFILE_MAX_FILE;
- char *bytes=ok?malloc((size_t)a.st_size):NULL;
+    !(a.st_mode&077)&&a.st_size>=(allow_empty?0:1)&&a.st_size<=COMPAT_PROFILE_MAX_FILE;
+ char *bytes=ok?malloc((size_t)a.st_size+1):NULL;
  size_t used=0;
  while(bytes&&used<(size_t)a.st_size){
   ssize_t n=read(fd,bytes+used,(size_t)a.st_size-used);
@@ -151,10 +154,19 @@ static char *compat_profile_read(int folder,const char *file,size_t *length){
   used+=(size_t)n;
  }
  ok=bytes&&used==(size_t)a.st_size&&!fstatat(folder,file,&b,AT_SYMLINK_NOFOLLOW)&&
-    a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
-    a.st_mtime==b.st_mtime&&a.st_ctime==b.st_ctime&&a.st_mode==b.st_mode&&b.st_nlink==1;
+    compat_same_file(&a,&b)&&b.st_nlink==1&&b.st_uid==geteuid();
  close(fd);
- J *state=ok?dunlin_json_parse(bytes,used):NULL;
+ if(!ok){free(bytes);return NULL;}
+ *length=used;
+ return bytes;
+}
+
+static char *compat_profile_read(int folder,const char *file,size_t *length){
+ size_t used=0;
+ char *bytes=compat_profile_bytes(folder,file,&used,0);
+ if(!bytes)return NULL;
+ J *state=dunlin_json_parse(bytes,used);
+ int ok;
  if(eq(file,"workspace.json")){
   J *unit=get(state,"unit"),*version=get(unit,"version");
   ok=eq(str(unit,"name"),"workspace")&&json_object_is_type(version,json_type_int)&&
@@ -172,10 +184,7 @@ static char *compat_profile_read(int folder,const char *file,size_t *length){
  return bytes;
 }
 
-static int compat_profile_write(int dest,const char *package,const char *file,const char *bytes,size_t size){
- if(mkdirat(dest,package,0700))return 0;
- int dir=compat_private_directory(dest,package);
- if(dir<0)return 0;
+static int compat_profile_write_file(int dir,const char *file,const char *bytes,size_t size){
  int fd=openat(dir,file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
  size_t used=0;
  while(fd>=0&&used<size){
@@ -187,11 +196,82 @@ static int compat_profile_write(int dest,const char *package,const char *file,co
  int ok=fd>=0&&used==size&&fsync(fd)==0;
  if(fd>=0&&close(fd))ok=0;
  if(ok)ok=fsync(dir)==0;
+ return ok;
+}
+
+static int compat_profile_write(int dest,const char *package,const char *file,const char *bytes,size_t size){
+ if(mkdirat(dest,package,0700))return 0;
+ int dir=compat_private_directory(dest,package);
+ if(dir<0)return 0;
+ int ok=compat_profile_write_file(dir,file,bytes,size);
  close(dir);
  return ok;
 }
 
-static J *compat_profile_scan(dc_store *s,int64_t profile,J *owners,int dest,const dc_hooks *hooks){
+/* 这两个原版插件会留下工作台说明和商城状态。修复时只记录私有普通文件的
+ * 摘要，绝不转移这些文件。按固定顺序核对每层目录，未知条目、链接或非空
+ * 的项目仓库仍阻止切换。常规切换、新目录和回退不接受这些附加路径。 */
+struct compat_retained_path {const char *name;const struct compat_retained_path *children;};
+static int compat_retained_dir(int parent,const char *name,const struct compat_retained_path *paths,
+                               const char *package,J *retained,size_t *reviewed){
+ int dir=compat_private_directory(parent,name);
+ if(dir<0)return errno==ENOENT;
+ struct stat before,after;
+ int scan=openat(dir,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ DIR *stream=scan>=0?fdopendir(scan):NULL;
+ if(!stream){if(scan>=0)close(scan);close(dir);return 0;}
+ int ok=!fstat(dir,&before);
+ while(ok){
+  errno=0;
+  struct dirent *item=readdir(stream);
+  if(!item){ok=errno==0;break;}
+  if(eq(item->d_name,".")||eq(item->d_name,".."))continue;
+  const struct compat_retained_path *p=paths;
+  while(p->name&&!eq(item->d_name,p->name))p++;
+  ok=p->name!=NULL;
+ }
+ closedir(stream);
+ for(const struct compat_retained_path *p=paths;ok&&p->name;p++){
+  if(p->children){ok=compat_retained_dir(dir,p->name,p->children,package,retained,reviewed);continue;}
+  struct stat st;
+  if(fstatat(dir,p->name,&st,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT)continue;
+  size_t length=0;
+  char *bytes=compat_profile_bytes(dir,p->name,&length,1);
+  if(!bytes||length>COMPAT_PROFILE_MAX_TOTAL-*reviewed){free(bytes);ok=0;break;}
+  *reviewed+=length;
+  char digest[65];
+  dc_sha256(bytes,length,digest);free(bytes);
+  /* 同一看板有多份生成说明。审核需区分各组，不能将不同分组的摘要互换。 */
+  char label[128];
+  int n=eq(p->name,"AGENTS.md")&&!eq(name,"hub")?snprintf(label,sizeof label,"%s-AGENTS.md",name):
+        snprintf(label,sizeof label,"%s",p->name);
+  J *row=json_object_new_object();
+  if(!row||n<0||(size_t)n>=sizeof label||!put(row,"package",json_object_new_string(package))||
+     !put(row,"file",json_object_new_string(label))||!put(row,"sha256",json_object_new_string(digest))||
+     json_object_array_add(retained,row)){json_object_put(row);ok=0;}
+ }
+ ok=ok&&!fstatat(parent,name,&after,AT_SYMLINK_NOFOLLOW)&&compat_same_file(&before,&after);
+ close(dir);
+ return ok;
+}
+
+#ifdef __APPLE__
+#include "compatibility_original.inc"
+#endif
+
+static int compat_profile_retained(int data,J *owners,J *retained,int checked_manager){
+ static const struct compat_retained_path empty[]={{NULL,NULL}},
+   hub[]={{"repos",empty},{"groups",empty},{"AGENTS.md",NULL},{NULL,NULL}},
+   manager[]={{"hub",hub},{NULL,NULL}},
+   market[]={{"log.ndjson",NULL},{"state.json",NULL},{NULL,NULL}},
+   web[]={{".dsh-market",market},{NULL,NULL}},
+   profiles[]={{"web",web},{NULL,NULL}};
+ size_t reviewed=0;
+ return (checked_manager||get(owners,"dsh-project-manager")||compat_retained_dir(data,"dsh-project-manager",manager,"dsh-project-manager",retained,&reviewed))&&
+        (get(owners,"profiles")||compat_retained_dir(data,"profiles",profiles,"dshmarket",retained,&reviewed));
+}
+
+static J *compat_profile_scan(dc_store *s,int64_t profile,J *owners,int dest,const dc_hooks *hooks,J *retained,int repair_candidate){
  char path[PATH_MAX];
  int home=compat_profile_home(s,profile,0,path,NULL);
  if(home<0)return NULL;
@@ -199,8 +279,21 @@ static J *compat_profile_scan(dc_store *s,int64_t profile,J *owners,int dest,con
  int absent=data<0&&errno==ENOENT;
  close(home);
  J *files=json_object_new_array();
- int ok=files&&(absent||(data>=0&&compat_profile_listed(data,owners,NULL)&&compat_profile_projection(data)));
+ int repair=retained!=NULL;
+#ifdef __APPLE__
+ repair|=repair_candidate;
+#else
+ (void)repair_candidate;
+#endif
+ int ok=files&&(absent||(data>=0&&compat_profile_listed(data,owners,NULL,repair)&&compat_profile_projection(data)));
  size_t total=0;
+ int checked_manager=0;
+#ifdef __APPLE__
+ /* 仅显式修复与该次候选复核可使用原包适配器。普通切换和回退仍按声明处理。 */
+ if(ok&&data>=0&&repair)
+  ok=compat_original_profile(s,data,owners,dest,hooks,retained,files,&total,&checked_manager);
+#endif
+ if(ok&&data>=0&&retained)ok=compat_profile_retained(data,owners,retained,checked_manager);
  if(ok&&data>=0){
   json_object_object_foreach(owners,package,declared){
   const char *file=json_object_get_string(declared);
@@ -209,7 +302,7 @@ static J *compat_profile_scan(dc_store *s,int64_t profile,J *owners,int dest,con
   if(dir<0&&errno==ENOENT)continue;
   if(dir<0){ok=0;break;}
   struct stat named;
-  ok=compat_profile_listed(dir,NULL,file);
+  ok=compat_profile_listed(dir,NULL,file,0);
   if(ok&&fstatat(dir,file,&named,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT){close(dir);continue;}
   size_t length=0;
   char *bytes=ok?compat_profile_read(dir,file,&length):NULL;
@@ -233,19 +326,21 @@ static J *compat_profile_scan(dc_store *s,int64_t profile,J *owners,int dest,con
  return NULL;
 }
 
-static J *compat_profile_review(dc_store *s,int64_t transition){
+static J *compat_profile_review(dc_store *s,int64_t transition,int repair){
  int64_t active=compat_active_profile(s),seed=compat_rollback_profile(s,transition,active);
  J *owners=compat_profile_owners(s);
- J *current=owners&&active>=0?compat_profile_scan(s,active,owners,-1,NULL):NULL;
- J *source=current&&seed>=0?(seed==active?json_object_get(current):compat_profile_scan(s,seed,owners,-1,NULL)):NULL;
+ J *retained=repair?json_object_new_array():NULL;
+ J *current=owners&&active>=0&&(!repair||retained)?compat_profile_scan(s,active,owners,-1,NULL,retained,0):NULL;
+ J *source=current&&seed>=0?(seed==active?json_object_get(current):compat_profile_scan(s,seed,owners,-1,NULL,NULL,0)):NULL;
  json_object_put(owners);
  J *out=source?json_object_new_object():NULL;
  if(out){
   compat_integer(out,"active",active);compat_integer(out,"seed",seed);
   json_object_object_add(out,"currentFiles",json_object_get(current));
   json_object_object_add(out,"files",json_object_get(source));
+  if(retained)json_object_object_add(out,"retainedFiles",json_object_get(retained));
  }
- json_object_put(source);json_object_put(current);
+ json_object_put(retained);json_object_put(source);json_object_put(current);
  return out;
 }
 
@@ -254,8 +349,11 @@ static int compat_profile_stage(dc_store *s,J *plan,int64_t selected,char path[P
  int dest=-1;
  if(home>=0&&!mkdirat(home,".dsh",0700))dest=compat_private_directory(home,".dsh");
  J *owners=dest>=0?compat_profile_owners(s):NULL;
- J *files=owners?compat_profile_scan(s,json_object_get_int64(get(plan,"seed")),owners,dest,hooks):NULL;
- int ok=files&&json_object_equal(files,get(plan,"files"))&&fsync(dest)==0&&fsync(home)==0;
+ J *expected=get(plan,"retainedFiles"),*retained=expected?json_object_new_array():NULL;
+ J *files=owners&&(!expected||retained)?compat_profile_scan(s,json_object_get_int64(get(plan,"seed")),owners,dest,hooks,retained,0):NULL;
+ int ok=files&&json_object_equal(files,get(plan,"files"))&&(!expected||json_object_equal(expected,retained))&&
+   fsync(dest)==0&&fsync(home)==0;
+ json_object_put(retained);
  if(dest>=0)close(dest);
  if(home>=0)close(home);
  json_object_put(files);json_object_put(owners);
@@ -263,8 +361,8 @@ static int compat_profile_stage(dc_store *s,J *plan,int64_t selected,char path[P
 }
 
 static int compat_profile_matches(dc_store *s,J *plan,int64_t selected,int64_t rollback){
- J *current=compat_profile_review(s,rollback),*owners=compat_profile_owners(s);
- J *candidate=owners?compat_profile_scan(s,selected,owners,-1,NULL):NULL;
+ J *current=compat_profile_review(s,rollback,get(plan,"retainedFiles")!=NULL),*owners=compat_profile_owners(s);
+ J *candidate=owners?compat_profile_scan(s,selected,owners,-1,NULL,NULL,get(plan,"retainedFiles")!=NULL):NULL;
  int ok=current&&candidate&&json_object_equal(current,plan)&&json_object_equal(candidate,get(plan,"files"));
  json_object_put(candidate);json_object_put(current);json_object_put(owners);
  return ok;

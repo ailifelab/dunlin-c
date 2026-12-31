@@ -3,8 +3,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Optional macOS vault adapter. Namespace and interaction are host settings;
- * no application data path, identity, model or OAuth policy lives here. */
+/* 每个同步调用独占一个选项对象，服务名和上下文借用至返回。普通读写和删除
+ * 只接受 allow_interaction=0 及禁止交互的 LAContext。仅显式导入的源可以为 1。
+ * 文件访问串行保护交互开关，等待迁移授权时拒绝并发文件请求。失败返回 0 并
+ * 记录系统状态。成功读取的非空值由调用方释放。 */
 typedef struct {const char *service;long status;int allow_interaction;const void *authentication_context;} dc_macos_vault;
 int dc_macos_vault_load(void *,const char *reference,char **value);
 int dc_macos_vault_save(void *,const char *reference,const char *value);

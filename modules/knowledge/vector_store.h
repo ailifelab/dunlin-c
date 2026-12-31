@@ -10,6 +10,9 @@
 typedef struct json_object *(*dc_vector_source_fn)(void *context,const char *node);
 typedef int (*dc_vector_scope_fn)(void *context,const char *scope,const char *scope_id);
 int dc_knowledge_vector_schema(sqlite3 *db);
+/* 借用调用线程持有的只读快照，同时读取本地设置和用量。返回值归调用方，
+ * 用 json_object_put 释放；错误响应不含部分结果。 */
+struct json_object *dc_vector_local_overview(sqlite3 *db);
 struct json_object *dc_vector_request(sqlite3 *db, struct json_object *request,
                                     dc_vector_source_fn source, dc_vector_scope_fn scope, void *context);
 /* Caller holds a read transaction covering both candidate sets. NULL request

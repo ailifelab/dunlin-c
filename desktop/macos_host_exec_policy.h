@@ -9,6 +9,7 @@
 /* Internal host/broker contract. Borrowed arguments/root; owned results; error
  * points at a static rule. This policy never authorizes execution by itself. */
 struct json_object *dc_host_program_identity(const char *absolute,const char **error);
+int dc_host_literal_argv(const char *,struct json_object *);
 int dc_host_program_matches(struct json_object *identity,const char **error);
 struct json_object *dc_host_action_plan(int root,const char *program,struct json_object *argv,const char **error);
 /* Dispatch guard on an already parsed plan. Project actions retain their

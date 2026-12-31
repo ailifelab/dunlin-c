@@ -19,6 +19,8 @@ typedef struct {
     void (*observe)(void *,const dunlin_http_observation_v2 *);
 #ifdef __APPLE__
     int allow_idle_retry, last_stream;
+    /* 仅未配置重试策略的前台主请求可借用本轮检查点判断清单是否还有待办。 */
+    int (*unfinished_task)(void *);
     void (*quota)(void *,const char *); /* borrowed numeric projection during POST */
 #endif
     void (*renewal)(void *,int);

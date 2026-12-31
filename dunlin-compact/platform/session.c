@@ -1,4 +1,8 @@
 #define _GNU_SOURCE
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#include "exact_entry.h"
 #include "dunlin/compact/session.h"
 #include "dunlin/compact/json.h"
 #include "../runtime/person_session.h"
@@ -28,6 +32,12 @@ typedef struct { int dir, lock, gate; char file[80], tmp[80]; } session;
 
 #define PURGE_PENDING ".person-purge-pending"
 
+static ah_status store_ready(int dir) {
+    struct stat st;
+    if(!fstatat(dir,PURGE_PENDING,&st,AT_SYMLINK_NOFOLLOW))return AH_BUSY;
+    return errno==ENOENT?AH_DONE:AH_FAILED;
+}
+
 static ah_status lock_store(int dir,int exclusive,int *out) {
     int fd=openat(dir,".",O_DIRECTORY|O_CLOEXEC|O_RDONLY);
     if(fd<0)return AH_FAILED;
@@ -37,11 +47,8 @@ static ah_status lock_store(int dir,int exclusive,int *out) {
         return result;
     }
     if(!exclusive) {
-        struct stat st;
-        if(!fstatat(dir,PURGE_PENDING,&st,AT_SYMLINK_NOFOLLOW)) {
-            close(fd);return AH_BUSY;
-        }
-        if(errno!=ENOENT) {close(fd);return AH_FAILED;}
+        ah_status status=store_ready(dir);
+        if(status!=AH_DONE) {close(fd);return status;}
     }
     *out=fd;
     return AH_DONE;
@@ -66,7 +73,8 @@ static ah_status read_state(int dir,const char *file,struct json_object **state,
     size_t offset=0;
     /* 无锁 snapshot 的 fd 可能已被合法原子替换而 nlink=0；它仍固定旧的
      * 已提交 inode。写租约与锁文件保持 nlink==1，不能随此分支放宽。 */
-    if(private_file_mode(fd,&st,snapshot) && st.st_size>0 && st.st_size<=SNAPSHOT_LIMIT)
+    if(private_file_mode(fd,&st,snapshot) && !exact_entry(dir,file,0) &&
+       st.st_size>0 && st.st_size<=SNAPSHOT_LIMIT)
         data=malloc((size_t)st.st_size+1);
     while(data && offset<(size_t)st.st_size) {
         ssize_t n=read(fd,data+offset,(size_t)st.st_size-offset);
@@ -109,9 +117,14 @@ static ah_status begin(void *ctx, const char *id, void **lease, struct json_obje
     snprintf(lockname, sizeof(lockname), "%s.lock", id);
     snprintf(s->file, sizeof(s->file), "%s.json", id);
     snprintf(s->tmp, sizeof(s->tmp), ".%s.tmp", id);
+    /* Check a legacy checkpoint before creating its first lock. */
+    if (exact_entry(s->dir, s->file, 1)) { end(s); return AH_FAILED; }
     s->lock = SESSION_OPENAT(s->dir, lockname, O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_RDWR, 0600);
     struct stat st;
-    if (s->lock < 0 || !private_file(s->lock, &st)) { end(s); return AH_FAILED; }
+    if (s->lock < 0 || !private_file(s->lock, &st) || exact_entry(s->dir, lockname, 0)) {
+        end(s);
+        return AH_FAILED;
+    }
     if (flock(s->lock, LOCK_EX|LOCK_NB)) {
         ah_status status = errno == EWOULDBLOCK ? AH_BUSY : AH_FAILED;
         end(s);
@@ -127,6 +140,7 @@ static int save(void *lease, struct json_object *state) {
     if (!data) return -1;
     size_t len = strlen(data);
     if (len > SNAPSHOT_LIMIT) return -1;
+    if (exact_entry(s->dir, s->tmp, 1)) return -1;
     if (unlinkat(s->dir, s->tmp, 0) && errno != ENOENT) return -1;
     int fd = SESSION_OPENAT(s->dir, s->tmp, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
     if (fd < 0) return -1;
@@ -139,6 +153,7 @@ static int save(void *lease, struct json_object *state) {
     }
     int ok = offset == len && !fsync(fd);
     if (close(fd)) ok = 0;
+    if (ok) ok = exact_entry(s->dir, s->file, 1) == 0;
     if (ok) ok = renameat(s->dir, s->tmp, s->dir, s->file) == 0;
     if (ok) ok = fsync(s->dir) == 0;
     if (!ok) unlinkat(s->dir, s->tmp, 0);
@@ -164,6 +179,66 @@ void ah_linux_sessions_close(ah_session_service *out) {
         *out = (ah_session_service){0};
     }
 }
+static int checkpoint_file(const char *file,char id[65]) {
+    size_t length=strlen(file);
+    int temporary=*file=='.';
+    const char *suffix=temporary?".tmp":".json";
+    size_t extra=strlen(suffix)+(size_t)temporary;
+    if(length<=extra || length-extra>64 || strcmp(file+length-strlen(suffix),suffix))return 0;
+    memcpy(id,file+temporary,length-extra);
+    id[length-extra]=0;
+    return valid_id(id)?(temporary?2:1):0;
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+/* Only idle v1/v2 envelopes can be published. Retry and parallel-read
+ * checkpoints are active. Full transcript validation belongs to the loop. */
+static ah_status idle_checkpoint(struct json_object *state) {
+    if(!json_object_is_type(state,json_type_object))return AH_FAILED;
+    if(json_object_object_get_ex(state,"pending",NULL) ||
+       json_object_object_get_ex(state,"pending_arguments",NULL) ||
+       json_object_object_get_ex(state,AH_PENDING_OPERATION_KEY,NULL))return AH_UNKNOWN;
+    struct json_object *active=json_object_object_get(state,"active");
+    if(!json_object_is_type(active,json_type_boolean))return AH_FAILED;
+    if(json_object_get_boolean(active))return AH_BUSY;
+    struct json_object *version=json_object_object_get(state,"version");
+    struct json_object *rounds=json_object_object_get(state,"rounds");
+    if(!json_object_is_type(version,json_type_int) ||
+       (json_object_get_int64(version)!=1 && json_object_get_int64(version)!=2) ||
+       !json_object_is_type(rounds,json_type_int) || json_object_get_int64(rounds)<0 ||
+       !json_object_is_type(json_object_object_get(state,"messages"),json_type_array))return AH_FAILED;
+    return AH_DONE;
+}
+
+ah_status ah_session_publish_if_idle_v1(const ah_session_service *service,
+                                       void (*publish)(void *),void *user) {
+    if(!service || service->open!=begin || !service->ctx || !publish)return AH_FAILED;
+    int dir=((store *)service->ctx)->dir,gate;
+    ah_status status=lock_store(dir,1,&gate);
+    if(status!=AH_DONE)return status;
+    DIR *entries=fdopendir(gate);
+    if(!entries) {close(gate);return AH_FAILED;}
+    status=store_ready(dir);
+    while(status==AH_DONE) {
+        errno=0;
+        struct dirent *entry=readdir(entries);
+        if(!entry) {
+            if(errno)status=AH_FAILED;
+            else publish(user);
+            break;
+        }
+        char id[65];
+        if(checkpoint_file(entry->d_name,id)!=1)continue;
+        struct json_object *state=NULL;
+        status=read_state(dir,entry->d_name,&state,0);
+        if(status==AH_DONE)status=idle_checkpoint(state);
+        json_object_put(state);
+    }
+    closedir(entries);
+    return status;
+}
+#endif
+
 struct json_object *ah_session_list(const ah_session_service *out) {
     int gate;
     if(lock_store(((store *)out->ctx)->dir,0,&gate)!=AH_DONE)return NULL;
@@ -174,12 +249,9 @@ struct json_object *ah_session_list(const ah_session_service *out) {
     struct json_object *list = json_object_new_array();
     struct dirent *item;
     while (list && (item = readdir(dir))) {
-        size_t n = strlen(item->d_name);
-        if (n <= 5 || n > 69 || strcmp(item->d_name+n-5, ".json")) continue;
-        char id[65] = {0};
-        memcpy(id, item->d_name, n-5);
+        char id[65];
         struct stat st;
-        if (valid_id(id) && !fstatat(fd,item->d_name,&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode)) {
+        if (checkpoint_file(item->d_name,id)==1 && !fstatat(fd,item->d_name,&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode)) {
             struct json_object *value=json_object_new_string(id);
             if(!value || json_object_array_add(list,value)) {
                 json_object_put(value);json_object_put(list);list=NULL;break;

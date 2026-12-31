@@ -1,0 +1,3 @@
+# FX12 的升级状态不带聊天、路径、修订或管道输入。
+[workspace]
+session-migration

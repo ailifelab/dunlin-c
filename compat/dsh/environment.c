@@ -216,6 +216,14 @@ static dc_worker *prepare(const char *directory,const char *assets,const char *s
  if(!candidate){const char *known[]={"/opt/homebrew/bin/node","/usr/local/bin/node","/usr/bin/node"};for(size_t i=0;i<3;i++)if(!access(known[i],X_OK)){candidate=known[i];break;}}
  dc_dsh_node_abi abi={0};
  event(hooks,"probing");
+#ifdef __APPLE__
+ /* 路径不可用时没有可比较的版本，不能将它记成旧版并引导用户升级。 */
+ if(candidate){
+  struct stat st;
+  if(stopped(hooks)){error="cancelled";goto done;}
+  if(stat(candidate,&st)||!S_ISREG(st.st_mode)||access(candidate,X_OK)){error="node_unavailable";goto done;}
+ }
+#endif
 #ifdef __linux__
  if(candidate){
   error=dc_dsh_linux_node_abi(candidate,home,detect_only,hooks,fetch,&abi);

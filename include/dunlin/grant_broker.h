@@ -24,6 +24,14 @@ int dl_grant_register(dl_grant_broker *,const dl_grant_adapter *);
 int dl_grant_issue(dl_grant_broker *,const char *id,const char *chat,const char *protocol,
  const char *resource,const char *scope_hash,int64_t now,int64_t expires);
 int dl_grant_valid(dl_grant_broker *,const char *id,const char *chat,const char *scope_hash,int64_t now);
+/* Like dl_grant_valid, additionally match both exact target fields from
+ * dl_grant_issue in the same lookup. Borrow nonempty NUL-terminated strings
+ * for this serialized call (protocol <=64 bytes, resource <=1024). Return
+ * 1 only on a live match, 0 on mismatch, invalid input or database error.
+ * May persist expiry. No adapter invocation or approval consumption.
+ * Host still checks active identity epoch, policy and exact arguments. */
+int dl_grant_valid_for(dl_grant_broker *,const char *id,const char *chat,
+ const char *protocol,const char *resource,const char *scope_hash,int64_t now);
 /* Revocation denies future local use before invoking the adapter. Return 1
  * means a durable result, not necessarily successful remote revocation. */
 int dl_grant_revoke(dl_grant_broker *,const char *id,int64_t now);
